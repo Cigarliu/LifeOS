@@ -1,0 +1,332 @@
+use crate::{
+    archive::{Archive, LIMIT},
+    capture::{Indexer, Recorder, Replay},
+    native,
+};
+use lifeos::Res;
+use serde_json::{json, Value};
+use std::{
+    ffi::{CStr, CString},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+        OnceLock,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+extern "C" {
+    fn shell(
+        page: *const i8,
+        folder: *const u16,
+        qa: *const u16,
+        cb: extern "C" fn(*const i8),
+    ) -> i32;
+    fn unique_instance() -> i32;
+    fn post_json(text: *const i8);
+    fn update_tray(paused: i32, failure: i32);
+    fn copy_text(text: *const i8);
+}
+static TX: OnceLock<Sender<Value>> = OnceLock::new();
+static INTERRUPT: AtomicBool = AtomicBool::new(false);
+pub fn cancelled() -> bool {
+    INTERRUPT.load(Ordering::Acquire)
+}
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+fn post(v: Value) {
+    if let Ok(s) = CString::new(v.to_string()) {
+        unsafe { post_json(s.as_ptr()) }
+    }
+}
+extern "C" fn message(ptr: *const i8) {
+    if ptr.is_null() {
+        return;
+    }
+    if let Ok(v) = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(ptr) }.to_bytes()) {
+        if matches!(v["cmd"].as_str(), Some("show" | "lock" | "pause" | "exit")) {
+            INTERRUPT.store(true, Ordering::Release)
+        }
+        if let Some(tx) = TX.get() {
+            let _ = tx.send(v);
+        }
+    }
+}
+struct State {
+    record: Option<Recorder>,
+    replay: Option<Replay>,
+    idx: Indexer,
+    db: Archive,
+    shown: bool,
+    paused: bool,
+    locked: bool,
+    started: bool,
+    diag: Value,
+    error: String,
+    retry: Instant,
+    prune: Instant,
+}
+impl State {
+    fn new(path: PathBuf) -> Res<Self> {
+        let mut db = Archive::open(&path)?;
+        db.prune(now(), LIMIT)?;
+        let paused = db.db.one("SELECT v FROM options WHERE id=1", &[])? != 0;
+        let enabled = db.db.one("SELECT v FROM options WHERE id=2", &[])? == 0;
+        let diag = json!({"系统":format!("Windows {} · x64",native::build()),"数据":"本地 DPAPI · 7 天 / 2 GiB","回放":"等待首次解码","版本":concat!("0.4.0 · ",env!("BUILD_ID"))});
+        Ok(Self {
+            record: None,
+            replay: None,
+            idx: Indexer::new(enabled),
+            db,
+            shown: false,
+            locked: false,
+            paused,
+            started: false,
+            diag,
+            error: String::new(),
+            retry: Instant::now(),
+            prune: Instant::now(),
+        })
+    }
+    fn tray(&self) {
+        unsafe {
+            update_tray(
+                self.paused as _,
+                (!self.error.is_empty() && !self.paused) as _,
+            )
+        }
+    }
+    fn stop(&mut self) {
+        if let Some(session) = self.record.take() {
+            if let Err(e) = session.finish(&self.db, &mut self.diag) {
+                self.error = e;
+            }
+        }
+        self.tray()
+    }
+    fn timeline(&mut self) -> Res<()> {
+        if !self.shown {
+            return Ok(());
+        }
+        self.idx.collect(&self.db)?;
+        self.diag["本地识别"] = json!(if self.idx.enabled {
+            &self.idx.status
+        } else {
+            "已关闭"
+        });
+        self.diag["历史库"] = json!(format!(
+            "{:.1} MiB · {} 帧",
+            self.db.bytes()? as f64 / 1048576.,
+            self.db.db.one("SELECT COUNT(*) FROM frames", &[])?
+        ));
+        let mut v = self.db.timeline()?;
+        v["diag"] = self.diag.clone();
+        v["paused"] = json!(self.paused);
+        v["ocr"] = json!(self.idx.enabled);
+        v["error"] = json!(self.error);
+        post(v);
+        Ok(())
+    }
+    fn control(&mut self, v: &Value) -> Res<()> {
+        let cmd = v["cmd"].as_str().unwrap_or_default();
+        let m = v["m"].as_i64().unwrap_or(-1);
+        let t = v["t"].as_i64().unwrap_or_default();
+        let id = v["id"].as_i64().unwrap_or_default();
+        match cmd {
+            "start" => {
+                self.started = true;
+                self.tray()
+            }
+            "show" => {
+                self.shown = true;
+                self.stop()
+            }
+            "lock" => {
+                self.locked = true;
+                self.stop();
+                self.replay = None
+            }
+            "unlock" => {
+                self.locked = false;
+                self.retry = Instant::now()
+            }
+            "hide" => {
+                self.shown = false;
+                self.replay = None;
+                self.retry = Instant::now()
+            }
+            "pause" => {
+                self.paused = !self.paused;
+                if self.paused {
+                    self.stop()
+                }
+                self.tray();
+                self.retry = Instant::now();
+                self.db.db.exec(
+                    "INSERT OR REPLACE INTO options VALUES(1,?)",
+                    &[self.paused as _],
+                )?;
+                self.timeline()?;
+                if self.shown {
+                    post(json!({"message":if self.paused{"已暂停记录"}else{"返回桌面后继续记录"}}))
+                }
+            }
+            _ if !self.shown || self.locked => {}
+            "ready" => self.timeline()?,
+            "ocr" => {
+                self.db.db.exec(
+                    "INSERT OR REPLACE INTO options VALUES(2,?)",
+                    &[self.idx.enabled as _],
+                )?;
+                self.idx.enabled = !self.idx.enabled;
+                self.timeline()?;
+                post(
+                    json!({"message":if self.idx.enabled{"已开启低频本地识别"}else{"已关闭后台识别"}}),
+                )
+            }
+            "erase" => {
+                let all = v["all"].as_bool().ok_or("缺少删除范围")?;
+                self.replay = None;
+                self.db.erase(if all { 0 } else { now() - 900000 })?;
+                self.timeline()?;
+                post(json!({"message":"已删除指定范围内的历史"}))
+            }
+            "clip" => {
+                let c =
+                    CString::new(v["text"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+                unsafe { copy_text(c.as_ptr()) };
+                post(json!({"message":"已复制到剪贴板"}))
+            }
+            "star" => {
+                self.db.star(m, t, v["add"].as_bool().unwrap_or(false))?;
+                post(json!({"type":"stars","stars":self.db.stars()?}))
+            }
+            "find" => {
+                let rows = self.db.search(
+                    v["q"].as_str().unwrap_or(""),
+                    v["filter"].as_str().unwrap_or(""),
+                    &v["aliases"],
+                )?;
+                post(json!({"type":"hits","rows":rows,"id":id}))
+            }
+            "frame" | "text" => {
+                if self.replay.is_none() {
+                    self.replay = Some(Replay::new()?)
+                }
+                let replay = self.replay.as_mut().unwrap();
+                if cmd == "frame" {
+                    post(replay.frame(&self.db, m, t, v["thumb"] == true, id)?)
+                } else {
+                    post(json!({"type":"text","text":replay.text(&self.db,m,t)?}))
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn work(&mut self) -> Res<()> {
+        if self.prune.elapsed() > Duration::from_secs(120) {
+            self.db.prune(now(), LIMIT)?;
+            self.prune = Instant::now()
+        }
+        if let Some(session) = &mut self.record {
+            session.cycle(&mut self.db, &mut self.idx, &mut self.diag)
+        } else {
+            INTERRUPT.store(false, Ordering::Release);
+            self.record = Some(Recorder::open(&mut self.diag)?);
+            self.error.clear();
+            self.tray();
+            Ok(())
+        }
+    }
+    fn serve(&mut self, rx: Receiver<Value>) {
+        loop {
+            let active = self.started && !self.shown && !self.paused && !self.locked;
+            let delay = if active {
+                self.retry.saturating_duration_since(Instant::now())
+            } else {
+                Duration::from_secs(3600)
+            };
+            match rx.recv_timeout(delay) {
+                Ok(v) => {
+                    if v["cmd"] == "exit" {
+                        break;
+                    }
+                    if let Err(e) = self.control(&v) {
+                        if v["cmd"] == "frame" {
+                            post(json!({"type":"frame","id":v["id"],"error":e}))
+                        } else if v["cmd"] == "text" {
+                            post(json!({"type":"text","text":e}))
+                        } else if v["cmd"] == "ready" {
+                            fatal(&e)
+                        } else {
+                            post(json!({"message":e}))
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(_) if active => {
+                    if let Err(e) = self.work() {
+                        if !cancelled() {
+                            self.error = e
+                        }
+                        self.stop();
+                        self.retry = Instant::now() + Duration::from_secs(12);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.stop()
+    }
+}
+fn fatal(e: &str) {
+    post(
+        json!({"type":"timeline","runs":[],"times":[[],[]],"icons":{},"stars":[],"paused":true,"ocr":false,"diag":{"历史库":"无法打开"},"error":e}),
+    )
+}
+pub fn run() -> i32 {
+    if unsafe { unique_instance() } != 1 {
+        return 0;
+    }
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return 1;
+    };
+    let root = PathBuf::from(local).join("LifeOS").join("Rewind");
+    if std::fs::create_dir_all(&root).is_err() {
+        return 1;
+    }
+    let folder = root
+        .join("Interface")
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0])
+        .collect::<Vec<_>>();
+    let (tx, rx) = mpsc::channel();
+    TX.set(tx.clone()).unwrap();
+    let worker = std::thread::spawn(move || match State::new(root.join("history.db")) {
+        Ok(mut s) => s.serve(rx),
+        Err(e) => {
+            while let Ok(v) = rx.recv() {
+                match v["cmd"].as_str() {
+                    Some("start") => unsafe { update_tray(1, 1) },
+                    Some("ready") => fatal(&e),
+                    Some("exit") => break,
+                    _ => {}
+                }
+            }
+        }
+    });
+    let page = CString::new(include_str!("../ui/index.html")).unwrap();
+    let result = unsafe { shell(page.as_ptr(), folder.as_ptr(), [0u16].as_ptr(), message) };
+    INTERRUPT.store(true, Ordering::Release);
+    let _ = tx.send(json!({"cmd":"exit"}));
+    if worker.join().is_err() {
+        return 1;
+    }
+    result
+}

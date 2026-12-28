@@ -8,7 +8,7 @@
 #include <string>
 #include <memory>
 #include <vector>
-#include <atomic>
+#include <cstdio>
 using namespace Microsoft::WRL;
 namespace {
 constexpr UINT TRAY=WM_APP+1, SEND=WM_APP+2, TOGGLE=WM_APP+3, STATUS=WM_APP+4, SHOW=WM_APP+5;
@@ -72,7 +72,8 @@ void dismiss(){
     view.Reset(); controller.Reset();
     if(testDir.empty()){ receive("{\"cmd\":\"hide\"}");tray(); }
 }
-void problem(){
+void failed_at(int line,HRESULT hr=E_FAIL){
+    if(!testDir.empty())fprintf(stderr,"WebView2 startup failure at %d, 0x%08lx\n",line,(unsigned long)hr);
     dismiss();
     if(!testDir.empty()){PostQuitMessage(2);return;}
     MessageBoxW(nullptr,L"无法打开回溯。请检查系统 Microsoft Edge WebView2 Runtime。",L"LifeOS",MB_OK|MB_ICONERROR);
@@ -95,7 +96,7 @@ void snapshot(const std::wstring& name){
 }
 void attach(ICoreWebView2Controller* c){
     controller=c;
-    if(FAILED(c->get_CoreWebView2(&view))||!view){problem();return;}
+    if(FAILED(c->get_CoreWebView2(&view))||!view){failed_at(__LINE__);return;}
     bounds();
     c->put_ZoomFactor(1.0);
     ComPtr<ICoreWebView2Settings> settings;
@@ -113,7 +114,7 @@ void attach(ICoreWebView2Controller* c){
     view->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
         [](auto*,ICoreWebView2NavigationStartingEventArgs* a)->HRESULT{
             LPWSTR uri=nullptr;a->get_Uri(&uri);
-            if(!uri||wcscmp(uri,L"about:blank"))a->put_Cancel(TRUE);
+            if(!uri||wcscmp(uri,L"about:blank")){if(!testDir.empty()&&uri)fwprintf(stderr,L"Cancelled %.40s\n",uri);a->put_Cancel(TRUE);}
             CoTaskMemFree(uri);return S_OK;}).Get(),&token);
     view->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
         [](auto*,ICoreWebView2NewWindowRequestedEventArgs* a)->HRESULT{a->put_Handled(TRUE);return S_OK;}).Get(),&token);
@@ -131,12 +132,12 @@ void attach(ICoreWebView2Controller* c){
         [](ICoreWebView2* sender,ICoreWebView2NavigationCompletedEventArgs* args)->HRESULT{
             BOOL success=FALSE;args->get_IsSuccess(&success);
             if(sender==view.Get()&&open){
-                if(!success){problem();return S_OK;}
+                if(!success){COREWEBVIEW2_WEB_ERROR_STATUS status{};args->get_WebErrorStatus(&status);failed_at(__LINE__,HRESULT(status));return S_OK;}
                 ShowWindow(host,SW_SHOW);SetForegroundWindow(host);
                 controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             }
             return S_OK;}).Get(),&token);
-    if(FAILED(view->NavigateToString(html.c_str())))problem();
+    if(FAILED(view->NavigateToString(html.c_str())))failed_at(__LINE__);
 }
 void launch(){
     if(locked||open)return;
@@ -148,15 +149,15 @@ void launch(){
     RECT r=mi.rcMonitor;
     if(!testDir.empty())r={0,0,1440,900};
     SetWindowPos(host,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE);
-    if(FAILED(CreateCoreWebView2EnvironmentWithOptions(nullptr,profile.c_str(),nullptr,
+    HRESULT launchHr=CreateCoreWebView2EnvironmentWithOptions(nullptr,profile.c_str(),nullptr,
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
         [gen](HRESULT hr,ICoreWebView2Environment* env)->HRESULT{
             if(!open||generation!=gen)return S_OK;
-            if(FAILED(hr)||!env){problem();return S_OK;}
+            if(FAILED(hr)||!env){failed_at(__LINE__,hr);return S_OK;}
             auto cb=Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
                 [gen](HRESULT hr,ICoreWebView2Controller* c)->HRESULT{
                     if(!open||generation!=gen){if(c)c->Close();return S_OK;}
-                    if(FAILED(hr)||!c)problem();else attach(c);
+                    if(FAILED(hr)||!c)failed_at(__LINE__,hr);else attach(c);
                     return S_OK;
                 });
             ComPtr<ICoreWebView2Environment10> e;
@@ -165,9 +166,10 @@ void launch(){
                 opts->put_IsInPrivateModeEnabled(TRUE);
                 hr=e->CreateCoreWebView2ControllerWithOptions(host,opts.Get(),cb.Get());
             }else hr=env->CreateCoreWebView2Controller(host,cb.Get());
-            if(FAILED(hr))problem();
+            if(FAILED(hr))failed_at(__LINE__,hr);
             return S_OK;
-        }).Get())))problem();
+        }).Get());
+    if(FAILED(launchHr))failed_at(__LINE__,launchHr);
 }
 void pause(){receive("{\"cmd\":\"pause\"}");}
 void menu(){

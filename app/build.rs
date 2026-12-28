@@ -1,4 +1,12 @@
 fn main() {
+    println!(
+        "cargo:rustc-env=BUILD_ID={}",
+        std::env::var("GITHUB_SHA")
+            .unwrap_or_else(|_| "local".into())
+            .chars()
+            .take(8)
+            .collect::<String>()
+    );
     println!("cargo:rerun-if-changed=native");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
     if std::env::var("TARGET").unwrap() != "x86_64-pc-windows-msvc" {

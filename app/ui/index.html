@@ -286,7 +286,7 @@ function load(data){
    lanes[m].push({a:a/1000,b:b/1000,k});
  }
  const start=Date.now()/1000;
- day0=Math.min(...lanes.map(l=>l[0]?.a??Infinity),start);
+ day0=data.runs.length?Math.min(...lanes.map(l=>l[0]?.a??Infinity)):start;
  now=Math.max(day0+.001,...lanes.map(l=>(l.at(-1)?.b??0)-.001));
  bookmarks=data.stars.map(([m,t])=>({m,t:t/1000}));
  const short=now-day0<600;
@@ -305,7 +305,11 @@ function load(data){
  initial=false;
 }
 function draw(el,m,t,live=false,thumb=false){
- const segment=hit(m,t),idle=segment.k==='idle',key=idle?'idle':m+'/'+segment.a+'/'+Math.floor((t-segment.a)/2);
+ const segment=hit(m,t),idle=segment.k==='idle';
+ const samples=state.times?.[m]||[],ms=Math.floor(t*1000+.0001);
+ let a=0,b=samples.length;
+ while(a<b){let mid=(a+b)>>1;if(samples[mid]<=ms)a=mid+1;else b=mid}
+ const key=idle?'idle':m+'/'+(samples[a-1]??segment.a);
  el.dataset.label=m?'副屏 2':'主屏 1';
  if(el.dataset.key===key)return;
  el.dataset.key=key;
@@ -316,13 +320,14 @@ function draw(el,m,t,live=false,thumb=false){
  }
  if(el.dataset.monitor!==String(m))el.replaceChildren();
  el.dataset.monitor=m;el.dataset.empty='正在载入画面…';
- pending.set(el,{id:++seq,m,t:Math.round(t*1000),thumb,key,el});flush();
+ pending.set(el,{id:++seq,m,t:ms,thumb,key,el});flush();
 }
 function flush(){
  if(busy)return;
  for(const [el,job] of pending){
    pending.delete(el);
-   if(!el.isConnected||!el.offsetWidth||el.dataset.key!==job.key)continue;
+   if(!el.isConnected||el.dataset.key!==job.key)continue;
+   if(!el.offsetWidth){delete el.dataset.key;continue}
    busy=job;const {id,m,t,thumb}=job;send('frame',{id,m,t,thumb});return
  }
 }
@@ -364,7 +369,7 @@ function makeRail(){
 }
 function markIndex(){return bookmarks.findIndex(x=>x.m===screen&&Math.abs(x.t-pos)<.85)}
 function paint(){
- if(!lanes)return;$('day').textContent=date(pos);
+ if(!lanes||searching)return;$('day').textContent=date(pos);
  if(!track||Math.abs(origin-pos)>span*.43||span!==spans[zoom]||innerWidth!==track)makeRail();
  const translate='translate3d('+((origin-pos)*innerWidth/span)+'px,0,0)';
  $('bands').firstChild.style.transform=translate;$('ticks').firstChild.style.transform=translate;

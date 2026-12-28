@@ -453,6 +453,7 @@ extern "C" int enc_frame(void* h,void* t,const unsigned char** data,int* len,cha
     return next(h,t,false,data,len,err,cap);
 }
 // Collect asynchronous output without draining or waiting for another desktop change.
+extern "C" void enc_force(void* h) { if(h) control(static_cast<Encoder*>(h)->codec.Get(),CODECAPI_AVEncVideoForceKeyFrame,1); }
 extern "C" int enc_poll(void* h,const unsigned char** data,int* len,char* err,int cap) {
     return next(h,nullptr,false,data,len,err,cap);
 }

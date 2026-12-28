@@ -1,0 +1,401 @@
+//! A live WGC session and its independent E pipelines. Never share textures across threads.
+use crate::{
+    archive::{Archive, Sample, Size},
+    native::{self, Codec, Decoder, Desktop, Device, Texture},
+    now, ocr,
+};
+use lifeos::{is_idr, Res};
+use serde_json::{json, Value};
+use std::{
+    collections::VecDeque,
+    rc::Rc,
+    sync::mpsc::{self, Receiver, SyncSender},
+    time::{Duration, Instant},
+};
+type Scan = (i64, i64, Size, Vec<u8>);
+pub struct Indexer {
+    tx: SyncSender<Scan>,
+    rx: Receiver<(i64, i64, Res<String>)>,
+    pub status: String,
+    last: [i64; 2],
+    pub enabled: bool,
+}
+impl Indexer {
+    pub fn new(enabled: bool) -> Self {
+        let (tx, jobs) = mpsc::sync_channel::<Scan>(0);
+        let (done, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            extern "C" {
+                fn mta() -> i32;
+                fn uninit();
+            }
+            if unsafe { mta() } == 0 {
+                return;
+            }
+            while let Ok((m, t, (w, h), pixels)) = jobs.recv() {
+                let res = ocr::recognize(w as _, h as _, &pixels);
+                if done.send((m, t, res)).is_err() {
+                    break;
+                }
+            }
+            unsafe { uninit() }
+        });
+        Self {
+            tx,
+            rx,
+            enabled,
+            last: [0, 0],
+            status: "等待采样".into(),
+        }
+    }
+    fn offer(&mut self, m: usize, t: i64, size: Size, tex: &Texture) {
+        if !self.enabled || t - self.last[m] < 20000 {
+            return;
+        }
+        if let Ok(pix) = tex.pixels(size) {
+            if self.tx.try_send((m as _, t, size, pix)).is_ok() {
+                self.last[m] = t
+            }
+        }
+    }
+    pub fn collect(&mut self, db: &Archive) -> Res<()> {
+        for (m, t, out) in self.rx.try_iter() {
+            if !self.enabled {
+                continue;
+            }
+            self.status = match out {
+                Ok(text) => {
+                    db.annotate(m, t, &text)?;
+                    format!("已识别 · {} 字", text.chars().count())
+                }
+                Err(e) => e,
+            }
+        }
+        Ok(())
+    }
+}
+struct Stream {
+    codec: Codec,
+    tex: Rc<Texture>,
+    size: Size,
+    hevc: bool,
+    pending: VecDeque<Sample>,
+    previous: Option<i64>,
+    key: Option<i64>,
+    idr_request: i64,
+}
+impl Stream {
+    fn new(device: &Device, size: Size, hevc: bool) -> Res<Self> {
+        // A machine must have a Windows decoder for the codec it will record.
+        drop(Decoder::open(device, size, hevc)?);
+        Ok(Self {
+            codec: Codec::open(device, size, hevc)?,
+            tex: device.alloc(size)?,
+            size,
+            hevc,
+            pending: VecDeque::new(),
+            previous: None,
+            key: None,
+            idr_request: 0,
+        })
+    }
+    fn packet(&mut self, db: &Archive, pkt: Vec<u8>) -> Res<()> {
+        let s = self.pending.pop_front().ok_or("硬编输出与采样数不一致")?;
+        if is_idr(&pkt, self.hevc) {
+            self.key = Some(s.t)
+        }
+        let key = self.key.ok_or("首包没有可独立解码的 IDR")?;
+        db.store(&s, key, self.previous, &pkt)?;
+        self.previous = Some(s.t);
+        Ok(())
+    }
+    fn pump(&mut self, db: &Archive, drain: bool) -> Res<()> {
+        while let Some(packet) = self.codec.poll(drain)? {
+            self.packet(db, packet)?
+        }
+        if drain && !self.pending.is_empty() {
+            return Err("编码器排空后缺包".into());
+        }
+        Ok(())
+    }
+    fn tick(
+        &mut self,
+        device: &Device,
+        desktop: &Desktop,
+        db: &mut Archive,
+        i: usize,
+        t: i64,
+    ) -> Res<bool> {
+        let active = desktop.take(i, self.tex.clone())?;
+        if !active && self.idr_request != 0 {
+            if let Some(s) = self.pending.back_mut() {
+                s.until = t + 2000
+            } else if let Some(p) = self.previous {
+                db.extend(i as _, p, t + 2000)?;
+            }
+            return Ok(false);
+        }
+        if self.idr_request != 0 && t - self.idr_request >= 60000 {
+            // Request a key even after a long idle interval. If ignored, restart before the next sample.
+            if self
+                .key
+                .is_some_and(|key| t - key > 64000 && self.idr_request > key)
+            {
+                self.pump(db, true)?;
+                self.codec = Codec::open(device, self.size, self.hevc)?;
+                self.key = None;
+            }
+            self.codec.force_key();
+            self.idr_request = t;
+        }
+        if self.idr_request == 0 {
+            self.idr_request = t
+        }
+        if self.pending.len() > 32 {
+            return Err("硬件编码队列未返回数据".into());
+        }
+        let app = native::app(db, i)?;
+        self.pending.push_back(Sample {
+            m: i as _,
+            t,
+            until: t + 2000,
+            app,
+            size: self.size,
+            hevc: self.hevc,
+        });
+        if let Some(pkt) = self.codec.submit(&self.tex)? {
+            self.packet(db, pkt)?
+        }
+        Ok(true)
+    }
+}
+pub struct Recorder {
+    streams: Vec<Stream>,
+    desktop: Desktop,
+    device: Device,
+    next: Instant,
+    last_poll: Instant,
+    start: Instant,
+    cpu: f64,
+    previous: i64,
+    reused: u64,
+    submitted: u64,
+    latencies: VecDeque<f64>,
+    peak: [f64; 6],
+}
+fn pct(v: &VecDeque<f64>) -> f64 {
+    let mut a = v.iter().copied().collect::<Vec<_>>();
+    a.sort_by(f64::total_cmp);
+    if a.is_empty() {
+        0.0
+    } else {
+        a[(a.len() * 95).div_ceil(100) - 1]
+    }
+}
+impl Recorder {
+    pub fn open(diag: &mut Value) -> Res<Self> {
+        let device = Device::open(false)?;
+        diag["图形设备"] = json!(device.name);
+        let desktop = Desktop::open(&device)?;
+        let build = |hv| {
+            desktop
+                .sizes
+                .iter()
+                .map(|s| Stream::new(&device, *s, hv))
+                .collect::<Res<Vec<_>>>()
+        };
+        let streams = match build(true) {
+            Ok(s) => {
+                diag["编码格式"] = json!("HEVC · CQ 82");
+                diag.as_object_mut().unwrap().remove("HEVC 不可用");
+                s
+            }
+            Err(e) => {
+                diag["HEVC 不可用"] = json!(e);
+                diag["编码格式"] = json!("H.264 · CQ 82");
+                build(false).map_err(|e| format!("Windows 硬编或解码器不可用 · {e}"))?
+            }
+        };
+        diag["采集"] = json!(format!("WGC ReportOnly · {} 屏 · 2 秒", streams.len()));
+        for (i, s) in streams.iter().enumerate() {
+            diag[format!("屏幕 {}", i + 1)] =
+                json!(format!("{} × {} · {}", s.size.0, s.size.1, s.codec.info))
+        }
+        let start = Instant::now();
+        Ok(Self {
+            streams,
+            desktop,
+            device,
+            next: start,
+            start,
+            cpu: native::cpu(),
+            last_poll: start,
+            previous: 0,
+            reused: 0,
+            submitted: 0,
+            latencies: VecDeque::new(),
+            peak: [-1.; 6],
+        })
+    }
+    pub fn cycle(&mut self, db: &mut Archive, idx: &mut Indexer, diag: &mut Value) -> Res<()> {
+        self.desktop.pump(35)?;
+        if super::cancelled() {
+            return Ok(());
+        }
+        if self.last_poll.elapsed() >= Duration::from_millis(60) {
+            self.last_poll = Instant::now();
+            for s in &mut self.streams {
+                if !s.pending.is_empty() {
+                    s.pump(db, false)?
+                }
+            }
+            idx.collect(db)?;
+        }
+        if Instant::now() < self.next {
+            return Ok(());
+        }
+        let t = now();
+        let before = Instant::now();
+        if self.previous > 0 && (!(1..5000).contains(&(t - self.previous))) {
+            return Err("采样时钟中断，重新连接".into());
+        }
+        self.previous = t;
+        self.next = before + Duration::from_secs(2);
+        let mut changed = [false; 2];
+        for (i, s) in self.streams.iter_mut().enumerate() {
+            changed[i] = s.tick(&self.device, &self.desktop, db, i, t)?;
+            if changed[i] {
+                self.submitted += 1
+            } else {
+                self.reused += 1
+            }
+        }
+        self.latencies
+            .push_back(before.elapsed().as_secs_f64() * 1000.);
+        if self.latencies.len() > 900 {
+            self.latencies.pop_front();
+        }
+        for (i, s) in self.streams.iter().enumerate() {
+            if changed[i] {
+                idx.offer(i, t, s.size, &s.tex)
+            }
+        }
+        for (p, v) in self.peak.iter_mut().zip(self.device.counters()) {
+            *p = p.max(v)
+        }
+        self.measure(diag);
+        Ok(())
+    }
+    fn measure(&self, diag: &mut Value) {
+        let secs = self.start.elapsed().as_secs_f64();
+        let cpu = (native::cpu() - self.cpu)
+            / secs.max(0.01)
+            / 10.
+            / std::thread::available_parallelism().map_or(1, usize::from) as f64;
+        diag["本段时长"] = json!(format!("{secs:.0} s"));
+        if secs >= 2. {
+            diag["本段平均 CPU"] = json!(format!("{cpu:.3}%"))
+        }
+        diag["工作集 / 显存峰值"] = json!(format!("{:.1} / {:.1} MiB", self.peak[0], self.peak[1]));
+        if self.peak[4] >= 0. {
+            diag["编码引擎采样峰值"] = json!(format!("{:.2}%", self.peak[4]))
+        }
+        diag["提交 / 复用"] = json!(format!("{} / {} 帧", self.submitted, self.reused));
+        diag["采样提交 P95"] = json!(format!(
+            "{:.2} ms · {} 次",
+            pct(&self.latencies),
+            self.latencies.len()
+        ));
+    }
+    pub fn finish(mut self, db: &Archive, diag: &mut Value) -> Res<()> {
+        let end = now();
+        self.measure(diag);
+        let mut result = Ok(());
+        for (m, s) in self.streams.iter_mut().enumerate() {
+            if let Err(e) = s.pump(db, true) {
+                result = Err(e)
+            }
+            if let Some(p) = s.previous {
+                db.extend(m as _, p, end.min(self.previous + 2000).max(p + 1))?
+            }
+        }
+        result
+    }
+}
+pub struct Replay {
+    dec: Option<Decoder>,
+    device: Device,
+    cache: VecDeque<((i64, i64, bool), String)>,
+    pub info: String,
+    durations: VecDeque<f64>,
+}
+impl Replay {
+    pub fn new() -> Res<Self> {
+        Ok(Self {
+            dec: None,
+            device: Device::open(false)?,
+            cache: VecDeque::new(),
+            info: String::new(),
+            durations: VecDeque::new(),
+        })
+    }
+    fn decode(&mut self, db: &Archive, m: i64, c: &crate::archive::Clip) -> Res<Vec<u8>> {
+        if !self
+            .dec
+            .as_ref()
+            .is_some_and(|d| d.size == c.size && d.hevc == c.hevc)
+        {
+            self.dec = Some(Decoder::open(&self.device, c.size, c.hevc)?)
+        }
+        let d = self.dec.as_mut().unwrap();
+        match d.read(db, m, c) {
+            Ok(p) => {
+                self.info = d.info.clone();
+                Ok(p)
+            }
+            Err(e) => {
+                self.dec = None;
+                Err(e)
+            }
+        }
+    }
+    pub fn text(&mut self, db: &Archive, m: i64, t: i64) -> Res<String> {
+        let c = db.clip(m, t)?;
+        let pixels = self.decode(db, m, &c)?;
+        let text = ocr::recognize(c.size.0 as _, c.size.1 as _, &pixels)?;
+        db.annotate(m, c.t, &text)?;
+        Ok(text)
+    }
+    pub fn frame(&mut self, db: &Archive, m: i64, t: i64, thumb: bool, id: i64) -> Res<Value> {
+        let start = Instant::now();
+        let c = db.clip(m, t)?;
+        let k = (m, c.t, thumb);
+        let data = if let Some((_, v)) = self.cache.iter().find(|v| v.0 == k) {
+            v.clone()
+        } else {
+            let pixels = self.decode(db, m, &c)?;
+            let img = native::image(&pixels, c.size.0 as _, c.size.1 as _, thumb)?;
+            while !self.cache.is_empty()
+                && (self.cache.len() >= 12
+                    || self.cache.iter().map(|(_, v)| v.len()).sum::<usize>() + img.len()
+                        > 12000000)
+            {
+                self.cache.pop_front();
+            }
+            self.cache.push_back((k, img.clone()));
+            img
+        };
+        self.durations
+            .push_back(start.elapsed().as_secs_f64() * 1000.);
+        if self.durations.len() > 300 {
+            self.durations.pop_front();
+        }
+        let info = format!(
+            "{} · 取帧 P95 {:.1} ms / {} 次",
+            self.info,
+            pct(&self.durations),
+            self.durations.len()
+        );
+        Ok(json!({"type":"frame","id":id,"at":c.t,"image":data,"decoder":info}))
+    }
+}

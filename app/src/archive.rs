@@ -1,0 +1,443 @@
+use crate::db::Db;
+#[cfg(windows)]
+use lifeos::crypt;
+use lifeos::Res;
+#[cfg(all(test, not(windows)))]
+fn crypt(data: &[u8], _: bool) -> Res<Vec<u8>> {
+    Ok(data.to_vec())
+}
+use serde_json::{json, Value};
+use std::{collections::HashMap, path::Path};
+
+pub const LIMIT: i64 = 2 * 1024 * 1024 * 1024;
+pub type Size = (i32, i32);
+#[derive(Clone, Debug)]
+pub struct Sample {
+    pub m: i64,
+    pub t: i64,
+    pub until: i64,
+    pub app: i64,
+    pub size: Size,
+    pub hevc: bool,
+}
+pub struct Clip {
+    pub key: i64,
+    pub t: i64,
+    pub size: Size,
+    pub hevc: bool,
+}
+pub struct Archive {
+    pub db: Db,
+    pub apps: HashMap<i64, (String, String)>,
+}
+impl Archive {
+    pub fn open(path: &Path) -> Res<Self> {
+        let db = Db::open(path)?;
+        for sql in [
+        "PRAGMA auto_vacuum=INCREMENTAL","PRAGMA journal_mode=WAL","PRAGMA synchronous=NORMAL",
+        "PRAGMA busy_timeout=2500","PRAGMA cache_size=-2048","PRAGMA secure_delete=ON",
+        "CREATE TABLE IF NOT EXISTS frames(m INTEGER,t INTEGER,stop INTEGER,g INTEGER,app INTEGER,w INTEGER,h INTEGER,hv INTEGER,n INTEGER,payload BLOB NOT NULL,PRIMARY KEY(m,t))",
+        "CREATE INDEX IF NOT EXISTS moments ON frames(m,t,stop,app)",
+        "CREATE INDEX IF NOT EXISTS groups_idx ON frames(m,g,stop,n)",
+        "CREATE TABLE IF NOT EXISTS apps(id INTEGER PRIMARY KEY,body BLOB NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS words(m INTEGER,t INTEGER,body BLOB NOT NULL,PRIMARY KEY(m,t))",
+        "CREATE TABLE IF NOT EXISTS stars(m INTEGER,t INTEGER,PRIMARY KEY(m,t))",
+        "CREATE TABLE IF NOT EXISTS options(id INTEGER PRIMARY KEY,v INTEGER)"
+    ]{db.exec(sql,&[])?}
+        let mut s = Self {
+            db,
+            apps: HashMap::new(),
+        };
+        s.reload()?;
+        Ok(s)
+    }
+    fn reload(&mut self) -> Res<()> {
+        self.apps.clear();
+        self.db.query("SELECT id,body FROM apps", &[], |r| {
+            let label =
+                serde_json::from_slice(&crypt(r.bytes(1), false)?).map_err(|e| e.to_string())?;
+            self.apps.insert(r.n(0), label);
+            Ok(())
+        })
+    }
+    pub fn label(&mut self, name: String, icon: impl FnOnce() -> String) -> Res<i64> {
+        if let Some((&id, _)) = self.apps.iter().find(|(_, v)| v.0 == name) {
+            return Ok(id);
+        }
+        let pair = (name, icon());
+        let data = serde_json::to_vec(&pair).map_err(|e| e.to_string())?;
+        self.db.put(
+            "INSERT INTO apps(body) VALUES(?)",
+            &[],
+            &crypt(&data, true)?,
+        )?;
+        let id = self.db.one("SELECT last_insert_rowid()", &[])?;
+        self.apps.insert(id, pair);
+        Ok(id)
+    }
+    pub fn store(&self, s: &Sample, key: i64, previous: Option<i64>, packet: &[u8]) -> Res<()> {
+        let blob = crypt(packet, true)?;
+        if key > s.t || s.until <= s.t {
+            return Err("异常时间索引".into());
+        }
+        self.db.transaction(|| {
+            if let Some(p) = previous {
+                self.extend(s.m, p, s.t)?
+            }
+            self.db.put(
+                "INSERT INTO frames VALUES(?,?,?,?,?,?,?,?,?,?)",
+                &[
+                    s.m,
+                    s.t,
+                    s.until,
+                    key,
+                    s.app,
+                    s.size.0 as _,
+                    s.size.1 as _,
+                    s.hevc as _,
+                    blob.len() as _,
+                ],
+                &blob,
+            )
+        })
+    }
+    pub fn extend(&self, m: i64, p: i64, end: i64) -> Res<()> {
+        self.db.exec(
+            "UPDATE frames SET stop=? WHERE m=? AND t=? AND t<?",
+            &[end, m, p, end],
+        )
+    }
+    pub fn annotate(&self, m: i64, t: i64, text: &str) -> Res<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.db.put("INSERT OR REPLACE INTO words SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM frames WHERE m=?1 AND t=?2)",&[m,t],&crypt(text.as_bytes(),true)?)
+    }
+    pub fn clip(&self, m: i64, t: i64) -> Res<Clip> {
+        let mut clip = None;
+        self.db.query(
+            "SELECT g,t,w,h,hv,stop FROM frames WHERE m=? AND t<=? ORDER BY t DESC LIMIT 1",
+            &[m, t],
+            |r| {
+                if t < r.n(5) {
+                    clip = Some(Clip {
+                        key: r.n(0),
+                        t: r.n(1),
+                        size: (r.n(2) as _, r.n(3) as _),
+                        hevc: r.n(4) != 0,
+                    })
+                }
+                Ok(())
+            },
+        )?;
+        clip.ok_or_else(|| "此刻没有记录".into())
+    }
+    pub fn packets(&self, m: i64, c: &Clip, mut f: impl FnMut(&[u8], bool) -> Res<()>) -> Res<()> {
+        let mut first = true;
+        let mut found = false;
+        self.db.query(
+            "SELECT t,payload FROM frames WHERE m=? AND t BETWEEN ? AND ? AND g=? ORDER BY t",
+            &[m, c.key, c.t, c.key],
+            |r| {
+                let pkt = crypt(r.bytes(1), false)?;
+                if first && (r.n(0) != c.key || !lifeos::is_idr(&pkt, c.hevc)) {
+                    return Err("视频段缺少关键帧".into());
+                }
+                first = false;
+                found = r.n(0) == c.t;
+                f(&pkt, found)
+            },
+        )?;
+        if found {
+            Ok(())
+        } else {
+            Err("视频段没有目标帧".into())
+        }
+    }
+    pub fn stars(&self) -> Res<Vec<(i64, i64)>> {
+        let mut out = vec![];
+        self.db
+            .query("SELECT m,t FROM stars ORDER BY t DESC", &[], |r| {
+                out.push((r.n(0), r.n(1)));
+                Ok(())
+            })?;
+        Ok(out)
+    }
+    pub fn star(&self, m: i64, t: i64, add: bool) -> Res<()> {
+        if add {
+            if m == 2 {
+                self.clip(0, t)?;
+                self.clip(1, t)?;
+            } else {
+                self.clip(m, t)?;
+            }
+            self.db
+                .exec("INSERT OR IGNORE INTO stars VALUES(?,?)", &[m, t])
+        } else {
+            self.db.exec("DELETE FROM stars WHERE m=? AND t=?", &[m, t])
+        }
+    }
+    pub fn timeline(&self) -> Res<Value> {
+        let mut runs: Vec<(i64, i64, i64, String)> = vec![];
+        let mut times: [Vec<i64>; 2] = [vec![], vec![]];
+        self.db
+            .query("SELECT m,t,stop,app FROM frames ORDER BY m,t", &[], |r| {
+                let (m, t, end) = (r.n(0), r.n(1), r.n(2));
+                let name = &self.apps.get(&r.n(3)).ok_or("应用索引损坏")?.0;
+                times.get_mut(m as usize).ok_or("无效屏幕")?.push(t);
+                if let Some(last) = runs.last_mut() {
+                    if last.2 == m && last.1 == t && last.3 == *name {
+                        last.1 = end;
+                        return Ok(());
+                    }
+                }
+                runs.push((t, end, m, name.clone()));
+                Ok(())
+            })?;
+        let icons: HashMap<_, _> = self.apps.values().map(|(s, i)| (s, i)).collect();
+        Ok(json!({"type":"timeline","icons":icons,"runs":runs,"times":times,"stars":self.stars()?}))
+    }
+    pub fn search(&self, q: &str, filter: &str, aliases: &Value) -> Res<Value> {
+        let mut rows = vec![];
+        let matches = |name: &str| {
+            name.to_lowercase().contains(q)
+                || aliases.as_array().is_some_and(|list| {
+                    list.iter()
+                        .any(|a| a.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name)))
+                })
+        };
+        if filter == "star" {
+            for (m, t) in self.stars()? {
+                if let Ok(c) = self.clip(m.min(1), t) {
+                    let app = self
+                        .db
+                        .one("SELECT app FROM frames WHERE m=? AND t=?", &[m.min(1), c.t])?;
+                    if self.apps.get(&app).is_some_and(|v| matches(&v.0)) {
+                        rows.push((m, t, String::new()));
+                        if rows.len() == 60 {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            let lane = filter.parse::<i64>().unwrap_or(-1);
+            let mut last = [i64::MAX; 2];
+            // Bounded result count. Decrypt only sampled OCR when a term is supplied.
+            let sql="SELECT f.m,f.t,f.app,w.body FROM frames f LEFT JOIN words w ON f.m=w.m AND f.t=w.t WHERE (?1=-1 OR f.m=?1) ORDER BY f.t DESC";
+            let mut cursor = i64::MAX;
+            while rows.len() < 60 {
+                let mut count = 0;
+                let page = sql.replace(" ORDER BY", " AND f.t<?2 ORDER BY") + " LIMIT 512";
+                self.db.query(&page, &[lane, cursor], |r| {
+                    count += 1;
+                    let (m, t) = (r.n(0), r.n(1));
+                    cursor = t;
+                    if rows.len() >= 60 || last[m as usize] - t < 10000 {
+                        return Ok(());
+                    }
+                    let name = &self.apps.get(&r.n(2)).ok_or("无效的应用标识")?.0;
+                    let mut excerpt = String::new();
+                    if !matches(name) {
+                        let bytes = r.bytes(3);
+                        if bytes.is_empty() {
+                            return Ok(());
+                        }
+                        let decoded = crypt(bytes, false)?;
+                        let text = String::from_utf8_lossy(&decoded);
+                        if !text.to_lowercase().contains(q) {
+                            return Ok(());
+                        }
+                        excerpt = text.chars().take(96).collect()
+                    }
+                    last[m as usize] = t;
+                    rows.push((m, t, excerpt));
+                    Ok(())
+                })?;
+                if count < 512 {
+                    break;
+                }
+            }
+        }
+        Ok(json!(rows))
+    }
+    pub fn bytes(&self) -> Res<i64> {
+        self.db.one("SELECT (page_count-(SELECT freelist_count FROM pragma_freelist_count))*(SELECT page_size FROM pragma_page_size) FROM pragma_page_count",&[])
+    }
+    pub fn erase(&mut self, cut: i64) -> Res<()> {
+        self.db.transaction(|| {
+            self.db.exec("DELETE FROM stars WHERE t>=?", &[cut])?;
+            self.db.exec("DELETE FROM frames WHERE t>=?", &[cut])?;
+            self.db
+                .exec("UPDATE frames SET stop=? WHERE stop>?", &[cut, cut])?;
+            self.sweep()
+        })?;
+        self.db.exec("PRAGMA wal_checkpoint(TRUNCATE)", &[])?;
+        self.db.exec("PRAGMA incremental_vacuum", &[])?;
+        self.reload()
+    }
+    fn sweep(&self) -> Res<()> {
+        self.db.exec("DELETE FROM words WHERE NOT EXISTS(SELECT 1 FROM frames f WHERE f.m=words.m AND f.t=words.t)",&[])?;
+        self.db.exec(
+            "DELETE FROM apps WHERE id NOT IN(SELECT app FROM frames)",
+            &[],
+        )
+    }
+    pub fn prune(&mut self, now: i64, limit: i64) -> Res<()> {
+        let cutoff = now - 7 * 86400000;
+        let mut excess = self.bytes()? - limit;
+        if excess <= 0
+            && self.db.one(
+                "SELECT EXISTS(SELECT 1 FROM frames WHERE stop<?)",
+                &[cutoff],
+            )? == 0
+        {
+            return Ok(());
+        }
+        let mut remove = vec![];
+        self.db.query(
+            "SELECT m,g,MAX(stop),SUM(n) FROM frames GROUP BY m,g ORDER BY MAX(stop)",
+            &[],
+            |r| {
+                let (m, g, end) = (r.n(0), r.n(1), r.n(2));
+                if end >= now - 65000 || end >= cutoff && excess <= 0 {
+                    return Ok(());
+                }
+                if self.db.one(
+                    "SELECT EXISTS(SELECT 1 FROM stars WHERE m IN (?,2) AND t>=? AND t<?)",
+                    &[m, g, end],
+                )? == 0
+                {
+                    remove.push((m, g));
+                    excess -= r.n(3);
+                }
+                Ok(())
+            },
+        )?;
+        if remove.is_empty() {
+            return Ok(());
+        }
+        self.db.transaction(|| {
+            for (m, g) in remove {
+                self.db
+                    .exec("DELETE FROM frames WHERE m=? AND g=?", &[m, g])?
+            }
+            self.sweep()
+        })?;
+        self.db.exec("PRAGMA incremental_vacuum(1024)", &[])?;
+        self.reload()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn db() -> Archive {
+        Archive::open(Path::new(":memory:")).unwrap()
+    }
+    fn sample(db: &mut Archive, m: i64, t: i64) -> Sample {
+        Sample {
+            m,
+            t,
+            until: t + 2000,
+            app: db.label("Code".into(), String::new).unwrap(),
+            size: (128, 96),
+            hevc: false,
+        }
+    }
+    fn frame(db: &mut Archive, m: i64, t: i64, key: i64, previous: Option<i64>) {
+        let s = sample(db, m, t);
+        db.store(
+            &s,
+            key,
+            previous,
+            &[0, 0, 1, if t == key { 101 } else { 65 }, 1],
+        )
+        .unwrap()
+    }
+    #[test]
+    fn two_monitors_reference_intervals_and_pause() {
+        let mut a = db();
+        frame(&mut a, 0, 1000, 1000, None);
+        frame(&mut a, 1, 1000, 1000, None);
+        a.extend(0, 1000, 14000).unwrap();
+        frame(&mut a, 1, 3000, 1000, Some(1000));
+        frame(&mut a, 0, 18000, 18000, None);
+        assert_eq!(a.clip(0, 4100).unwrap().t, 1000);
+        let c = a.clip(1, 4100).unwrap();
+        assert_eq!(c.t, 3000);
+        let mut stream = vec![];
+        a.packets(1, &c, |p, last| {
+            stream.push((p[3], last));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(stream, vec![(101, false), (65, true)]);
+        assert!(a.clip(0, 14000).is_err() && a.clip(1, 5010).is_err());
+        assert_eq!(a.timeline().unwrap()["runs"].as_array().unwrap().len(), 3);
+        assert!(a.star(2, 15100, true).is_err())
+    }
+    #[test]
+    fn dual_bookmarks_retention_and_manual_delete() {
+        let mut a = db();
+        for m in 0..2 {
+            frame(&mut a, m, 1, 1, None);
+            frame(&mut a, m, 2001, 1, Some(1));
+            frame(&mut a, m, 9001, 9001, None)
+        }
+        a.star(2, 2600, true).unwrap();
+        a.prune(10 * 86400000, LIMIT).unwrap();
+        for m in 0..2 {
+            assert!(a.clip(m, 100).is_ok() && a.clip(m, 2500).is_ok() && a.clip(m, 9100).is_err())
+        }
+        a.erase(2100).unwrap();
+        assert!(a.stars().unwrap().is_empty());
+        assert!(a.clip(0, 2100).is_err());
+        a.erase(0).unwrap();
+        assert!(a.apps.is_empty());
+        assert!(a.clip(0, 1).is_err())
+    }
+    #[test]
+    fn searchable_text_and_late_ocr_cannot_undo_erasure() {
+        let mut a = db();
+        frame(&mut a, 0, 200, 200, None);
+        a.annotate(0, 200, "双屏 Capture 文字").unwrap();
+        for q in ["双屏", "code", "capture"] {
+            assert_eq!(a.search(q, "all", &Value::Null).unwrap()[0][1], 200)
+        }
+        assert_eq!(a.search("双屏", "1", &Value::Null).unwrap(), json!([]));
+        a.erase(0).unwrap();
+        a.annotate(0, 200, "迟到").unwrap();
+        assert_eq!(a.db.one("SELECT COUNT(*) FROM words", &[]).unwrap(), 0)
+    }
+    #[test]
+    fn dependency_missing_never_decodes_stale_frame() {
+        let mut a = db();
+        frame(&mut a, 1, 3000, 1000, None);
+        let c = a.clip(1, 3100).unwrap();
+        assert!(a.packets(1, &c, |_, _| Ok(())).is_err());
+    }
+    #[test]
+    fn file_reopens_and_rollback_preserves_interval() {
+        let p = std::env::temp_dir().join(format!(
+            "rewind-qa-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut a = Archive::open(&p).unwrap();
+        frame(&mut a, 0, 5000, 5000, None);
+        frame(&mut a, 0, 12000, 12000, None);
+        let s = sample(&mut a, 0, 12000);
+        assert!(a.store(&s, 12000, Some(5000), &[0, 0, 1, 101, 2]).is_err());
+        assert!(a.clip(0, 8000).is_err());
+        drop(a);
+        let a = Archive::open(&p).unwrap();
+        assert_eq!(a.clip(0, 12400).unwrap().key, 12000);
+        assert_eq!(a.apps[&s.app].0, "Code");
+        drop(a);
+        std::fs::remove_file(p).unwrap();
+    }
+}
