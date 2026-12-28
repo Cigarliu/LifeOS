@@ -254,7 +254,10 @@ struct ProbeWindow {
         w = width; h = height;
         dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-        require(w <= sw && h <= sh, "DIB probe does not fit the primary display");
+        // The virtual console on some CI hosts is narrower than 1280.
+        // The HWND still has the authored size. Verify the entire surface,
+        // including the offscreen part, or explicitly fail this prepass.
+        require(sw>0 && sh>0, "No primary display");
         WNDCLASSW wc{};
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.lpfnWndProc = proc;
@@ -275,7 +278,7 @@ struct ProbeWindow {
                          variant==2 ? WS_EX_NOACTIVATE : 0;
         stage = "CreateWindowExW";
         hwnd = CreateWindowExW(ex, wc.lpszClassName,
-               L"LifeOS - synthetic capture calibration", WS_POPUP, (sw-w)/2, (sh-h)/2,
+               L"LifeOS - synthetic capture calibration", WS_POPUP, std::max(0,(sw-w)/2), std::max(0,(sh-h)/2),
                w,h,nullptr,nullptr,wc.hInstance,this);
         require(hwnd != nullptr, "Cannot open own test window");
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);

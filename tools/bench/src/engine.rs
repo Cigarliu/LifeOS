@@ -133,6 +133,31 @@ fn wgc_calibration_reports_a_stage_or_real_frames() {
         }
     }
 }
+// WARP exercises the actual WGC HWND path even when the Windows runner has
+// no hardware video adapter. No scripted input is accepted for this check.
+#[test]
+fn wgc_full_sequence_on_ci_desktop() {
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        println!("CI interactive desktop test only. Run --wgc locally for the hardware path.");
+        return;
+    }
+    let p = Platform::new(true);
+    let check = p.probe(4).unwrap();
+    assert!(
+        partial(&check),
+        "ordinary HWND did not yield any partial text updates: {check}"
+    );
+    let seq: Vec<_> = (0..N).map(|i| scene(i, 0)).collect();
+    let flags = p.signals(4, &seq).expect("720p WGC validation");
+    assert!(verified(&flags, &seq), "WGC missed a known edit");
+    let saved = flags.iter().filter(|&&f| f).count();
+    println!(
+        "WARP / WGC 720p: {} verified ticks, {saved} kept, {} excluded, no missed edits",
+        flags.len(),
+        flags.len() - saved
+    );
+}
+
 #[derive(Default)]
 struct Stats {
     peak: [Option<f64>; 6],
