@@ -250,7 +250,7 @@ extern "C" int shell(const char* page,const wchar_t* folder,const wchar_t* qa,vo
         bool b=RegisterHotKey(host,2,MOD_ALT|MOD_CONTROL|MOD_NOREPEAT,'P');
         tray(true,a&&b?L"Ctrl+Alt+Space 回溯，Ctrl+Alt+P 暂停或恢复。仅在本机保存，右键托盘可退出。":L"热键被占用，请用托盘图标打开回溯或暂停。");
         receive("{\"cmd\":\"start\"}");
-    }else{SetTimer(host,1,45000,nullptr);launch();}
+    }else{SetTimer(host,1,65000,nullptr);launch();}
     MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
     dismiss();if(testDir.empty()){Shell_NotifyIconW(NIM_DELETE,&icon);WTSUnRegisterSessionNotification(host);}
     DestroyWindow(host);CoUninitialize();return (int)msg.wParam;

@@ -9,7 +9,7 @@ use std::{
     ffi::{CStr, CString},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
         OnceLock,
     },
@@ -28,6 +28,7 @@ extern "C" {
     fn copy_text(text: *const i8);
 }
 static TX: OnceLock<Sender<Value>> = OnceLock::new();
+static SEARCH: AtomicU64 = AtomicU64::new(0);
 static INTERRUPT: AtomicBool = AtomicBool::new(false);
 pub fn cancelled() -> bool {
     INTERRUPT.load(Ordering::Acquire)
@@ -47,7 +48,17 @@ extern "C" fn message(ptr: *const i8) {
     if ptr.is_null() {
         return;
     }
-    if let Ok(v) = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(ptr) }.to_bytes()) {
+    if let Ok(mut v) = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(ptr) }.to_bytes()) {
+        if matches!(
+            v["cmd"].as_str(),
+            Some("find" | "cancelFind" | "hide" | "lock" | "exit" | "erase")
+        ) {
+            let n = SEARCH.fetch_add(1, Ordering::AcqRel) + 1;
+            if v["cmd"] == "cancelFind" {
+                return;
+            }
+            v["revision"] = json!(n);
+        }
         if matches!(v["cmd"].as_str(), Some("show" | "lock" | "pause" | "exit")) {
             INTERRUPT.store(true, Ordering::Release)
         }
@@ -206,12 +217,19 @@ impl State {
                 post(json!({"type":"stars","stars":self.db.stars()?}))
             }
             "find" => {
-                let rows = self.db.search(
+                let cancelled = || v["revision"].as_u64() != Some(SEARCH.load(Ordering::Acquire));
+                if cancelled() {
+                    return Ok(());
+                }
+                let rows = self.db.find(
                     v["q"].as_str().unwrap_or(""),
                     v["filter"].as_str().unwrap_or(""),
                     &v["aliases"],
+                    cancelled,
                 )?;
-                post(json!({"type":"hits","rows":rows,"id":id}))
+                if !cancelled() {
+                    post(json!({"type":"hits","rows":rows,"id":id}))
+                }
             }
             "frame" | "text" => {
                 if self.replay.is_none() {
@@ -324,6 +342,7 @@ pub fn run() -> i32 {
     let page = CString::new(include_str!("../ui/index.html")).unwrap();
     let result = unsafe { shell(page.as_ptr(), folder.as_ptr(), [0u16].as_ptr(), message) };
     INTERRUPT.store(true, Ordering::Release);
+    SEARCH.fetch_add(1, Ordering::AcqRel);
     let _ = tx.send(json!({"cmd":"exit"}));
     if worker.join().is_err() {
         return 1;

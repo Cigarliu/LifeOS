@@ -1,5 +1,6 @@
 // Injected only in cargo test. No device, user data, or capture APIs.
 const original=window.chrome?.webview;
+window.addEventListener("error",e=>original.postMessage("Exception: "+e.message+" at "+e.lineno));
 const fixture=(()=>{
  const history=[[],[]],runs=[],icons={},names=['msedge','Code','WeChat','explorer','Notepad','Photos'];
  const colors=['#1e92d6','#465df4','#11b580','#f9ac1b','#33abc7','#b162e3'];
@@ -65,7 +66,7 @@ const fixture=(()=>{
  return {addEventListener:(_,f)=>cb=f,postMessage(s){
    if(s==='close'){window.closedByTest=true;return}
    let {cmd,id,m,t,add}=JSON.parse(s);
-   if(cmd==='ready'){respond({type:'timeline',icons,runs,stars:[],paused:false,diag:{GPU:'QA'},ocr:true});setTimeout(()=>go(center/1000),20)}
+   if(cmd==='ready'){respond({type:'timeline',icons,runs,times:history,stars:[],paused:false,diag:{GPU:'QA'},ocr:true});setTimeout(()=>go(center/1000),20)}
    if(cmd==='frame')respond({type:'frame',id,image:images[m],at:t});
    if(cmd==='star')respond({type:'stars',stars:add?[[m,t]]:[]});
    if(cmd==='text')respond({type:'text',text:'QA · 画面文字'});

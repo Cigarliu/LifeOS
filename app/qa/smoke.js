@@ -1,30 +1,36 @@
 (async()=>{
  const delay=ms=>new Promise(r=>setTimeout(r,ms));
+ const wait=async predicate=>{
+   for(let i=0;i<80;i++){if(predicate())return true;await delay(100)}
+   return !!predicate();
+ };
  const shot=async name=>{
    await delay(400);
    await new Promise(r=>{const f=e=>{if(e.data.type==='saved'){original.removeEventListener('message',f);r()}};original.addEventListener('message',f);original.postMessage(name)})
  };
- let stage=0;
- function check(ok){
-    stage++;
-    if(!ok){original.postMessage('Failed check '+stage+' at '+innerWidth+'x'+innerHeight+', frame width '+$('first').offsetWidth+' / '+$('second').offsetWidth);throw Error('UI gate')}
+ function check(ok,label){
+    if(!ok){
+      const info=[$('first').dataset.key,$('first').firstChild?.naturalWidth,$('first').offsetWidth,$('second').offsetWidth,pos,seq].join('/');
+      throw Error(label+' at '+innerWidth+'x'+innerHeight+' '+info)
+    }
  }
- await delay(850);
- check(innerWidth===1440&&innerHeight===900&&$('first').querySelector('img')?.naturalWidth>0);
- check(Math.abs($('first').offsetWidth-1198)<6&&$('second').offsetWidth===0);
+ const ready=async id=>wait(()=>(document.getElementById(id)?.querySelector('img')?.naturalWidth||0)>0);
+ const painted=await ready('first');
  await shot('single');
- setScreen(2);await delay(250);
- check(Math.abs($('second').offsetWidth-687)<6&&$('rail').classList.contains('dualRail')&&$('second').querySelector('img')?.naturalWidth>0);
+ check(innerWidth===1440&&innerHeight===900&&painted,'image missing');
+ check(Math.abs($('first').offsetWidth-1198)<6&&$('second').offsetWidth===0,'single geometry');
+ setScreen(2);check(await ready('second'),'second image');
+ check(Math.abs($('second').offsetWidth-687)<6&&$('rail').classList.contains('dualRail'),'dual geometry');
  await shot('dual');
- $('in').click();check(zoom===0);
- const old=pos;$('previous').click();await delay(700);check(pos<old);
- $('star').click();await delay(100);check($('star').classList.contains('on'));
- startSearch();await delay(600);check(document.querySelectorAll('.hit').length===6);
+ $('in').click();check(zoom===0,'zoom');
+ const old=pos;$('previous').click();check(await wait(()=>pos<old&&pos===target),'previous');
+ $('star').click();check(await wait(()=>$('star').classList.contains('on')),'bookmark');
+ startSearch();check(await wait(()=>document.querySelectorAll('.hit .canvasBox img').length===6),'search');
  await shot('search');
- document.querySelector('.hit').click();check(!searching);
+ document.querySelector('.hit').click();check(!searching,'jump');
  $('more').click();document.querySelector('[data-act=diag]').click();
- check(!!document.querySelector('.machine'));hideMenu();
- $('fit').click();check($('shell').classList.contains('enlarge'));$('fit').click();
- $('play').click();await delay(160);check(playing);$('play').click();
+ check(!!document.querySelector('.machine'),'diagnostics');hideMenu();
+ $('fit').click();check($('shell').classList.contains('enlarge'),'enlarge');$('fit').click();
+ $('play').click();await delay(160);check(playing,'play');$('play').click();
  original.postMessage('done');
-})();
+})().catch(e=>original.postMessage('QA: '+e.message));

@@ -83,6 +83,7 @@ struct Stream {
     previous: Option<i64>,
     key: Option<i64>,
     idr_request: i64,
+    video_bytes: u64,
 }
 impl Stream {
     fn new(device: &Device, size: Size, hevc: bool) -> Res<Self> {
@@ -97,6 +98,7 @@ impl Stream {
             previous: None,
             key: None,
             idr_request: 0,
+            video_bytes: 0,
         })
     }
     fn packet(&mut self, db: &Archive, pkt: Vec<u8>) -> Res<()> {
@@ -106,6 +108,7 @@ impl Stream {
         }
         let key = self.key.ok_or("首包没有可独立解码的 IDR")?;
         db.store(&s, key, self.previous, &pkt)?;
+        self.video_bytes += pkt.len() as u64;
         self.previous = Some(s.t);
         Ok(())
     }
@@ -135,16 +138,19 @@ impl Stream {
             }
             return Ok(false);
         }
-        if self.idr_request != 0 && t - self.idr_request >= 60000 {
-            // Request a key even after a long idle interval. If ignored, restart before the next sample.
-            if self
-                .key
-                .is_some_and(|key| t - key > 64000 && self.idr_request > key)
-            {
-                self.pump(db, true)?;
+        // If a driver ignores the key request, begin a new encoder stream rather than allow an unbounded chain.
+        if self
+            .key
+            .is_some_and(|key| self.idr_request > key && t - self.idr_request >= 4000)
+        {
+            self.pump(db, true)?;
+            if self.key.is_some_and(|key| self.idr_request > key) {
                 self.codec = Codec::open(device, self.size, self.hevc)?;
                 self.key = None;
+                self.idr_request = t;
             }
+        }
+        if self.idr_request != 0 && t - self.idr_request >= 60000 {
             self.codec.force_key();
             self.idr_request = t;
         }
@@ -195,6 +201,10 @@ fn pct(v: &VecDeque<f64>) -> f64 {
 impl Recorder {
     pub fn open(diag: &mut Value) -> Res<Self> {
         let device = Device::open(false)?;
+        for old in ["本段平均 CPU", "编码引擎采样峰值", "屏幕 2", "本段视频净量"]
+        {
+            diag.as_object_mut().unwrap().remove(old);
+        }
         diag["图形设备"] = json!(device.name);
         let desktop = Desktop::open(&device)?;
         let build = |hv| {
@@ -249,7 +259,9 @@ impl Recorder {
                     s.pump(db, false)?
                 }
             }
-            idx.collect(db)?;
+            if self.streams.iter().all(|s| s.pending.is_empty()) {
+                idx.collect(db)?;
+            }
         }
         if Instant::now() < self.next {
             return Ok(());
@@ -292,6 +304,12 @@ impl Recorder {
             / secs.max(0.01)
             / 10.
             / std::thread::available_parallelism().map_or(1, usize::from) as f64;
+        let mb = self.streams.iter().map(|s| s.video_bytes).sum::<u64>() as f64 / 1048576.;
+        diag["本段视频净量"] = json!(if secs >= 60.0 {
+            format!("{mb:.2} MiB · 折算 {:.1} MiB/h", mb * 3600. / secs)
+        } else {
+            format!("{mb:.2} MiB")
+        });
         diag["本段时长"] = json!(format!("{secs:.0} s"));
         if secs >= 2. {
             diag["本段平均 CPU"] = json!(format!("{cpu:.3}%"))
@@ -309,7 +327,6 @@ impl Recorder {
     }
     pub fn finish(mut self, db: &Archive, diag: &mut Value) -> Res<()> {
         let end = now();
-        self.measure(diag);
         let mut result = Ok(());
         for (m, s) in self.streams.iter_mut().enumerate() {
             if let Err(e) = s.pump(db, true) {
@@ -319,6 +336,7 @@ impl Recorder {
                 db.extend(m as _, p, end.min(self.previous + 2000).max(p + 1))?
             }
         }
+        self.measure(diag);
         result
     }
 }
@@ -370,7 +388,7 @@ impl Replay {
         let start = Instant::now();
         let c = db.clip(m, t)?;
         let k = (m, c.t, thumb);
-        let data = if let Some((_, v)) = self.cache.iter().find(|v| v.0 == k) {
+        let data = if let Some((_, v)) = self.cache.iter().find(|v| id >= 0 && v.0 == k) {
             v.clone()
         } else {
             let pixels = self.decode(db, m, &c)?;
@@ -382,7 +400,9 @@ impl Replay {
             {
                 self.cache.pop_front();
             }
-            self.cache.push_back((k, img.clone()));
+            if id >= 0 {
+                self.cache.push_back((k, img.clone()));
+            }
             img
         };
         self.durations

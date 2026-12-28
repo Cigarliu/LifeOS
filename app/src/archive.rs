@@ -38,6 +38,7 @@ impl Archive {
         "PRAGMA busy_timeout=2500","PRAGMA cache_size=-2048","PRAGMA secure_delete=ON",
         "CREATE TABLE IF NOT EXISTS frames(m INTEGER,t INTEGER,stop INTEGER,g INTEGER,app INTEGER,w INTEGER,h INTEGER,hv INTEGER,n INTEGER,payload BLOB NOT NULL,PRIMARY KEY(m,t))",
         "CREATE INDEX IF NOT EXISTS moments ON frames(m,t,stop,app)",
+        "CREATE INDEX IF NOT EXISTS recent_idx ON frames(t DESC,m DESC,app)",
         "CREATE INDEX IF NOT EXISTS groups_idx ON frames(m,g,stop,n)",
         "CREATE TABLE IF NOT EXISTS apps(id INTEGER PRIMARY KEY,body BLOB NOT NULL)",
         "CREATE TABLE IF NOT EXISTS words(m INTEGER,t INTEGER,body BLOB NOT NULL,PRIMARY KEY(m,t))",
@@ -77,7 +78,7 @@ impl Archive {
     }
     pub fn store(&self, s: &Sample, key: i64, previous: Option<i64>, packet: &[u8]) -> Res<()> {
         let blob = crypt(packet, true)?;
-        if key > s.t || s.until <= s.t {
+        if !(0..=1).contains(&s.m) || key > s.t || s.until <= s.t {
             return Err("异常时间索引".into());
         }
         self.db.transaction(|| {
@@ -197,7 +198,17 @@ impl Archive {
         let icons: HashMap<_, _> = self.apps.values().map(|(s, i)| (s, i)).collect();
         Ok(json!({"type":"timeline","icons":icons,"runs":runs,"times":times,"stars":self.stars()?}))
     }
-    pub fn search(&self, q: &str, filter: &str, aliases: &Value) -> Res<Value> {
+    #[cfg(test)]
+    fn search(&self, q: &str, filter: &str, aliases: &Value) -> Res<Value> {
+        self.find(q, filter, aliases, || false)
+    }
+    pub fn find(
+        &self,
+        q: &str,
+        filter: &str,
+        aliases: &Value,
+        cancel: impl Fn() -> bool,
+    ) -> Res<Value> {
         let mut rows = vec![];
         let matches = |name: &str| {
             name.to_lowercase().contains(q)
@@ -224,16 +235,25 @@ impl Archive {
             let lane = filter.parse::<i64>().unwrap_or(-1);
             let mut last = [i64::MAX; 2];
             // Bounded result count. Decrypt only sampled OCR when a term is supplied.
-            let sql="SELECT f.m,f.t,f.app,w.body FROM frames f LEFT JOIN words w ON f.m=w.m AND f.t=w.t WHERE (?1=-1 OR f.m=?1) ORDER BY f.t DESC";
-            let mut cursor = i64::MAX;
+            let sql = "SELECT f.m,f.t,f.app,w.body FROM frames f INDEXED BY recent_idx
+                LEFT JOIN words w ON f.m=w.m AND f.t=w.t
+                WHERE (f.t,f.m)<(?2,?3) AND (?1=-1 OR f.m=?1)
+                ORDER BY f.t DESC, f.m DESC LIMIT 128";
+            let (mut cursor, mut screen) = (i64::MAX, 2);
             while rows.len() < 60 {
                 let mut count = 0;
-                let page = sql.replace(" ORDER BY", " AND f.t<?2 ORDER BY") + " LIMIT 512";
-                self.db.query(&page, &[lane, cursor], |r| {
+                if cancel() {
+                    return Ok(json!([]));
+                }
+                self.db.query(sql, &[lane, cursor, screen], |r| {
                     count += 1;
                     let (m, t) = (r.n(0), r.n(1));
                     cursor = t;
-                    if rows.len() >= 60 || last[m as usize] - t < 10000 {
+                    screen = m;
+                    if !(0..=1).contains(&m)
+                        || rows.len() >= 60
+                        || last[m as usize].saturating_sub(t) < 10000
+                    {
                         return Ok(());
                     }
                     let name = &self.apps.get(&r.n(2)).ok_or("无效的应用标识")?.0;
@@ -254,7 +274,7 @@ impl Archive {
                     rows.push((m, t, excerpt));
                     Ok(())
                 })?;
-                if count < 512 {
+                if count < 128 {
                     break;
                 }
             }
@@ -416,6 +436,23 @@ mod tests {
         frame(&mut a, 1, 3000, 1000, None);
         let c = a.clip(1, 3100).unwrap();
         assert!(a.packets(1, &c, |_, _| Ok(())).is_err());
+    }
+    #[test]
+    fn search_pages_include_both_sides_of_a_shared_millisecond() {
+        let mut a = db();
+        // Odd number of later rows puts the boundary between monitors.
+        frame(&mut a, 0, 100, 100, None);
+        frame(&mut a, 1, 100, 100, None);
+        a.annotate(0, 100, "needle").unwrap();
+        for n in 1..128 {
+            let t = 100 + n * 2000;
+            frame(&mut a, 1, t, t, None);
+        }
+        assert_eq!(a.search("needle", "all", &Value::Null).unwrap()[0][1], 100);
+        assert_eq!(
+            a.find("needle", "all", &Value::Null, || true).unwrap(),
+            json!([])
+        );
     }
     #[test]
     fn file_reopens_and_rollback_preserves_interval() {
