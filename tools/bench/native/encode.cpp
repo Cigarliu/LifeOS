@@ -13,6 +13,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -154,6 +155,7 @@ struct Encoder {
     MFT_INPUT_STREAM_INFO input{};
     MFT_OUTPUT_STREAM_INFO output{};
     DWORD inId=0,outId=0;
+    LONGLONG firstTime=0;
     unsigned w{},h{},sent{},received{},credits{};
     bool hevc=false,streaming=false,draining=false,drained=false;
     Headers headers;
@@ -214,6 +216,8 @@ struct Encoder {
         auto out=media(w,h,hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264);
         UINT32 bitrate = w*h*45/10; // nominal 0.15 bits/pixel at 30 fps
         check(out->SetUINT32(MF_MT_AVG_BITRATE,bitrate),"target bitrate");
+        // A number of hardware encoders require an explicit profile.
+        out->SetUINT32(MF_MT_MPEG2_PROFILE,hevc ? 1u : 100u); // HEVC Main / AVC High
         auto in=media(w,h,MFVideoFormat_NV12);
         in->SetUINT32(MF_MT_DEFAULT_STRIDE,w);
         in->SetUINT32(MF_MT_SAMPLE_SIZE,w*h*3/2);
@@ -229,10 +233,16 @@ struct Encoder {
         bool b0=control(codec.Get(),CODECAPI_AVEncMPVDefaultBPictureCount,0);
         bool g=control(codec.Get(),CODECAPI_AVEncMPVGOPSize,gop);
         HRESULT hr=mft->SetOutputType(outId,out.Get(),0);
-        if (FAILED(hr)) {
+        bool inputFirst=hr==MF_E_TRANSFORM_TYPE_NOT_SET;
+        if (inputFirst) {
             check(mft->SetInputType(inId,in.Get(),0),"NV12 input type");
+            hr=mft->SetOutputType(outId,out.Get(),0);
+        }
+        if (FAILED(hr)) {
+            out->DeleteItem(MF_MT_MPEG2_PROFILE);
             check(mft->SetOutputType(outId,out.Get(),0),"video output type");
-        } else check(mft->SetInputType(inId,in.Get(),0),"NV12 input type");
+        }
+        if (!inputFirst) check(mft->SetInputType(inId,in.Get(),0),"NV12 input type");
         if (!b0) b0=control(codec.Get(),CODECAPI_AVEncMPVDefaultBPictureCount,0);
         if (!g) g=control(codec.Get(),CODECAPI_AVEncMPVGOPSize,gop);
         if (rc.find("driver")!=std::string::npos) rc=controls();
@@ -315,9 +325,13 @@ struct Encoder {
         check(hr,"hardware ProcessOutput");
         if (!raw.pSample || (raw.dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE)==MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) return;
         LONGLONG pts=0;
-        if (SUCCEEDED(sample->GetSampleTime(&pts)) &&
-            std::abs(pts-LONGLONG(received)*10000000/30)>160000)
-            throw std::runtime_error("MFT reordered or dropped frames; aborting timeline comparison");
+        if (SUCCEEDED(sample->GetSampleTime(&pts))) {
+            // Some drivers apply a constant start-time offset. A change in
+            // relative order still invalidates timeline and quality metrics.
+            if (!received) firstTime=pts;
+            if (std::abs((pts-firstTime)-LONGLONG(received)*10000000/30)>160000)
+                throw std::runtime_error("MFT reordered or dropped frames; aborting timeline comparison");
+        }
         ComPtr<IMFMediaBuffer> b;
         check(sample->ConvertToContiguousBuffer(&b),"video packet");
         DWORD n=0;

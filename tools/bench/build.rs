@@ -6,7 +6,7 @@ fn main() {
     }
     let mut b = cc::Build::new();
     b.cpp(true)
-        .flag("/std:c++17")
+        .flag("/std:c++20")
         .flag("/EHsc")
         .flag("/utf-8")
         .flag("/Zc:__cplusplus")

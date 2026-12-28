@@ -125,7 +125,7 @@ fn replay(
             .find(|&&a| a <= target)
             .ok_or("missing IDR")?;
         let start = Instant::now();
-        let mut pixels = Vec::new();
+        let pixels;
         if let Some(d) = dec.as_mut() {
             for i in anchor..=target {
                 let buf = track.read(i)?;
@@ -139,6 +139,7 @@ fn replay(
                 )
                 .map_err(|e| format!("frame {t} / sample {i} · {e}"))?;
             }
+            pixels = unpack(&out, w, h);
         } else {
             pixels = unjpeg(&track.read(target)?, w, h)?;
         }
@@ -151,9 +152,7 @@ fn replay(
         if !matches!(t, 20 | 46 | 29 | 69 | 3 | 55) {
             continue;
         }
-        if !jpeg {
-            pixels = unpack(&out, w, h)
-        }
+
         let (a, b, _) = scene(t, screen);
         draw(&mut original, w, h, (a, b))?;
         let (psnr, ssim) = crate::quality::metrics(&original, &pixels, w, h);

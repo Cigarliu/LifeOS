@@ -86,9 +86,9 @@ void landscape(Canvas& g, int frame, bool moving) {
             + 0.004*std::sin(39*t)));
     }
     unsigned seed = 843u + frame * 37u;
-    int sunX = int(g.w * 0.57) + frame * 13;
+    int sunX = 700 + frame * 13; // Keep the moving edge inside the 480px motion crop.
     int sunY = 172 + frame * 5;
-    int radius = g.h / 10;
+    int radius = std::min(100,g.h / 10);
     for (int y = 0; y < g.h; ++y) {
         int v = std::min(255, 410*y/g.h);
         auto rgb = [](int r,int green,int b) { return unsigned((r << 16) | (green << 8) | b); };

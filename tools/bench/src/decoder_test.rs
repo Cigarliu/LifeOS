@@ -11,8 +11,9 @@ fn pcm(data: &mut Vec<u8>, y: u8) {
 }
 
 fn idr(y: u8) -> Vec<u8> {
-    assert!(y >= 16); // no emulation-prevention bytes needed in the PCM payload
-                      // AVC Constrained Baseline L3.1, POC type 2, one reference, 8x6 macroblocks.
+    // No emulation-prevention bytes are needed in this PCM payload.
+    assert!(y >= 16);
+    // AVC Constrained Baseline L3.1, POC type 2, one reference, 8x6 macroblocks.
     let mut data = vec![
         0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0xda, 0x08, 0x36, 0x40, // SPS
         0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, // PPS, CAVLC
@@ -42,12 +43,16 @@ extern "system" {
 
 #[test]
 fn windows_mf_avc_seek_drains_and_resets() {
+    const OS_ANYSERVER: u32 = 29;
+    let server = unsafe { IsOS(OS_ANYSERVER) } != 0;
     let platform = Platform::new(true);
     let mut dec = match Decoder::new(&platform, W, H, false) {
         Ok(d) => d,
         Err(e)
-            if unsafe { IsOS(29) } != 0 // OS_ANYSERVER, optional Media Foundation feature
-            && (e.contains("0xC00D5212") || e.contains("0x80040154") || e == "Media Foundation startup failed") =>
+            if server
+                && (e.contains("0xC00D5212")
+                    || e.contains("0x80040154")
+                    || e == "Media Foundation startup failed") =>
         {
             eprintln!("::warning::SKIP Windows Server AVC decoder unavailable: {e}");
             return;
