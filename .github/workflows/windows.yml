@@ -28,14 +28,12 @@ jobs:
           cache-on-failure: true
           shared-key: lifeos-win-x64-v1
       - name: Native Windows tests
-        run: cargo test --locked --no-default-features
+        run: cargo test --locked --no-default-features -- --test-threads=1
       - name: Build optimized Direct3D desktop
         run: cargo build --locked --release
       - name: Validate and package
-        if: hashFiles('scripts/package.ps1') != ''
         run: ./scripts/package.ps1
       - uses: actions/upload-artifact@v4
-        if: hashFiles('scripts/package.ps1') != ''
         with:
           name: LifeOS-0.1.0-Windows-x64
           path: dist/
