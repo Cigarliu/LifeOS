@@ -386,7 +386,7 @@ pub fn unpack(nv12: &[u8], w: usize, h: usize) -> Vec<u8> {
     bgra
 }
 #[cfg(test)]
-mod integration {
+pub(crate) mod integration {
     use super::*;
     use crate::archive::Sample;
 
@@ -395,7 +395,7 @@ mod integration {
         data.extend([128; 2 * 8 * 8]); // Cb/Cr
     }
 
-    fn idr(y: u8) -> Vec<u8> {
+    pub(crate) fn idr(y: u8) -> Vec<u8> {
         // No emulation-prevention bytes are needed in this PCM payload.
         assert!(y >= 16);
         // AVC Constrained Baseline L3.1, POC type 2, one reference, 8x6 macroblocks.
@@ -412,7 +412,7 @@ mod integration {
         data
     }
 
-    fn patch(y: u8) -> Vec<u8> {
+    pub(crate) fn patch(y: u8) -> Vec<u8> {
         // P picture. One replacement I_PCM block, then 47 skipped blocks that
         // require the previous frame. This catches stale or reordered output.
         let mut data = vec![0, 0, 0, 1, 0x41, 0xe2, 0x2a, 0x1f];

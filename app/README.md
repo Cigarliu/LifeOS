@@ -42,5 +42,6 @@
 $env:RUSTFLAGS='-C target-feature=+crt-static'
 cargo test --locked
 cargo test --locked --lib webview_snapshots -- --ignored --nocapture
+cargo test --locked --bin lifeos native_ui_roundtrip -- --ignored --nocapture
 cargo build --locked --release
 ```

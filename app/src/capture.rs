@@ -351,7 +351,7 @@ impl Replay {
     pub fn new() -> Res<Self> {
         Ok(Self {
             dec: None,
-            device: Device::open(false)?,
+            device: Device::open(cfg!(test))?,
             cache: VecDeque::new(),
             info: String::new(),
             durations: VecDeque::new(),

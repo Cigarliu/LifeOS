@@ -47,6 +47,8 @@ jobs:
           cargo test --locked --lib webview_snapshots -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
           if ((Get-ChildItem target/evidence/*.png).Count -ne 3) {throw 'Missing screenshots'}
+          cargo test --locked --bin lifeos native_ui_roundtrip -- --ignored --nocapture
+          if ($LASTEXITCODE) {exit 1}
           Add-Type -AssemblyName System.Drawing
           foreach ($file in (Get-ChildItem target/evidence/*.png)) {
             $img = [System.Drawing.Bitmap]::FromFile($file.FullName)

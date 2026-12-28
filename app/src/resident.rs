@@ -349,3 +349,67 @@ pub fn run() -> i32 {
     }
     result
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires a Windows desktop, WebView2 and system AV decoder"]
+fn native_ui_roundtrip() {
+    use crate::{
+        archive::Sample,
+        native::integration::{idr, patch},
+    };
+    // The host receives an isolated in-memory archive. The engine never receives
+    // a start command. Capture cannot become active even if the test hides the UI.
+    let (tx, rx) = mpsc::channel();
+    TX.set(tx.clone()).unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut s = State::new(":memory:".into()).unwrap();
+        s.shown = true;
+        s.replay = Some(Replay::new().unwrap());
+        let a = now() - 4500;
+        for (m, t, key, code) in [
+            (0, a, a, idr(36)),
+            (0, a + 2000, a, patch(195)),
+            (1, a, a, idr(115)),
+        ] {
+            let app = s.db.label(format!("demo{m}"), String::new).unwrap();
+            let row = Sample {
+                m,
+                t,
+                until: if m == 1 { a + 4000 } else { t + 2000 },
+                app,
+                size: (128, 96),
+                hevc: false,
+            };
+            s.db.store(&row, key, None, &code).unwrap();
+        }
+        s.db.annotate(0, a + 2000, "needle").unwrap();
+        s.serve(rx);
+        assert!(!s.started && s.record.is_none());
+        assert_eq!(s.db.db.one("SELECT COUNT(*) FROM frames", &[]).unwrap(), 0);
+        assert_eq!(
+            s.db.db
+                .one("SELECT v FROM options WHERE id=1", &[])
+                .unwrap(),
+            1
+        );
+    });
+    let html = include_str!("../ui/index.html").replace(
+        "</script>",
+        &(include_str!("../qa/roundtrip.js").to_owned() + "\n</script>"),
+    );
+    let page = CString::new(html).unwrap();
+    let folder = std::env::current_dir()
+        .unwrap()
+        .join("target/qa-bridge")
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0])
+        .collect::<Vec<_>>();
+    let mode = "bridge".encode_utf16().chain([0]).collect::<Vec<_>>();
+    let code = unsafe { shell(page.as_ptr(), folder.as_ptr(), mode.as_ptr(), message) };
+    let _ = tx.send(json!({"cmd":"exit"}));
+    worker.join().unwrap();
+    assert_eq!(code, 0);
+    println!("Production bridge verified: DPAPI, SQLite, real MF pictures on two tracks, seek, OCR query, star, pause, erase.");
+}

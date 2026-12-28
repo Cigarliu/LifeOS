@@ -143,7 +143,7 @@ void attach(ICoreWebView2Controller* c){
             if(sender!=view.Get())return S_OK;
             LPWSTR p=nullptr;
             if(SUCCEEDED(a->TryGetWebMessageAsString(&p))&&p){
-                if(!testDir.empty()) {
+                if(!testDir.empty()&&!(testDir==L"bridge"&&p[0]==L'{')) {
                     std::wstring name(p);
                     if(name.starts_with(L"log ")){fwprintf(stderr,L"%.160ls\n",p);}
                     else {
@@ -180,7 +180,7 @@ void launch(){
     RECT r=mi.rcMonitor;
     if(!testDir.empty())r={0,0,1440,900};
     SetWindowPos(host,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE);
-    if(!testDir.empty()){ShowWindow(host,SW_SHOW);UpdateWindow(host);}
+    if(!testDir.empty()&&testDir!=L"bridge"){ShowWindow(host,SW_SHOW);UpdateWindow(host);}
     HRESULT launchHr=CreateCoreWebView2EnvironmentWithOptions(nullptr,profile.c_str(),nullptr,
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
         [gen](HRESULT hr,ICoreWebView2Environment* env)->HRESULT{

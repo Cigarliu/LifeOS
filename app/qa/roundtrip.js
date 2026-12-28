@@ -1,0 +1,37 @@
+// Drive production JS -> WebMessage -> Rust -> encrypted SQLite -> MF -> WebMessage -> image.
+// Only linked into the isolated Windows integration test. No live capture requests.
+(async()=>{
+ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+ async function expect(label,f){
+    for(let i=0;i<80;i++){if(f())return;await sleep(55)}
+    throw Error(label+' / '+($('first').dataset.empty||'')+' / '+($('toast').textContent||''))
+ }
+ const ready=(id,t)=>+$(id).dataset.at===t&&$(id).querySelector('img')?.naturalWidth===128;
+ const luma=(id,x)=>{
+   const canvas=document.createElement('canvas');canvas.width=128;canvas.height=96;
+   const ctx=canvas.getContext('2d');ctx.drawImage($(id).firstChild,0,0);
+   return ctx.getImageData(x,6,1,1).data[0]
+ };
+ await expect('initial timeline',()=>state.runs?.length===2);
+ const [a,b]=state.times[0];
+ await expect('initial decode',()=>ready('first',b));
+ if(luma('first',5)<170||luma('first',50)>45)throw Error('wrong P picture');
+ $('screens').click();document.querySelector('[data-act="@2"]').click();
+ await expect('dual decode',()=>ready('second',a));
+ if(luma('second',50)<70)throw Error('wrong monitor');
+ document.dispatchEvent(new KeyboardEvent('keydown',{key:'Home'}));
+ await expect('reverse seek',()=>ready('first',a));
+ if(luma('first',5)>45)throw Error('stale picture');
+ $('star').click();await expect('pin both',()=>bookmarks.some(x=>x.m===2));
+ query.value='needle';startSearch();
+ await expect('find OCR',()=>document.querySelectorAll('.hit').length===1);
+ document.querySelector('.hit').click();
+ await expect('return to indexed frame',()=>!searching&&screen===0&&ready('first',b));
+ $('more').click();document.querySelector('[data-act="pause"]').click();
+ await expect('pause',()=>state.paused);
+ $('more').click();document.querySelector('[data-act="privacy"]').click();
+ document.querySelector('[data-act="all"]').click();
+ document.querySelector('[data-act="eraseall"]').click();
+ await expect('delete old surfaces',()=>state.runs.length===0&&bookmarks.length===0&&!$('first').firstChild&&!$('second').firstChild);
+ bridge.postMessage('done')
+})().catch(e=>window.chrome.webview.postMessage('Round trip '+e.message));
