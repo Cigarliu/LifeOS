@@ -1,0 +1,79 @@
+name: LifeOS Windows A-F Lab
+on:
+  push:
+    branches: ['lab/**']
+    paths: ['tools/bench/**', '.github/workflows/bench.yml','src/ocr.rs']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: lab-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 22
+    defaults:
+      run:
+        working-directory: tools/bench
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Inspect Windows SDK and Rust toolchain
+        run: |
+          rustc -Vv
+          Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Name
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Windows Kits\10\Include\10.0.26100.0")) {
+            Write-Host "Selecting latest installed SDK"
+          }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "tools/bench"
+          cache-on-failure: true
+      - name: Windows tests including D3D11 WARP
+        run: cargo test --release --locked -- --nocapture --test-threads=1
+      - name: Build standalone laboratory
+        run: cargo build --locked --release
+      - name: Run synthetic JPEG through worker, replay and HTML output
+        run: |
+          ./target/release/lifeos-bench.exe --smoke
+          if ($LASTEXITCODE) {throw 'Smoke failed'}
+          $report = Get-ChildItem smoke/*.html | Select-Object -First 1
+          if (!$report -or !(Select-String -Quiet -SimpleMatch 'data:image/png;base64,' $report)) {throw 'Missing comparison PNG'}
+          $s = Get-Content -LiteralPath $report -Raw -Encoding utf8
+          $js = [regex]::Match($s, '(?s)<script id="bench" type="application/json">(.*?)</script>').Groups[1].Value
+          $data = $js | ConvertFrom-Json
+          if (!$data.complete -or !$data.smoke -or $data.results[0].count -ne 72 -or $data.results[0].status -ne 'ok') {throw 'Invalid report data'}
+          $scriptText = [regex]::Match($s,'(?s)<script>(.*?)</script>').Groups[1].Value
+          if ($scriptText.Length -gt 0) {
+            $scriptText | Set-Content smoke/script.js -Encoding utf8
+            node --check smoke/script.js
+            if ($LASTEXITCODE) {throw 'HTML script has syntax errors'}
+          }
+      - name: Package portable x64
+        run: |
+          New-Item -Type Directory dist | Out-Null
+          Copy-Item target/release/lifeos-bench.exe dist/LifeOS-Bench.exe
+          Copy-Item README.md dist/README.md
+          $hash = (Get-FileHash dist/LifeOS-Bench.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  LifeOS-Bench.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          "Windows x64 executable $((Get-Item dist/LifeOS-Bench.exe).Length) bytes. SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
+          "WARP and CPU fixtures are CI tests. Real hardware and WGC are evaluated on the user's own desktop." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LifeOS-Bench-0.2.0-Windows-x64
+          path: tools/bench/dist/
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CI-JPEG-smoke
+          path: tools/bench/smoke/*.html
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,321 @@
+// Synchronous Windows Media Foundation decoder for the lab's Annex B segments.
+// A seek supplies every access unit from an IDR to the target. Only the target
+// is read back, after draining delayed output and checking the exact frame count.
+#include "lab.h"
+#include <windows.h>
+#include <d3d11.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mftransform.h>
+#include <mferror.h>
+#include <wrl/client.h>
+#include <cstdio>
+#include <cstring>
+#include <new>
+
+namespace {
+using Microsoft::WRL::ComPtr;
+using Sample = ComPtr<IMFSample>;
+
+#define TRY_MF(expr) do { HRESULT r_ = (expr); if (FAILED(r_)) { stage = #expr; return r_; } } while (0)
+
+struct Activations {
+    IMFActivate** items = nullptr;
+    UINT32 count = 0;
+    ~Activations() {
+        for (UINT32 i = 0; i < count; ++i) items[i]->Release();
+        CoTaskMemFree(items);
+    }
+};
+
+struct Decoder {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11Texture2D> staging;
+    ComPtr<IMFDXGIDeviceManager> manager;
+    ComPtr<IMFActivate> active;
+    ComPtr<IMFTransform> mft;
+    MFT_OUTPUT_STREAM_INFO stream{};
+    UINT width, height, coded_w = 0, coded_h = 0, stride = 0;
+    UINT submitted = 0, received = 0;
+    const char* stage = "decoder initialization";
+    char name[256] = "Windows Media Foundation";
+    const char* output = "output untested";
+
+    Decoder(void* dev, UINT w, UINT h) : device(static_cast<ID3D11Device*>(dev)), width(w), height(h) {}
+    ~Decoder() { stop(); }
+
+    void stop() {
+        if (mft) {
+            mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if (manager) mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            mft.Reset();
+        }
+        if (active) { active->ShutdownObject(); active.Reset(); }
+        manager.Reset();
+    }
+
+    void describe(char* dst, int cap) const {
+        if (dst && cap > 0)
+            std::snprintf(dst, cap, "%s / %s / %s", name,
+                manager ? "D3D11 manager accepted" : "system MFT", output);
+    }
+
+    HRESULT open(bool hevc) {
+        Activations choices;
+        MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264};
+        // The synchronous system decoder can use DXVA internally. Its presence
+        // alone does not prove that video-engine hardware processed a sample.
+        TRY_MF(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            &input, nullptr, &choices.items, &choices.count));
+        HRESULT last = MF_E_TOPO_CODEC_NOT_FOUND;
+        stage = hevc ? "No Windows HEVC decoder (check HEVC Video Extensions)" : "No Windows AVC decoder";
+        for (int gpu = device ? 1 : 0; gpu >= 0; --gpu) {
+            for (UINT32 i = 0; i < choices.count; ++i) {
+                active = choices.items[i];
+                last = setup(input.guidSubtype, gpu != 0);
+                if (SUCCEEDED(last)) {
+                    wchar_t label[128]{};
+                    if (SUCCEEDED(active->GetString(MFT_FRIENDLY_NAME_Attribute, label, 128, nullptr)))
+                        WideCharToMultiByte(CP_UTF8, 0, label, -1, name, sizeof name, nullptr, nullptr);
+                    return S_OK;
+                }
+                stop();
+            }
+        }
+        return last;
+    }
+
+    HRESULT setup(const GUID& subtype, bool gpu) {
+        TRY_MF(active->ActivateObject(IID_PPV_ARGS(&mft)));
+        if (gpu) {
+            ComPtr<IMFAttributes> attr;
+            TRY_MF(mft->GetAttributes(&attr));
+            UINT32 aware = 0;
+            TRY_MF(attr->GetUINT32(MF_SA_D3D11_AWARE, &aware));
+            if (!aware) return E_NOINTERFACE;
+            UINT token = 0;
+            TRY_MF(MFCreateDXGIDeviceManager(&token, &manager));
+            TRY_MF(manager->ResetDevice(device.Get(), token));
+            TRY_MF(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
+                                       reinterpret_cast<ULONG_PTR>(manager.Get())));
+        }
+        ComPtr<IMFMediaType> in;
+        TRY_MF(MFCreateMediaType(&in));
+        TRY_MF(in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
+        TRY_MF(in->SetGUID(MF_MT_SUBTYPE, subtype));
+        TRY_MF(MFSetAttributeSize(in.Get(), MF_MT_FRAME_SIZE, width, height));
+        TRY_MF(MFSetAttributeRatio(in.Get(), MF_MT_FRAME_RATE, 30, 1));
+        TRY_MF(MFSetAttributeRatio(in.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1));
+        TRY_MF(in->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
+        TRY_MF(mft->SetInputType(0, in.Get(), 0));
+        HRESULT hr = negotiate();
+        if (FAILED(hr)) return hr;
+        TRY_MF(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0));
+        return S_OK;
+    }
+
+    HRESULT negotiate() {
+        stage = "negotiating NV12";
+        for (DWORD i = 0; i < 128; ++i) {
+            ComPtr<IMFMediaType> type;
+            HRESULT hr = mft->GetOutputAvailableType(0, i, &type);
+            if (FAILED(hr)) return hr;
+            GUID subtype{};
+            if (FAILED(type->GetGUID(MF_MT_SUBTYPE, &subtype)) || subtype != MFVideoFormat_NV12)
+                continue;
+            if (FAILED(mft->SetOutputType(0, type.Get(), 0))) continue;
+            TRY_MF(mft->GetOutputStreamInfo(0, &stream));
+            if (FAILED(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &coded_w, &coded_h))) {
+                coded_w = width;
+                coded_h = height;
+            }
+            if (FAILED(type->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride))) stride = coded_w;
+            return S_OK;
+        }
+        return MF_E_INVALIDMEDIATYPE;
+    }
+
+    HRESULT sample(DWORD bytes, DWORD alignment, Sample& s, const BYTE* input = nullptr) {
+        ComPtr<IMFMediaBuffer> buf;
+        TRY_MF(MFCreateAlignedMemoryBuffer(bytes, alignment, &buf));
+        if (input) {
+            BYTE* dst = nullptr;
+            TRY_MF(buf->Lock(&dst, nullptr, nullptr));
+            std::memcpy(dst, input, bytes);
+            TRY_MF(buf->Unlock());
+            TRY_MF(buf->SetCurrentLength(bytes));
+        }
+        TRY_MF(MFCreateSample(&s));
+        TRY_MF(s->AddBuffer(buf.Get()));
+        return S_OK;
+    }
+
+    // Caller owns the output sample only for MFTs that don't provide their own.
+    HRESULT pump(Sample& last, bool keep) {
+        for (int n = 0; n < 512; ++n) {
+            MFT_OUTPUT_DATA_BUFFER out{};
+            Sample s;
+            if (!(stream.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
+                                    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))) {
+                HRESULT hr = sample(stream.cbSize, stream.cbAlignment, s);
+                if (FAILED(hr)) return hr;
+                out.pSample = s.Get();
+            }
+            DWORD flags = 0;
+            HRESULT hr = mft->ProcessOutput(0, 1, &out, &flags);
+            if (out.pEvents) out.pEvents->Release();
+            if (out.pSample && out.pSample != s.Get()) s.Attach(out.pSample);
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return S_OK;
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                hr = negotiate();
+                if (FAILED(hr)) return hr;
+                continue;
+            }
+            if (FAILED(hr)) { stage = "ProcessOutput"; return hr; }
+            if ((out.dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) == MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE)
+                continue;
+            if (!s || ++received > submitted) { stage = "unexpected output count"; return E_FAIL; }
+            if (keep) last = s;
+        }
+        stage = "decoder failed to drain";
+        return E_FAIL;
+    }
+
+    void planes(BYTE* dst, const BYTE* src, UINT pitch, UINT lines) {
+        for (UINT y = 0; y < height; ++y)
+            std::memcpy(dst + y*width, src + y*pitch, width);
+        dst += width*height;
+        src += static_cast<size_t>(pitch)*lines;
+        for (UINT y = 0; y < height/2; ++y)
+            std::memcpy(dst + y*width, src + y*pitch, width);
+    }
+
+    HRESULT texture(IMFDXGIBuffer* dxgi, BYTE* dst) {
+        ComPtr<ID3D11Texture2D> tex;
+        UINT index = 0;
+        TRY_MF(dxgi->GetResource(IID_PPV_ARGS(&tex)));
+        TRY_MF(dxgi->GetSubresourceIndex(&index));
+        D3D11_TEXTURE2D_DESC desc{}, old{};
+        tex->GetDesc(&desc);
+        if (desc.Format != DXGI_FORMAT_NV12 || desc.Width < width || desc.Height < height) {
+            stage = "unexpected DXGI surface"; return MF_E_INVALIDMEDIATYPE;
+        }
+        ComPtr<ID3D11Device> owner;
+        tex->GetDevice(&owner);
+        if (staging) staging->GetDesc(&old);
+        if (!staging || old.Width != desc.Width || old.Height != desc.Height) {
+            staging.Reset();
+            desc.ArraySize = desc.MipLevels = 1;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = desc.MiscFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            TRY_MF(owner->CreateTexture2D(&desc, nullptr, &staging));
+        }
+        ComPtr<ID3D11DeviceContext> ctx;
+        owner->GetImmediateContext(&ctx);
+        ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, tex.Get(), index, nullptr);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        TRY_MF(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+        planes(dst, static_cast<const BYTE*>(mapped.pData), mapped.RowPitch, desc.Height);
+        ctx->Unmap(staging.Get(), 0);
+        output = "DXGI NV12 readback";
+        return S_OK;
+    }
+
+    HRESULT read(IMFSample* s, BYTE* dst) {
+        ComPtr<IMFMediaBuffer> buffer;
+        TRY_MF(s->GetBufferByIndex(0, &buffer));
+        ComPtr<IMFDXGIBuffer> dxgi;
+        if (SUCCEEDED(buffer.As(&dxgi))) return texture(dxgi.Get(), dst);
+        buffer.Reset();
+        TRY_MF(s->ConvertToContiguousBuffer(&buffer));
+        BYTE* bytes = nullptr;
+        DWORD size = 0;
+        TRY_MF(buffer->Lock(&bytes, nullptr, &size));
+        // IMF2DBuffer::Lock can supply a contiguous, padding-free copy. Check
+        // both layouts before reading. A 1088-line coded frame can display 1080.
+        UINT pitch = stride, lines = coded_h;
+        if (size == static_cast<UINT64>(coded_w)*coded_h*3/2) pitch = coded_w;
+        if (size == static_cast<UINT64>(width)*height*3/2) { pitch = width; lines = height; }
+        bool valid = pitch >= width && lines >= height && static_cast<UINT64>(pitch)*lines*3/2 <= size;
+        if (valid) planes(dst, bytes, pitch, lines);
+        TRY_MF(buffer->Unlock());
+        if (!valid) { stage = "invalid NV12 layout"; return MF_E_BUFFERTOOSMALL; }
+        output = "system-memory NV12";
+        return S_OK;
+    }
+
+    HRESULT frame(const BYTE* data, int size, BYTE* target) {
+        if (!data || size <= 0) { stage = "invalid access unit"; return E_INVALIDARG; }
+        Sample in, last;
+        HRESULT hr = sample(static_cast<DWORD>(size), 0, in, data);
+        if (FAILED(hr)) return hr;
+        if (!submitted) {
+            TRY_MF(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
+            TRY_MF(in->SetUINT32(MFSampleExtension_Discontinuity, TRUE));
+            TRY_MF(in->SetUINT32(MFSampleExtension_CleanPoint, TRUE));
+        }
+        TRY_MF(in->SetSampleTime(submitted*10000000LL/30));
+        TRY_MF(in->SetSampleDuration((submitted+1)*10000000LL/30 - submitted*10000000LL/30));
+        hr = mft->ProcessInput(0, in.Get(), 0);
+        if (hr == MF_E_NOTACCEPTING) {
+            hr = pump(last, false);
+            if (FAILED(hr)) return hr;
+            hr = mft->ProcessInput(0, in.Get(), 0);
+        }
+        if (FAILED(hr)) { stage = "ProcessInput"; return hr; }
+        ++submitted;
+        hr = pump(last, target != nullptr);
+        if (FAILED(hr) || !target) return hr;
+        TRY_MF(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0));
+        TRY_MF(mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0));
+        hr = pump(last, true);
+        if (FAILED(hr)) return hr;
+        if (!last || received != submitted) { stage = "drained frame count mismatch"; return E_FAIL; }
+        hr = read(last.Get(), target);
+        if (FAILED(hr)) return hr;
+        last.Reset();
+        TRY_MF(mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0));
+        submitted = received = 0;
+        return S_OK;
+    }
+};
+#undef TRY_MF
+} // namespace
+
+extern "C" void* dec_open(void* device, int width, int height, int hevc, char* info, int cap) {
+    if (width <= 0 || height <= 0 || width > 16384 || height > 16384 || ((width | height) & 1)) {
+        if (info && cap > 0) std::snprintf(info, cap, "Invalid NV12 dimensions");
+        return nullptr;
+    }
+    auto* d = new (std::nothrow) Decoder(device, width, height);
+    if (!d) return nullptr;
+    HRESULT hr = d->open(hevc != 0);
+    if (FAILED(hr)) {
+        if (info && cap > 0) std::snprintf(info, cap, "MF decode %s (0x%08lX)", d->stage, (ULONG)hr);
+        delete d;
+        return nullptr;
+    }
+    d->describe(info, cap);
+    return d;
+}
+
+extern "C" int dec_frame(void* handle, const unsigned char* data, int size,
+                         unsigned char* nv12_or_null, char* err, int cap) {
+    auto* d = static_cast<Decoder*>(handle);
+    if (!d) return 0;
+    HRESULT hr = d->frame(data, size, nv12_or_null);
+    if (FAILED(hr)) {
+        if (err && cap > 0) std::snprintf(err, cap, "MF decode %s (0x%08lX, %u/%u)",
+                                          d->stage, (ULONG)hr, d->received, d->submitted);
+        return 0;
+    }
+    if (nv12_or_null) d->describe(err, cap);
+    return 1;
+}
+
+extern "C" void dec_close(void* handle) {
+    delete static_cast<Decoder*>(handle);
+}
