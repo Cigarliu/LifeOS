@@ -15,7 +15,9 @@
     }
  }
  const ready=async id=>wait(()=>(document.getElementById(id)?.querySelector('img')?.naturalWidth||0)>0);
+ original.postMessage('log entry '+document.visibilityState+' '+window.innerWidth+'x'+window.innerHeight);
  const painted=await ready('first');
+ original.postMessage('log stage '+document.visibilityState+' / '+painted+' / '+$('first').dataset.key+' / '+$('first').firstChild?.naturalWidth+' / seq '+seq);
  await shot('single');
  check(innerWidth===1440&&innerHeight===900&&painted,'image missing');
  check(Math.abs($('first').offsetWidth-1198)<6&&$('second').offsetWidth===0,'single geometry');

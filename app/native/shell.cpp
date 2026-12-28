@@ -82,14 +82,28 @@ void snapshot(const std::wstring& name){
     if(testDir.empty()||!view)return;
     if(name==L"done"){PostQuitMessage(0);return;}
     if(name!=L"single"&&name!=L"dual"&&name!=L"search"){fwprintf(stderr,L"UI test: %.140ls\n",name.c_str());PostQuitMessage(3);return;}
+    BOOL vis=FALSE;controller->get_IsVisible(&vis);
+    fwprintf(stderr,L"QA capture %.10ls, controller visible %d\n",name.c_str(),vis);
     ComPtr<IStream> out;
     auto path=testDir+L"\\"+name+L".png";
-    if(FAILED(SHCreateStreamOnFileEx(path.c_str(),STGM_CREATE|STGM_WRITE|STGM_SHARE_EXCLUSIVE,0,TRUE,nullptr,&out))){
+    if(FAILED(CreateStreamOnHGlobal(nullptr,TRUE,&out))){
         PostQuitMessage(4);return;
     }
     if(FAILED(view->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,out.Get(),
-        Callback<ICoreWebView2CapturePreviewCompletedHandler>([out](HRESULT hr)->HRESULT{
-            if(FAILED(hr)||FAILED(out->Commit(STGC_DEFAULT)))PostQuitMessage(5);
+        Callback<ICoreWebView2CapturePreviewCompletedHandler>([out,path](HRESULT hr)->HRESULT{
+            STATSTG st{}; HGLOBAL handle=nullptr;
+            if(FAILED(hr)||FAILED(out->Stat(&st,STATFLAG_NONAME))||st.cbSize.QuadPart<16384||
+               FAILED(GetHGlobalFromStream(out.Get(),&handle))){
+                fprintf(stderr,"Preview error 0x%08lx, bytes %lu\n",hr,st.cbSize.LowPart);
+                PostQuitMessage(5);return S_OK;
+            }
+            auto png=GlobalLock(handle);
+            HANDLE f=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+            DWORD n=0;
+            bool saved=png&&f!=INVALID_HANDLE_VALUE&&WriteFile(f,png,st.cbSize.LowPart,&n,nullptr)&&n==st.cbSize.LowPart;
+            if(f!=INVALID_HANDLE_VALUE)CloseHandle(f);
+            GlobalUnlock(handle);
+            if(!saved)PostQuitMessage(5);
             else if(view)view->PostWebMessageAsJson(L"{\"type\":\"saved\"}");
             return S_OK;
         }).Get())))PostQuitMessage(6);
@@ -99,6 +113,7 @@ void attach(ICoreWebView2Controller* c){
     if(FAILED(c->get_CoreWebView2(&view))||!view){failed_at(__LINE__);return;}
     bounds();
     c->put_ZoomFactor(1.0);
+    c->put_IsVisible(TRUE);
     ComPtr<ICoreWebView2Settings> settings;
     view->get_Settings(&settings);
     settings->put_AreDevToolsEnabled(FALSE);
@@ -128,7 +143,14 @@ void attach(ICoreWebView2Controller* c){
             if(sender!=view.Get())return S_OK;
             LPWSTR p=nullptr;
             if(SUCCEEDED(a->TryGetWebMessageAsString(&p))&&p){
-                if(!testDir.empty())snapshot(p);
+                if(!testDir.empty()) {
+                    std::wstring name(p);
+                    if(name.starts_with(L"log ")){fwprintf(stderr,L"%.160ls\n",p);}
+                    else {
+                       auto item=std::make_unique<std::wstring>(name);
+                       if(PostMessageW(host,WM_APP+6,0,(LPARAM)item.get()))item.release();
+                    }
+                }
                 else if(!wcscmp(p,L"close"))PostMessageW(host,TOGGLE,0,0);
                 else invoke(p);
             }
@@ -140,6 +162,9 @@ void attach(ICoreWebView2Controller* c){
                 if(!success&&IsWindowVisible(host))return S_OK;
                 if(!success){COREWEBVIEW2_WEB_ERROR_STATUS status{};args->get_WebErrorStatus(&status);failed_at(__LINE__,HRESULT(status));return S_OK;}
                 ShowWindow(host,SW_SHOW);SetForegroundWindow(host);
+                controller->put_IsVisible(TRUE);
+                bounds();
+                if(!testDir.empty())fprintf(stderr,"QA navigation complete, visible=%d\n",IsWindowVisible(host));
                 controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             }
             return S_OK;}).Get(),&token);
@@ -155,6 +180,7 @@ void launch(){
     RECT r=mi.rcMonitor;
     if(!testDir.empty())r={0,0,1440,900};
     SetWindowPos(host,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE);
+    if(!testDir.empty()){ShowWindow(host,SW_SHOW);UpdateWindow(host);}
     HRESULT launchHr=CreateCoreWebView2EnvironmentWithOptions(nullptr,profile.c_str(),nullptr,
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
         [gen](HRESULT hr,ICoreWebView2Environment* env)->HRESULT{
@@ -193,6 +219,10 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
     if(taskbar&&msg==taskbar){tray(true);return 0;}
     switch(msg){
     case WM_SIZE: bounds();return 0;
+    case WM_APP+6:{
+        std::unique_ptr<std::wstring> name(reinterpret_cast<std::wstring*>(b));
+        snapshot(*name);return 0;
+    }
     case WM_CLOSE: dismiss();return 0;
     case WM_KEYDOWN: if(a==VK_ESCAPE)dismiss();return 0;
     case WM_HOTKEY: if(a==2){pause();return 0;} [[fallthrough]];
@@ -250,7 +280,7 @@ extern "C" int shell(const char* page,const wchar_t* folder,const wchar_t* qa,vo
         bool b=RegisterHotKey(host,2,MOD_ALT|MOD_CONTROL|MOD_NOREPEAT,'P');
         tray(true,a&&b?L"Ctrl+Alt+Space 回溯，Ctrl+Alt+P 暂停或恢复。仅在本机保存，右键托盘可退出。":L"热键被占用，请用托盘图标打开回溯或暂停。");
         receive("{\"cmd\":\"start\"}");
-    }else{SetTimer(host,1,65000,nullptr);launch();}
+    }else{SetTimer(host,1,42000,nullptr);launch();}
     MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
     dismiss();if(testDir.empty()){Shell_NotifyIconW(NIM_DELETE,&icon);WTSUnRegisterSessionNotification(host);}
     DestroyWindow(host);CoUninitialize();return (int)msg.wParam;

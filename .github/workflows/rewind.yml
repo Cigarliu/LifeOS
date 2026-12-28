@@ -35,13 +35,6 @@ jobs:
           cargo fmt --check
           if ($LASTEXITCODE) {exit 1}
           cargo test --locked -- --nocapture
-      - name: Compile Windows x64 and check size
-        run: |
-          cargo build --release --locked
-          if ($LASTEXITCODE) {exit 1}
-          $n=(Get-Item target/release/lifeos.exe).Length
-          Write-Host "LifeOS binary bytes = $n"
-          if ($n -gt 8MB) {throw "Binary size budget exceeded"}
       - name: Exercise native overlay and capture only synthetic content
         run: |
           $paths = @("${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application","$env:LocalAppData\Microsoft\EdgeWebView\Application")
@@ -50,14 +43,34 @@ jobs:
             if ((Get-AuthenticodeSignature .\wv.exe).Status -ne 'Valid') {throw 'Runtime signature'}
             Start-Process .\wv.exe -ArgumentList '/silent /install' -Wait
           }
+          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--disable-features=CalculateNativeWinOcclusion --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-gpu'
           cargo test --locked --lib webview_snapshots -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
           if ((Get-ChildItem target/evidence/*.png).Count -ne 3) {throw 'Missing screenshots'}
+          Add-Type -AssemblyName System.Drawing
+          foreach ($file in (Get-ChildItem target/evidence/*.png)) {
+            $img = [System.Drawing.Bitmap]::FromFile($file.FullName)
+            if ($img.Width -ne 1440 -or $img.Height -ne 900) {throw 'Incorrect view size'}
+            $colors = [System.Collections.Generic.HashSet[int]]::new()
+            for ($x=10; $x -lt 1440; $x+=17) {
+              for ($y=10; $y -lt 900; $y+=17) { [void]$colors.Add($img.GetPixel($x,$y).ToArgb()) }
+            }
+            $img.Dispose()
+            if ($colors.Count -lt 128) {throw 'Blank capture'}
+            Write-Host "$($file.Name) verified, colors $($colors.Count)"
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: UI-evidence
           path: app/target/evidence/*.png
+      - name: Compile Windows x64 and check size
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE) {exit 1}
+          $n=(Get-Item target/release/lifeos.exe).Length
+          Write-Host "LifeOS binary bytes = $n"
+          if ($n -gt 8MB) {throw "Binary size budget exceeded"}
       - name: Verify and assemble portable build
         run: |
           New-Item -ItemType Directory release | Out-Null
