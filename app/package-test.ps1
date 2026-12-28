@@ -30,8 +30,9 @@ function New-TestMsix([string] $Stage, [string] $Application, [string] $Output) 
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
  xmlns:uap11="http://schemas.microsoft.com/appx/manifest/uap/windows10/11"
+ xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
- IgnorableNamespaces="uap uap11 rescap">
+ IgnorableNamespaces="uap uap11 desktop rescap">
  <Identity Name="LifeOS.Rewind.Test" Publisher="CN=LifeOS, OID.2.25.311729368913984317654407730594956997722=1" Version="$version.0" ProcessorArchitecture="x64" />
  <Properties>
   <DisplayName>LifeOS</DisplayName>
@@ -44,6 +45,11 @@ function New-TestMsix([string] $Stage, [string] $Application, [string] $Output) 
   <Application Id="LifeOS" Executable="LifeOS.exe" EntryPoint="Windows.FullTrustApplication">
    <uap:VisualElements DisplayName="LifeOS Rewind Test" Description="Local visual history" BackgroundColor="#151D2E"
       Square44x44Logo="Assets\Logo44.png" Square150x150Logo="Assets\Logo150.png" />
+   <Extensions>
+    <desktop:Extension Category="windows.startupTask" Executable="LifeOS.exe" EntryPoint="Windows.FullTrustApplication">
+     <desktop:StartupTask TaskId="LifeOSRewind" Enabled="false" DisplayName="LifeOS Rewind" />
+    </desktop:Extension>
+   </Extensions>
   </Application>
  </Applications>
  <Capabilities>
@@ -69,6 +75,8 @@ function New-TestMsix([string] $Stage, [string] $Application, [string] $Output) 
         } finally { $payload.Dispose() }
         $reader = [IO.StreamReader]::new($package.GetEntry('AppxManifest.xml').Open())
         try { [xml]$manifest = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        $login = $manifest.GetElementsByTagName('StartupTask','http://schemas.microsoft.com/appx/manifest/desktop/windows10')
+        if ($login.Count -ne 1 -or $login.Item(0).GetAttribute('Enabled') -ne 'false') { throw 'Login must be opt-in' }
         $cap = $manifest.GetElementsByTagName('Capability','http://schemas.microsoft.com/appx/manifest/uap/windows10/11')
         if ($cap.Count -ne 1 -or $cap.Item(0).GetAttribute('Name') -ne 'graphicsCaptureWithoutBorder') {
             throw 'Missing borderless capture capability.'

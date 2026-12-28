@@ -13,6 +13,7 @@
    return ctx.getImageData(x,6,1,1).data[0]
  };
  await expect('initial timeline',()=>state.runs?.length===2);
+ await expect('native readiness',()=>entryInfo);
  diagnostics();
  if(!document.querySelector('[data-act=requestBorder]')||!state.diag['无边框授权'])throw Error('capture access UI');
  hideMenu();
@@ -28,13 +29,22 @@
  $('star').click();await expect('pin both',()=>bookmarks.some(x=>x.m===2));
  query.value='needle';startSearch();
  await expect('find OCR',()=>document.querySelectorAll('.hit').length===1);
+ document.querySelector('[data-app="app/demo1"]').click();
+ await expect('wrong app filtered',()=>document.querySelector('.noresult'));
+ document.querySelector('[data-app="app/demo0"]').click();
+ await expect('matching app and OCR',()=>document.querySelectorAll('.hit').length===1);
  document.querySelector('.hit').click();
  await expect('return to indexed frame',()=>!searching&&screen===0&&ready('first',b));
  $('more').click();document.querySelector('[data-act="pause"]').click();
  await expect('pause',()=>state.paused);
+ preferences();
+ await expect('startup response',()=>!$('login').disabled);
+ $('days').value='14';$('days').onchange();$('apply').click();
+ await expect('retention update',()=>state.prefs.days===14);
+ $('help').hidden=true;
  $('more').click();document.querySelector('[data-act="privacy"]').click();
  document.querySelector('[data-act="all"]').click();
  document.querySelector('[data-act="eraseall"]').click();
  await expect('delete old surfaces',()=>state.runs.length===0&&bookmarks.length===0&&!$('first').firstChild&&!$('second').firstChild);
- bridge.postMessage('done')
+ await sleep(200);bridge.postMessage('done')
 })().catch(e=>window.chrome.webview.postMessage('Round trip '+e.message));

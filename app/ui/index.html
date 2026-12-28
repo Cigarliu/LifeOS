@@ -178,6 +178,24 @@ header{display:flex;gap:10px}.findBox{flex:1;width:0;min-width:0;font-size:12px;
 .canvasBox:empty:before{content:attr(data-empty);font-size:14px;color:#535f76;position:absolute;inset:0;display:grid;place-items:center;padding:20px;text-align:center}
 .machine b{overflow-wrap:anywhere;text-align:right;max-width:72%}.machine span{flex:none}.appIcon{border-radius:5px;object-fit:contain}
 #popup .danger{color:#b03849}.noteLine{overflow-wrap:anywhere}.glyph{display:grid;place-items:center;color:white;font-weight:650;border-radius:5px}
+.helpInner:has(#prefs){width:min(494px,94vw);padding:23px 26px 22px;background:#f8fafff5;scrollbar-width:thin}
+#prefs h3{font-size:12px;letter-spacing:.05em;color:#597194;margin:16px 0 4px;font-weight:550}
+#prefs section{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 0;border-bottom:1px solid #364e7b15;font-size:14px}
+#prefs small,#prefs .sub,#prefs footer{display:block;font-size:12px;line-height:1.52;color:#65738c;margin-top:4px}
+#prefs footer{margin-top:15px}#prefs #folder{user-select:text;overflow-wrap:anywhere}
+#prefs .switch{width:39px;height:23px;border-radius:16px;flex:none;background:#a4b1c5;justify-content:start;padding:3px}
+#prefs .switch:after{content:'';height:17px;width:17px;border-radius:50%;background:white;transition:transform .19s var(--ease);box-shadow:0 1px 4px #27476527}
+#prefs [aria-checked=true]{background:var(--blue)}#prefs [aria-checked=true]:after{transform:translateX(16px)}
+#prefs .soft,#prefs select,#apply,#appSelect{background:#e6eefe;border-radius:10px;color:#2458b6;padding:8px 11px;font:inherit;font-size:13px;border:none}
+#prefs .pair,#applyBox{display:flex;gap:6px;align-items:center}#applyBox{justify-content:space-between;padding-top:10px}
+#prefs select{padding:7px;color:#263c61;background:#e9eef9;cursor:pointer}#apply{color:white;background:#186de9}
+#prefs #warning{color:#a63c3f}#prefs .soft:hover{background:#dbe8ff}
+#appStrip{display:flex;align-items:center;gap:8px;min-width:0;overflow-x:auto;scrollbar-width:thin;flex:none;padding:2px 10px 6px;scrollbar-color:#364e7b25 transparent}
+#appStrip button,#appSelect{background:#ffffff7d;border:1px solid #ffffff90;border-radius:13px;padding:8px 13px;font-size:13px;color:#263958;max-width:min(205px,55vw);flex:none;height:38px;cursor:pointer}
+#appStrip button b{font-weight:500;text-overflow:ellipsis;overflow:hidden}
+#appStrip .chosen{background:#fff;color:#1463db;border-color:#4f91ff;box-shadow:0 0 0 2px #2976f015}
+#appStrip button:hover{background:#fff}#appSelect{margin-left:auto}
+@media (max-width:460px){#prefs section:has(.pair){align-items:start;flex-direction:column}}
 </style>
 </head>
 <body>
@@ -186,7 +204,7 @@ header{display:flex;gap:10px}.findBox{flex:1;width:0;min-width:0;font-size:12px;
 <div class="wash"></div>
 <header>
  <button id="status" aria-label="记录状态和更多选项"><span class="mark"></span><b>LifeOS</b><span id="statusDot"></span></button>
- <div class="findBox glass" id="findBox"><span data-symbol="search"></span><input id="query" type="text" autocomplete="off" spellcheck="false" placeholder="搜索屏幕上出现过的内容" aria-label="搜索所有显示器的历史"><kbd>Ctrl K</kbd><button id="searchEnd" class="plain" aria-label="关闭搜索" data-symbol="x" hidden></button></div>
+ <div class="findBox glass" id="findBox"><span data-symbol="search"></span><input id="query" type="text" autocomplete="off" spellcheck="false" placeholder="搜索应用、屏幕文字或日期" aria-label="搜索所有显示器的历史"><kbd>Ctrl K</kbd><button id="searchEnd" class="plain" aria-label="关闭搜索" data-symbol="x" hidden></button></div>
  <div class="rightbar">
   <button id="screens" class="glass" title="切换显示器 · Tab"><span data-symbol="display"></span><span id="screenText">主屏</span><span data-symbol="down"></span></button>
   <button id="more" class="round glass" aria-label="更多操作" title="更多操作" data-symbol="more"></button>
@@ -275,7 +293,13 @@ function hit(m,t){
 }
 const zTime=(s,short=false)=>{const d=new Date(s*1000);return [d.getHours(),d.getMinutes(),...(short&&span>=600?[]:[d.getSeconds()])].map(pad).join(':')};
 const date=s=>{const d=new Date(s*1000);return d.toDateString()===new Date().toDateString()?'今天':(d.getMonth()+1)+'月'+d.getDate()+'日'};
-let pending=new Map(),busy=null,seq=0,initial=true;
+let pending=new Map(),busy=null,seq=0,initial=true,signaled=false;
+function signalPaint(){
+ if(signaled)return;
+ signaled=true;
+ // Give the compositor a painted frame underneath the owned Win32 cover.
+ requestAnimationFrame(()=>requestAnimationFrame(()=>window.chrome?.webview?.postMessage('painted')))
+}
 function load(data){
  state=data;stop();pending.clear();busy=null;
  if(searching)clearSearch();
@@ -302,7 +326,9 @@ function load(data){
  $('statusDot').classList.toggle('paused',data.paused||!!data.error);
  $('status').title=data.error|| (data.paused?'已暂停记录':'回溯期间自动暂停，返回桌面后继续');
  track=0;go(pos);
- if(initial&&data.runs.length)flyIn();
+ if(!signaled&&$('first').dataset.key==='idle')signalPaint();
+ if(entryInfo)state.diag['回溯呼出']=entryInfo;
+ if(inSettings())preferences(false);
  if(data.error)notice('记录未就绪 · 请查看硬件诊断');
  initial=false;
 }
@@ -340,7 +366,12 @@ function display(data){
    if(data.image){
      let im=new Image(); im.alt=el.dataset.label;im.src='data:image/jpeg;base64,'+data.image;
      el.replaceChildren(im);el.dataset.at=data.at;
-   }else if(el.dataset.key===key){el.replaceChildren();el.dataset.failed=key;el.dataset.empty=data.error||'此刻没有记录'}
+     if(el===$('first')&&!signaled)im.decode().then(()=>{
+        if(el.firstChild===im)signalPaint()
+     },()=>{
+        if(el.firstChild===im){el.replaceChildren();el.dataset.empty='此帧无法显示';signalPaint()}
+     });
+   }else if(el.dataset.key===key){el.replaceChildren();el.dataset.failed=key;el.dataset.empty=data.error||'此刻没有记录';if(el===$('first'))signalPaint()}
  }
  if(data.decoder)state.diag['回放']=data.decoder;
  flush();
@@ -499,7 +530,7 @@ function mainMenu(el=$('more')){
  row('search','搜索记忆','search','Ctrl K')+row('clock','跳到最新时刻','latest','End')+
  row('star','我的收藏','stars',bookmarks.length+' 个')+
  row('book','文字索引','ocr',state.ocr?'已开启':'已关闭')+
- '<hr>'+row('chip','硬件诊断','diag')+row('keys','快捷键','keys')+row('lock','本地历史','privacy'),
+ '<hr>'+row('keys','设置','prefs')+row('chip','硬件诊断','diag')+row('keys','快捷键','keys')+row('lock','本地历史','privacy'),
  el===$('status')?'left':'')
 }
 // Test the real archive, MF decoder, message transport and image decode without exporting any pixels.
@@ -544,6 +575,46 @@ async function measured(d){
    $('progress').textContent='定位失败 · '+e.message;state.diag['随机定位']='未通过 · '+e.message;probe=null
  }
 }
+let startup=null, moving=false,moveNote='',entryInfo='';
+const inSettings=()=>$('prefs')&&!$('help').hidden;
+function updateLogin(code){
+ startup=code;
+ if(!inSettings())return;
+ $('login').disabled=code==null||code<0||code===2||code===3;
+ const on=code===1||code===3||code===4;
+ $('login').setAttribute('aria-checked',String(on));
+ $('loginInfo').textContent=code==null?'读取启动项…':code===2?'已被 Windows 禁用，请在系统启动应用中检查':code===3?'系统策略要求启动':code===4?'启动项指向其他位置，可关闭后重新开启':code===-2?'路径超过 260 字符，请移至较短目录':code<0?'无法访问启动项，请检查系统策略':on?'已注册，登录后进入托盘，沿用暂停状态':'仅手动启动时运行';
+}
+function preferences(refresh=true){
+ const p=state.prefs||{days:7,gib:2,folder:''},b=state.border;
+ const toggle=(id,label,on)=>'<button class="switch" id="'+id+'" role="switch" aria-label="'+label+'" aria-checked="'+!!on+'"></button>';
+ const fields=(id,list,current,unit)=>'<select aria-label="'+(id==='days'?'保留时间':'保留容量')+'" id="'+id+'">'+list.map(n=>'<option value="'+n+'" '+(n===current?'selected':'')+'>'+n+' '+unit+'</option>').join('')+'</select>';
+ modal('设置','<div id="prefs"><h3>启动与记录</h3>'+
+   '<section><div>登录 Windows 时启动<small id="loginInfo"></small></div>'+toggle('login','登录时启动',false)+'</section>'+
+   '<section><div>屏幕文字索引<small>低频本机识别，关闭后保留已有索引</small></div>'+toggle('indexing','文字索引',state.ocr)+'</section>'+
+   '<section><div>采集黄边<small>'+esc(state.diag['无边框授权']||'不可用')+'</small></div><button id="access" class="soft" '+(!b||b.pending?'disabled':'')+'>'+(b?.allowed?'恢复黄边':'申请无黄边')+'</button></section>'+
+   '<h3>本地历史</h3><section><div>存储目录<small id="folder">'+esc(p.folder||'未连接')+'</small></div><button id="choose" class="soft" '+(!p.folder||moving?'disabled':'')+'>'+(moving?'迁移中…':'更改…')+'</button></section>'+
+   '<div id="moveNote" class="sub" aria-live="polite"></div>'+
+   '<section><div>保留范围<small>超限时从最早的记录开始清理</small></div><div class="pair">'+fields('days',[1,3,7,14,30],p.days,'天')+fields('gib',[1,2,4,8,16,32,64],p.gib,'GiB')+'</div></section>'+
+   '<div id="applyBox" hidden><div id="warning" class="sub"></div><button id="apply">应用</button></div>'+
+   '<footer>'+esc(state.diag['历史库']||'本机存储')+' · 自动清理会保留收藏所在的视频段</footer></div>');
+ $('moveNote').textContent=moving?'正在校验历史，完成前暂停采集。':moveNote;
+ updateLogin(refresh?null:startup);
+ if(refresh)send('startup');
+ $('login').onclick=()=>{const enable=startup!==1&&startup!==4;updateLogin(null);send('startup',{enable})};
+ $('indexing').onclick=()=>send('ocr');
+ $('access').onclick=()=>send(b.allowed?'keepBorder':'requestBorder');
+ $('choose').onclick=()=>bridge.postMessage('chooseFolder');
+ const values=()=>({days:+$('days').value,gib:+$('gib').value});
+ const smaller=()=>values().days<p.days||values().gib<p.gib;
+ $('days').onchange=$('gib').onchange=()=>{
+   $('applyBox').hidden=values().days===p.days&&values().gib===p.gib;
+   $('warning').textContent=smaller()?'缩小范围将清理超限历史，删除后无法恢复。':'变更不会恢复此前已清理的记录。';
+   $('apply').textContent=smaller()?'确认清理并应用':'应用';
+ };
+ $('apply').onclick=()=>send('retention',{...values(),confirm:smaller()});
+}
+
 function diagnostics(){
  const machine=Object.entries(state.diag).map(([k,v])=>'<div class="machine"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
  const b=state.border;
@@ -559,10 +630,11 @@ function action(c){
  if(c==='search')startSearch();
  if(['pause','ocr','requestBorder','keepBorder'].includes(c))send(c);
  if(c==='diag')diagnostics();
+ if(c==='prefs')preferences();
  if(c==='measure')measure();
  if(c==='copy')send('clip',{text:JSON.stringify({...state.diag,error:state.error},null,2)});
  if(c==='keys')modal('快捷键',[['呼出或收回','Ctrl Alt Space'],['暂停或恢复记录','Ctrl Alt P'],['搜索画面','Ctrl K'],['轮换屏幕','Tab'],['播放','空格'],['上一段 / 下一段','←  →'],['前后两秒','Shift ← / →'],['收藏此刻','F'],['提取文字','右键画面'],['放大 / 还原','双击'],['返回桌面','Esc']].map(([k,v])=>'<p>'+k+'<kbd>'+v+'</kbd></p>').join(''));
- if(c==='privacy')showMenu('privacy',$('more'),head('本机历史','Windows DPAPI')+'<div class="noteLine">保留最近 7 天，目标上限 2 GiB。自动清理会保留收藏所在的视频段。手动删除也会移除范围内的收藏。</div>'+row('clock','删除最近 15 分钟','recent')+row('lock','清空所有记录','all'));
+ if(c==='privacy')showMenu('privacy',$('more'),head('本机历史','Windows DPAPI')+'<div class="noteLine">保留最近 '+(state.prefs?.days||7)+' 天，目标上限 '+(state.prefs?.gib||2)+' GiB。自动清理会保留收藏所在的视频段。手动删除也会移除范围内的收藏。</div>'+row('clock','删除最近 15 分钟','recent')+row('lock','清空所有记录','all'));
  if(c==='recent'||c==='all')showMenu('danger',$('more'),head('操作无法撤销')+'<div class="noteLine">将永久删除'+(c==='recent'?'最近 15 分钟':'全部')+'的双屏画面、文字与对应收藏。</div>'+row('back','取消','cancel')+row('check','确认删除','erase'+c));
  if(c.startsWith('erase'))send('erase',{all:c==='eraseall'});
  if(c==='jump'){
@@ -605,11 +677,34 @@ function extracted(text){
  $('extracted').value=text||'没有识别到文字';
  $('copyText').onclick=()=>send('clip',{text});
 }
+let selectedApp='';
+function appStrip(){
+ const latest=new Map();
+ for(const line of lanes)for(const part of line)latest.set(part.k,Math.max(part.b,latest.get(part.k)||0));
+ const ordered=[...latest.keys()].sort((a,b)=>latest.get(b)-latest.get(a));
+ const strip=$('appStrip');
+ strip.hidden=!ordered.length;
+ if(strip.hidden)return;
+ const codes=ordered.slice(0,5);
+ if(selectedApp&&!codes.includes(selectedApp))codes.unshift(selectedApp);
+ const chip=k=>'<button data-app="'+esc(k)+'" class="'+(selectedApp===k?'chosen':'')+'" aria-pressed="'+(selectedApp===k)+'">'+(k?ico(k,18):symbol('display',17))+'<b>'+(k?APPS[k][0]:'全部应用')+'</b></button>';
+ strip.innerHTML=['',...codes].map(chip).join('');
+ const change=k=>{selectedApp=k;appStrip();results()};
+ strip.querySelectorAll('button').forEach(el=>el.onclick=()=>change(selectedApp===el.dataset.app?'':el.dataset.app));
+ if(ordered.length>5){
+   const select=document.createElement('select');select.id='appSelect';select.setAttribute('aria-label','按应用筛选');
+   select.innerHTML='<option value="">更多应用 · '+ordered.length+'</option>'+ordered.sort((a,b)=>APPS[a][0].localeCompare(APPS[b][0])).map(k=>'<option value="'+esc(k)+'">'+APPS[k][0]+'</option>').join('');
+   select.onchange=()=>change(select.value);strip.append(select)
+ }
+}
+
 function startSearch(mode='all'){
+ if(!lanes)return;
+ selectedApp='';
 
  hideMenu();stop();$('inspect').hidden=true;$('shell').classList.remove('enlarge');$('shell').classList.add('searching');searching=true;filter=mode;
  $('results').hidden=$('searchEnd').hidden=false;
- $('results').innerHTML='<div id="filters"></div><div id="hits"></div>';query.focus();results()
+ $('results').innerHTML='<div id="filters"></div><div id="appStrip"></div><div id="hits"></div>';appStrip();query.focus();results()
 }
 function clearSearch(){
  observer?.disconnect();send('cancelFind');
@@ -625,17 +720,21 @@ function localDates(q){
  if(q.startsWith('昨天'))day.setDate(day.getDate()-1);
  day.setHours(+(hour||0),+(min||0),+(sec||0),0);
  const start=day.getTime()/1000,end=start+(hour===undefined?86400:sec===undefined?60:1);
- if(filter==='star')return bookmarks.filter(x=>x.t>=start&&x.t<end).map(x=>[x.m,x.t*1000,'收藏']).slice(0,60);
- return lanes.flatMap((line,m)=>filter!=='all'&&filter!==String(m)?[]:line.filter(x=>x.b>start&&x.a<end).map(x=>[m,Math.round(Math.max(x.a,start)*1000),'时间定位'])).sort((a,b)=>b[1]-a[1]).slice(0,60);
+ if(filter==='star')return bookmarks.filter(x=>x.t>=start&&x.t<end).flatMap(x=>{
+    const lane=(x.m===2?[0,1]:[x.m]).find(m=>!selectedApp||hit(m,x.t).k===selectedApp);
+    return lane==null?[]:[[x.m,x.t*1000,'收藏',lane]]
+ }).slice(0,60);
+ return lanes.flatMap((line,m)=>filter!=='all'&&filter!==String(m)?[]:line.filter(x=>x.b>start&&x.a<end&&(!selectedApp||x.k===selectedApp)).map(x=>[m,Math.round(Math.max(x.a,start)*1000),'时间定位'])).sort((a,b)=>b[1]-a[1]).slice(0,60);
 }
 function results(){
  const s=++searchNumber;
+ observer?.disconnect();$('hits').replaceChildren();
  $('filters').innerHTML=[['all','全部'],['0','主屏'],['1','副屏'],['star','收藏']].map(([k,v])=>'<button data-filter="'+k+'" class="'+(k===filter?'sel':'')+'">'+v+'</button>').join('')+'<span>正在查找…</span>';
  $('filters').querySelectorAll('button').forEach(b=>b.onclick=()=>{filter=b.dataset.filter;results()});
  const term=query.value.trim().toLowerCase();
  const byDate=localDates(term);if(byDate){send('cancelFind');return hits({rows:byDate,id:s})}
  const aliases=Object.keys(names).filter(k=>names[k].toLowerCase().includes(term));
- send('find',{id:s,q:term,filter,aliases});
+ send('find',{id:s,q:term,filter,aliases,app:selectedApp.slice(4)});
 }
 let observer;
 function hits(data){
@@ -649,8 +748,8 @@ function hits(data){
    if(it.isIntersecting)draw(box,+box.dataset.m,+box.dataset.t,false,true);
    else if(pending.delete(box))delete box.dataset.key;
  }},{root:list});
- data.rows.forEach(([m,ms,info])=>{
-   const t=ms/1000,lane=m===2?0:m,k=hit(lane,t).k;
+ data.rows.forEach(([m,ms,info,lane=m===2?0:m])=>{
+   const t=ms/1000,k=hit(lane,t).k;
    const b=document.createElement('button');b.className='hit';
    b.innerHTML='<div class="canvasBox" data-m="'+lane+'" data-t="'+t+'"></div><div class="name">'+ico(k,19)+'<span>'+APPS[k][0]+'</span><small>'+date(t)+' '+zTime(t)+'</small></div><div class="info">'+['主屏','副屏','双屏'][m]+' · '+esc(info||'回到此刻')+'</div>';
    b.onclick=()=>{clearSearch();setScreen(m);go(t)};
@@ -662,7 +761,8 @@ query.oninput=()=>{clearTimeout(queryTimer);queryTimer=setTimeout(results,180)};
 $('searchEnd').onclick=clearSearch;
 document.addEventListener('pointerdown',e=>{if(!popup.contains(e.target)&&!e.target.closest('#screens,#when,#more,#status'))hideMenu()});
 document.addEventListener('keydown',e=>{
- if(e.isComposing||!lanes)return;
+ if(e.isComposing)return;
+ if(!lanes){if(e.key==='Escape')$('closeView').click();return}
  if(e.key==='Escape'){
    if(!$('help').hidden)$('help').hidden=true;
    else if(popupType)hideMenu();
@@ -700,7 +800,7 @@ $('stage').addEventListener('touchend',()=>touchStart=null);
 function flyIn(){
  if(reduced.matches)return;
  const rect=$('first').getBoundingClientRect();
- const scale=Math.max(innerWidth/rect.width,innerHeight/rect.height);
+ const scale=Math.min(1.32,Math.max(innerWidth/rect.width,innerHeight/rect.height));
  if(!Number.isFinite(scale))return;
  const opts={duration:245,easing:'cubic-bezier(.21,.76,.27,1)'};
  $('stage').style.zIndex='5';
@@ -710,12 +810,20 @@ function flyIn(){
 }
 function controlsResize(){
  if(innerWidth<=490&&!searching)query.placeholder='搜索画面';
- else query.placeholder='搜索屏幕上出现过的内容'
+ else query.placeholder='搜索应用、屏幕文字或日期'
 }
 window.addEventListener('resize',controlsResize);controlsResize();
 
 symbols();
 bridge.addEventListener('message',({data:d})=>{
+ if(d.type==='enter'){
+   entryInfo='原生首绘 '+d.feedback+' ms · 界面就绪 '+d.ready+' ms';
+   if(state.diag)state.diag['回溯呼出']=entryInfo;
+   if(d.settings)preferences();else if(state.runs?.length&&$('first').firstChild)flyIn()
+ }
+ if(d.type==='settings'){if(searching)clearSearch();preferences()}
+ if(d.type==='startup')updateLogin(d.code);
+ if(d.type==='move'){moving=d.busy;moveNote=d.message||'';if(inSettings())preferences(false)}
  if(d.type==='timeline')load(d);
  if(d.type==='frame'){if(d.id<0)measured(d);else display(d)}
  if(d.type==='hits')hits(d);
@@ -724,6 +832,10 @@ bridge.addEventListener('message',({data:d})=>{
  if(d.message)notice(d.message);
 });
 send('ready');
+setTimeout(()=>{if(!signaled){
+ if(!lanes)$('first').dataset.empty='正在读取本地历史…';
+ signalPaint()
+}},1350);
 </script>
 </body>
 </html>

@@ -6,12 +6,15 @@
 #include <roapi.h>
 #include <wrl.h>
 #include "WebView2.h"
+#include "intro.h"
 #include <string>
 #include <memory>
 #include <vector>
 #include <cstdio>
 using namespace Microsoft::WRL;
 using Complete=void(*)(unsigned,int);
+using Picked=void(*)(const wchar_t*,size_t);
+void choose_history(HWND,Picked);
 extern "C" void border_dialog(unsigned request,bool ask,Complete complete) noexcept;
 namespace {
 constexpr UINT TRAY=WM_APP+1, SEND=WM_APP+2, TOGGLE=WM_APP+3, STATUS=WM_APP+4, SHOW=WM_APP+5;
@@ -23,6 +26,9 @@ NOTIFYICONDATAW icon{sizeof(icon)};
 std::wstring html,profile,testDir;
 void (*receive)(const char*);
 Complete consent{};
+Picked selected{};
+bool wantSettings=false,dialogOpen=false,entered=false;
+constexpr UINT PICK=WM_APP+9, WATCHDOG=83;
 bool open=false,paused=false,locked=false,failed=false,authorizing=false;
 int generation=0;
 UINT taskbar=0;
@@ -71,6 +77,8 @@ void bounds(){
 void dismiss(){
     if(!open)return;
     open=false;++generation;
+    KillTimer(host,WATCHDOG);
+    intro::finish();wantSettings=false;
     ShowWindow(host,SW_HIDE);
     if(controller)controller->Close();
     view.Reset(); controller.Reset();
@@ -84,8 +92,12 @@ void failed_at(int line,HRESULT hr=E_FAIL){
 }
 void snapshot(const std::wstring& name){
     if(testDir.empty()||!view)return;
-    if(name==L"done"){PostQuitMessage(0);return;}
-    if(name!=L"single"&&name!=L"dual"&&name!=L"search"){fwprintf(stderr,L"UI test: %.140ls\n",name.c_str());PostQuitMessage(3);return;}
+    if(name==L"done"){
+        if(!entered||intro::cover||intro::art||!intro::painted){fprintf(stderr,"Entry lifecycle failure\n");PostQuitMessage(10);}
+        else PostQuitMessage(0);
+        return;
+    }
+    if(name!=L"single"&&name!=L"dual"&&name!=L"search"&&name!=L"settings"){fwprintf(stderr,L"UI test: %.140ls\n",name.c_str());PostQuitMessage(3);return;}
     BOOL vis=FALSE;controller->get_IsVisible(&vis);
     fwprintf(stderr,L"QA capture %.10ls, controller visible %d\n",name.c_str(),vis);
     ComPtr<IStream> out;
@@ -112,8 +124,21 @@ void snapshot(const std::wstring& name){
             return S_OK;
         }).Get())))PostQuitMessage(6);
 }
+void present(){
+    if(entered||!open||!controller||!view)return;
+    entered=true;KillTimer(host,WATCHDOG);
+    intro::enter();
+    controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    wchar_t info[192]{};
+    swprintf_s(info,L"{\"type\":\"enter\",\"feedback\":%u,\"ready\":%u,\"settings\":%d}",intro::feedback,intro::ready,int(wantSettings));
+    view->PostWebMessageAsJson(info);
+    wantSettings=false;
+    if(!testDir.empty())fprintf(stderr,"QA entry native paint=%ums, ready=%ums, painted=%d\n",intro::feedback,intro::ready,int(intro::painted));
+}
 void attach(ICoreWebView2Controller* c){
     controller=c;
+    ComPtr<ICoreWebView2Controller2> c2;
+    if(SUCCEEDED(controller.As(&c2)))c2->put_DefaultBackgroundColor({255,212,227,250});
     if(FAILED(c->get_CoreWebView2(&view))||!view){failed_at(__LINE__);return;}
     bounds();
     c->put_ZoomFactor(1.0);
@@ -147,7 +172,11 @@ void attach(ICoreWebView2Controller* c){
             if(sender!=view.Get())return S_OK;
             LPWSTR p=nullptr;
             if(SUCCEEDED(a->TryGetWebMessageAsString(&p))&&p){
-                if(!testDir.empty()&&!(testDir==L"bridge"&&p[0]==L'{')) {
+                if(!wcscmp(p,L"painted"))present();
+                else if(!wcscmp(p,L"chooseFolder")){
+                    if(selected&&testDir.empty()&&entered)PostMessageW(host,PICK,generation,0);
+                }
+                else if(!testDir.empty()&&!(testDir==L"bridge"&&p[0]==L'{')) {
                     std::wstring name(p);
                     if(name.starts_with(L"log ")){fwprintf(stderr,L"%.160ls\n",p);}
                     else {
@@ -163,19 +192,21 @@ void attach(ICoreWebView2Controller* c){
         [](ICoreWebView2* sender,ICoreWebView2NavigationCompletedEventArgs* args)->HRESULT{
             BOOL success=FALSE;args->get_IsSuccess(&success);
             if(sender==view.Get()&&open){
-                if(!success&&IsWindowVisible(host))return S_OK;
+                if(!success&&entered)return S_OK;
                 if(!success){COREWEBVIEW2_WEB_ERROR_STATUS status{};args->get_WebErrorStatus(&status);failed_at(__LINE__,HRESULT(status));return S_OK;}
-                ShowWindow(host,SW_SHOW);SetForegroundWindow(host);
+
                 controller->put_IsVisible(TRUE);
                 bounds();
                 if(!testDir.empty())fprintf(stderr,"QA navigation complete, visible=%d\n",IsWindowVisible(host));
-                controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+
             }
             return S_OK;}).Get(),&token);
+    intro::behind();
     if(FAILED(view->NavigateToString(html.c_str())))failed_at(__LINE__);
 }
 void launch(){
-    if(locked||open)return;
+    if(locked||open||dialogOpen)return;
+    auto at=GetTickCount64();entered=false;
     open=true;int gen=++generation;
     if(testDir.empty()){receive("{\"cmd\":\"show\"}");tray();}
     POINT pt{};GetCursorPos(&pt);
@@ -184,7 +215,8 @@ void launch(){
     RECT r=mi.rcMonitor;
     if(!testDir.empty())r={0,0,1440,900};
     SetWindowPos(host,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE);
-    if(!testDir.empty()&&testDir!=L"bridge"){ShowWindow(host,SW_SHOW);UpdateWindow(host);}
+    intro::begin(host,r,at);
+    SetTimer(host,WATCHDOG,15000,nullptr);
     HRESULT launchHr=CreateCoreWebView2EnvironmentWithOptions(nullptr,profile.c_str(),nullptr,
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
         [gen](HRESULT hr,ICoreWebView2Environment* env)->HRESULT{
@@ -212,24 +244,34 @@ void menu(){
     HMENU h=CreatePopupMenu();
     AppendMenuW(h,MF_STRING,1,L"打开回溯\tCtrl+Alt+Space");
     AppendMenuW(h,MF_STRING,2,paused?L"恢复记录\tCtrl+Alt+P":L"暂停记录\tCtrl+Alt+P");
+    AppendMenuW(h,MF_STRING,4,L"设置");
     AppendMenuW(h,MF_SEPARATOR,0,nullptr);
     AppendMenuW(h,MF_STRING,3,L"退出 LifeOS");
     POINT p{};GetCursorPos(&p);SetForegroundWindow(host);
     int choice=TrackPopupMenu(h,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,host,nullptr);
     DestroyMenu(h);PostMessageW(host,WM_NULL,0,0);
+    if(choice==4){
+        if(open&&entered&&view)view->PostWebMessageAsJson(L"{\"type\":\"settings\"}");
+        else {wantSettings=true;launch();}
+    }
     if(choice==1)launch();if(choice==2)pause();if(choice==3)PostQuitMessage(0);
 }
 LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
     if(taskbar&&msg==taskbar){tray(true);return 0;}
     switch(msg){
     case WM_SIZE: bounds();return 0;
+    case PICK:
+        if(!dialogOpen&&selected&&open&&!locked&&int(a)==generation){
+            dialogOpen=true;choose_history(host,selected);dialogOpen=false;
+        }
+        return 0;
     case WM_APP+7:{
         if(!consent||!testDir.empty())return 0;
         if(locked){consent(unsigned(a),E_ABORT);return 0;}
         // Keep the native system dialog in front of the full-screen overlay.
         if(open)dismiss();
         authorizing=true;tray();
-        border_dialog(unsigned(a),b!=0,consent);
+        dialogOpen=true; border_dialog(unsigned(a),b!=0,consent); dialogOpen=false;
         return 0;
     }
     case WM_APP+8:{
@@ -246,7 +288,7 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
     case WM_CLOSE: dismiss();return 0;
     case WM_KEYDOWN: if(a==VK_ESCAPE)dismiss();return 0;
     case WM_HOTKEY: if(a==2){pause();return 0;} [[fallthrough]];
-    case TOGGLE: if(open)dismiss();else launch();return 0;
+    case TOGGLE: if(dialogOpen)return 0;if(open)dismiss();else launch();return 0;
     case SHOW: launch();return 0;
     case WM_DISPLAYCHANGE: if(open&&testDir.empty())dismiss();return 0;
     case WM_ENDSESSION: if(a)PostQuitMessage(0);return 0;
@@ -263,7 +305,11 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
     case SEND:{
         std::unique_ptr<std::wstring> p(reinterpret_cast<std::wstring*>(b));
         if(open&&view)view->PostWebMessageAsJson(p->c_str());return 0;}
-    case WM_TIMER:if(!testDir.empty())PostQuitMessage(9);return 0;
+    case WM_TIMER:
+        if(a==intro::tick)intro::update();
+        else if(a==WATCHDOG){if(open&&!entered&&GetTickCount64()-intro::started>=14500)failed_at(__LINE__,E_ABORT);}
+        else if(!testDir.empty())PostQuitMessage(9);
+        return 0;
     }
     return DefWindowProcW(w,msg,a,b);
 }
@@ -288,17 +334,21 @@ extern "C" void copy_text(const char* text){
     if(OpenClipboard(host)){EmptyClipboard();if(SetClipboardData(CF_UNICODETEXT,h))h=nullptr;CloseClipboard();}
     if(h)GlobalFree(h);
 }
-extern "C" int shell(const char* page,const wchar_t* folder,const wchar_t* qa,void(*cb)(const char*),Complete report){
+extern "C" int shell(const char* page,const wchar_t* folder,const wchar_t* qa,void(*cb)(const char*),Complete report,Picked pick){
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if(FAILED(RoInitialize(RO_INIT_SINGLETHREADED)))return 1;
-    html=wide(page);profile=folder;testDir=qa;receive=cb;consent=report;
+    html=wide(page);profile=folder;testDir=qa;receive=cb;consent=report;selected=pick;
+    // Set before creating the first browser environment, including old runtimes.
+    SetEnvironmentVariableW(L"WEBVIEW2_DEFAULT_BACKGROUND_COLOR",L"FFD4E3FA");
     WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=proc;
     wc.lpszClassName=cls;wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
-    wc.hbrBackground=CreateSolidBrush(RGB(211,220,246));
+    wc.hbrBackground=CreateSolidBrush(RGB(212,227,250));
     RegisterClassW(&wc);
     host=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,cls,L"LifeOS",WS_POPUP,
         0,0,10,10,nullptr,nullptr,wc.hInstance,nullptr);
     if(!host)return 1;
+    BOOL disable=TRUE;
+    DwmSetWindowAttribute(host,DWMWA_TRANSITIONS_FORCEDISABLED,&disable,sizeof(disable));
     if(testDir.empty()){
         taskbar=RegisterWindowMessageW(L"TaskbarCreated");
         WTSRegisterSessionNotification(host,NOTIFY_FOR_THIS_SESSION);

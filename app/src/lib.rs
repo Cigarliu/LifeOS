@@ -65,6 +65,7 @@ fn webview_snapshots() {
             dir: *const u16,
             cb: extern "C" fn(*const i8),
             report: Option<extern "C" fn(u32, i32)>,
+            select: Option<extern "C" fn(*const u16, usize)>,
         ) -> i32;
     }
     extern "C" fn ignore(_: *const i8) {}
@@ -96,6 +97,7 @@ fn webview_snapshots() {
                 wide(root.with_file_name("qa-profile")).as_ptr(),
                 wide(root).as_ptr(),
                 ignore,
+                None,
                 None,
             )
         },

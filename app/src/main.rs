@@ -15,6 +15,8 @@ mod native;
 mod ocr;
 #[cfg(windows)]
 mod resident;
+#[cfg(any(windows, test))]
+mod storage;
 #[cfg(windows)]
 use resident::{cancelled, now};
 #[cfg(windows)]

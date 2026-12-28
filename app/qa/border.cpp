@@ -42,3 +42,20 @@ extern "C" int check_session_policy() {
     }
     return 0;
 }
+
+#ifdef _WIN32
+#include "../native/settings.h"
+extern "C" int test_startup_entry(){
+    auto key=L"Software\\LifeOS-QA-"+std::to_wstring(GetCurrentProcessId());
+    const wchar_t* exe=L"C:\\test dir\\应用\\LifeOS.exe";
+    HKEY h=nullptr;DWORD disposition=0;
+    if(RegCreateKeyExW(HKEY_CURRENT_USER,key.c_str(),0,nullptr,REG_OPTION_VOLATILE,KEY_ALL_ACCESS,nullptr,&h,&disposition)!=ERROR_SUCCESS)return 1;
+    RegCloseKey(h);
+    if(disposition!=REG_CREATED_NEW_KEY)return 2;
+    auto entry=[&](int op,const wchar_t* file){return lifeos::login_entry(HKEY_CURRENT_USER,key.c_str(),file,op);};
+    bool ok=entry(-1,exe)==0 && entry(1,exe)==1 && entry(-1,exe)==1 &&
+        entry(-1,L"D:\\LifeOS.exe")==4 && entry(1,std::wstring(300,L'x').c_str())==-2 &&
+        entry(0,exe)==0 && entry(-1,exe)==0;
+    RegDeleteKeyW(HKEY_CURRENT_USER,key.c_str());return ok?0:3;
+}
+#endif

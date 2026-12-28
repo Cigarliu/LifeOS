@@ -28,6 +28,7 @@ fn main() {
         .file("native/shell.cpp")
         .file("native/bridge.cpp")
         .file("native/consent.cpp")
+        .file("native/settings.cpp")
         .file("qa/border.cpp")
         .compile("engine");
     println!("cargo:rerun-if-changed=../tools/bench/native");

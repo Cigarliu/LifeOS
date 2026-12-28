@@ -1,8 +1,9 @@
 use crate::{
-    archive::{Archive, LIMIT},
+    archive::Archive,
     border::{Border, ALLOWED, KEEP},
     capture::{Indexer, Recorder, Replay},
     native,
+    storage::{self, Retention},
 };
 use lifeos::Res;
 use serde_json::{json, Value};
@@ -23,7 +24,9 @@ extern "C" {
         qa: *const u16,
         cb: extern "C" fn(*const i8),
         report: Option<extern "C" fn(u32, i32)>,
+        select: Option<extern "C" fn(*const u16, usize)>,
     ) -> i32;
+    fn startup_setting(op: i32) -> i32;
     fn has_identity() -> i32;
     fn request_border(serial: u32, ask: i32) -> i32;
     fn border_notice(code: i32);
@@ -54,13 +57,24 @@ extern "C" fn report_consent(serial: u32, status: i32) {
         let _ = tx.send(json!({"cmd":"_wgc","serial":serial,"status":status}));
     }
 }
+extern "C" fn folder_selected(p: *const u16, n: usize) {
+    if p.is_null() || n == 0 || n > 32767 {
+        return;
+    }
+    if let (Some(tx), Ok(dir)) = (
+        TX.get(),
+        String::from_utf16(unsafe { std::slice::from_raw_parts(p, n) }),
+    ) {
+        let _ = tx.send(json!({"cmd":"_folder","dir":dir}));
+    }
+}
 extern "C" fn message(ptr: *const i8) {
     if ptr.is_null() {
         return;
     }
     if let Ok(mut v) = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(ptr) }.to_bytes()) {
         // Web content must never supply the trusted native grant result.
-        if v["cmd"] == "_wgc" {
+        if matches!(v["cmd"].as_str(), Some("_wgc" | "_folder")) {
             return;
         }
         if matches!(
@@ -88,6 +102,9 @@ struct State {
     replay: Option<Replay>,
     idx: Indexer,
     db: Archive,
+    root: PathBuf,
+    path: PathBuf,
+    retention: Retention,
     shown: bool,
     paused: bool,
     locked: bool,
@@ -99,15 +116,22 @@ struct State {
 }
 impl State {
     fn new(path: PathBuf) -> Res<Self> {
+        let root = path.parent().ok_or("无效路径")?.to_owned();
+        let path = if path.to_str() == Some(":memory:") {
+            path
+        } else {
+            storage::resolve(&root)?
+        };
         let mut db = Archive::open(&path)?;
-        db.prune(now(), LIMIT)?;
+        let retention = Retention::read(&db)?;
+        db.prune(now(), retention.days, retention.gib)?;
         let paused = db.db.one("SELECT v FROM options WHERE id=1", &[])? != 0;
         let enabled = db.db.one("SELECT v FROM options WHERE id=2", &[])? == 0;
         let package = unsafe { has_identity() } == 1;
         let pref = db
             .db
             .one("SELECT v FROM options WHERE id=?", &[Border::key(package)])?;
-        let diag = json!({"系统":format!("Windows {} · x64",native::build()),"数据":"本地 DPAPI · 7 天 / 2 GiB","回放":"等待首次解码","版本":concat!(env!("CARGO_PKG_VERSION")," · ",env!("BUILD_ID"))});
+        let diag = json!({"系统":format!("Windows {} · x64",native::build()),"回放":"等待首次解码","版本":concat!(env!("CARGO_PKG_VERSION")," · ",env!("BUILD_ID"))});
         Ok(Self {
             border: Border::new(package, pref),
             announce_grant: false,
@@ -115,6 +139,9 @@ impl State {
             replay: None,
             idx: Indexer::new(enabled),
             db,
+            root,
+            path,
+            retention,
             shown: false,
             locked: false,
             paused,
@@ -171,6 +198,12 @@ impl State {
             self.db.db.one("SELECT COUNT(*) FROM frames", &[])?
         ));
         let mut v = self.db.timeline()?;
+        self.diag["数据"] = json!(format!(
+            "本地 DPAPI · {} 天 / {} GiB",
+            self.retention.days, self.retention.gib
+        ));
+        v["prefs"] = json!({"days":self.retention.days,"gib":self.retention.gib,
+            "folder":self.path.parent().map(|p|p.to_string_lossy())});
         self.border.report(&mut self.diag);
         v["border"] = self.border.ui();
         v["diag"] = self.diag.clone();
@@ -249,6 +282,50 @@ impl State {
             }
             _ if !self.shown || self.locked => {}
             "ready" => self.timeline()?,
+            "startup" => {
+                let op = match v.get("enable") {
+                    Some(Value::Bool(on)) => i32::from(*on),
+                    None => -1,
+                    _ => return Err("无效的启动选项".into()),
+                };
+                let code = if self.path.to_str() == Some(":memory:") {
+                    0
+                } else {
+                    unsafe { startup_setting(op) }
+                };
+                post(json!({"type":"startup","code":code}))
+            }
+            "retention" => {
+                let r = Retention::new(
+                    v["days"].as_i64().unwrap_or(0),
+                    v["gib"].as_i64().unwrap_or(0),
+                )?;
+                if (r.days < self.retention.days || r.gib < self.retention.gib)
+                    && v["confirm"] != true
+                {
+                    return Err("请确认缩小历史保留范围".into());
+                }
+                r.save(&self.db)?;
+                self.retention = r;
+                self.replay = None;
+                self.db.prune(now(), r.days, r.gib)?;
+                self.timeline()?;
+                post(json!({"message":"已更新历史保留范围"}))
+            }
+            "_folder" if self.path.to_str() != Some(":memory:") => {
+                let dir = PathBuf::from(v["dir"].as_str().ok_or("无效目录")?);
+                self.replay = None;
+                self.idx.collect(&self.db)?;
+                post(json!({"type":"move","busy":true}));
+                let result = storage::relocate(&self.root, &mut self.path, &mut self.db, &dir);
+                let note = match result {
+                    Ok(true) => "已迁移并验证本地历史".to_owned(),
+                    Ok(false) => "已切换至新库，原文件未能移除，请检查旧目录".to_owned(),
+                    Err(e) => format!("迁移未完成，继续使用原库 · {e}"),
+                };
+                post(json!({"type":"move","busy":false,"message":note}));
+                self.timeline()?;
+            }
             "requestBorder" => self.request(true),
             "keepBorder" if !self.border.awaiting() => {
                 self.border.keep();
@@ -293,6 +370,7 @@ impl State {
                     v["q"].as_str().unwrap_or(""),
                     v["filter"].as_str().unwrap_or(""),
                     &v["aliases"],
+                    v["app"].as_str().unwrap_or(""),
                     cancelled,
                 )?;
                 if !cancelled() {
@@ -316,7 +394,8 @@ impl State {
     }
     fn work(&mut self) -> Res<()> {
         if self.prune.elapsed() > Duration::from_secs(120) {
-            self.db.prune(now(), LIMIT)?;
+            self.db
+                .prune(now(), self.retention.days, self.retention.gib)?;
             self.prune = Instant::now()
         }
         if let Some(session) = &mut self.record {
@@ -428,6 +507,7 @@ pub fn run() -> i32 {
             [0u16].as_ptr(),
             message,
             Some(report_consent),
+            Some(folder_selected),
         )
     };
     INTERRUPT.store(true, Ordering::Release);
@@ -496,9 +576,27 @@ fn native_ui_roundtrip() {
         .chain([0])
         .collect::<Vec<_>>();
     let mode = "bridge".encode_utf16().chain([0]).collect::<Vec<_>>();
-    let code = unsafe { shell(page.as_ptr(), folder.as_ptr(), mode.as_ptr(), message, None) };
+    let code = unsafe {
+        shell(
+            page.as_ptr(),
+            folder.as_ptr(),
+            mode.as_ptr(),
+            message,
+            None,
+            None,
+        )
+    };
     let _ = tx.send(json!({"cmd":"exit"}));
     worker.join().unwrap();
     assert_eq!(code, 0);
     println!("Production bridge verified: DPAPI, SQLite, real MF pictures on two tracks, seek, OCR query, star, pause, erase.");
+}
+
+#[cfg(test)]
+#[test]
+fn opt_in_startup_round_trip_in_volatile_non_startup_key() {
+    extern "C" {
+        fn test_startup_entry() -> i32;
+    }
+    assert_eq!(unsafe { test_startup_entry() }, 0);
 }

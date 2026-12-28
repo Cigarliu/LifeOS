@@ -9,7 +9,6 @@ fn crypt(data: &[u8], _: bool) -> Res<Vec<u8>> {
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::Path};
 
-pub const LIMIT: i64 = 2 * 1024 * 1024 * 1024;
 pub type Size = (i32, i32);
 #[derive(Clone, Debug)]
 pub struct Sample {
@@ -200,35 +199,77 @@ impl Archive {
     }
     #[cfg(test)]
     fn search(&self, q: &str, filter: &str, aliases: &Value) -> Res<Value> {
-        self.find(q, filter, aliases, || false)
+        self.find(q, filter, aliases, "", || false)
     }
     pub fn find(
         &self,
         q: &str,
         filter: &str,
         aliases: &Value,
+        selected: &str,
         cancel: impl Fn() -> bool,
     ) -> Res<Value> {
         let mut rows = vec![];
-        let matches = |name: &str| {
-            name.to_lowercase().contains(q)
-                || aliases.as_array().is_some_and(|list| {
-                    list.iter()
-                        .any(|a| a.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name)))
-                })
+        // Filter the real process identity before OCR or the 60-result limit.
+        // Precompute case folding only once per app, never per captured frame.
+        let candidates: HashMap<_, _> = self
+            .apps
+            .iter()
+            .filter_map(|(&id, (name, _))| {
+                let lower = name.to_lowercase();
+                if !selected.is_empty() && selected != lower {
+                    return None;
+                }
+                let named = lower.contains(q)
+                    || aliases.as_array().is_some_and(|list| {
+                        list.iter()
+                            .any(|a| a.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name)))
+                    });
+                Some((id, named))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(json!([]));
+        }
+        let excerpt = |r: &crate::db::Row, col| -> Res<Option<String>> {
+            match candidates.get(&r.n(col)) {
+                None => Ok(None),
+                Some(true) => Ok(Some(String::new())),
+                Some(false) => {
+                    let bytes = r.bytes(col + 1);
+                    if bytes.is_empty() {
+                        return Ok(None);
+                    }
+                    let decoded = crypt(bytes, false)?;
+                    let text = String::from_utf8_lossy(&decoded);
+                    Ok(text
+                        .to_lowercase()
+                        .contains(q)
+                        .then(|| text.chars().take(96).collect()))
+                }
+            }
         };
         if filter == "star" {
             for (m, t) in self.stars()? {
-                if let Ok(c) = self.clip(m.min(1), t) {
-                    let app = self
-                        .db
-                        .one("SELECT app FROM frames WHERE m=? AND t=?", &[m.min(1), c.t])?;
-                    if self.apps.get(&app).is_some_and(|v| matches(&v.0)) {
-                        rows.push((m, t, String::new()));
-                        if rows.len() == 60 {
-                            break;
-                        }
+                if cancel() {
+                    return Ok(json!([]));
+                }
+                // A dual bookmark matches either monitor. Keep the bookmark dual,
+                // but show the actual matching monitor in the thumbnail.
+                for lane in 0..2 {
+                    if m != 2 && m != lane {
+                        continue;
                     }
+                    let Ok(c) = self.clip(lane, t) else { continue };
+                    let mut matched = None;
+                    self.db.query("SELECT f.app,w.body FROM frames f LEFT JOIN words w ON f.m=w.m AND f.t=w.t WHERE f.m=? AND f.t=?",&[lane,c.t],|r|{matched=excerpt(r,0)?;Ok(())})?;
+                    if let Some(text) = matched {
+                        rows.push((m, t, text, lane));
+                        break;
+                    }
+                }
+                if rows.len() == 60 {
+                    break;
                 }
             }
         } else {
@@ -256,22 +297,10 @@ impl Archive {
                     {
                         return Ok(());
                     }
-                    let name = &self.apps.get(&r.n(2)).ok_or("无效的应用标识")?.0;
-                    let mut excerpt = String::new();
-                    if !matches(name) {
-                        let bytes = r.bytes(3);
-                        if bytes.is_empty() {
-                            return Ok(());
-                        }
-                        let decoded = crypt(bytes, false)?;
-                        let text = String::from_utf8_lossy(&decoded);
-                        if !text.to_lowercase().contains(q) {
-                            return Ok(());
-                        }
-                        excerpt = text.chars().take(96).collect()
+                    if let Some(text) = excerpt(r, 2)? {
+                        last[m as usize] = t;
+                        rows.push((m, t, text, m));
                     }
-                    last[m as usize] = t;
-                    rows.push((m, t, excerpt));
                     Ok(())
                 })?;
                 if count < 128 {
@@ -303,8 +332,9 @@ impl Archive {
             &[],
         )
     }
-    pub fn prune(&mut self, now: i64, limit: i64) -> Res<()> {
-        let cutoff = now - 7 * 86400000;
+    pub fn prune(&mut self, now: i64, days: i64, gib: i64) -> Res<()> {
+        let cutoff = now - days * 86400000;
+        let limit = gib * 1073741824;
         let mut excess = self.bytes()? - limit;
         if excess <= 0
             && self.db.one(
@@ -406,7 +436,7 @@ mod tests {
             frame(&mut a, m, 9001, 9001, None)
         }
         a.star(2, 2600, true).unwrap();
-        a.prune(10 * 86400000, LIMIT).unwrap();
+        a.prune(10 * 86400000, 7, 2).unwrap();
         for m in 0..2 {
             assert!(a.clip(m, 100).is_ok() && a.clip(m, 2500).is_ok() && a.clip(m, 9100).is_err())
         }
@@ -431,6 +461,33 @@ mod tests {
         assert_eq!(a.db.one("SELECT COUNT(*) FROM words", &[]).unwrap(), 0)
     }
     #[test]
+    fn app_intersects_text_screen_dual_bookmark_and_limit() {
+        let mut a = db();
+        frame(&mut a, 0, 100, 100, None);
+        frame(&mut a, 1, 100, 100, None);
+        let app = a.label("WeChat".into(), String::new).unwrap();
+        a.db.exec("UPDATE frames SET app=? WHERE m=1", &[app])
+            .unwrap();
+        for m in 0..2 {
+            a.annotate(m, 100, "needle").unwrap()
+        }
+        a.star(2, 150, true).unwrap();
+        for i in 1..80 {
+            frame(&mut a, 0, i * 15000, i * 15000, None)
+        }
+        let by = |q, filter, app| a.find(q, filter, &Value::Null, app, || false).unwrap();
+        assert_eq!(by("", "all", "wechat"), json!([[1, 100, "", 1]]));
+        assert_eq!(by("needle", "0", "wechat"), json!([]));
+        assert_eq!(by("needle", "1", "wechat"), json!([[1, 100, "needle", 1]]));
+        assert_eq!(
+            by("needle", "star", "wechat"),
+            json!([[2, 150, "needle", 1]])
+        );
+        assert_eq!(by("other", "star", "wechat"), json!([]));
+        assert_eq!(by("", "all", "absent"), json!([]));
+        assert_eq!(by("", "all", "").as_array().unwrap().len(), 60)
+    }
+    #[test]
     fn dependency_missing_never_decodes_stale_frame() {
         let mut a = db();
         frame(&mut a, 1, 3000, 1000, None);
@@ -450,7 +507,7 @@ mod tests {
         }
         assert_eq!(a.search("needle", "all", &Value::Null).unwrap()[0][1], 100);
         assert_eq!(
-            a.find("needle", "all", &Value::Null, || true).unwrap(),
+            a.find("needle", "all", &Value::Null, "", || true).unwrap(),
             json!([])
         );
     }
