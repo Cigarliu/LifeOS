@@ -1,6 +1,7 @@
 //! A live WGC session and its independent E pipelines. Never share textures across threads.
 use crate::{
     archive::{Archive, Sample, Size},
+    border::Border,
     native::{self, Codec, Decoder, Desktop, Device, Texture},
     now, ocr,
 };
@@ -199,14 +200,18 @@ fn pct(v: &VecDeque<f64>) -> f64 {
     }
 }
 impl Recorder {
-    pub fn open(diag: &mut Value) -> Res<Self> {
+    pub fn open(diag: &mut Value, border: &mut Border) -> Res<Self> {
         let device = Device::open(false)?;
         for old in ["本段平均 CPU", "编码引擎采样峰值", "屏幕 2", "本段视频净量"]
         {
             diag.as_object_mut().unwrap().remove(old);
         }
         diag["图形设备"] = json!(device.name);
-        let desktop = Desktop::open(&device)?;
+        extern "C" {
+            fn check_border_access() -> i32;
+        }
+        border.recheck(|| unsafe { check_border_access() });
+        let desktop = Desktop::open(&device, border.granted(), &mut border.screens)?;
         let build = |hv| {
             desktop
                 .sizes

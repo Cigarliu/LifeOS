@@ -3,6 +3,7 @@
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <wtsapi32.h>
+#include <roapi.h>
 #include <wrl.h>
 #include "WebView2.h"
 #include <string>
@@ -10,6 +11,8 @@
 #include <vector>
 #include <cstdio>
 using namespace Microsoft::WRL;
+using Complete=void(*)(unsigned,int);
+extern "C" void border_dialog(unsigned request,bool ask,Complete complete) noexcept;
 namespace {
 constexpr UINT TRAY=WM_APP+1, SEND=WM_APP+2, TOGGLE=WM_APP+3, STATUS=WM_APP+4, SHOW=WM_APP+5;
 const wchar_t cls[]=L"LifeOS.Rewind.4";
@@ -19,7 +22,8 @@ ComPtr<ICoreWebView2> view;
 NOTIFYICONDATAW icon{sizeof(icon)};
 std::wstring html,profile,testDir;
 void (*receive)(const char*);
-bool open=false,paused=false,locked=false,failed=false;
+Complete consent{};
+bool open=false,paused=false,locked=false,failed=false,authorizing=false;
 int generation=0;
 UINT taskbar=0;
 std::wstring wide(const char* s){
@@ -51,8 +55,8 @@ void tray(bool add=false,const wchar_t* balloon=nullptr){
     if(icon.hIcon)DestroyIcon(icon.hIcon);
     icon.hWnd=host; icon.uID=1;icon.uCallbackMessage=TRAY;
     icon.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;
-    icon.hIcon=glyph(paused||failed||open||locked);
-    wcscpy_s(icon.szTip,failed?L"LifeOS · 采集异常，请打开硬件诊断":
+    icon.hIcon=glyph(paused||failed||open||locked||authorizing);
+    wcscpy_s(icon.szTip,authorizing?L"LifeOS · 正在等待无边框授权，采集暂停":failed?L"LifeOS · 采集异常，请打开硬件诊断":
         paused?L"LifeOS · 已暂停":open||locked?L"LifeOS · 暂停采集":L"LifeOS · 自动记录中 · Ctrl+Alt+Space");
     if(balloon){
         icon.uFlags|=NIF_INFO;
@@ -219,6 +223,22 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
     if(taskbar&&msg==taskbar){tray(true);return 0;}
     switch(msg){
     case WM_SIZE: bounds();return 0;
+    case WM_APP+7:{
+        if(!consent||!testDir.empty())return 0;
+        if(locked){consent(unsigned(a),E_ABORT);return 0;}
+        // Keep the native system dialog in front of the full-screen overlay.
+        if(open)dismiss();
+        authorizing=true;tray();
+        border_dialog(unsigned(a),b!=0,consent);
+        return 0;
+    }
+    case WM_APP+8:{
+        authorizing=false;
+        tray(false,a==1?L"Windows 已允许。新建采集会话时将为每屏请求无黄边。":
+                   a==2?L"已保留采集边框，可在硬件诊断中修改。":
+                   a==3?L"未取得无黄边权限，将保留黄边。请查看硬件诊断。":nullptr);
+        return 0;
+    }
     case WM_APP+6:{
         std::unique_ptr<std::wstring> name(reinterpret_cast<std::wstring*>(b));
         snapshot(*name);return 0;
@@ -248,6 +268,12 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
     return DefWindowProcW(w,msg,a,b);
 }
 }
+extern "C" int request_border(unsigned serial,int ask){
+    return consent&&testDir.empty()&&PostMessageW(host,WM_APP+7,serial,ask);
+}
+extern "C" void border_notice(int code){
+    if(testDir.empty())PostMessageW(host,WM_APP+8,code,0);
+}
 extern "C" void post_json(const char* json){
     auto p=std::make_unique<std::wstring>(wide(json));
     if(PostMessageW(host,SEND,0,(LPARAM)p.get()))p.release();
@@ -262,10 +288,10 @@ extern "C" void copy_text(const char* text){
     if(OpenClipboard(host)){EmptyClipboard();if(SetClipboardData(CF_UNICODETEXT,h))h=nullptr;CloseClipboard();}
     if(h)GlobalFree(h);
 }
-extern "C" int shell(const char* page,const wchar_t* folder,const wchar_t* qa,void(*cb)(const char*)){
+extern "C" int shell(const char* page,const wchar_t* folder,const wchar_t* qa,void(*cb)(const char*),Complete report){
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    if(FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)))return 1;
-    html=wide(page);profile=folder;testDir=qa;receive=cb;
+    if(FAILED(RoInitialize(RO_INIT_SINGLETHREADED)))return 1;
+    html=wide(page);profile=folder;testDir=qa;receive=cb;consent=report;
     WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=proc;
     wc.lpszClassName=cls;wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
     wc.hbrBackground=CreateSolidBrush(RGB(211,220,246));
@@ -278,12 +304,13 @@ extern "C" int shell(const char* page,const wchar_t* folder,const wchar_t* qa,vo
         WTSRegisterSessionNotification(host,NOTIFY_FOR_THIS_SESSION);
         bool a=RegisterHotKey(host,1,MOD_ALT|MOD_CONTROL|MOD_NOREPEAT,VK_SPACE);
         bool b=RegisterHotKey(host,2,MOD_ALT|MOD_CONTROL|MOD_NOREPEAT,'P');
+        authorizing=true;
         tray(true,a&&b?L"Ctrl+Alt+Space 回溯，Ctrl+Alt+P 暂停或恢复。仅在本机保存，右键托盘可退出。":L"热键被占用，请用托盘图标打开回溯或暂停。");
         receive("{\"cmd\":\"start\"}");
     }else{SetTimer(host,1,42000,nullptr);launch();}
     MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
     dismiss();if(testDir.empty()){Shell_NotifyIconW(NIM_DELETE,&icon);WTSUnRegisterSessionNotification(host);}
-    DestroyWindow(host);CoUninitialize();return (int)msg.wParam;
+    DestroyWindow(host);RoUninitialize();return (int)msg.wParam;
 }
 extern "C" int unique_instance(){
     HANDLE m=CreateMutexW(nullptr,FALSE,L"Local\\LifeOS.Rewind.4");

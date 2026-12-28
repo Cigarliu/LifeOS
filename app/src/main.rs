@@ -2,6 +2,8 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 #[cfg(any(windows, test))]
 mod archive;
+#[cfg(any(windows, test))]
+mod border;
 #[cfg(windows)]
 mod capture;
 #[cfg(any(windows, test))]

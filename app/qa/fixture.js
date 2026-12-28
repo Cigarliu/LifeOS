@@ -66,7 +66,7 @@ const fixture=(()=>{
  return {addEventListener:(_,f)=>cb=f,postMessage(s){
    if(s==='close'){window.closedByTest=true;return}
    let {cmd,id,m,t,add}=JSON.parse(s);
-   if(cmd==='ready'){respond({type:'timeline',icons,runs,times:history,stars:[],paused:false,diag:{GPU:'QA'},ocr:true});setTimeout(()=>go(center/1000),20)}
+   if(cmd==='ready'){respond({type:'timeline',icons,runs,times:history,stars:[],paused:false,border:{allowed:true},diag:{GPU:'QA','无边框授权':'Windows 已允许','主屏边框':'已请求无黄边 · false','副屏边框':'已请求无黄边 · false'},ocr:true});setTimeout(()=>go(center/1000),20)}
    if(cmd==='frame')respond({type:'frame',id,image:images[m],at:t});
    if(cmd==='star')respond({type:'stars',stars:add?[[m,t]]:[]});
    if(cmd==='text')respond({type:'text',text:'QA · 画面文字'});

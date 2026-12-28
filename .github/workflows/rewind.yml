@@ -72,7 +72,7 @@ jobs:
           if ($LASTEXITCODE) {exit 1}
           $n=(Get-Item target/release/lifeos.exe).Length
           Write-Host "LifeOS binary bytes = $n"
-          if ($n -gt 8MB) {throw "Binary size budget exceeded"}
+          if ($n -gt 1MB -or $n -gt (886784 + 96KB)) {throw "Binary size budget exceeded"}
       - name: Verify and assemble portable build
         run: |
           New-Item -ItemType Directory release | Out-Null
@@ -86,8 +86,15 @@ jobs:
           if ($exe.Contains('window.sampleFrames') -or $exe.Contains('mock_desktop')) {throw 'Test data in release'}
           if (!$exe.Contains('const bridge=window.chrome.webview;')) {throw 'Production UI unavailable'}
           "Portable binary $($bytes.Length) bytes, SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Validate optional Windows identity package
+        run: ./package-test.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.4.0-Windows-x64
+          name: LifeOS-0.4.1-MSIX-Test
+          path: app/target/package/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LifeOS-0.4.1-Windows-x64
           path: app/release/*
           if-no-files-found: error

@@ -31,7 +31,12 @@
  await shot('search');
  document.querySelector('.hit').click();check(!searching,'jump');
  $('more').click();document.querySelector('[data-act=diag]').click();
- check(!!document.querySelector('.machine'),'diagnostics');hideMenu();
+ check(document.querySelector('.machine')&&document.querySelector('[data-act=keepBorder]'),'diagnostics');
+ check(popup.textContent.includes('副屏边框'),'two monitor readbacks');hideMenu();
+ state.border={hint:true};diagnostics();
+ check(document.querySelector('[data-act=requestBorder]')&&popup.textContent.includes('MSIX'),'package hint');hideMenu();
+ state.border={pending:true};diagnostics();
+ check(!document.querySelector('[data-act=requestBorder]'),'no duplicate requests');hideMenu();
  $('fit').click();check($('shell').classList.contains('enlarge'),'enlarge');$('fit').click();
  $('play').click();await delay(160);check(playing,'play');$('play').click();
  original.postMessage('done');

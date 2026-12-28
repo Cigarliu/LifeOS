@@ -1,5 +1,6 @@
 use crate::{
     archive::{Archive, LIMIT},
+    border::{Border, ALLOWED, KEEP},
     capture::{Indexer, Recorder, Replay},
     native,
 };
@@ -21,7 +22,11 @@ extern "C" {
         folder: *const u16,
         qa: *const u16,
         cb: extern "C" fn(*const i8),
+        report: Option<extern "C" fn(u32, i32)>,
     ) -> i32;
+    fn has_identity() -> i32;
+    fn request_border(serial: u32, ask: i32) -> i32;
+    fn border_notice(code: i32);
     fn unique_instance() -> i32;
     fn post_json(text: *const i8);
     fn update_tray(paused: i32, failure: i32);
@@ -44,11 +49,20 @@ fn post(v: Value) {
         unsafe { post_json(s.as_ptr()) }
     }
 }
+extern "C" fn report_consent(serial: u32, status: i32) {
+    if let Some(tx) = TX.get() {
+        let _ = tx.send(json!({"cmd":"_wgc","serial":serial,"status":status}));
+    }
+}
 extern "C" fn message(ptr: *const i8) {
     if ptr.is_null() {
         return;
     }
     if let Ok(mut v) = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(ptr) }.to_bytes()) {
+        // Web content must never supply the trusted native grant result.
+        if v["cmd"] == "_wgc" {
+            return;
+        }
         if matches!(
             v["cmd"].as_str(),
             Some("find" | "cancelFind" | "hide" | "lock" | "exit" | "erase")
@@ -68,6 +82,8 @@ extern "C" fn message(ptr: *const i8) {
     }
 }
 struct State {
+    border: Border,
+    announce_grant: bool,
     record: Option<Recorder>,
     replay: Option<Replay>,
     idx: Indexer,
@@ -87,8 +103,14 @@ impl State {
         db.prune(now(), LIMIT)?;
         let paused = db.db.one("SELECT v FROM options WHERE id=1", &[])? != 0;
         let enabled = db.db.one("SELECT v FROM options WHERE id=2", &[])? == 0;
-        let diag = json!({"系统":format!("Windows {} · x64",native::build()),"数据":"本地 DPAPI · 7 天 / 2 GiB","回放":"等待首次解码","版本":concat!("0.4.0 · ",env!("BUILD_ID"))});
+        let package = unsafe { has_identity() } == 1;
+        let pref = db
+            .db
+            .one("SELECT v FROM options WHERE id=?", &[Border::key(package)])?;
+        let diag = json!({"系统":format!("Windows {} · x64",native::build()),"数据":"本地 DPAPI · 7 天 / 2 GiB","回放":"等待首次解码","版本":concat!(env!("CARGO_PKG_VERSION")," · ",env!("BUILD_ID"))});
         Ok(Self {
+            border: Border::new(package, pref),
+            announce_grant: false,
             record: None,
             replay: None,
             idx: Indexer::new(enabled),
@@ -119,6 +141,20 @@ impl State {
         }
         self.tray()
     }
+    fn save_border(&self) -> Res<()> {
+        self.db.db.exec(
+            "INSERT OR REPLACE INTO options VALUES(?,?)",
+            &[Border::key(self.border.packaged), self.border.saved()],
+        )
+    }
+    fn request(&mut self, manual: bool) {
+        if let Some((serial, ask)) = self.border.begin(manual) {
+            self.announce_grant = ask;
+            if unsafe { request_border(serial, i32::from(ask)) } == 0 {
+                report_consent(serial, 0x80004005u32 as i32);
+            }
+        }
+    }
     fn timeline(&mut self) -> Res<()> {
         if !self.shown {
             return Ok(());
@@ -135,6 +171,8 @@ impl State {
             self.db.db.one("SELECT COUNT(*) FROM frames", &[])?
         ));
         let mut v = self.db.timeline()?;
+        self.border.report(&mut self.diag);
+        v["border"] = self.border.ui();
         v["diag"] = self.diag.clone();
         v["paused"] = json!(self.paused);
         v["ocr"] = json!(self.idx.enabled);
@@ -150,7 +188,30 @@ impl State {
         match cmd {
             "start" => {
                 self.started = true;
+                if !self.paused && !self.locked {
+                    self.request(false);
+                }
+                if !self.border.awaiting() {
+                    unsafe { border_notice(0) }
+                }
                 self.tray()
+            }
+            "_wgc" => {
+                let serial = v["serial"].as_u64().ok_or("授权序号无效")? as u32;
+                let status = v["status"].as_i64().ok_or("授权状态无效")? as i32;
+                if self.border.finish(serial, status) {
+                    self.retry = Instant::now();
+                    unsafe {
+                        border_notice(match status {
+                            ALLOWED if self.announce_grant => 1,
+                            ALLOWED => 0,
+                            KEEP => 2,
+                            _ => 3,
+                        })
+                    }
+                    self.save_border()?;
+                    self.timeline()?;
+                }
             }
             "show" => {
                 self.shown = true;
@@ -188,6 +249,13 @@ impl State {
             }
             _ if !self.shown || self.locked => {}
             "ready" => self.timeline()?,
+            "requestBorder" => self.request(true),
+            "keepBorder" if !self.border.awaiting() => {
+                self.border.keep();
+                self.save_border()?;
+                self.timeline()?;
+                post(json!({"message":"下次采集将保留系统黄边"}))
+            }
             "ocr" => {
                 self.db.db.exec(
                     "INSERT OR REPLACE INTO options VALUES(2,?)",
@@ -255,7 +323,13 @@ impl State {
             session.cycle(&mut self.db, &mut self.idx, &mut self.diag)
         } else {
             INTERRUPT.store(false, Ordering::Release);
-            self.record = Some(Recorder::open(&mut self.diag)?);
+            let granted = self.border.granted();
+            let result = Recorder::open(&mut self.diag, &mut self.border);
+            if granted && !self.border.granted() {
+                self.save_border()?;
+                unsafe { border_notice(3) }
+            }
+            self.record = Some(result?);
             self.error.clear();
             self.tray();
             Ok(())
@@ -263,7 +337,11 @@ impl State {
     }
     fn serve(&mut self, rx: Receiver<Value>) {
         loop {
-            let active = self.started && !self.shown && !self.paused && !self.locked;
+            let ready = self.started && !self.shown && !self.paused && !self.locked;
+            if ready && self.record.is_none() {
+                self.request(false)
+            }
+            let active = ready && !self.border.awaiting();
             let delay = if active {
                 self.retry.saturating_duration_since(Instant::now())
             } else {
@@ -331,7 +409,10 @@ pub fn run() -> i32 {
         Err(e) => {
             while let Ok(v) = rx.recv() {
                 match v["cmd"].as_str() {
-                    Some("start") => unsafe { update_tray(1, 1) },
+                    Some("start") => unsafe {
+                        border_notice(0);
+                        update_tray(1, 1)
+                    },
                     Some("ready") => fatal(&e),
                     Some("exit") => break,
                     _ => {}
@@ -340,7 +421,15 @@ pub fn run() -> i32 {
         }
     });
     let page = CString::new(include_str!("../ui/index.html")).unwrap();
-    let result = unsafe { shell(page.as_ptr(), folder.as_ptr(), [0u16].as_ptr(), message) };
+    let result = unsafe {
+        shell(
+            page.as_ptr(),
+            folder.as_ptr(),
+            [0u16].as_ptr(),
+            message,
+            Some(report_consent),
+        )
+    };
     INTERRUPT.store(true, Ordering::Release);
     SEARCH.fetch_add(1, Ordering::AcqRel);
     let _ = tx.send(json!({"cmd":"exit"}));
@@ -407,7 +496,7 @@ fn native_ui_roundtrip() {
         .chain([0])
         .collect::<Vec<_>>();
     let mode = "bridge".encode_utf16().chain([0]).collect::<Vec<_>>();
-    let code = unsafe { shell(page.as_ptr(), folder.as_ptr(), mode.as_ptr(), message) };
+    let code = unsafe { shell(page.as_ptr(), folder.as_ptr(), mode.as_ptr(), message, None) };
     let _ = tx.send(json!({"cmd":"exit"}));
     worker.join().unwrap();
     assert_eq!(code, 0);

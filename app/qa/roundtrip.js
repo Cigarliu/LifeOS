@@ -13,6 +13,9 @@
    return ctx.getImageData(x,6,1,1).data[0]
  };
  await expect('initial timeline',()=>state.runs?.length===2);
+ diagnostics();
+ if(!document.querySelector('[data-act=requestBorder]')||!state.diag['无边框授权'])throw Error('capture access UI');
+ hideMenu();
  const [a,b]=state.times[0];
  await expect('initial decode',()=>ready('first',b));
  if(luma('first',5)<170||luma('first',50)>45)throw Error('wrong P picture');

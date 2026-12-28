@@ -19,7 +19,15 @@ extern "C" {
     fn process_ms() -> f64;
     fn texture_new(p: P, w: i32, h: i32) -> P;
     fn texture_free(t: P);
-    fn desk_open(dev: P, ci: i32, dims: *mut i32, err: *mut u8, cap: i32) -> P;
+    fn desk_open_with_access(
+        dev: P,
+        ci: i32,
+        dims: *mut i32,
+        granted: i32,
+        states: *mut i32,
+        err: *mut u8,
+        cap: i32,
+    ) -> P;
     fn desk_ready(h: P) -> i32;
     fn desk_pump(h: P, wait: i32, err: *mut u8, cap: i32) -> i32;
     fn desk_take(
@@ -136,7 +144,8 @@ pub struct Desktop {
     pub sizes: Vec<Size>,
 }
 impl Desktop {
-    pub fn open(device: &Device) -> Res<Self> {
+    pub fn open(device: &Device, granted: bool, states: &mut [i32; 2]) -> Res<Self> {
+        *states = [0, 0];
         let single = match unsafe { monitors() } {
             1 => true,
             2 => false,
@@ -145,10 +154,12 @@ impl Desktop {
         let (mut dims, mut e) = ([0; 4], [0; 1024]);
         let h = own(
             unsafe {
-                desk_open(
+                desk_open_with_access(
                     device.dev,
                     single as _,
                     dims.as_mut_ptr(),
+                    granted as i32,
+                    states.as_mut_ptr(),
                     e.as_mut_ptr(),
                     1024,
                 )
@@ -472,7 +483,12 @@ pub(crate) mod integration {
             return;
         }
         let d = Device::open(true).unwrap();
-        let desktop = Desktop::open(&d).unwrap();
+        let mut states = [0; 2];
+        let desktop = Desktop::open(&d, false, &mut states).unwrap();
+        for value in &states[..desktop.sizes.len()] {
+            assert_eq!(*value, 1, "default WGC must request a visible border");
+        }
+        println!("WGC default border readback {states:?}");
         let texture = d.alloc(desktop.sizes[0]).unwrap();
         assert!(desktop.take(0, texture.clone()).unwrap());
         assert!(!desktop.take(0, texture).unwrap());

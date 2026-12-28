@@ -1,9 +1,10 @@
-// Live E/F/G only. One consumer drains both WGC pools and owns all D3D calls.
+// Shared by the E/F/G lab and the desktop client. One consumer drains both WGC pools and owns all D3D calls.
 // Notifications wake that consumer, never exposing a frame to another thread.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include "lab.h"
+#include "border.h"
 #include <windows.h>
 #include <dwmapi.h>
 #include <d3d11_4.h>
@@ -207,7 +208,7 @@ struct Stream {
         step = "GraphicsCaptureSession.IsCursorCaptureEnabled";
         session.IsCursorCaptureEnabled(false);
         require(!session.IsCursorCaptureEnabled(),"Cursor capture could not be disabled");
-        // Keep Windows' default visible capture border.
+        // Configure the border for BOTH sessions immediately before StartCapture.
         step = "GraphicsCaptureSession.DirtyRegionMode";
         auto ext = session.as<wgc::IGraphicsCaptureSession4>();
         if (ext.DirtyRegionMode()!=mode) ext.DirtyRegionMode(mode);
@@ -302,7 +303,7 @@ struct Desktop {
     Stream streams[2];
     Clock::time_point last_check{},last_pump{};
 
-    void open(void* raw,int ci,int* dims) {
+    void open(void* raw,int ci,int* dims,bool borderless=false,int* states=nullptr) {
         step = "Desktop initialization";
         require(raw && dims && (ci==0 || ci==1) && wake->event,"Invalid device, output or wake event");
         guards.dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -335,11 +336,11 @@ struct Desktop {
             dims[2*i] = streams[i].width;
             dims[2*i+1] = streams[i].height;
         }
-        for (int i=0;i<topology.count;++i) {
+        lifeos::start_sessions(streams,topology.count,borderless,states,[&](int i) {
             screen_id = i+1;
             step = "GraphicsCaptureSession.StartCapture";
             streams[i].session.StartCapture();
-        }
+        });
         last_check = last_pump = Clock::now();
     }
 
@@ -372,14 +373,19 @@ struct Desktop {
 };
 } // namespace
 
-extern "C" void* desk_open(void* dev,int ciSingle,int* dims,char* err,int cap) {
+extern "C" void* desk_open_with_access(void* dev,int ciSingle,int* dims,int granted,int* states,char* err,int cap) {
     screen_id = 0;
     step = "Desktop allocation";
     try {
         auto p = std::make_unique<Desktop>();
-        p->open(dev,ciSingle,dims);
+        p->open(dev,ciSingle,dims,granted==1,states);
         return p.release();
     } catch (...) { error(err,cap); return nullptr; }
+}
+
+// Preserve the original lab ABI. The lab never requests borderless capture.
+extern "C" void* desk_open(void* dev,int ciSingle,int* dims,char* err,int cap) {
+    return desk_open_with_access(dev,ciSingle,dims,0,nullptr,err,cap);
 }
 
 extern "C" int desk_pump(void* h,int waitMs,char* err,int cap) {
