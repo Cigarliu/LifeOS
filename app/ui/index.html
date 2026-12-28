@@ -278,6 +278,7 @@ const date=s=>{const d=new Date(s*1000);return d.toDateString()===new Date().toD
 let pending=new Map(),busy=null,seq=0,initial=true;
 function load(data){
  state=data;stop();pending.clear();busy=null;
+ if(searching)clearSearch();
  APPS=Object.create(null);APPS.idle=['没有记录','#959ca4'];lanes=[[],[]];
  for(const [a,b,m,name] of data.runs){
    const id=name.toLowerCase(),k='app/'+id;
@@ -294,6 +295,7 @@ function load(data){
  steps=short?[5,15,30,60]:[60,180,300,Math.ceil(spans[3]/600)*60];
  scales=short?['30 秒','2 分钟','5 分钟','10 分钟']:['10 分钟','30 分钟','1 小时','全部'];
  if(initial){pos=now;zoom=short?0:1}
+ for(const id of ['star','play','when','speed','scale','fit'])$(id).disabled=!data.runs.length;
  if(!lanes[1].length)screen=0;
  for(const id of ['first','second']){const el=$(id);el.replaceChildren();el.removeAttribute('data-key')}
  $('label0').dataset.app=$('label1').dataset.app='';
@@ -311,7 +313,7 @@ function draw(el,m,t,live=false,thumb=false){
  while(a<b){let mid=(a+b)>>1;if(samples[mid]<=ms)a=mid+1;else b=mid}
  const key=idle?'idle':m+'/'+(samples[a-1]??segment.a);
  el.dataset.label=m?'副屏 2':'主屏 1';
- if(el.dataset.key===key)return;
+ if(el.dataset.key===key&&(el.firstChild||busy?.el===el||pending.has(el)||idle||el.dataset.failed===key))return;
  el.dataset.key=key;
  if(idle){
     el.replaceChildren();pending.delete(el);
@@ -338,7 +340,7 @@ function display(data){
    if(data.image){
      let im=new Image(); im.alt=el.dataset.label;im.src='data:image/jpeg;base64,'+data.image;
      el.replaceChildren(im);el.dataset.at=data.at;
-   }else if(el.dataset.key===key){el.replaceChildren();el.dataset.empty=data.error||'此刻没有记录'}
+   }else if(el.dataset.key===key){el.replaceChildren();el.dataset.failed=key;el.dataset.empty=data.error||'此刻没有记录'}
  }
  if(data.decoder)state.diag['回放']=data.decoder;
  flush();
@@ -349,7 +351,15 @@ function makeRail(){
  const w=innerWidth, d=spans[zoom], p=w/d, step=steps[zoom]*(w<680?2:1);origin=pos;span=d;track=w;
  let output='',ticks='',n=0;
  for(let lane of screen===2?[0,1]:[screen]){
- for(let {a,b,k} of lanes[lane]){
+ const line=lanes[lane];
+ let lo=0,hi=line.length;
+ while(lo<hi){let ix=(lo+hi)>>1;if(line[ix].b<origin-d)lo=ix+1;else hi=ix}
+ let lastX=-Infinity;
+ for(let j=lo;j<line.length;j++){
+   const {a,b,k}=line[j];
+   if(a>origin+d)break;
+   if((a-origin)*p-lastX<1.4)continue;
+   lastX=(a-origin)*p;
    if(a-origin>d||origin-b>d||k==='idle')continue;
    let len=(b-a)*p, x=w/2+(a-origin)*p, accent=APPS[k][1], big=len>=(screen===2?23:31);
    let glyph=big?'<span class="appglyph">'+ico(k,22)+'</span>':'';
@@ -359,7 +369,7 @@ function makeRail(){
  for(let t=Math.floor((origin-d)/step)*step;t<origin+d;t+=inc){
  if(t<day0||t>now)continue;
  const big=Math.abs(t/step-Math.round(t/step))<.00001;
- ticks+='<div class="tick '+(big?'big':'')+'" style="left:'+(w/2+(t-origin)*p)+'px">'+(big?'<b>'+zTime(t,true)+'</b>':'')+'</div>'
+ ticks+='<div class="tick '+(big?'big':'')+'" style="left:'+(w/2+(t-origin)*p)+'px">'+(big?'<b>'+(span>86400?date(t)+' ':'')+zTime(t,true)+'</b>':'')+'</div>'
  }
  $('rail').classList.toggle('dualRail',screen===2);
  $('bands').innerHTML='<div class="moving">'+output+'</div>';
@@ -417,11 +427,11 @@ function go(t,smooth=false){
 }
 function setScreen(m){screen=m;track=0;hideMenu();paint();if(searching)results()}
 function stepTime(dir,animate=false){
- const groups=screen===2?lanes:[lanes[screen]];
- const boundaries=[...new Set(groups.flatMap(l=>l.map(x=>x.a)).concat(now))].sort((a,b)=>a-b);
- const current=boundaries.findLastIndex(t=>t<=target);
- const idx=Math.min(boundaries.length-2,current)+dir;
- go(idx<0?day0:idx>=boundaries.length-1?now:Math.floor((boundaries[idx]+boundaries[idx+1])/2),animate);
+ if(!state.runs.length)return;
+ const live=screen===2?lanes.flat():lanes[screen];
+ const entries=live.map(x=>x.a).filter(t=>dir<0?t<target-.001:t>target+.001);
+ const next=dir<0?entries.reduce((a,b)=>Math.max(a,b),day0):entries.reduce((a,b)=>Math.min(a,b),now);
+ go(next,animate)
 }
 function play(){if(playing){stop();return}stop();if(pos>=now-1)pos=day0;
  playing=true;$('play').innerHTML=symbol('pause',22);$('play').setAttribute('aria-label','暂停回溯');raf=requestAnimationFrame(tick)}
@@ -486,6 +496,7 @@ const head=(text,side='')=>'<div class="menuhead">'+text+'<small>'+side+'</small
 function mainMenu(el=$('more')){
  showMenu('main',el,head('LifeOS',state.paused?'已暂停':'回溯期间暂停')+
  row(state.paused?'play':'pause',state.paused?'恢复自动记录':'暂停自动记录','pause','Ctrl Alt P')+
+ row('search','搜索记忆','search','Ctrl K')+row('clock','跳到最新时刻','latest','End')+
  row('star','我的收藏','stars',bookmarks.length+' 个')+
  row('book','文字索引','ocr',state.ocr?'已开启':'已关闭')+
  '<hr>'+row('chip','硬件诊断','diag')+row('keys','快捷键','keys')+row('lock','本地历史','privacy'),
@@ -500,6 +511,7 @@ function action(c){
  hideMenu();
  if(c[0]==='@')return setScreen(+c[1]);
  if(c==='stars')startSearch('star');
+ if(c==='search')startSearch();
  if(c==='pause'||c==='ocr')send(c);
  if(c==='diag')diagnostics();
  if(c==='copy')send('clip',{text:JSON.stringify({...state.diag,error:state.error},null,2)});
@@ -511,7 +523,7 @@ function action(c){
    const t=new Date(jumpValue).getTime()/1000;
    if(Number.isFinite(t)&&t>=day0&&t<=now+.01)go(t);else notice('超出记录范围');
  }
- if(c==='latest')go(now);
+ if(c==='latest'){if(searching)clearSearch();go(now)}
  if(c==='oldest')go(day0);
 }
 let jumpValue;
@@ -553,14 +565,28 @@ function startSearch(mode='all'){
  $('results').innerHTML='<div id="filters"></div><div id="hits"></div>';query.focus();results()
 }
 function clearSearch(){
+ observer?.disconnect();
  clearTimeout(queryTimer);searching=false;query.value='';query.blur();$('searchEnd').hidden=$('results').hidden=true;$('results').replaceChildren();$('shell').classList.remove('searching');paint()
 }
 let searchNumber=0;
+function localDates(q){
+ const d=/^(?:(\d{4})[-/](\d{1,2})[-/](\d{1,2})|今天|昨天)(?: (\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(q);
+ const h=/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(q);
+ if(!d&&!h)return null;
+ const day=d?.[1]?new Date(+d[1],+d[2]-1,+d[3]):new Date(h?pos*1000:Date.now());
+ const [hour,min,sec]=h?h.slice(1):d.slice(4);
+ if(q.startsWith('昨天'))day.setDate(day.getDate()-1);
+ day.setHours(+(hour||0),+(min||0),+(sec||0),0);
+ const start=day.getTime()/1000,end=start+(hour===undefined?86400:sec===undefined?60:1);
+ if(filter==='star')return bookmarks.filter(x=>x.t>=start&&x.t<end).map(x=>[x.m,x.t*1000,'收藏']).slice(0,60);
+ return lanes.flatMap((line,m)=>filter!=='all'&&filter!==String(m)?[]:line.filter(x=>x.b>start&&x.a<end).map(x=>[m,Math.round(Math.max(x.a,start)*1000),'时间定位'])).sort((a,b)=>b[1]-a[1]).slice(0,60);
+}
 function results(){
  const s=++searchNumber;
  $('filters').innerHTML=[['all','全部'],['0','主屏'],['1','副屏'],['star','收藏']].map(([k,v])=>'<button data-filter="'+k+'" class="'+(k===filter?'sel':'')+'">'+v+'</button>').join('')+'<span>正在查找…</span>';
  $('filters').querySelectorAll('button').forEach(b=>b.onclick=()=>{filter=b.dataset.filter;results()});
  const term=query.value.trim().toLowerCase();
+ const byDate=localDates(term);if(byDate)return hits({rows:byDate,id:s});
  const aliases=Object.keys(names).filter(k=>names[k].toLowerCase().includes(term));
  send('find',{id:s,q:term,filter,aliases});
 }
@@ -587,7 +613,7 @@ function hits(data){
 query.onfocus=()=>{if(!searching)startSearch()};
 query.oninput=()=>{clearTimeout(queryTimer);queryTimer=setTimeout(results,180)};
 $('searchEnd').onclick=clearSearch;
-document.addEventListener('pointerdown',e=>{if(!popup.contains(e.target)&&!e.target.closest('button'))hideMenu()});
+document.addEventListener('pointerdown',e=>{if(!popup.contains(e.target)&&!e.target.closest('#screens,#when,#more,#status'))hideMenu()});
 document.addEventListener('keydown',e=>{
  if(e.isComposing||!lanes)return;
  if(e.key==='Escape'){
@@ -599,11 +625,14 @@ document.addEventListener('keydown',e=>{
    return
  }
  if(!$('help').hidden||e.target.id==='jump')return;
- if(e.ctrlKey&&e.key.toLowerCase()==='k'){e.preventDefault();startSearch();query.select();return}
+ if(e.ctrlKey&&['k','f'].includes(e.key.toLowerCase())){e.preventDefault();startSearch();query.select();return}
  if(searching){if(e.key==='Enter'&&e.target===query)$('hits').firstElementChild?.click();return}
- if(e.ctrlKey||e.altKey)return;
+ if(e.ctrlKey||e.altKey||popupType)return;
  switch(e.key.toLowerCase()){
-   case ' ':play();break;
+   case ' ':if(!e.repeat)play();break;
+   case '?':action('keys');break;
+   case '/':startSearch();break;
+   case 'enter':if(e.target===document.body)enlarge();else return;break;
    case 'tab':if(lanes[1].length)setScreen((screen+(e.shiftKey?2:1))%3);break;
    case 'arrowleft':e.shiftKey?go(pos-2):stepTime(-1,true);break;
    case 'arrowright':e.shiftKey?go(pos+2):stepTime(1,true);break;
@@ -616,6 +645,11 @@ document.addEventListener('keydown',e=>{
  }
  e.preventDefault()
 });
+let touchStart=null;
+$('stage').addEventListener('touchstart',e=>{if(e.touches.length===1)touchStart=[e.touches[0].clientX,pos]},{passive:true});
+$('stage').addEventListener('touchmove',e=>{if(touchStart&&e.touches.length===1){e.preventDefault();go(touchStart[1]+(touchStart[0]-e.touches[0].clientX)*span/innerWidth)}},{passive:false});
+$('stage').addEventListener('touchend',()=>touchStart=null);
+
 function flyIn(){
  if(reduced.matches)return;
  const rect=$('first').getBoundingClientRect();

@@ -81,7 +81,7 @@ void failed_at(int line,HRESULT hr=E_FAIL){
 void snapshot(const std::wstring& name){
     if(testDir.empty()||!view)return;
     if(name==L"done"){PostQuitMessage(0);return;}
-    if(name!=L"single"&&name!=L"dual"&&name!=L"search"){PostQuitMessage(3);return;}
+    if(name!=L"single"&&name!=L"dual"&&name!=L"search"){fwprintf(stderr,L"UI test: %.140ls\n",name.c_str());PostQuitMessage(3);return;}
     ComPtr<IStream> out;
     auto path=testDir+L"\\"+name+L".png";
     if(FAILED(SHCreateStreamOnFileEx(path.c_str(),STGM_CREATE|STGM_WRITE|STGM_SHARE_EXCLUSIVE,0,TRUE,nullptr,&out))){
@@ -112,9 +112,14 @@ void attach(ICoreWebView2Controller* c){
     if(SUCCEEDED(controller.As(&c4)))c4->put_AllowExternalDrop(FALSE);
     EventRegistrationToken token{};
     view->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
-        [](auto*,ICoreWebView2NavigationStartingEventArgs* a)->HRESULT{
+        [initial=std::make_shared<bool>(true)](auto*,ICoreWebView2NavigationStartingEventArgs* a)->HRESULT{
             LPWSTR uri=nullptr;a->get_Uri(&uri);
-            if(!uri||wcscmp(uri,L"about:blank")){if(!testDir.empty()&&uri)fwprintf(stderr,L"Cancelled %.40s\n",uri);a->put_Cancel(TRUE);}
+            // NavigateToString may surface the in-memory document as a data URL.
+            // The controller is private and navigation is enabled exactly once.
+            const bool page=*initial&&uri&&(!wcscmp(uri,L"about:blank")||
+                !wcsncmp(uri,L"data:text/html",14));
+            *initial=false;
+            if(!page)a->put_Cancel(TRUE);
             CoTaskMemFree(uri);return S_OK;}).Get(),&token);
     view->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
         [](auto*,ICoreWebView2NewWindowRequestedEventArgs* a)->HRESULT{a->put_Handled(TRUE);return S_OK;}).Get(),&token);
@@ -132,6 +137,7 @@ void attach(ICoreWebView2Controller* c){
         [](ICoreWebView2* sender,ICoreWebView2NavigationCompletedEventArgs* args)->HRESULT{
             BOOL success=FALSE;args->get_IsSuccess(&success);
             if(sender==view.Get()&&open){
+                if(!success&&IsWindowVisible(host))return S_OK;
                 if(!success){COREWEBVIEW2_WEB_ERROR_STATUS status{};args->get_WebErrorStatus(&status);failed_at(__LINE__,HRESULT(status));return S_OK;}
                 ShowWindow(host,SW_SHOW);SetForegroundWindow(host);
                 controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);

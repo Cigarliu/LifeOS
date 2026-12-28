@@ -58,3 +58,21 @@ jobs:
         with:
           name: UI-evidence
           path: app/target/evidence/*.png
+      - name: Verify and assemble portable build
+        run: |
+          New-Item -ItemType Directory release | Out-Null
+          Copy-Item target/release/lifeos.exe release/LifeOS.exe
+          Copy-Item README.md,GATES.md release/
+          $hash = (Get-FileHash release/LifeOS.exe).Hash.ToLowerInvariant()
+          "$hash  LifeOS.exe" | Set-Content -Encoding ascii release/SHA256SUMS
+          "$env:GITHUB_SHA" | Set-Content -Encoding ascii release/COMMIT
+          $bytes=[IO.File]::ReadAllBytes((Resolve-Path release/LifeOS.exe))
+          $exe=[Text.Encoding]::UTF8.GetString($bytes)
+          if ($exe.Contains('window.sampleFrames') -or $exe.Contains('mock_desktop')) {throw 'Test data in release'}
+          if (!$exe.Contains('const bridge=window.chrome.webview;')) {throw 'Production UI unavailable'}
+          "Portable binary $($bytes.Length) bytes, SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LifeOS-0.4.0-Windows-x64
+          path: app/release/*
+          if-no-files-found: error

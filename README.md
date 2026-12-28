@@ -1,3 +1,14 @@
+# LifeOS · Windows 回溯 0.4
+
+当前分支的客户端位于 [app](app/README.md)。[Windows 构建与界面截图](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml) · [验收门禁](app/GATES.md)
+
+启动新版会自动记录本机一或两台活动显示器。按 Ctrl + Alt + Space 打开时间轴，按 Ctrl + Alt + P 暂停或恢复。请先关闭敏感内容。打包时仅包含新版客户端。
+
+---
+
+<details>
+<summary>保留的旧版 0.1 单窗口原型与实验说明</summary>
+
 # LifeOS · 时光回溯
 
 [![Windows x64](https://github.com/Cigarliu/LifeOS/actions/workflows/windows.yml/badge.svg)](https://github.com/Cigarliu/LifeOS/actions/workflows/windows.yml)
@@ -52,3 +63,5 @@ Get-Content .\selftest.txt
 CI 中的 WARP 是软件参考设备。实际独显与核显、混合 DPI、多显示器、热键冲突、OCR 语言包、空闲功耗及高刷新率需另行实测。请使用包内 Manual-Testing.md。请勿将自己的屏幕画面、历史文件或识别文字提交到公开 Issue。
 
 可额外运行 `./scripts/check-ui.ps1` 进行 GPUI 冒烟检查。该模式使用独立临时目录和四条合成记录，测试缩略图、切帧、中文搜索、收藏、诊断、文字与删除。它不启动采集或托盘。CI 中窗口测试单独报告，非交互式 Windows Server 上不能打开窗口时仍提供打包产物，请单独核对该步骤。
+
+</details>
