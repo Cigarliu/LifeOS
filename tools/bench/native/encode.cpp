@@ -409,7 +409,9 @@ int next(void* handle,void* texture,bool drain,const unsigned char** data,int* l
     try {
         if (!handle || !data || !len) throw std::runtime_error("Invalid MFT arguments");
         auto& enc=*static_cast<Encoder*>(handle);
-        if (drain) enc.drain(); else enc.submit(static_cast<ID3D11Texture2D*>(texture));
+        if (drain) enc.drain();
+        else if (texture) enc.submit(static_cast<ID3D11Texture2D*>(texture));
+        else for (int i=0;i<32 && enc.pump();++i) {}
         if (enc.ready.empty()) return 2;
         enc.packet=std::move(enc.ready.front());
         enc.ready.pop_front();
@@ -449,6 +451,10 @@ extern "C" void* enc_open(void* device,int width,int height,int hevc,int cq,char
 }
 extern "C" int enc_frame(void* h,void* t,const unsigned char** data,int* len,char* err,int cap) {
     return next(h,t,false,data,len,err,cap);
+}
+// Collect asynchronous output without draining or waiting for another desktop change.
+extern "C" int enc_poll(void* h,const unsigned char** data,int* len,char* err,int cap) {
+    return next(h,nullptr,false,data,len,err,cap);
 }
 extern "C" int enc_flush(void* h,const unsigned char** data,int* len,char* err,int cap) {
     return next(h,nullptr,true,data,len,err,cap);

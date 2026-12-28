@@ -1,0 +1,255 @@
+// Native resident process. Only construct WebView2 while the rewind surface is visible.
+#include <windows.h>
+#include <shellapi.h>
+#include <shlwapi.h>
+#include <wtsapi32.h>
+#include <wrl.h>
+#include "WebView2.h"
+#include <string>
+#include <memory>
+#include <vector>
+#include <atomic>
+using namespace Microsoft::WRL;
+namespace {
+constexpr UINT TRAY=WM_APP+1, SEND=WM_APP+2, TOGGLE=WM_APP+3, STATUS=WM_APP+4, SHOW=WM_APP+5;
+const wchar_t cls[]=L"LifeOS.Rewind.4";
+HWND host{};
+ComPtr<ICoreWebView2Controller> controller;
+ComPtr<ICoreWebView2> view;
+NOTIFYICONDATAW icon{sizeof(icon)};
+std::wstring html,profile,testDir;
+void (*receive)(const char*);
+bool open=false,paused=false,locked=false,failed=false;
+int generation=0;
+UINT taskbar=0;
+std::wstring wide(const char* s){
+    int n=MultiByteToWideChar(CP_UTF8,0,s,-1,nullptr,0);
+    std::wstring w(n,L'\0');
+    if(n)MultiByteToWideChar(CP_UTF8,0,s,-1,w.data(),n);
+    if(n)w.pop_back();
+    return w;
+}
+void invoke(const wchar_t* s){
+    int n=WideCharToMultiByte(CP_UTF8,0,s,-1,nullptr,0,nullptr,nullptr);
+    if(n<=0||n>262144)return;
+    std::string u(n,0);
+    WideCharToMultiByte(CP_UTF8,0,s,-1,u.data(),n,nullptr,nullptr);
+    receive(u.c_str());
+}
+HICON glyph(bool idle) {
+    DWORD rgba[32*32]{};
+    for(int y=4;y<28;y++) for(int x=1;x<31;x++)
+        for(int i=0;i<2;++i) if(x>=i*12+1+abs(y-16)*13/12 && x<18+i*12)
+            rgba[y*32+x]=idle?0xffffaf47:(i?0xff7552fa:0xff1875fe);
+    BYTE mask[128]{};
+    ICONINFO ii{TRUE,0,0,CreateBitmap(32,32,1,1,mask),CreateBitmap(32,32,1,32,rgba)};
+    HICON result=CreateIconIndirect(&ii);
+    DeleteObject(ii.hbmMask);DeleteObject(ii.hbmColor);return result;
+}
+void tray(bool add=false,const wchar_t* balloon=nullptr){
+    if(!testDir.empty())return;
+    if(icon.hIcon)DestroyIcon(icon.hIcon);
+    icon.hWnd=host; icon.uID=1;icon.uCallbackMessage=TRAY;
+    icon.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;
+    icon.hIcon=glyph(paused||failed||open||locked);
+    wcscpy_s(icon.szTip,failed?L"LifeOS · 采集异常，请打开硬件诊断":
+        paused?L"LifeOS · 已暂停":open||locked?L"LifeOS · 暂停采集":L"LifeOS · 自动记录中 · Ctrl+Alt+Space");
+    if(balloon){
+        icon.uFlags|=NIF_INFO;
+        wcscpy_s(icon.szInfoTitle,L"LifeOS · 时光回溯");
+        wcscpy_s(icon.szInfo,balloon);icon.dwInfoFlags=NIIF_INFO;
+    }
+    Shell_NotifyIconW(add?NIM_ADD:NIM_MODIFY,&icon);
+}
+void bounds(){
+    RECT r{};GetClientRect(host,&r);if(controller)controller->put_Bounds(r);
+}
+void dismiss(){
+    if(!open)return;
+    open=false;++generation;
+    ShowWindow(host,SW_HIDE);
+    if(controller)controller->Close();
+    view.Reset(); controller.Reset();
+    if(testDir.empty()){ receive("{\"cmd\":\"hide\"}");tray(); }
+}
+void problem(){
+    dismiss();
+    if(!testDir.empty()){PostQuitMessage(2);return;}
+    MessageBoxW(nullptr,L"无法打开回溯。请检查系统 Microsoft Edge WebView2 Runtime。",L"LifeOS",MB_OK|MB_ICONERROR);
+}
+void snapshot(const std::wstring& name){
+    if(testDir.empty()||!view)return;
+    if(name==L"done"){PostQuitMessage(0);return;}
+    if(name!=L"single"&&name!=L"dual"&&name!=L"search"){PostQuitMessage(3);return;}
+    ComPtr<IStream> out;
+    auto path=testDir+L"\\"+name+L".png";
+    if(FAILED(SHCreateStreamOnFileEx(path.c_str(),STGM_CREATE|STGM_WRITE|STGM_SHARE_EXCLUSIVE,0,TRUE,nullptr,&out))){
+        PostQuitMessage(4);return;
+    }
+    if(FAILED(view->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,out.Get(),
+        Callback<ICoreWebView2CapturePreviewCompletedHandler>([out](HRESULT hr)->HRESULT{
+            if(FAILED(hr)||FAILED(out->Commit(STGC_DEFAULT)))PostQuitMessage(5);
+            else if(view)view->PostWebMessageAsJson(L"{\"type\":\"saved\"}");
+            return S_OK;
+        }).Get())))PostQuitMessage(6);
+}
+void attach(ICoreWebView2Controller* c){
+    controller=c;
+    if(FAILED(c->get_CoreWebView2(&view))||!view){problem();return;}
+    bounds();
+    c->put_ZoomFactor(1.0);
+    ComPtr<ICoreWebView2Settings> settings;
+    view->get_Settings(&settings);
+    settings->put_AreDevToolsEnabled(FALSE);
+    settings->put_AreDefaultContextMenusEnabled(FALSE);
+    settings->put_IsStatusBarEnabled(FALSE);
+    settings->put_IsZoomControlEnabled(FALSE);
+    settings->put_AreDefaultScriptDialogsEnabled(FALSE);
+    ComPtr<ICoreWebView2Settings3> s3;
+    if(SUCCEEDED(settings.As(&s3)))s3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
+    ComPtr<ICoreWebView2Controller4> c4;
+    if(SUCCEEDED(controller.As(&c4)))c4->put_AllowExternalDrop(FALSE);
+    EventRegistrationToken token{};
+    view->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
+        [](auto*,ICoreWebView2NavigationStartingEventArgs* a)->HRESULT{
+            LPWSTR uri=nullptr;a->get_Uri(&uri);
+            if(!uri||wcscmp(uri,L"about:blank"))a->put_Cancel(TRUE);
+            CoTaskMemFree(uri);return S_OK;}).Get(),&token);
+    view->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+        [](auto*,ICoreWebView2NewWindowRequestedEventArgs* a)->HRESULT{a->put_Handled(TRUE);return S_OK;}).Get(),&token);
+    view->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+        [](ICoreWebView2* sender,ICoreWebView2WebMessageReceivedEventArgs* a)->HRESULT{
+            if(sender!=view.Get())return S_OK;
+            LPWSTR p=nullptr;
+            if(SUCCEEDED(a->TryGetWebMessageAsString(&p))&&p){
+                if(!testDir.empty())snapshot(p);
+                else if(!wcscmp(p,L"close"))PostMessageW(host,TOGGLE,0,0);
+                else invoke(p);
+            }
+            CoTaskMemFree(p);return S_OK;}).Get(),&token);
+    view->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
+        [](ICoreWebView2* sender,ICoreWebView2NavigationCompletedEventArgs* args)->HRESULT{
+            BOOL success=FALSE;args->get_IsSuccess(&success);
+            if(sender==view.Get()&&open){
+                if(!success){problem();return S_OK;}
+                ShowWindow(host,SW_SHOW);SetForegroundWindow(host);
+                controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
+            return S_OK;}).Get(),&token);
+    if(FAILED(view->NavigateToString(html.c_str())))problem();
+}
+void launch(){
+    if(locked||open)return;
+    open=true;int gen=++generation;
+    if(testDir.empty()){receive("{\"cmd\":\"show\"}");tray();}
+    POINT pt{};GetCursorPos(&pt);
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(MonitorFromPoint(pt,MONITOR_DEFAULTTOPRIMARY),&mi);
+    RECT r=mi.rcMonitor;
+    if(!testDir.empty())r={0,0,1440,900};
+    SetWindowPos(host,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE);
+    if(FAILED(CreateCoreWebView2EnvironmentWithOptions(nullptr,profile.c_str(),nullptr,
+        Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+        [gen](HRESULT hr,ICoreWebView2Environment* env)->HRESULT{
+            if(!open||generation!=gen)return S_OK;
+            if(FAILED(hr)||!env){problem();return S_OK;}
+            auto cb=Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                [gen](HRESULT hr,ICoreWebView2Controller* c)->HRESULT{
+                    if(!open||generation!=gen){if(c)c->Close();return S_OK;}
+                    if(FAILED(hr)||!c)problem();else attach(c);
+                    return S_OK;
+                });
+            ComPtr<ICoreWebView2Environment10> e;
+            ComPtr<ICoreWebView2ControllerOptions> opts;
+            if(SUCCEEDED(env->QueryInterface(IID_PPV_ARGS(&e)))&&SUCCEEDED(e->CreateCoreWebView2ControllerOptions(&opts))){
+                opts->put_IsInPrivateModeEnabled(TRUE);
+                hr=e->CreateCoreWebView2ControllerWithOptions(host,opts.Get(),cb.Get());
+            }else hr=env->CreateCoreWebView2Controller(host,cb.Get());
+            if(FAILED(hr))problem();
+            return S_OK;
+        }).Get())))problem();
+}
+void pause(){receive("{\"cmd\":\"pause\"}");}
+void menu(){
+    HMENU h=CreatePopupMenu();
+    AppendMenuW(h,MF_STRING,1,L"打开回溯\tCtrl+Alt+Space");
+    AppendMenuW(h,MF_STRING,2,paused?L"恢复记录\tCtrl+Alt+P":L"暂停记录\tCtrl+Alt+P");
+    AppendMenuW(h,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(h,MF_STRING,3,L"退出 LifeOS");
+    POINT p{};GetCursorPos(&p);SetForegroundWindow(host);
+    int choice=TrackPopupMenu(h,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,host,nullptr);
+    DestroyMenu(h);PostMessageW(host,WM_NULL,0,0);
+    if(choice==1)launch();if(choice==2)pause();if(choice==3)PostQuitMessage(0);
+}
+LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
+    if(taskbar&&msg==taskbar){tray(true);return 0;}
+    switch(msg){
+    case WM_SIZE: bounds();return 0;
+    case WM_CLOSE: dismiss();return 0;
+    case WM_KEYDOWN: if(a==VK_ESCAPE)dismiss();return 0;
+    case WM_HOTKEY: if(a==2){pause();return 0;} [[fallthrough]];
+    case TOGGLE: if(open)dismiss();else launch();return 0;
+    case SHOW: launch();return 0;
+    case WM_DISPLAYCHANGE: if(open&&testDir.empty())dismiss();return 0;
+    case WM_ENDSESSION: if(a)PostQuitMessage(0);return 0;
+    case WM_WTSSESSION_CHANGE:
+        if(a==WTS_SESSION_LOCK||a==WTS_CONSOLE_DISCONNECT||a==WTS_REMOTE_DISCONNECT){
+            locked=true;receive("{\"cmd\":\"lock\"}");dismiss();tray();
+        }else if(a==WTS_SESSION_UNLOCK||a==WTS_CONSOLE_CONNECT||a==WTS_REMOTE_CONNECT){
+            locked=false;receive("{\"cmd\":\"unlock\"}");tray();
+        }return 0;
+    case TRAY: if(b==WM_LBUTTONUP)launch();else if(b==WM_RBUTTONUP)menu();return 0;
+    case STATUS:{
+        bool notify=!failed&&b;paused=a!=0;failed=b!=0;
+        tray(false,notify?L"采集未就绪。请打开回溯，查看右上角的硬件诊断。":nullptr);return 0;}
+    case SEND:{
+        std::unique_ptr<std::wstring> p(reinterpret_cast<std::wstring*>(b));
+        if(open&&view)view->PostWebMessageAsJson(p->c_str());return 0;}
+    case WM_TIMER:if(!testDir.empty())PostQuitMessage(9);return 0;
+    }
+    return DefWindowProcW(w,msg,a,b);
+}
+}
+extern "C" void post_json(const char* json){
+    auto p=std::make_unique<std::wstring>(wide(json));
+    if(PostMessageW(host,SEND,0,(LPARAM)p.get()))p.release();
+}
+extern "C" void update_tray(int stopped,int error){PostMessageW(host,STATUS,stopped,error);}
+extern "C" void copy_text(const char* text){
+    auto w=wide(text);
+    size_t n=(w.size()+1)*sizeof(wchar_t);
+    HGLOBAL h=GlobalAlloc(GMEM_MOVEABLE,n); if(!h)return;
+    void* p=GlobalLock(h);if(!p){GlobalFree(h);return;}
+    memcpy(p,w.c_str(),n);GlobalUnlock(h);
+    if(OpenClipboard(host)){EmptyClipboard();if(SetClipboardData(CF_UNICODETEXT,h))h=nullptr;CloseClipboard();}
+    if(h)GlobalFree(h);
+}
+extern "C" int shell(const char* page,const wchar_t* folder,const wchar_t* qa,void(*cb)(const char*)){
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if(FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)))return 1;
+    html=wide(page);profile=folder;testDir=qa;receive=cb;
+    WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=proc;
+    wc.lpszClassName=cls;wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
+    wc.hbrBackground=CreateSolidBrush(RGB(211,220,246));
+    RegisterClassW(&wc);
+    host=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,cls,L"LifeOS",WS_POPUP,
+        0,0,10,10,nullptr,nullptr,wc.hInstance,nullptr);
+    if(!host)return 1;
+    if(testDir.empty()){
+        taskbar=RegisterWindowMessageW(L"TaskbarCreated");
+        WTSRegisterSessionNotification(host,NOTIFY_FOR_THIS_SESSION);
+        bool a=RegisterHotKey(host,1,MOD_ALT|MOD_CONTROL|MOD_NOREPEAT,VK_SPACE);
+        bool b=RegisterHotKey(host,2,MOD_ALT|MOD_CONTROL|MOD_NOREPEAT,'P');
+        tray(true,a&&b?L"Ctrl+Alt+Space 回溯，Ctrl+Alt+P 暂停或恢复。仅在本机保存，右键托盘可退出。":L"热键被占用，请用托盘图标打开回溯或暂停。");
+        receive("{\"cmd\":\"start\"}");
+    }else{SetTimer(host,1,45000,nullptr);launch();}
+    MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
+    dismiss();if(testDir.empty()){Shell_NotifyIconW(NIM_DELETE,&icon);WTSUnRegisterSessionNotification(host);}
+    DestroyWindow(host);CoUninitialize();return (int)msg.wParam;
+}
+extern "C" int unique_instance(){
+    HANDLE m=CreateMutexW(nullptr,FALSE,L"Local\\LifeOS.Rewind.4");
+    if(m&&GetLastError()!=ERROR_ALREADY_EXISTS)return 1;
+    if(auto w=FindWindowW(cls,nullptr))PostMessageW(w,SHOW,0,0);
+    return 0;
+}

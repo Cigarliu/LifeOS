@@ -1,0 +1,37 @@
+name: LifeOS Rewind
+on:
+  push:
+    branches: [feature/rewind]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rewind-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 18
+    defaults:
+      run:
+        working-directory: app
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app"
+          cache-on-failure: true
+      - name: Pinned Windows UI headers and static loader
+        run: ./sdk.ps1
+      - name: Format and Windows tests
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE) {exit 1}
+          cargo test --locked -- --nocapture
