@@ -73,10 +73,11 @@ fn worker(name: &str, flags: &str) -> Result<(), String> {
     };
     fs::write("row.json", output.to_string()).map_err(|e| e.to_string())
 }
-fn parent(smoke: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn parent(smoke: bool, wgc_only: bool) -> Result<(), Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?;
     let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-    let id = format!("LifeOS-AF-{ts}-{}", std::process::id());
+    let kind = if wgc_only { "WGC" } else { "AF" };
+    let id = format!("LifeOS-{kind}-{ts}-{}", std::process::id());
     let tmp = std::env::temp_dir().join(&id);
     fs::create_dir(&tmp)?;
     let mut dest = if smoke {
@@ -101,7 +102,7 @@ fn parent(smoke: bool) -> Result<(), Box<dyn std::error::Error>> {
     let check = if smoke {
         json!({})
     } else {
-        println!("[00/18] Windows Graphics Capture · 采集变化信号…");
+        println!("Windows Graphics Capture · 采集变化信号…");
         work(&exe, &tmp, "probe", "")
     };
     let flags: String = check["flags"]
@@ -111,8 +112,27 @@ fn parent(smoke: bool) -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| if v == true { '1' } else { '0' })
         .collect();
     let mut data = json!({"ts":ts as u64,"version":env!("CARGO_PKG_VERSION"),"commit":option_env!("GITHUB_SHA").unwrap_or("local"),
- "exeSize":fs::metadata(&exe)?.len(),"diag":check,"smoke":smoke,"ticks":plan::N,"cases":plan::CASES,"results":[],"complete":false});
-    let n = if smoke { 1 } else { 18 };
+ "exeSize":fs::metadata(&exe)?.len(),"diag":check,"smoke":smoke,"wgcOnly":wgc_only,"ticks":plan::N,"cases":plan::CASES,"results":[],"complete":false});
+    let n = if wgc_only {
+        0
+    } else if smoke {
+        1
+    } else {
+        18
+    };
+    if wgc_only {
+        data["complete"] = json!(true);
+        fs::write(&path, document(&data))?;
+    }
+    if !smoke && flags.len() != plan::N {
+        println!(
+            "WGC 预采集未通过  {}",
+            data["diag"]["reason"].as_str().unwrap_or("缺少真实信号")
+        );
+        if !wgc_only {
+            println!("A–F 编解码测试继续运行，变化信号采用脚本。")
+        }
+    }
     for i in 0..n {
         let case = i / 6;
         let group = (b'A' + (i % 6) as u8) as char;
@@ -144,7 +164,7 @@ fn parent(smoke: bool) -> Result<(), Box<dyn std::error::Error>> {
         {
             return Err("JPEG workstation smoke failed".into());
         }
-    } else {
+    } else if !std::env::args().any(|v| v == "--no-open") {
         let _ = Command::new("explorer.exe").arg(&path).spawn();
         std::thread::sleep(Duration::from_secs(4));
     }
@@ -159,7 +179,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cfg!(not(windows)) {
         return Err("Windows x64 required".into());
     }
-    parent(args.iter().any(|v| v == "--smoke"))
+    let smoke = args.iter().any(|v| v == "--smoke");
+    parent(smoke, !smoke && args.iter().any(|v| v == "--wgc"))
 }
 #[cfg(test)]
 mod tests {

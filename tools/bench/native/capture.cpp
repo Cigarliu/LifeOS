@@ -10,6 +10,7 @@
 #include "lab.h"
 #include <windows.h>
 #include <roapi.h>
+#include <dwmapi.h>
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <windows.graphics.capture.interop.h>
@@ -52,6 +53,16 @@ void reason(char* out, int n) noexcept {
     } catch (...) {
         std::snprintf(out, n, "Unexpected native error");
     }
+}
+
+// Only used by the WGC calls on the synchronous worker thread. All names
+// are literals; keep WinRT errors distinct from missing damage on a valid frame.
+thread_local const char* stage = "WGC";
+void wgc_error(char* out, int n) noexcept {
+    if (!out || n<1) return;
+    char detail[384]{};
+    reason(detail,sizeof(detail));
+    std::snprintf(out,n,"%s / %s",stage,detail);
 }
 
 void check_size(void* device, int w, int h) {
@@ -239,7 +250,7 @@ struct ProbeWindow {
         return DefWindowProcW(window,msg,wp,lp);
     }
 
-    void open(int width, int height) {
+    void open(int width, int height, int variant) {
         w = width; h = height;
         dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
@@ -258,12 +269,24 @@ struct ProbeWindow {
         bi.biSize = sizeof(bi); bi.biWidth = w; bi.biHeight = -h; bi.biPlanes = 1;
         bi.biBitCount = 32; bi.biCompression = BI_RGB;
         pixels.resize(size_t(w) * h * 4);
-        hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName,
+        // 0 = 0.2.0. Change one property per trial, then prefer the ordinary
+        // borderless top-level HWND for the 720p pass. Never select a monitor.
+        const DWORD ex = variant<2 ? WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW :
+                         variant==2 ? WS_EX_NOACTIVATE : 0;
+        stage = "CreateWindowExW";
+        hwnd = CreateWindowExW(ex, wc.lpszClassName,
                L"LifeOS - synthetic capture calibration", WS_POPUP, (sw-w)/2, (sh-h)/2,
                w,h,nullptr,nullptr,wc.hInstance,this);
         require(hwnd != nullptr, "Cannot open own test window");
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         UpdateWindow(hwnd);
+        if (variant!=0) {
+            stage = "ShowWindow / message pump";
+            pump();
+            stage = "DwmFlush";
+            check_hresult(DwmFlush());
+            pump();
+        }
     }
 
     void pump() {
@@ -308,7 +331,7 @@ struct ProbeWindow {
 };
 
 struct Counters {
-    int frames = 0, regions = 0, dirty = 0, ms = 0;
+    int frames = 0, regions = 0, dirty = 0, ms = 0, partial = 0, full = 0;
 };
 
 struct Protection {
@@ -334,52 +357,82 @@ struct Capture {
         try { if (pool) pool.Close(); } catch (...) {}
     }
 
-    void open(void* raw, int w, int h) {
+    void open(void* raw, int w, int h, int variant) {
+        stage = "RoInitialize";
+        require(variant>=0 && variant<=5,"Unknown probe variant");
         check_size(raw, w, h);
         if (apartment.hr != RPC_E_CHANGED_MODE) check_hresult(apartment.hr);
         using winrt::Windows::Foundation::Metadata::ApiInformation;
+        stage = "ApiInformation.IsPropertyPresent(DirtyRegionMode)";
         require(ApiInformation::IsPropertyPresent(L"Windows.Graphics.Capture.GraphicsCaptureSession",
                                                    L"DirtyRegionMode"),
                 "WGC Dirty Regions require Windows build 26100 or newer");
+        stage = "GraphicsCaptureSession.IsSupported";
         require(cap::GraphicsCaptureSession::IsSupported(), "Windows Graphics Capture unavailable");
         com_ptr<ID3D11Device> d;
         d.copy_from(static_cast<ID3D11Device*>(raw));
         d->GetImmediateContext(c.put());
+        stage = "ID3D11Multithread.QueryInterface";
         sync.guard = c.as<ID3D11Multithread>();
         sync.prior = sync.guard->SetMultithreadProtected(TRUE);
         auto t = bgra(w,h);
         t.Usage = D3D11_USAGE_STAGING;
         t.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        stage = "D3D11.CreateTexture2D(staging)";
         check_hresult(d->CreateTexture2D(&t,nullptr,staging.put()));
+        stage = "IDXGIDevice.QueryInterface";
         auto dxgi = d.as<IDXGIDevice>();
         com_ptr<::IInspectable> inspectable;
+        stage = "CreateDirect3D11DeviceFromDXGIDevice";
         check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.get(), inspectable.put()));
+        stage = "IDirect3DDevice.QueryInterface";
         device = inspectable.as<dx::Direct3D11::IDirect3DDevice>();
 
-        window.open(w,h);
+        stage = "ProbeWindow.open";
+        window.open(w,h,variant);
+        stage = "GraphicsCaptureItem.GetActivationFactory";
         auto factory = winrt::get_activation_factory<cap::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        stage = "IGraphicsCaptureItemInterop.CreateForWindow";
         check_hresult(factory->CreateForWindow(window.hwnd, winrt::guid_of<cap::GraphicsCaptureItem>(),
                                                winrt::put_abi(item)));
+        stage = "GraphicsCaptureItem.Size";
         auto size = item.Size();
         require(size.Width == w && size.Height == h, "WGC window scaled or clipped");
+        stage = "Direct3D11CaptureFramePool.CreateFreeThreaded";
         pool = cap::Direct3D11CaptureFramePool::CreateFreeThreaded(
             device,dx::DirectXPixelFormat::B8G8R8A8UIntNormalized,3,size);
+        stage = "CreateCaptureSession";
         session = pool.CreateCaptureSession(item);
-        session.IsCursorCaptureEnabled(false);
-        session.DirtyRegionMode(cap::GraphicsCaptureDirtyRegionMode::ReportOnly);
-        require(session.DirtyRegionMode() == cap::GraphicsCaptureDirtyRegionMode::ReportOnly,
+        if (variant!=5) {
+            stage = "GraphicsCaptureSession.IsCursorCaptureEnabled(false)";
+            session.IsCursorCaptureEnabled(false);
+        }
+        stage = "QueryInterface(IGraphicsCaptureSession4)";
+        auto extended = session.as<cap::IGraphicsCaptureSession4>();
+        constexpr auto report = cap::GraphicsCaptureDirtyRegionMode::ReportOnly;
+        stage = "GraphicsCaptureSession.get_DirtyRegionMode";
+        if (variant<4 || extended.DirtyRegionMode()!=report) {
+            stage = "GraphicsCaptureSession.put_DirtyRegionMode(ReportOnly)";
+            extended.DirtyRegionMode(report);
+        }
+        stage = "GraphicsCaptureSession.verify_DirtyRegionMode";
+        require(extended.DirtyRegionMode() == report,
                 "Cannot request WGC ReportOnly mode");
+        stage = "GraphicsCaptureSession.StartCapture";
         session.StartCapture();
     }
 
     // The CPU verification readback is deliberately restricted to the WGC prepass.
     // The full BGR match avoids accepting a delayed previous frame as the next one.
     bool matches(const cap::Direct3D11CaptureFrame& frame) {
+        stage = "Direct3D11CaptureFrame.Surface";
         auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
         com_ptr<ID3D11Texture2D> image;
+        stage = "Surface.GetInterface(ID3D11Texture2D)";
         check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D), image.put_void()));
         validate(image.get(),window.w,window.h);
         c->CopyResource(staging.get(),image.get());
+        stage = "D3D11.Map(staging)";
         const auto m = read_map(c.get(),staging.get());
         bool ok = m.pData && m.RowPitch >= 4u * window.w;
         for (int y = 0; ok && y < window.h; ++y) {
@@ -395,6 +448,7 @@ struct Capture {
 
     int next(const unsigned char* pixels, int stride, bool present, Counters& counts) {
         window.pump();
+        stage = "ProbeWindow.draw";
         const bool changed = window.draw(pixels,stride,present,first);
         const auto start = Clock::now();
         const auto deadline = start + (first ? 2500ms : 900ms);
@@ -405,12 +459,17 @@ struct Capture {
         bool dirty = false;
         for (;;) {
             window.pump();
+            stage = "Direct3D11CaptureFramePool.TryGetNextFrame";
             auto frame = pool.TryGetNextFrame();
             if (frame) {
+                stage = "Direct3D11CaptureFrame.ContentSize";
                 auto size = frame.ContentSize();
                 require(size.Width == window.w && size.Height == window.h,
                         "WGC size changed during capture");
-                require(frame.DirtyRegionMode() == cap::GraphicsCaptureDirtyRegionMode::ReportOnly,
+                stage = "QueryInterface(IDirect3D11CaptureFrame2)";
+                auto extended = frame.as<cap::IDirect3D11CaptureFrame2>();
+                stage = "Direct3D11CaptureFrame.DirtyRegionMode";
+                require(extended.DirtyRegionMode() == cap::GraphicsCaptureDirtyRegionMode::ReportOnly,
                         "Frame was not delivered in ReportOnly mode");
                 const bool equal = matches(frame);
                 if (equal) {
@@ -419,20 +478,28 @@ struct Capture {
                     if (!matched) settle = Clock::now() + 38ms;
                     matched = true;
                     ++frames;
-                    auto rects = frame.DirtyRegions();
+                    stage = "Direct3D11CaptureFrame.DirtyRegions";
+                    auto rects = extended.DirtyRegions();
                     for (const auto& r : rects) {
                         if (r.Width <= 0 || r.Height <= 0) continue;
+                        // Record only the dimensions class. The warm-up frame
+                        // has its own Counters and cannot prove partial updates.
+                        if (r.X<=0 && r.Y<=0 && int64_t(r.X)+r.Width>=window.w &&
+                            int64_t(r.Y)+r.Height>=window.h) ++counts.full;
+                        else ++counts.partial;
                         ++regions;
                         dirty = true;
                     }
                 } else if (matched) {
                     throw std::runtime_error("WGC delivered a frame out of order");
                 }
+                stage = "Direct3D11CaptureFrame.Close";
                 frame.Close();
             }
             const auto now = Clock::now();
             if (matched && now >= settle) break;
             if (now >= deadline) {
+                stage = "Pixel verification";
                 require(matched, "WGC BGR match timeout (check HDR, scaling, or desktop session)");
                 break;
             }
@@ -440,6 +507,7 @@ struct Capture {
         }
         // The first picture must be stored even if the compositor emits no
         // initial rectangles. Later missing damage invalidates this prepass.
+        stage = "Damage verification";
         require(first || !changed || dirty, "WGC missed damage on a verified change");
         counts.frames += frames;
         counts.regions += regions;
@@ -507,13 +575,13 @@ bool print_json(char* out, int n, const char* why, const Counters* s) {
     } else {
         written = std::snprintf(out,n,
             R"({"status":"ok","reason":"","mode":"ReportOnly","width":%d,"height":%d,"stages":[)"
-            R"({"name":"unchanged","samples":%d,"frames":%d,"dirty":%d,"regions":%d,"ms":%d},)"
-            R"({"name":"repaint","samples":%d,"frames":%d,"dirty":%d,"regions":%d,"ms":%d},)"
-            R"({"name":"text","samples":%d,"frames":%d,"dirty":%d,"regions":%d,"ms":%d}]})",
+            R"({"name":"unchanged","samples":%d,"frames":%d,"dirty":%d,"regions":%d,"ms":%d,"partial":%d,"full":%d},)"
+            R"({"name":"repaint","samples":%d,"frames":%d,"dirty":%d,"regions":%d,"ms":%d,"partial":%d,"full":%d},)"
+            R"({"name":"text","samples":%d,"frames":%d,"dirty":%d,"regions":%d,"ms":%d,"partial":%d,"full":%d}]})",
             probe_w,probe_h,
-            samples,s[0].frames,s[0].dirty,s[0].regions,s[0].ms,
-            samples,s[1].frames,s[1].dirty,s[1].regions,s[1].ms,
-            samples,s[2].frames,s[2].dirty,s[2].regions,s[2].ms);
+            samples,s[0].frames,s[0].dirty,s[0].regions,s[0].ms,s[0].partial,s[0].full,
+            samples,s[1].frames,s[1].dirty,s[1].regions,s[1].ms,s[1].partial,s[1].full,
+            samples,s[2].frames,s[2].dirty,s[2].regions,s[2].ms,s[2].partial,s[2].full);
     }
     if (written < 0 || written >= n) { std::memcpy(out,"{}",3); return false; }
     return true;
@@ -534,12 +602,13 @@ extern "C" int diff_test(void* ctx,void* frame,char* err,int n) {
 
 extern "C" void diff_free(void* ctx) { delete static_cast<Diff*>(ctx); }
 
-extern "C" void* wgc_new(void* device,int w,int h,char* err,int n) {
+extern "C" void* wgc_new(void* device,int w,int h,int variant,char* err,int n) {
     try {
+        stage = "Capture allocation";
         auto p = std::make_unique<Capture>();
-        p->open(device,w,h);
+        p->open(device,w,h,variant);
         return p.release();
-    } catch (...) { reason(err,n); return nullptr; }
+    } catch (...) { wgc_error(err,n); return nullptr; }
 }
 
 extern "C" int wgc_next(void* ctx,const unsigned char* bgra_data,int stride,int present,char* err,int n) {
@@ -547,17 +616,18 @@ extern "C" int wgc_next(void* ctx,const unsigned char* bgra_data,int stride,int 
         require(ctx != nullptr,"Missing WGC context");
         Counters unused{};
         return static_cast<Capture*>(ctx)->next(bgra_data,stride,present != 0,unused);
-    } catch (...) { reason(err,n); return -1; }
+    } catch (...) { wgc_error(err,n); return -1; }
 }
 
 extern "C" void wgc_free(void* ctx) { delete static_cast<Capture*>(ctx); }
 
-extern "C" int wgc_probe(void* device,char* json,int n) {
+extern "C" int wgc_probe(void* device,int variant,char* json,int n) {
     try {
+        stage = "Chart.open";
         Chart chart;
         chart.open();
         Capture capture;
-        capture.open(device,probe_w,probe_h);
+        capture.open(device,probe_w,probe_h,variant);
         Counters initial{}, stages[3]{};
         auto* pixels = chart.render(0);
         capture.next(pixels,4*probe_w,true,initial);
@@ -572,7 +642,7 @@ extern "C" int wgc_probe(void* device,char* json,int n) {
         return print_json(json,n,nullptr,stages) ? 1 : 0;
     } catch (...) {
         char why[256]{};
-        reason(why,sizeof(why));
+        wgc_error(why,sizeof(why));
         print_json(json,n,why,nullptr);
         return 0;
     }

@@ -25,6 +25,14 @@ pub fn scene(t: usize, screen: usize) -> (usize, usize, bool) {
     };
     (phase, step, present)
 }
+// First frame is a baseline, never evidence of incremental updates.
+pub fn verified(flags: &[bool], seq: &[(usize, usize, bool)]) -> bool {
+    seq.len() == N
+        && flags.len() == N
+        && flags[0]
+        && (1..N).all(|t| flags[t] || (seq[t].0, seq[t].1) == (seq[t - 1].0, seq[t - 1].1))
+}
+
 pub fn idr(buf: &[u8], hevc: bool) -> bool {
     buf.windows(4).any(|p| {
         p[..3] == [0, 0, 1]
@@ -68,6 +76,18 @@ mod tests {
         assert!(idr(&[0, 0, 1, 40, 1], true));
         assert!(!idr(&[0, 0, 0, 1, 2, 1], true));
         assert!(!idr(&[], false))
+    }
+    #[test]
+    fn verify_damage_against_script_truth() {
+        let seq: Vec<_> = (0..N).map(|i| scene(i, 0)).collect();
+        let mut bits: Vec<_> = seq.iter().map(|f| f.2).collect();
+        assert!(verified(&bits, &seq));
+        bits[4] = false; // a repaint can leave pixels unchanged
+        assert!(verified(&bits, &seq));
+        bits[12] = false;
+        assert!(!verified(&bits, &seq));
+        assert!(!verified(&bits[..1], &seq));
+        assert!(!verified(&[], &[]));
     }
     #[test]
     fn nearest_rank() {

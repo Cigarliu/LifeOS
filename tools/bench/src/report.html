@@ -27,13 +27,21 @@ th{font-size:12px;color:var(--dim);font-weight:500;background:#11171e}tbody tr:h
 #line{position:absolute;left:var(--cut);top:0;bottom:0;width:2px;background:#28cea4;box-shadow:0 0 0 1px #040c1233}
 #line:after{content:"↔";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:var(--mint);color:#091715;font-size:18px;border-radius:50%;width:32px;height:32px;text-align:center}
 details{overflow-wrap:anywhere;border-top:1px solid var(--line);padding:14px 24px}summary{cursor:pointer}details p{padding:5px 0}#methods{line-height:1.9;font-size:13px}#methods p{margin:10px 0}
+[hidden]{display:none!important}#capture header p{margin-top:5px}#capture{overflow-wrap:anywhere}
+#capture .scroll td:first-child{white-space:normal;min-width:145px;max-width:270px}
+#capture .scroll td:last-child,#capture .scroll th:last-child{text-align:left;white-space:normal;min-width:210px}
+#capture .trace{font:13px/1.65 Consolas,monospace;word-break:break-word}
+#capture .diag-note{border-top:1px solid var(--line);padding:14px 24px}
+#capture .diag-note p{margin-top:4px}
 @media(max-width:760px){.stats{grid-template-columns:1fr 1fr}.stat:nth-child(3){border:0;padding:0}.pad{padding:18px 15px}.num{font-size:22px}button,select{font-size:13px;padding:6px 9px}nav{gap:16px}.bar{display:none}}
 @media print{*{print-color-adjust:exact}main{width:100%}section{break-inside:avoid}.tabs,nav button{display:none}table{font-size:10px}td,th{padding:6px!important}.bar{display:none}}
 </style></head><body>
 <main>
 <nav><div class="brand"><div class="mark"></div>LifeOS <span class="mono">/ WINDOWS LAB</span></div><div class="tabs"><button id="save">导出原始 JSON ↓</button><button id="print">打印当前报告</button></div></nav>
-<h1>桌面画面存储实验</h1><header><p id="sys"></p><small id="date"></small></header>
+<h1 id="heading">桌面画面存储实验</h1><header><p id="sys"></p><small id="date"></small></header>
 <div class="stats" id="stats"></div>
+<section id="capture" hidden></section>
+<div id="af">
 <div class="row"><div class="tabs" id="cases"></div><small id="tag"></small></div>
 <section><header class="pad"><h2>存储与画质</h2><span id="signal" class="dim"></span></header><div class="scroll" id="overview"></div><p class="note" id="insight"></p></section>
 <section class="pad"><header><h2>原图与回放对照</h2><div class="tabs"><select aria-label="画面片段" id="shot"><option value="20">中英文小字 · 00:40</option><option value="29">页面滚动 · 00:58</option><option value="69">动态画面 · 02:18</option></select><select id="group" aria-label="对比组"></select></div></header><div id="gallery"></div></section>
@@ -46,7 +54,8 @@ details{overflow-wrap:anywhere;border-top:1px solid var(--line);padding:14px 24p
 <p>空间只计 JPEG 或 Annex B 码流。每小时估算按本轮负载线性折算，不含容器、索引、OCR 或加密。CPU 为进程时间除以实际运行时间和逻辑处理器数。PDH、DXGI 覆盖编码阶段，解码引擎使用回放阶段采样。没有通用整机功耗读数。不可据此推算后台待机负载或耗电量。</p>
 <p>每路抽取六个场景各一帧。PSNR 对 RGB 计算，SSIM 对 8×8 亮度块计算，表中取样本平均。OCR 字符错误率用 Windows OCR 对固定测试行识别，忽略空白与大小写。图像为第一路 480×192 原始像素裁切，PNG 无损嵌入。随机访问从文件中的实际 IDR 开始，先预热 1 次，随后计入文件读取、解码、回读及色彩转换，不含显示。</p>
 </section>
-<footer class="row"><small id="ver"></small><small>本地报告 · 仅含合成画面</small></footer>
+</div>
+<footer class="row"><small id="ver"></small><small id="privacy">本地报告 · 仅含合成画面</small></footer>
 </main><script id="bench" type="application/json">/*PAYLOAD*/</script>
 <script>
 'use strict';
@@ -55,17 +64,59 @@ const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const set=(id,value)=>$(id).innerHTML=value, fmt=(v,d=1,u='')=>Number.isFinite(v)?v.toFixed(d)+u:'—', pct=x=>fmt(x,1,'%');
 const agg=(a,fn)=>{let vs=a.filter(Number.isFinite);return vs.length?fn(vs):undefined}, avg=a=>agg(a,x=>x.reduce((i,j)=>i+j,0)/x.length), max=a=>agg(a,x=>Math.max(...x));
 const label={A:'JPEG 4:4:4',B:'H.264',C:'HEVC',D:'变化 + H.264',E:'变化 + HEVC',F:'变化 + GPU + HEVC'};
-const title=r=>'<span class="badge">'+esc(r.group)+'</span>'+label[r.group], cols=['静止','代码','滚动','聊天','切换','动态'];
-const rows=D.results, diag=D.diag, cases=['单屏 · 720p','单屏 · 4K','双路 · 1080p'], passed=rows.filter(r=>r.status==='ok');
+const title=r=>'<span class="badge">'+esc(r.group)+'</span>'+esc(label[r.group]), cols=['静止','代码','滚动','聊天','切换','动态'];
+const rows=D.results.filter(r=>Object.hasOwn(label,r.group)), diag=D.diag||{}, cases=['单屏 · 720p','单屏 · 4K','双路 · 1080p'], passed=rows.filter(r=>r.status==='ok');
 const table=(h,body)=>'<table><thead><tr>'+h.map(c=>'<th>'+c+'</th>').join('')+'</tr></thead><tbody>'+body.map(a=>'<tr>'+a.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
 const metric=(r,k)=>avg((r.streams||[]).flatMap(s=>s.replay?.samples?.map(x=>x[k])||[]));
 const shots=r=>r.streams?.[0]?.replay?.pictures||[];
 $('sys').textContent=(diag.gpu||rows[0]?.gpu||'—')+'   ·   Windows '+(diag.build||'CI');
 $('date').textContent=new Date(D.ts).toLocaleString('zh-CN',{hour12:false});
 $('ver').textContent='LifeOS Bench   v'+D.version+'   /   '+D.commit.slice(0,10)+'   ·   EXE '+fmt(D.exeSize/1048576,2,' MiB');
-$('save').onclick=()=>{const a=document.createElement('a');a.download='LifeOS-AF-'+D.ts+'.json';a.href=URL.createObjectURL(new Blob([JSON.stringify(D)],{type:'application/json'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)};
+$('save').onclick=()=>{const a=document.createElement('a');a.download=(D.wgcOnly?'LifeOS-WGC-':'LifeOS-AF-')+D.ts+'.json';a.href=URL.createObjectURL(new Blob([JSON.stringify(D)],{type:'application/json'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)};
 $('print').onclick=()=>window.print();
-const stat=(k,n,unit)=>'<div class="stat"><small>'+k+'</small><div class="num">'+n+'</div><small>'+unit+'</small></div>';
+const stat=(k,n,unit)=>'<div class="stat"><small>'+esc(k)+'</small><div class="num">'+esc(n)+'</div><small>'+esc(unit)+'</small></div>';
+const verified=Array.isArray(diag.flags)&&diag.flags.length===72&&diag.flags.every(v=>typeof v==='boolean')&&diag.flags[0]===true;
+function diagnostics(){
+ if(D.smoke)return;
+ const probe=diag.probe||{},trials=diag.trials?.length?diag.trials:[probe];
+ const step=(t,key)=>t.stages?.find(s=>s.name===key);
+ const text=step(probe,'text'),visible=t=>t.status==='ok'&&step(t,'text')?.partial>0;
+ const observed=visible(probe),anyPartial=trials.some(visible);
+ const verdict=t=>t.status!=='ok'?'采集未通过':visible(t)?'已见局部矩形':step(t,'text')?.full>0?'仅见整窗矩形':'未确认局部矩形';
+ const mark=(ok,s)=>'<span class="'+(ok?'':'warn')+'">'+(ok?'<em>'+esc(s)+'</em>':esc(s))+'</span>';
+ const flagText=verified?'720p 预采集已校验':'720p 预采集未通过';
+ const flags=verified?diag.flags.filter(Boolean).length+' / 72 个时刻需保存':'未取得有效信号序列';
+ if(D.wgcOnly){
+   $('af').hidden=true;
+   document.title='LifeOS · WGC 窗口采集诊断';
+   $('heading').textContent='WGC 窗口采集诊断';
+   $('privacy').textContent='仅采集本程序的合成窗口 · 报告不含画面';
+   set('stats',stat('对照测试完成采集',trials.filter(t=>t.status==='ok').length+' / '+trials.length,'单独核对文字变化的矩形范围')+
+     stat('文字变化 · 局部',fmt(text?.partial,0),'所选校验路径 · 矩形数')+
+     stat('文字变化 · 整窗',fmt(text?.full,0),'已排除启动首帧')+
+     stat('720p 信号校验',verified?'通过':'未通过',flags));
+ }
+ $('capture').hidden=false;
+ const report=trials.map(t=>{
+   const counts=name=>{const s=step(t,name);return s?fmt(s.dirty,0)+' / '+fmt(s.samples,0):'—'};
+   const edits=step(t,'text');
+   return [esc(t.label||diag.selected||'窗口校验')+'<br><small>'+esc(t.mode||'—')+'</small>',
+     counts('unchanged'),counts('repaint'),counts('text'),fmt(edits?.partial,0),fmt(edits?.full,0),
+     mark(visible(t),verdict(t))+(t.reason?'<div class="trace warn">'+esc(t.reason)+'</div>':'')+(t.signalError?'<div class="trace warn">'+esc(t.signalError)+'</div>':'')];
+ });
+ const source=D.wgcOnly?'':verified?'720p 的 D–F 使用实测变化序列，4K 与双路使用脚本。':'D–F 全部使用脚本变化事件，不计作 WGC 验证。';
+ const advice=!verified?'请保留此 HTML，排查失败的调用和错误码。仅凭测试窗口报错不能判断系统是否支持整屏采集。':
+   !observed?(anyPartial?'其他窗口配置观测到局部矩形，请对照所选路径。':'请检查窗口重绘范围。收到帧或整窗矩形不足以证明局部更新。'):
+   D.wgcOnly?'可运行完整 A–F 测试，核对 720p 组是否采用实测变化信号。':'仅验证本程序的窗口，未验证整屏采集。';
+ const signalError=diag.reason||(!diag.trials?.length&&probe.reason)||'';
+ set('capture','<header class="pad"><div><h2>Windows Graphics Capture　'+mark(observed,verdict(probe))+'</h2>'+
+   '<p>'+esc(diag.selected||'自有测试窗口')+'　·　'+esc(probe.mode||'模式未确认')+'</p></div><div>'+
+   mark(verified,flagText)+'<p>'+esc(flags)+'</p></div></header>'+
+   (signalError?'<div class="diag-note trace warn">'+esc(signalError)+'</div>':'')+
+   '<div class="scroll">'+table(['窗口配置','静止','重复绘制','修改文字','文字局部矩形','文字整窗矩形','结果与失败调用'],report)+'</div>'+
+   '<p class="note">静止、重复绘制和修改文字列显示上报变化的时段数 / 采样时段数。局部和整窗只统计修改文字阶段的矩形，按单个矩形是否小于窗口区分，排除启动首帧。</p>'+
+   '<div class="diag-note">'+(source?mark(verified,source):'')+'<p>'+esc(advice)+'</p></div>');
+}
 let ci=0,current=[];
 function gallery(){
  const tick=+$('shot').value, choices=current.filter(r=>shots(r).some(p=>p.tick===tick)),selected=choices.find(r=>r.group===$('group').value)||choices.at(-1);
@@ -80,24 +131,24 @@ $('shot').onchange=$('group').onchange=gallery;
 function draw(){
  current=rows.filter(r=>r.case===ci);let good=current.filter(r=>r.bytes>0),base=good.find(r=>r.group==='A'),big=max(good.map(r=>r.bytes)),m=D.cases[ci], cnt=D.ticks*m[2];
  const ready=current.filter(r=>r.status==='ok');
- const mode=ci===0&&diag.flags?'WGC 预采集':'脚本变化事件';
- set('stats',stat(D.smoke?'CI · 仅合成验证':D.complete?'回放验证完成':'运行中',passed.length+' / '+(D.smoke?1:18),'完整通过的测试项')+stat('当前画面',m[0]+'×'+m[1],m[2]+' 路独立画面')+stat('逻辑时长','02:24',cnt+' 次画面采样')+stat('当前回放通过',ready.length+' / '+(D.smoke?1:6),D.smoke?'仅 JPEG 基准':mode));
+ const mode=ci===0&&verified?'WGC 预采集':'脚本变化事件';
+ set('stats',stat(D.smoke?'CI · 仅合成验证':D.complete?'编码 / 回放通过':'编码 / 回放进行中',passed.length+' / '+(D.smoke?1:18),D.smoke?'仅 JPEG 基准':'独立于 WGC 窗口校验')+stat('当前画面',m[0]+'×'+m[1],m[2]+' 路独立画面')+stat('逻辑时长','02:24',cnt+' 次画面采样')+stat('当前回放通过',ready.length+' / '+(D.smoke?1:6),D.smoke?'仅 JPEG 基准':mode));
  set('cases',cases.map((v,i)=>'<button '+(i===ci?'class="active"':'')+(rows.some(r=>r.case===i)?'':' disabled')+'>'+v+'</button>').join(''));
  [...$('cases').children].forEach((b,i)=>b.onclick=()=>{ci=i;draw()});
  $('tag').textContent=D.smoke?'CI 冒烟测试 · 不代表硬件表现':'D / E / F  ·  '+mode;
  $('signal').textContent='压缩数据 · 不含索引';
  set('overview',table(['方案','写入 MiB','折算 MiB/h','有效帧','PSNR dB','SSIM','文字 SSIM','OCR 错误率','回放'],current.map(r=>{
  const err=avg((r.streams||[]).map(s=>s.replay?.ocr?.cer));
- return [title(r),r.bytes?'<span class="bar"><i style="width:'+100*r.bytes/big+'%"></i></span>'+fmt(r.bytes/1048576,2):'—',fmt(r.mbHour),r.count??'—',fmt(metric(r,'psnr'),2),fmt(metric(r,'ssim'),5),fmt(metric(r,'textSsim'),5),pct(err*100),r.status==='ok'?'<em>通过</em>':'<span class="warn">'+(r.status==='partial'?'部分失败':'失败')+'</span>']})));
+ return [title(r),r.bytes?'<span class="bar"><i style="width:'+100*r.bytes/big+'%"></i></span>'+fmt(r.bytes/1048576,2):'—',fmt(r.mbHour),fmt(r.count,0),fmt(metric(r,'psnr'),2),fmt(metric(r,'ssim'),5),fmt(metric(r,'textSsim'),5),pct(err*100),r.status==='ok'?'<em>通过</em>':'<span class="warn">'+(r.status==='partial'?'部分失败':'失败')+'</span>']})));
  let note=[];const pair=(x,y)=>{const a=ready.find(r=>r.group===x),b=ready.find(r=>r.group===y);if(a&&b){let d=100*(1-b.bytes/a.bytes);note.push(y+' 相比 '+x+' 写入量'+(d>=0?'减少 ':'增加 ')+pct(Math.abs(d)))}};pair('A','F');pair('B','D');pair('C','E');pair('E','F');
  $('insight').textContent=note.join('　·　')||'仅比较通过回放验证的结果。缺失原因见实际路径与诊断。';
  gallery();
- set('phases',table(['方案',...cols,'变化过滤','GPU 去重'],good.map(r=>[title(r),...r.byPhase.map(v=>fmt(v/1024)),r.skipped+' 帧',r.filtered+' 帧'])));
+ set('phases',table(['方案',...cols,'变化过滤','GPU 去重'],good.map(r=>[title(r),...r.byPhase.map(v=>fmt(v/1024)),fmt(r.skipped,0)+' 帧',fmt(r.filtered,0)+' 帧'])));
  set('cost',table(['方案','进程 CPU','CPU ms','内存峰值','显存峰值','GPU 峰值','编码引擎','解码引擎','提交 P95 ms','回放 P95 ms'],good.map(r=>[title(r),pct(r.cpuPct),fmt(r.cpuMs,0),fmt(r.peak[0]),fmt(r.peak[1]),pct(r.peak[3]),pct(r.peak[4]),pct(r.readPeak[5]),fmt(r.tickP95,2),fmt(max(r.streams.map(s=>s.replay?.p95)),2)])));
- const w=diag.probe||{};const probe='<details '+(!diag.flags?'open':'')+'><summary>Windows Graphics Capture · '+(D.smoke?'CI 未测试':diag.flags?'已校验 '+diag.flags.length+' 个时刻':'720p 预采集不可用')+'</summary><p>'+esc(diag.reason||w.reason||'')+'</p>'+(w.stages||[]).map(s=>'<p>'+esc(s.name)+' · '+s.dirty+' / '+s.samples+' 次有变化，'+s.regions+' 个区域</p>').join('')+'</details>';
- set('details',probe+current.map(r=>'<details '+(r.status!=='ok'?'open':'')+'><summary>'+title(r)+'　'+esc(r.status)+'</summary>'+(r.reason?'<p class="bad">'+esc(r.reason)+'</p>':'')+(r.streams||[]).map((s,i)=>{
+ set('details',current.map(r=>'<details '+(r.status!=='ok'?'open':'')+'><summary>'+title(r)+'　'+esc(r.status)+'</summary>'+(r.reason?'<p class="bad">'+esc(r.reason)+'</p>':'')+(r.streams||[]).map((s,i)=>{
  const d=s.replay;
- return '<p><em>通道 '+(i+1)+'</em>　'+esc(s.encoder)+'</p><p>解码　'+esc(d?.decoder||s.error)+'</p><p>独立帧序号　'+(r.group==='A'?'每帧独立':esc(s.sync.join(' · ')))+'　 /　回放 P50 '+fmt(d?.p50,2,' ms')+'　 P95 '+fmt(d?.p95,2,' ms')+'</p><p>OCR 原图　'+esc(d?.sourceOcr?.error||d?.sourceOcr?.text||'—')+'　 /　回放　'+esc(d?.ocr?.error||d?.ocr?.text||'—')+'</p>'}).join('')+(r.bytes?'<p>初始化 '+fmt(r.setupMs)+' ms　编码阶段 '+fmt(r.wallMs)+' ms　其中绘制 '+fmt(r.paintMs)+' ms　排空及刷盘 '+fmt(r.drainMs)+' ms　GPU 有效采样 '+r.gpuSamples+'</p>':'')+'</details>').join(''));
+ return '<p><em>通道 '+(i+1)+'</em>　'+esc(s.encoder)+'</p><p>解码　'+esc(d?.decoder||s.error)+'</p><p>独立帧序号　'+(r.group==='A'?'每帧独立':esc(s.sync.join(' · ')))+'　 /　回放 P50 '+fmt(d?.p50,2,' ms')+'　 P95 '+fmt(d?.p95,2,' ms')+'</p><p>OCR 原图　'+esc(d?.sourceOcr?.error||d?.sourceOcr?.text||'—')+'　 /　回放　'+esc(d?.ocr?.error||d?.ocr?.text||'—')+'</p>'}).join('')+(r.bytes?'<p>初始化 '+fmt(r.setupMs)+' ms　编码阶段 '+fmt(r.wallMs)+' ms　其中绘制 '+fmt(r.paintMs)+' ms　排空及刷盘 '+fmt(r.drainMs)+' ms　GPU 有效采样 '+fmt(r.gpuSamples,0)+'</p>':'')+'</details>').join(''));
 }
-draw();
+diagnostics();
+if(!D.wgcOnly)draw();
 </script></body></html>

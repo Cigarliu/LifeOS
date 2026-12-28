@@ -13,26 +13,125 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.
 }
 
+const TRIALS: [&str; 6] = [
+    "0 · 旧版工具窗口",
+    "1 · 增加 DwmFlush",
+    "2 · 移除 TOOLWINDOW",
+    "3 · 再移除 NOACTIVATE",
+    "4 · 已是 ReportOnly 时跳过写入",
+    "5 · 再保留系统光标设置",
+];
+
+fn partial(row: &Value) -> bool {
+    row["status"] == "ok"
+        && row["stages"].as_array().is_some_and(|stages| {
+            stages
+                .iter()
+                .any(|s| s["name"] == "text" && s["partial"].as_u64().unwrap_or(0) > 0)
+        })
+}
+
 pub fn probe() -> Value {
     let p = Platform::new(false);
-    let diagnostic = p
-        .probe()
-        .unwrap_or_else(|e| json!({"status":"unavailable","reason":e}));
+    let mut trials: Vec<Value> = TRIALS
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            let mut row = p
+                .probe(i as i32)
+                .unwrap_or_else(|e| json!({"status":"unavailable","reason":e}));
+            row["label"] = json!(label);
+            println!(
+                "   {label}   {}   {}",
+                row["status"].as_str().unwrap_or("?"),
+                row["reason"].as_str().unwrap_or("")
+            );
+            row
+        })
+        .collect();
     let seq: Vec<_> = (0..N).map(|i| scene(i, 0)).collect();
-    let mut result = json!({"gpu":p.name,"build":build(),"probe":diagnostic});
-    match p.signals(&seq) {
-        Ok(flags)
-            if flags.len() == N
-                && (0..N).all(|t| {
-                    flags[t] || (t > 0 && (seq[t].0, seq[t].1) == (seq[t - 1].0, seq[t - 1].1))
-                }) =>
-        {
-            result["flags"] = json!(flags)
+    let mut result = json!({"gpu":p.name,"build":build()});
+    // Prefer the regular top-level window. Keep full-frame-only calibration
+    // results distinct from actual evidence of partial damage.
+    let preference = [4usize, 3, 2, 1, 0, 5];
+    let mut chosen = None;
+    let mut last_error = None;
+    for want_partial in [true, false] {
+        for i in preference {
+            if trials[i]["status"] != "ok" || partial(&trials[i]) != want_partial {
+                continue;
+            }
+            let err = match p.signals(i as i32, &seq) {
+                Ok(flags) if verified(&flags, &seq) => {
+                    result["flags"] = json!(flags);
+                    result["selected"] = json!(TRIALS[i]);
+                    chosen = Some(i);
+                    break;
+                }
+                Ok(_) => "720p / WGC missed a known edit".to_string(),
+                Err(e) => format!("720p / {e}"),
+            };
+            trials[i]["signalError"] = json!(&err);
+            last_error = Some(err);
         }
-        Ok(_) => result["reason"] = json!("WGC missed a known edit"),
-        Err(e) => result["reason"] = json!(e),
+        if chosen.is_some() {
+            break;
+        }
     }
+    let representative = chosen.unwrap_or_else(|| {
+        preference
+            .into_iter()
+            .find(|&i| partial(&trials[i]))
+            .unwrap_or(4)
+    });
+    if chosen.is_none() {
+        result["reason"] = json!(
+            last_error.unwrap_or_else(|| trials[representative]["reason"]
+                .as_str()
+                .unwrap_or("WGC calibration failed")
+                .to_string())
+        );
+    }
+    result["probe"] = trials[representative].clone();
+    result["trials"] = Value::Array(trials);
     result
+}
+
+#[test]
+fn full_damage_is_not_partial() {
+    assert!(!partial(
+        &json!({"status":"ok","stages":[{"name":"text","full":6,"partial":0}]})
+    ));
+    assert!(!partial(
+        &json!({"status":"ok","stages":[{"name":"repaint","partial":1}]})
+    ));
+    assert!(partial(
+        &json!({"status":"ok","stages":[{"name":"text","partial":2}]})
+    ));
+}
+
+#[test]
+fn wgc_calibration_reports_a_stage_or_real_frames() {
+    // A server session may have no DWM. This test verifies reproducibility of
+    // the diagnostic, never substitutes WARP data for user hardware results.
+    let p = Platform::new(true);
+    for i in 0..TRIALS.len() as i32 {
+        let row = p.probe(i).unwrap();
+        println!("WARP / WGC trial {i}  {row}");
+        if row["status"] == "ok" {
+            let stages = row["stages"].as_array().unwrap();
+            assert_eq!(stages.len(), 3);
+            assert!(stages[2]["frames"].as_u64().unwrap() > 0);
+            for stage in stages {
+                assert_eq!(
+                    stage["regions"].as_u64().unwrap(),
+                    stage["partial"].as_u64().unwrap() + stage["full"].as_u64().unwrap()
+                );
+            }
+        } else {
+            assert!(row["reason"].as_str().unwrap_or("").contains(" / "));
+        }
+    }
 }
 #[derive(Default)]
 struct Stats {

@@ -20,6 +20,7 @@ fn main() {
     b.compile("lab");
     for lib in [
         "d3d11",
+        "dwmapi",
         "dxgi",
         "d3dcompiler",
         "user32",

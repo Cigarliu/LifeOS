@@ -56,18 +56,32 @@ jobs:
             node --check smoke/script.js
             if ($LASTEXITCODE) {throw 'HTML script has syntax errors'}
           }
+      - name: Validate standalone WGC report (no desktop images)
+        run: |
+          ./target/release/lifeos-bench.exe --wgc --no-open
+          if ($LASTEXITCODE) { throw 'WGC worker failed' }
+          $f = Get-ChildItem target/release/results/LifeOS-WGC-*.html | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          $s = Get-Content $f.FullName -Raw -Encoding utf8
+          $js = [regex]::Match($s, '(?s)<script id="bench" type="application/json">(.*?)</script>').Groups[1].Value
+          $d = $js | ConvertFrom-Json
+          if (!$d.complete -or !$d.wgcOnly -or $d.results.Count -ne 0 -or $d.diag.trials.Count -ne 6 -or ($js -match 'data:image')) {throw 'Invalid WGC-only report'}
+          foreach ($t in $d.diag.trials) {
+            if ($t.status -eq 'ok' -and $t.stages.Count -ne 3) {throw 'Missing damage measurements'}
+            if ($t.status -ne 'ok' -and !$t.reason) {throw 'Missing diagnostic reason'}
+          }
       - name: Package portable x64
         run: |
           New-Item -Type Directory dist | Out-Null
           Copy-Item target/release/lifeos-bench.exe dist/LifeOS-Bench.exe
           Copy-Item README.md dist/README.md
+          (Get-Content Check-WGC.cmd) | Set-Content dist/Check-WGC.cmd -Encoding ascii
           $hash = (Get-FileHash dist/LifeOS-Bench.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  LifeOS-Bench.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
           "Windows x64 executable $((Get-Item dist/LifeOS-Bench.exe).Length) bytes. SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
           "WARP and CPU fixtures are CI tests. Real hardware and WGC are evaluated on the user's own desktop." >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-Bench-0.2.0-Windows-x64
+          name: LifeOS-Bench-0.2.1-Windows-x64
           path: tools/bench/dist/
           if-no-files-found: error
           retention-days: 30

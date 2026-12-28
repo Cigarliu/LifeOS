@@ -40,10 +40,10 @@ extern "C" {
     fn diff_new(dev: Ptr, w: i32, h: i32, err: *mut u8, cap: i32) -> Ptr;
     fn diff_test(d: Ptr, t: Ptr, err: *mut u8, cap: i32) -> i32;
     fn diff_free(d: Ptr);
-    fn wgc_new(dev: Ptr, w: i32, h: i32, err: *mut u8, cap: i32) -> Ptr;
+    fn wgc_new(dev: Ptr, w: i32, h: i32, variant: i32, err: *mut u8, cap: i32) -> Ptr;
     fn wgc_next(c: Ptr, bgra: *const u8, stride: i32, present: i32, err: *mut u8, cap: i32) -> i32;
     fn wgc_free(c: Ptr);
-    fn wgc_probe(dev: Ptr, json: *mut u8, cap: i32) -> i32;
+    fn wgc_probe(dev: Ptr, variant: i32, json: *mut u8, cap: i32) -> i32;
 }
 struct Handle(Ptr, unsafe extern "C" fn(Ptr));
 impl Drop for Handle {
@@ -110,15 +110,19 @@ impl Platform {
         unsafe { sample(self.p.0, s.as_mut_ptr()) }
         s
     }
-    pub fn probe(&self) -> Result<Value, String> {
+    pub fn probe(&self, variant: i32) -> Result<Value, String> {
         let mut buf = [0; 8192];
-        unsafe { wgc_probe(self.device()?, buf.as_mut_ptr(), 8192) };
+        unsafe { wgc_probe(self.device()?, variant, buf.as_mut_ptr(), 8192) };
         serde_json::from_str(&msg(&buf)).map_err(|_| "WGC probe returned no valid data".into())
     }
-    pub fn signals(&self, sequence: &[(usize, usize, bool)]) -> Result<Vec<bool>, String> {
+    pub fn signals(
+        &self,
+        variant: i32,
+        sequence: &[(usize, usize, bool)],
+    ) -> Result<Vec<bool>, String> {
         let mut e = [0; 1024];
         let c = handle(
-            unsafe { wgc_new(self.device()?, 1280, 720, e.as_mut_ptr(), 1024) },
+            unsafe { wgc_new(self.device()?, 1280, 720, variant, e.as_mut_ptr(), 1024) },
             wgc_free,
             &e,
         )?;
