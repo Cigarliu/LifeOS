@@ -511,7 +511,7 @@ mod tests {
         if std::env::var_os("GITHUB_ACTIONS").is_some() {
             // Only the ephemeral single-screen Windows runner. No recording,
             // files, logs of pixels, or software HEVC pretending to be hardware.
-            for _ in 0..2 {
+            for _ in 0..6 {
                 let desk = Desktop::open(&d, true).unwrap();
                 let dim = desk.sizes[0];
                 let a = desk.take(0, d.alloc(dim).unwrap()).unwrap();
@@ -526,6 +526,12 @@ mod tests {
                 println!("Windows WARP monitor acquisition + idle reuse verified {dim:?}");
             }
             assert!(Desktop::open(&d, false).is_err());
+            drop(gates);
+            drop(pairs);
+            drop(d);
+            // Catch asynchronous faults after releasing the final device.
+            thread::sleep(Duration::from_millis(500));
+            println!("WGC device and apartment teardown verified");
         }
     }
 }

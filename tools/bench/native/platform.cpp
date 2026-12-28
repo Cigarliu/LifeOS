@@ -30,8 +30,9 @@ struct Platform{
     bool com=false,mf=false;
     ~Platform(){
         if(query)PdhCloseQuery(query);
-        adapter.Reset();context.Reset();d.Reset();
+        if(context){context->ClearState();context->Flush();}
         if(mf)MFShutdown();
+        adapter.Reset();context.Reset();d.Reset();
         if(com)RoUninitialize();
     }
     bool setup(bool warp){

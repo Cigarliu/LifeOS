@@ -5,7 +5,9 @@
 #endif
 #include "lab.h"
 #include <windows.h>
+#include <dwmapi.h>
 #include <d3d11_4.h>
+#include <dxgi1_2.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <winrt/Windows.Foundation.h>
@@ -128,9 +130,20 @@ struct Wake {
 struct Guards {
     DPI_AWARENESS_CONTEXT dpi = nullptr;
     com_ptr<ID3D11Multithread> threads;
-    BOOL prior = FALSE;
+    com_ptr<IDXGIDevice2> queue;
     ~Guards() {
-        if (threads) threads->SetMultithreadProtected(prior);
+        // Sessions and frame pools have already been released. Retain the
+        // multithread-protected device and apartment until the compositor and
+        // immediate queue have processed the release of the last frame.
+        if (queue) {
+            DwmFlush();
+            HANDLE drained = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (drained) {
+                if (SUCCEEDED(queue->EnqueueSetEvent(drained))) WaitForSingleObject(drained,2000);
+                CloseHandle(drained);
+            }
+            DwmFlush();
+        }
         if (dpi) SetThreadDpiAwarenessContext(dpi);
         winrt::clear_factory_cache();
     }
@@ -307,7 +320,8 @@ struct Desktop {
         d->GetImmediateContext(ctx.put());
         step = "ID3D11Multithread.QueryInterface";
         guards.threads = ctx.as<ID3D11Multithread>();
-        guards.prior = guards.threads->SetMultithreadProtected(TRUE);
+        guards.threads->SetMultithreadProtected(TRUE);
+        guards.queue = d.as<IDXGIDevice2>();
         step = "IDXGIDevice.QueryInterface";
         auto dxgi = d.as<IDXGIDevice>();
         com_ptr<::IInspectable> wrapped;
