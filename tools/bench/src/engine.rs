@@ -118,6 +118,12 @@ fn wgc_calibration_reports_a_stage_or_real_frames() {
     for i in 0..TRIALS.len() as i32 {
         let row = p.probe(i).unwrap();
         println!("WARP / WGC trial {i}  {row}");
+        if i == 4 && std::env::var_os("GITHUB_ACTIONS").is_some() {
+            assert!(
+                partial(&row),
+                "ordinary HWND did not yield any partial text updates: {row}"
+            );
+        }
         if row["status"] == "ok" {
             let stages = row["stages"].as_array().unwrap();
             assert_eq!(stages.len(), 3);
@@ -132,21 +138,12 @@ fn wgc_calibration_reports_a_stage_or_real_frames() {
             assert!(row["reason"].as_str().unwrap_or("").contains(" / "));
         }
     }
-}
-// WARP exercises the actual WGC HWND path even when the Windows runner has
-// no hardware video adapter. No scripted input is accepted for this check.
-#[test]
-fn wgc_full_sequence_on_ci_desktop() {
+    // Use one continuous platform lifetime, as in the actual probe worker.
+    // The hosted runner has a compositor but no physical GPU.
     if std::env::var_os("GITHUB_ACTIONS").is_none() {
-        println!("CI interactive desktop test only. Run --wgc locally for the hardware path.");
         return;
     }
-    let p = Platform::new(true);
-    let check = p.probe(4).unwrap();
-    assert!(
-        partial(&check),
-        "ordinary HWND did not yield any partial text updates: {check}"
-    );
+    println!("WARP / WGC 720p sequence starting");
     let seq: Vec<_> = (0..N).map(|i| scene(i, 0)).collect();
     let flags = p.signals(4, &seq).expect("720p WGC validation");
     assert!(verified(&flags, &seq), "WGC missed a known edit");

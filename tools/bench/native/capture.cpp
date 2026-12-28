@@ -208,7 +208,14 @@ struct Diff {
 
 struct Apartment {
     HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
-    ~Apartment() { if (SUCCEEDED(hr)) RoUninitialize(); }
+    ~Apartment() {
+        // The single capture worker owns all projected objects. Do not leave
+        // cached factories alive after its COM apartment is torn down.
+        if (SUCCEEDED(hr)) {
+            winrt::clear_factory_cache();
+            RoUninitialize();
+        }
+    }
 };
 
 struct ProbeWindow {
