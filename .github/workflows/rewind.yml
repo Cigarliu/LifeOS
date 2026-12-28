@@ -35,3 +35,19 @@ jobs:
           cargo fmt --check
           if ($LASTEXITCODE) {exit 1}
           cargo test --locked -- --nocapture
+      - name: Exercise native overlay and capture only synthetic content
+        run: |
+          $paths = @("${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application","$env:LocalAppData\Microsoft\EdgeWebView\Application")
+          if (!($paths | Where-Object {Test-Path $_})) {
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile wv.exe
+            if ((Get-AuthenticodeSignature .\wv.exe).Status -ne 'Valid') {throw 'Runtime signature'}
+            Start-Process .\wv.exe -ArgumentList '/silent /install' -Wait
+          }
+          cargo test --locked --lib webview_snapshots -- --ignored --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          if ((Get-ChildItem target/evidence/*.png).Count -ne 3) {throw 'Missing screenshots'}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: UI-evidence
+          path: app/target/evidence/*.png

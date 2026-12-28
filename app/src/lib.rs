@@ -53,3 +53,50 @@ mod tests {
         assert!(crypt(&blob, false).is_err());
     }
 }
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "Requires desktop WebView2, captures only in-memory test surfaces"]
+fn webview_snapshots() {
+    use std::ffi::CString;
+    extern "C" {
+        fn shell(
+            page: *const i8,
+            folder: *const u16,
+            dir: *const u16,
+            cb: extern "C" fn(*const i8),
+        ) -> i32;
+    }
+    extern "C" fn ignore(_: *const i8) {}
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join("evidence");
+    std::fs::create_dir_all(&root).unwrap();
+    let page = include_str!("../ui/index.html")
+        .replace(
+            "const bridge=window.chrome.webview;",
+            &(include_str!("../qa/fixture.js").to_owned() + "\nconst bridge=fixture;"),
+        )
+        .replace(
+            "</script>",
+            &(include_str!("../qa/smoke.js").to_owned() + "\n</script>"),
+        );
+    let wide = |p: std::path::PathBuf| {
+        p.to_string_lossy()
+            .encode_utf16()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let page = CString::new(page).unwrap();
+    assert_eq!(
+        unsafe {
+            shell(
+                page.as_ptr(),
+                wide(root.with_file_name("qa-profile")).as_ptr(),
+                wide(root).as_ptr(),
+                ignore,
+            )
+        },
+        0
+    );
+}
