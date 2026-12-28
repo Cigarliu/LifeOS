@@ -21,7 +21,10 @@ if (!$Exe) {
     $Exe = Join-Path $target 'release/lifeos.exe'
 }
 $binary = Get-Item -LiteralPath $Exe
-if ($binary.PSIsContainer -or $binary.LinkType -or $binary.Length -eq 0) { throw 'Invalid build output.' }
+# Cargo's release path may be an NTFS hard link to its hashed output.
+# Reject reparse points (symlinks/junctions), not normal hard-linked PE files.
+Write-Host "Build output size $($binary.Length) link type '$($binary.LinkType)'"
+if ($binary.PSIsContainer -or ($binary.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $binary.Length -eq 0) { throw 'Invalid build output.' }
 $readme = Get-Item -LiteralPath (Join-Path $root 'README.md')
 if ($readme.LinkType -or $readme.PSIsContainer) { throw 'Expected an ordinary README.md.' }
 $manifestText = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw
@@ -119,7 +122,9 @@ try {
     $app = Join-Path $portable 'LifeOS.exe'
     $report = Join-Path $outputDir 'SelfTest.txt'
     Copy-Item -LiteralPath $binary.FullName -Destination $app
-    $proc = Start-Process -FilePath $app -WorkingDirectory $work -ArgumentList @('--self-test', ('"' + $report + '"')) -Wait -PassThru
+    $proc = Start-Process -FilePath $app -WorkingDirectory $work -ArgumentList @('--self-test', ('"' + $report + '"')) -PassThru
+    if (!$proc.WaitForExit(90000)) { $proc.Kill(); $proc.WaitForExit(); throw 'Self-test timed out' }
+    if (Test-Path -LiteralPath $report -PathType Leaf) { Write-Host (Get-Content -Raw -LiteralPath $report) }
     if ($proc.ExitCode -ne 0 -or !(Test-Path -LiteralPath $report -PathType Leaf)) {
         throw "Self-test failed or did not write a report. Exit code $($proc.ExitCode)."
     }
@@ -127,7 +132,6 @@ try {
     if (!$results -or $results -notmatch '(?m)^SELF-TEST PASS\s*$' -or $results -match '(?im)^\s*(error|fail(?:ed|ure)?)\b') {
         throw 'Missing synthetic smoke-test success marker or report indicates an error.'
     }
-    Write-Host $results
     Copy-Item -LiteralPath $readme.FullName -Destination (Join-Path $portable 'README.md')
     $manual = @'
 # LifeOS 交互验收

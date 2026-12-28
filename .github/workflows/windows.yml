@@ -7,7 +7,7 @@ permissions:
   contents: read
 concurrency:
   group: windows-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   desktop:
     runs-on: windows-2025
@@ -34,6 +34,7 @@ jobs:
       - name: Validate and package
         run: ./scripts/package.ps1
       - name: GPUI desktop probe on synthetic history
+        if: ${{ !cancelled() && hashFiles('target/release/lifeos.exe') != '' }}
         id: window
         continue-on-error: true
         run: ./scripts/check-ui.ps1
