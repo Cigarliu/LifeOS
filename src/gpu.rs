@@ -7,7 +7,7 @@ use windows::{
     core::{s, w, Interface, GUID, HRESULT},
     Win32::{
         Foundation::{FreeLibrary, HMODULE},
-        Graphics::Dxgi::DXGI_ADAPTER_DESC,
+        Graphics::Dxgi::{DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE},
         Media::MediaFoundation::{
             IMFActivate, IMFAttributes, MFMediaType_Video, MFVideoFormat_H264, MFSTARTUP_LITE,
             MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE,
@@ -20,13 +20,18 @@ use windows::{
     },
 };
 
-pub(super) fn describe(desc: &DXGI_ADAPTER_DESC) -> String {
+pub(super) fn describe(desc: &DXGI_ADAPTER_DESC1) -> (String, bool) {
     let len = desc
         .Description
         .iter()
         .position(|v| *v == 0)
         .unwrap_or(desc.Description.len());
     let name = String::from_utf16_lossy(&desc.Description[..len]);
+    let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+        || (desc.VendorId, desc.DeviceId) == (0x1414, 0x008c);
+    if crate::model::software_adapter(&name, software) {
+        return (format!("{name} · 软件设备"), true);
+    }
     let luid = ((desc.AdapterLuid.HighPart as u64) << 32) | desc.AdapterLuid.LowPart as u64;
 
     // Avoid loading MF on each window focus change.
@@ -41,10 +46,11 @@ pub(super) fn describe(desc: &DXGI_ADAPTER_DESC) -> String {
         *cache = Some((luid, count));
         count
     });
-    match result {
+    let label = match result {
         Some(n) => format!("{name} · H.264 硬编候选 {n}（未启用）"),
         None => format!("{name} · 硬编检测不可用"),
-    }
+    };
+    (label, false)
 }
 
 struct Platform(HMODULE);
@@ -357,6 +363,7 @@ impl TileFilter {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+    use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIDevice};
 
     // WARP can run the production compute shader on a headless Windows CI
     // worker. No window, user data, capture session or physical GPU is needed.
@@ -379,6 +386,9 @@ mod tests {
         }
         let device = device.unwrap();
         let ctx = ctx.unwrap();
+        let dxgi: IDXGIDevice = device.cast()?;
+        let desc = unsafe { dxgi.GetAdapter()?.cast::<IDXGIAdapter1>()?.GetDesc1()? };
+        assert!(describe(&desc).1, "WARP must be labeled as software");
         // Odd dimensions exercise partial tiles, overlapping stripes, and the
         // last UAV's offset. The second case is shorter than one tile.
         for (width, height) in [(131, 589), (27, 9)] {

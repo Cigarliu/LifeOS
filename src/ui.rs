@@ -206,8 +206,10 @@ impl View {
                 format!(
                     "{} · {}",
                     s.device_name,
-                    if s.is_software_emulated {
+                    if software_adapter(&s.device_name, s.is_software_emulated) {
                         "软件渲染"
+                    } else if s.device_name.trim().is_empty() {
+                        "渲染设备未知"
                     } else {
                         "硬件渲染"
                     }

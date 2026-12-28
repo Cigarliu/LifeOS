@@ -23,8 +23,8 @@ use windows::{
             Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN},
             Direct3D11::*,
             Dxgi::{
-                Common::DXGI_FORMAT_B8G8R8A8_UNORM, CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice,
-                IDXGIFactory1,
+                Common::DXGI_FORMAT_B8G8R8A8_UNORM, CreateDXGIFactory1, IDXGIAdapter,
+                IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
             },
             Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST},
         },
@@ -61,6 +61,7 @@ pub struct Grabber {
     winrt_device: IDirect3DDevice,
     staging: Option<ID3D11Texture2D>,
     filter: Option<gpu::TileFilter>,
+    software: bool,
     previous_cpu: Option<u64>,
     size: SizeInt32,
     next_read: Instant,
@@ -168,8 +169,8 @@ impl Grabber {
             }
         }
         let dxgi: IDXGIDevice = device.cast()?;
-        let desc = unsafe { dxgi.GetAdapter()?.GetDesc()? };
-        let gpu = gpu::describe(&desc);
+        let desc = unsafe { dxgi.GetAdapter()?.cast::<IDXGIAdapter1>()?.GetDesc1()? };
+        let (gpu, software) = gpu::describe(&desc);
         let winrt_device: IDirect3DDevice =
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
@@ -227,6 +228,7 @@ impl Grabber {
             avoided: 0,
             bytes_read: 0,
             filter: gpu::TileFilter::new(&device, size.Width as u32, size.Height as u32).ok(),
+            software,
             size,
             next_read: Instant::now(),
             description: format!("WGC · D3D11 · {gpu} · {pacing} 800 ms"),
@@ -248,12 +250,12 @@ impl Grabber {
     }
 
     pub fn status(&self) -> String {
-        let mode = if self.filter.is_some() {
-            "GPU 分块去重"
-        } else {
-            "CPU 去重"
+        let mode = match (&self.filter, self.software) {
+            (None, _) => "CPU 去重",
+            (Some(_), true) => "软件 D3D11 分块去重",
+            (Some(_), false) => "GPU 分块去重",
         };
-        format!("{} · {mode}\n最近窗口会话  {}×{}   /   采样 {}   /   GPU 跳过 {}   /   图像读回 {:.1} MiB",self.description,self.size.Width,self.size.Height,self.sampled,self.avoided,self.bytes_read as f64/1048576.)
+        format!("{} · {mode}\n最近窗口会话  {}×{}   /   采样 {}   /   跳过读回 {}   /   图像读回 {:.1} MiB",self.description,self.size.Width,self.size.Height,self.sampled,self.avoided,self.bytes_read as f64/1048576.)
     }
 
     pub fn poll(&mut self) -> Result<Option<Sample>, String> {

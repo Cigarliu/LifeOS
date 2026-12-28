@@ -1,5 +1,19 @@
-//! Platform-independent time navigator. The film strip indexes saved moments,
+//! Platform-independent diagnostics and navigation. The film strip indexes saved moments,
 //! never implies continuous video across a recording gap.
+// Some GPUI backends report false even when using Microsoft's WARP adapter.
+pub fn software_adapter(name: &str, reported: bool) -> bool {
+    let name = name.to_ascii_lowercase();
+    reported
+        || [
+            "basic render driver",
+            "basic display adapter",
+            "microsoft warp",
+            "microsoft 基本呈现驱动程序",
+            "microsoft 基本显示适配器",
+        ]
+        .iter()
+        .any(|s| name.contains(s))
+}
 pub fn canonical(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_whitespace())
@@ -37,6 +51,15 @@ pub fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn renderer_diagnostics() {
+        assert!(software_adapter("Microsoft Basic Render Driver", false));
+        assert!(software_adapter("MICROSOFT BASIC DISPLAY ADAPTER", false));
+        assert!(software_adapter("Microsoft 基本呈现驱动程序", false));
+        assert!(software_adapter("unrecognized software adapter", true));
+        assert!(!software_adapter("NVIDIA GeForce RTX 5060 Ti", false));
+        assert!(!software_adapter("Intel(R) Iris(R) Xe Graphics", false));
+    }
     #[test]
     fn terms() {
         let h = canonical("ZhiHeng.exe\n知 衡 · --max-model-len 1024");

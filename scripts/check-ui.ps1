@@ -17,6 +17,7 @@ try {
     if (!(Test-Path $report)) { throw "No GPUI result, exit $($p.ExitCode)" }
     $text=Get-Content -Raw -Encoding utf8 $report
     Write-Host $text
+    if ($text -match 'Basic (Render Driver|Display Adapter).*硬件渲染') {throw 'Software adapter was labeled as hardware'}
     if ($p.ExitCode -ne 0 -or $text -notmatch '(?m)^UI CHECK PASS\s*$') {throw 'GPUI probe incomplete'}
 } finally {
     Remove-Item -Recurse -Force -LiteralPath $base
