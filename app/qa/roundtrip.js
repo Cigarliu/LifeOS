@@ -29,10 +29,10 @@
  $('star').click();await expect('pin both',()=>bookmarks.some(x=>x.m===2));
  query.value='needle';startSearch();
  await expect('find OCR',()=>document.querySelectorAll('.hit').length===1);
- document.querySelector('[data-app="app/demo1"]').click();
- await expect('wrong app filtered',()=>document.querySelector('.noresult'));
- document.querySelector('[data-app="app/demo0"]').click();
- await expect('matching app and OCR',()=>document.querySelectorAll('.hit').length===1);
+ document.querySelector('#appStrip button[data-scope="app/demo1"]').click();
+ await expect('wrong app filtered',()=>selectedApp==='app/demo1'&&document.querySelector('.noresult'));
+ document.querySelector('#appStrip button[data-scope="app/demo0"]').click();
+ await expect('matching app and OCR',()=>selectedApp==='app/demo0'&&document.querySelectorAll('.hit').length===1);
  document.querySelector('.hit').click();
  await expect('return to indexed frame',()=>!searching&&screen===0&&ready('first',b));
  $('more').click();document.querySelector('[data-act="pause"]').click();

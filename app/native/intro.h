@@ -75,7 +75,8 @@ inline void begin(HWND host,RECT r,ULONGLONG at) {
     if(!SetTimer(host,tick,16,nullptr))finish();
 }
 inline void behind(){
-    if(cover)opacity(255);
+    // Keep the underlying WebView eligible for painting while the cover is up.
+    if(cover)opacity(254);
     SetWindowPos(owner,cover?cover:HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }
 inline void enter(){

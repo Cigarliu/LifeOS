@@ -298,7 +298,11 @@ function signalPaint(){
  if(signaled)return;
  signaled=true;
  // Give the compositor a painted frame underneath the owned Win32 cover.
- requestAnimationFrame(()=>requestAnimationFrame(()=>window.chrome?.webview?.postMessage('painted')))
+ // A completely occluded WebView can throttle animation frames.
+ let submitted=false;
+ const finish=()=>{if(!submitted){submitted=true;window.chrome?.webview?.postMessage('painted')}};
+ const fallback=setTimeout(finish,180);
+ requestAnimationFrame(()=>requestAnimationFrame(()=>{clearTimeout(fallback);finish()}));
 }
 function load(data){
  state=data;stop();pending.clear();busy=null;
@@ -318,7 +322,7 @@ function load(data){
  spans=short?[30,120,300,600]:[600,1800,3600,Math.max(7200,(now-day0)*1.05)];
  steps=short?[5,15,30,60]:[60,180,300,Math.ceil(spans[3]/600)*60];
  scales=short?['30 秒','2 分钟','5 分钟','10 分钟']:['10 分钟','30 分钟','1 小时','全部'];
- if(initial){pos=now;zoom=short?0:1}
+ if(initial){pos=now;zoom=short?0:1;if(hit(0,pos).k==='idle'&&hit(1,pos).k!=='idle')screen=1}
  for(const id of ['star','play','when','speed','scale','fit'])$(id).disabled=!data.runs.length;
  if(!lanes[1].length)screen=0;
  for(const id of ['first','second']){const el=$(id);el.replaceChildren();el.removeAttribute('data-key')}
@@ -328,7 +332,7 @@ function load(data){
  track=0;go(pos);
  if(!signaled&&$('first').dataset.key==='idle')signalPaint();
  if(entryInfo)state.diag['回溯呼出']=entryInfo;
- if(inSettings())preferences(false);
+ if(wantPreferences)preferences();else if(inSettings())preferences(false);
  if(data.error)notice('记录未就绪 · 请查看硬件诊断');
  initial=false;
 }
@@ -575,7 +579,7 @@ async function measured(d){
    $('progress').textContent='定位失败 · '+e.message;state.diag['随机定位']='未通过 · '+e.message;probe=null
  }
 }
-let startup=null, moving=false,moveNote='',entryInfo='';
+let startup=null, moving=false,wantPreferences=false,moveNote='',entryInfo='';
 const inSettings=()=>$('prefs')&&!$('help').hidden;
 function updateLogin(code){
  startup=code;
@@ -586,6 +590,8 @@ function updateLogin(code){
  $('loginInfo').textContent=code==null?'读取启动项…':code===2?'已被 Windows 禁用，请在系统启动应用中检查':code===3?'系统策略要求启动':code===4?'启动项指向其他位置，可关闭后重新开启':code===-2?'路径超过 260 字符，请移至较短目录':code<0?'无法访问启动项，请检查系统策略':on?'已注册，登录后进入托盘，沿用暂停状态':'仅手动启动时运行';
 }
 function preferences(refresh=true){
+ if(!lanes){wantPreferences=true;return}
+ wantPreferences=false;
  const p=state.prefs||{days:7,gib:2,folder:''},b=state.border;
  const toggle=(id,label,on)=>'<button class="switch" id="'+id+'" role="switch" aria-label="'+label+'" aria-checked="'+!!on+'"></button>';
  const fields=(id,list,current,unit)=>'<select aria-label="'+(id==='days'?'保留时间':'保留容量')+'" id="'+id+'">'+list.map(n=>'<option value="'+n+'" '+(n===current?'selected':'')+'>'+n+' '+unit+'</option>').join('')+'</select>';
@@ -687,10 +693,10 @@ function appStrip(){
  if(strip.hidden)return;
  const codes=ordered.slice(0,5);
  if(selectedApp&&!codes.includes(selectedApp))codes.unshift(selectedApp);
- const chip=k=>'<button data-app="'+esc(k)+'" class="'+(selectedApp===k?'chosen':'')+'" aria-pressed="'+(selectedApp===k)+'">'+(k?ico(k,18):symbol('display',17))+'<b>'+(k?APPS[k][0]:'全部应用')+'</b></button>';
+ const chip=k=>'<button data-scope="'+esc(k)+'" class="'+(selectedApp===k?'chosen':'')+'" aria-pressed="'+(selectedApp===k)+'">'+(k?ico(k,18):symbol('display',17))+'<b>'+(k?APPS[k][0]:'全部应用')+'</b></button>';
  strip.innerHTML=['',...codes].map(chip).join('');
  const change=k=>{selectedApp=k;appStrip();results()};
- strip.querySelectorAll('button').forEach(el=>el.onclick=()=>change(selectedApp===el.dataset.app?'':el.dataset.app));
+ strip.querySelectorAll('button').forEach(el=>el.onclick=()=>change(selectedApp===el.dataset.scope?'':el.dataset.scope));
  if(ordered.length>5){
    const select=document.createElement('select');select.id='appSelect';select.setAttribute('aria-label','按应用筛选');
    select.innerHTML='<option value="">更多应用 · '+ordered.length+'</option>'+ordered.sort((a,b)=>APPS[a][0].localeCompare(APPS[b][0])).map(k=>'<option value="'+esc(k)+'">'+APPS[k][0]+'</option>').join('');

@@ -65,8 +65,8 @@ struct Art {
             auto coverage=[&](float left){
                 float u=x-left;
                 float d=std::max(u-22.f,.8f*y-.6f*(u-6.f));
-                if(u<6)d=std::sqrt(sq(u-6)+sq(y));
-                if(u>22&&y>12)d=std::sqrt(sq(u-22)+sq(y-12));
+                if((u-6)*.8f+y*.6f<0)d=std::sqrt(sq(u-6)+sq(y));
+                if((u-22)*.8f+(y-12)*.6f>0&&y>12)d=std::sqrt(sq(u-22)+sq(y-12));
                 return ramp(.5f+(4.6f-d)*scale);
             };
             float a=coverage(-25), b=coverage(-3);
