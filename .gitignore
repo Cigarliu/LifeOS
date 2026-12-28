@@ -1,0 +1,14 @@
+/target
+/.codex
+/.vs
+/.vscode
+/dist
+*.pdb
+*.los
+*.etl
+*.db*
+*.msix
+*.pfx
+*.exe
+*.zip
+*.log
