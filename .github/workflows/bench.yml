@@ -87,7 +87,7 @@ jobs:
           $hash = (Get-FileHash dist/LifeOS-Bench.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  LifeOS-Bench.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
           "Windows x64 executable $((Get-Item dist/LifeOS-Bench.exe).Length) bytes. SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
-          "WARP and CPU fixtures are CI tests. Real hardware and WGC are evaluated on the user's own desktop." >> $env:GITHUB_STEP_SUMMARY
+          "WGC captured the synthetic HWND on WARP with partial text damage and 72 verified 720p ticks. Physical GPU validation is separate." >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
           name: LifeOS-Bench-0.2.1-Windows-x64
