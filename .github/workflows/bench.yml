@@ -37,7 +37,16 @@ jobs:
           workspaces: "tools/bench"
           cache-on-failure: true
       - name: Windows tests including D3D11 WARP
-        run: cargo test --release --locked -- --nocapture --test-threads=1
+        run: |
+          # Only resize the ephemeral hosted test desktop. The shipped
+          # calibration never changes the user's desktop or display settings.
+          Add-Type -AssemblyName System.Windows.Forms
+          $bounds = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+          Write-Host "Hosted desktop $bounds"
+          if (($bounds.Width -lt 1280 -or $bounds.Height -lt 720) -and (Get-Command Set-DisplayResolution -ErrorAction SilentlyContinue)) {
+            try { Set-DisplayResolution -Width 1600 -Height 900 -Force -ErrorAction Stop } catch { Write-Warning $_ }
+          }
+          cargo test --release --locked -- --nocapture --test-threads=1
       - name: Build standalone laboratory
         run: cargo build --locked --release
       - name: Run synthetic JPEG through worker, replay and HTML output

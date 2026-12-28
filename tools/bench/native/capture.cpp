@@ -361,6 +361,7 @@ struct Capture {
     cap::Direct3D11CaptureFramePool pool{nullptr};
     cap::GraphicsCaptureSession session{nullptr};
     bool first = true;
+    int mismatch_x = -1, mismatch_y = -1, mismatches = 0, max_error = 0;
 
     ~Capture() {
         try { if (session) session.Close(); } catch (...) {}
@@ -445,15 +446,21 @@ struct Capture {
         stage = "D3D11.Map(staging)";
         const auto m = read_map(c.get(),staging.get());
         bool ok = m.pData && m.RowPitch >= 4u * window.w;
+        mismatch_x = mismatch_y = -1;
+        mismatches = max_error = 0;
         for (int y = 0; ok && y < window.h; ++y) {
             auto* got = static_cast<const unsigned char*>(m.pData) + size_t(y)*m.RowPitch;
             auto* expected = window.pixels.data() + size_t(y)*window.w*4;
             for (int x = 0; x < window.w; ++x) {
-                if (std::memcmp(got+4*x,expected+4*x,3)) { ok = false; break; }
+                if (std::memcmp(got+4*x,expected+4*x,3)) {
+                    if (!mismatches++) { mismatch_x = x; mismatch_y = y; }
+                    for (int k = 4*x; k < 4*x+3; ++k)
+                        max_error = std::max(max_error,std::abs(int(got[k])-int(expected[k])));
+                }
             }
         }
         c->Unmap(staging.get(),0);
-        return ok;
+        return ok && !mismatches;
     }
 
     int next(const unsigned char* pixels, int stride, bool present, Counters& counts) {
@@ -464,6 +471,7 @@ struct Capture {
         const auto deadline = start + (first ? 2500ms : 900ms);
         auto settle = changed ? deadline : start + 96ms;
         bool matched = !changed;
+        int seen = 0;
         int frames = 0;
         int regions = 0;
         bool dirty = false;
@@ -472,6 +480,7 @@ struct Capture {
             stage = "Direct3D11CaptureFramePool.TryGetNextFrame";
             auto frame = pool.TryGetNextFrame();
             if (frame) {
+                ++seen;
                 stage = "Direct3D11CaptureFrame.ContentSize";
                 auto size = frame.ContentSize();
                 require(size.Width == window.w && size.Height == window.h,
@@ -510,7 +519,14 @@ struct Capture {
             if (matched && now >= settle) break;
             if (now >= deadline) {
                 stage = "Pixel verification";
-                require(matched, "WGC BGR match timeout (check HDR, scaling, or desktop session)");
+                if (!matched) {
+                    char detail[256]{};
+                    std::snprintf(detail,sizeof(detail),
+                        "WGC BGR match timeout; primary=%dx%d window=%dx%d frames=%d last_mismatch=%d first=(%d,%d) max_error=%d",
+                        GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),
+                        window.w,window.h,seen,mismatches,mismatch_x,mismatch_y,max_error);
+                    throw std::runtime_error(detail);
+                }
                 break;
             }
             if (!frame) Sleep(2);
