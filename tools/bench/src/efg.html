@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>LifeOS · 双屏桌面采集对比</title>
+<style>
+:root{--ink:#182d31;--secondary:#506569;--sub:#627478;--line:#dce4e3;--accent:#007964;--soft:#f2f7f6;--warn:#904914;--bad:#b43627;--neutral:#acbbb9;--E:#788990;--F:#34575e;--G:#008570;color:var(--ink);font:14px/1.65 "Segoe UI","Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;font-variant-numeric:tabular-nums;background:white}
+*{box-sizing:border-box}
+body,h1,h2,h3,p{margin:0}
+main{max-width:1200px;margin:auto;padding:0 40px 48px}
+header,.flex,nav,.tabs,.logo,footer,.actions,.key,.meta{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,nav,footer,.flex{justify-content:space-between}
+nav{border-bottom:1px solid var(--line);padding:18px 0}
+button,summary{cursor:pointer}
+button{background:white;font:inherit;border:1px solid var(--line);color:var(--secondary);border-radius:8px;padding:6px 13px;font-size:13px}
+button:hover{color:var(--ink);background:var(--soft)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+button svg{vertical-align:-3px;margin-right:6px}
+.actions{gap:7px}.logo{font-size:20px;letter-spacing:-.7px;font-weight:690;gap:9px}
+.logo span,.index{font:600 12px/1.4 "Cascadia Mono",Consolas,monospace;letter-spacing:.6px}
+.logo span{border-left:1px solid var(--line);padding-left:14px;margin-left:4px;color:var(--sub)}
+header{padding:28px 0 26px}
+h1{font-weight:640;font-size:clamp(26px,3.1vw,36px);line-height:1.38;letter-spacing:-.8px}
+h2{font-size:20px;font-weight:650;line-height:1.5}
+h3{font-size:15px;font-weight:600}
+.index{color:var(--accent);margin-right:11px;vertical-align:3px}
+small,.note,footer,time,.key,.meta{color:var(--sub);font-size:12.5px;line-height:1.75}
+.meta{margin-top:7px;gap:2px 16px}
+#system,.break{overflow-wrap:anywhere}
+.status{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--accent);font-weight:600}
+.status:before{content:"";background:currentColor;width:7px;height:7px;border-radius:50%}
+.warn{color:var(--warn)}.bad{color:var(--bad)}.good{color:var(--accent)}
+.alert{background:#fff7ec;color:#7a3f15;padding:14px 18px;border-radius:8px;overflow-wrap:anywhere;margin-bottom:18px}
+.alert p+p{margin-top:7px}
+section{padding:26px 0 30px;border-top:1px solid var(--line)}
+section+.gap{margin-top:10px}
+.tabs{gap:2px;background:#eff3f2;border-radius:8px;padding:3px}
+.tabs button{padding:4px 14px;border:none;border-radius:6px;background:transparent}
+.tabs [aria-pressed=true]{background:#fff;box-shadow:0 1px 3px #233c3721;color:var(--ink);font-weight:600}
+.block{display:grid;grid-template-columns:minmax(0,2fr) minmax(225px,1fr);gap:38px;align-items:stretch;margin:21px 0}
+.lede{background:#eaf6f2;border-radius:12px;padding:19px 24px;display:flex;flex-direction:column;justify-content:center;align-items:start}
+.lede.quiet{background:var(--soft)}.lede.increase{background:#fff5e9}.lede.increase .big{color:#874213}.lede.increase p{color:#71441e}
+.big{font-size:clamp(30px,4vw,44px);font-weight:620;line-height:1.25;letter-spacing:-1.5px;color:var(--accent);margin:3px 0 5px}
+.lede p{font-size:13px;color:#315853;overflow-wrap:anywhere}
+.series{display:grid;grid-template-columns:auto minmax(32px,1fr) auto auto;gap:12px 14px;align-items:center;font-size:14px;text-align:right;align-self:center}
+.series .name{font-weight:540;text-align:left;white-space:nowrap}
+.series .axis{border-bottom:1px solid var(--line);align-self:end;padding-bottom:6px;font-size:12px;color:var(--sub)}
+.bar,.tiny{display:block;background:#edf1f0;border-radius:4px;overflow:hidden}
+.bar{height:13px}
+.bar i,.tiny i{display:block;background:var(--color);height:100%;border-radius:inherit}
+.E{--color:var(--E)}.F{--color:var(--F)}.G{--color:var(--G)}
+.group{background:var(--color);color:white;font:600 13px/24px "Cascadia Mono",Consolas,monospace;width:24px;display:inline-block;text-align:center;border-radius:6px;margin-right:9px}
+.micro{font-size:12px;margin-top:1px;color:var(--sub);white-space:nowrap}
+.scroll{max-width:100%;overflow:auto}
+table{font-size:13px;border-spacing:0;width:100%;white-space:nowrap;text-align:right}
+td,th{padding:10px 12px;border-bottom:1px solid #e8edec}
+th{font-weight:500;background:var(--soft);color:var(--secondary);font-size:12px}
+th:first-child,td:first-child{text-align:left;position:sticky;left:0;background:white}
+th:first-child{background:var(--soft)}
+td .group{margin:0}
+tbody tr:hover td{background:#f6faf9}
+.meter{display:flex;align-items:center;justify-content:flex-end;gap:9px}
+.tiny{width:44px;height:5px;margin-right:auto}
+.space{margin-top:16px}.after{margin-top:9px}.hint{font-size:13px;color:var(--secondary);margin-top:5px}
+.note b{font-weight:600;color:var(--secondary)}
+.key{gap:4px 15px}
+.key i{display:inline-block;width:9px;height:9px;margin-right:5px;border-radius:2px;background:var(--c)}
+.ribbon{display:grid;grid-template-columns:50px repeat(var(--n),minmax(0,1fr));gap:2px;align-items:center;touch-action:pan-y;cursor:crosshair;user-select:none}
+.ribbon small{font-size:12px;line-height:1.25}
+.ribbon i{height:14px;border-radius:2px;background:var(--c)}
+.ribbon i.pick{outline:1px solid #132b2e;outline-offset:1px}
+.ticks{margin:17px 0 0;display:grid;gap:11px}
+.read{border:1px solid var(--line);border-radius:9px;padding:11px 16px;display:grid;grid-template-columns:minmax(145px,1fr) 2fr;gap:16px;align-items:center}
+input{width:100%;display:block;accent-color:var(--accent);cursor:pointer;margin:8px 0}
+details{padding-top:14px}
+summary{font-size:13px;color:var(--accent);font-weight:550}
+details p{font-size:13px;color:var(--secondary);margin-top:7px;overflow-wrap:anywhere}
+.track{background:var(--soft);font:12px/1.75 Consolas,monospace;padding:12px;border-radius:6px}
+footer{border-top:1px solid var(--line);padding-top:16px}
+[hidden]{display:none!important}
+@media(max-width:850px){main{padding:0 22px 34px}.block{grid-template-columns:1fr;gap:17px}.lede{padding:14px 18px}.big{font-size:28px;letter-spacing:-.6px}.read{grid-template-columns:1fr;gap:4px}.tiny{display:none}h2{font-size:18px}.index{vertical-align:2px}}
+@media(max-width:540px){main{padding-inline:15px}nav{padding-block:12px}.logo{font-size:18px;gap:6px}.logo span{display:none}header{padding:22px 0 18px;gap:7px}.actions button{font-size:12px;padding:5px 8px}.series{column-gap:8px;font-size:12px;grid-template-columns:auto minmax(23px,1fr) auto auto}.series .group{margin:0}.series .name span:last-child,.series .axis:nth-child(2){font-size:0}.tabs button{font-size:12px;padding:4px 12px}.bar{height:11px}.group{font-size:12px;width:22px;line-height:22px}td,th{padding:9px 10px}.ribbon{grid-template-columns:40px repeat(var(--n),minmax(0,1fr));column-gap:1px}.ribbon i.pick{outline-offset:0}.key{gap:4px 9px}.read{padding:10px 12px}.note,.key,.meta,footer{font-size:12px}section{padding:21px 0}.block{margin-top:13px}}
+@media print{*{print-color-adjust:exact}main{padding:0}.actions,.tabs,input,.tiny{display:none}header,section,nav{padding:10px 0}.scroll{overflow:visible}table{font-size:10px}th,td{font-size:10px;padding:6px 4px}table,.block,.ticks,.read,details,.alert,h2{break-inside:avoid}h2{break-after:avoid}.block{gap:15px}.series{font-size:12px}.bar{height:9px}.lede{padding:12px}footer,.note{font-size:10px}}
+</style>
+</head>
+<body>
+<main>
+<nav>
+<div class="logo"><svg width="27" height="22" viewBox="0 0 27 22" fill="#008570" aria-hidden="true"><path d="M0 11 12 3v16zM14 11 26 3v16z"/></svg>LifeOS<span id="version">WINDOWS LAB</span></div>
+<div class="actions">
+<button id="save"><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M10 2v11m-5-5 5 5 5-5M3 13v4h14v-4"/></svg>导出 JSON</button>
+<button id="print">打印报告</button>
+</div>
+</nav>
+<header><div><h1 id="title">双屏桌面采集对比</h1><div class="meta" id="system"></div></div><div><div id="state" class="status warn">正在读取结果</div><div><time id="when"></time></div></div></header>
+<noscript>请使用支持 JavaScript 的浏览器打开本地报告。</noscript>
+<div id="messages" role="status"></div>
+<section id="pair" hidden>
+<div class="flex"><h2><span class="index">01</span>同一批画面的存储开销</h2><div class="tabs" id="tabs" role="group" aria-label="选择显示器"></div></div>
+<p class="hint" id="pairHint"></p>
+<div id="chart" aria-live="polite"></div>
+<div class="scroll" id="counts"></div>
+<p class="note after" id="quality"></p>
+<details><summary>查看处理延迟与编码参数</summary><div id="timing"></div></details>
+</section>
+<section id="audit" hidden>
+<div class="flex"><h2><span class="index">02</span>逐屏核对变化</h2><div id="legend" class="key"></div></div>
+<p class="hint" id="auditHint"></p>
+<div class="ticks" id="ticks"></div>
+<div class="read space">
+<div><label for="tick" id="cursor"></label><input type="range" id="tick" min="0" step="1"></div>
+<div id="sample" class="note"></div>
+</div>
+<p class="note after" id="coverage"></p>
+</section>
+<section id="live" hidden>
+<h2><span class="index">03</span>实时双屏资源占用</h2>
+<p class="hint">三组依次运行，各自采集当时的桌面。结合画面变化量看负载，跨时段的码流大小不可直接比较。</p>
+<div id="liveTable" class="space"></div>
+<p class="note after" id="liveHint"></p>
+<details><summary>查看实时负载和各路编码器</summary><div id="liveDetails"></div></details>
+</section>
+<section id="method">
+<h2>如何读这份报告</h2>
+<div id="rules" class="hint"></div>
+<details><summary>采集与缓存开销</summary><div id="trace"></div></details>
+</section>
+<footer><span id="commit"></span><span>本地报告只含指标和诊断信息，不含桌面画面</span></footer>
+</main>
+<script id="bench" type="application/json">/*PAYLOAD*/</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), html=(id,d)=>$(id).innerHTML=d;
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const arr=a=>Array.isArray(a)?a:[],num=Number.isFinite,fmt=(n,d=0,u='')=>num(n)?n.toLocaleString('zh-CN',{minimumFractionDigits:d,maximumFractionDigits:d})+u:'—';
+const pct=(n,d=2)=>fmt(n,d,'%'), ms=v=>fmt(v,2,' ms'), sum=a=>a.length&&a.every(num)?a.reduce((x,y)=>x+y,0):null;
+const data=JSON.parse($('bench').textContent), G=['E','F','G'], names=['脏区域','全屏比较','局部比较'], screens=['主屏','副屏'];
+const raw=arr(data.paired), rt=arr(data.live), tl=arr(data.timeline);
+const hasBoth=r=>r?.status==='ok'&&arr(r.streams).length===2&&r.streams.every(Boolean);
+const order=a=>G.map(g=>a.find(r=>r?.group===g)).filter(hasBoth);
+const pair=order(raw),live=order(rt),streams=(r,s)=>s<0?r.streams:[r.streams[s]];
+const total=(r,k,s=-1)=>sum(streams(r,s).map(x=>x[k]));
+const badge=g=>'<span class="group '+g+'">'+g+'</span>';
+const table=(cols,rows)=>'<table><thead><tr>'+cols.map(c=>'<th scope="col">'+c+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+const details=(r,what)=>r.streams.map((x,s)=>'<p class="track">'+what+' · '+r.group+' · '+screens[s]+'　'+esc(x.encoder||'未提供编码器信息')+'<br>'+fmt(x.bytes)+' B　'+fmt(x.kept)+' 帧　'+fmt(x.idrs)+' IDR　WGC '+fmt(x.frames)+' 帧　'+fmt(x.rects)+' 个矩形　整屏 '+fmt(x.full)+'　保守回退 '+fmt(x.unknown)+'　平均分块覆盖 '+pct(x.coverage)+'</p>').join('');
+const dim=arr(data.dims).map((v,i)=>v?.[0]&&v?.[1]?esc(screens[i])+' '+fmt(v[0]).replaceAll(',','')+' × '+fmt(v[1]).replaceAll(',',''):'').filter(Boolean);
+const audit=pair.length===3&&pair.every(r=>total(r,'misses')===0);
+const valid=!data.ci&&data.status==='ok'&&data.complete===true&&audit&&live.length===3;
+const source=pair[0], same=pair.length===3&&source.ticks>0&&pair.every(r=>r.ticks===source.ticks&&r.seconds>0&&r.seconds===source.seconds&&r.bytes>0&&total(r,'bytes')===r.bytes);
+const ready=valid&&same;
+const status=data.ci?'CI 验证数据':ready?'三组完成 · 同源样本无漏采':data.status==='cancelled'?'已停止':data.status==='running'?'测试尚未完成':data.status==='error'?'测试中断':pair.some(r=>total(r,'misses')>0)?'检测到漏采':'结果不完整';
+$('state').textContent=status;
+if(ready)$('state').classList.remove('warn');
+if(data.ci)$('title').textContent='双屏采集报告校验';
+const restore=[];
+window.onbeforeprint=()=>{for(const detail of document.querySelectorAll('details:not([open])')){detail.open=true;restore.push(detail)}};
+window.onafterprint=()=>{for(const detail of restore.splice(0))detail.open=false};
+$('version').textContent='BENCH '+(data.version||'');
+$('commit').textContent='LifeOS Bench '+(data.version||'')+'  /  '+String(data.commit||'local').slice(0,12);
+if(num(data.ts))$('when').textContent=new Date(data.ts).toLocaleString('zh-CN',{hour12:false});
+html('system',[esc(data.gpu),data.build?'Windows Build '+fmt(data.build).replaceAll(',',''):'',...dim].filter(Boolean).map(s=>'<span>'+s+'</span>').join(''));
+$('save').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));a.download='LifeOS-EFG-'+(num(data.ts)?data.ts:'report')+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)};
+$('print').onclick=()=>window.print();
+const warnings=[];
+const encs=[...pair,...live].flatMap(r=>r.streams.map(s=>s.encoder||''));
+if(encs.some(x=>x.includes('CPU staging')))warnings.push('有硬件编码会话使用 CPU 暂存 NV12，无法认定全程走 GPU 纹理路径。');
+if(encs.some(x=>x.includes('adapter unverified')))warnings.push('至少一路硬件 MFT 无法确认适配器绑定，请核对编码器详情。');
+if(data.ci)warnings.push('此文件用于验证程序和报告格式，不能用来推断实机性能。');
+if(data.reason)warnings.push(esc(data.reason));
+for(const [label,group] of [['同源',raw],['实时',rt]])for(const r of group){
+ if(!hasBoth(r)){if(!r?.reason||!String(data.reason).includes(r.reason))warnings.push(label+' '+esc(r?.group)+' 组未通过。'+esc(r?.reason||'未取得两路完整结果。'));}
+ else if(label==='同源'&&total(r,'misses')>0)warnings.push(esc(r.group)+' 组少保留了 '+fmt(total(r,'misses'))+' 个发生变化的采样点。省下的空间包含误删画面。');
+}
+if(!ready&&!data.ci&&data.status!=='running'&&data.status!=='cancelled')warnings.push('本次无法给出可靠的三组结论。'+(pair.length||live.length?'下方保留已取得的诊断与各组读数。':'请查看采集和编码诊断，确认两块显示器均处于扩展模式。'));
+if(data.status==='running')warnings.push('这是运行中的阶段报告。测试结束后重新打开文件，即可查看最终校验结果。');
+if(warnings.length)html('messages','<div class="alert">'+warnings.map(t=>'<p>'+t+'</p>').join('')+'</div>');
+function measure(a){
+ const big=k=>Math.max(0,...a.map(r=>r.resource?.[k]).filter(num));
+ const metric=(r,k,d=1)=>{const v=r.resource?.[k];return num(v)?'<div class="meter '+r.group+'"><span class="tiny"><i style="width:'+(big(k)>0?v*100/big(k):0)+'%"></i></span>'+fmt(v,d)+'</div>':'—'};
+ return '<div class="scroll">'+table(['组别','时长 s','CPU 均值 %','内存 MiB','显存 MiB','GPU 峰值 %','编码峰值 %','GPU 样本数'],a.map(r=>[
+ badge(r.group),fmt(r.resource?.durationSec,1),metric(r,'cpuPct',3),metric(r,'ramMiB'),metric(r,'vramMiB'),metric(r,'gpuPct'),metric(r,'encPct'),fmt(r.resource?.samples)]))+'</div>';
+}
+function draw(s){
+ const size=r=>total(r,'bytes',s), max=Math.max(1,...pair.map(size).filter(num));
+ const [e,f,g]=pair, baseline=ready?size(e):null, safe=baseline>0&&pair.every(r=>size(r)>0);
+ const compare=r=>safe?100*(size(r)-baseline)/baseline:null;
+ const ratio=r=>r.group==='E'?'基准':safe?(compare(r)>0?'+':'')+pct(compare(r)):'—';
+ const difference=safe?size(g)-baseline:0;
+ const view=s<0?'双屏合计':screens[s];
+ let insight='<h3>暂不比较收益</h3><p>需三组数据完整，且与逐帧校验结果一致。</p>';
+ if(safe){
+  const count=total(g,'compared',s), skip=total(g,'bypassed',s);
+  const verdict=difference<0?'节省':difference>0?'增加':'持平';
+  insight='<h3>'+view+' · G 相比 E '+verdict+'</h3><div class="big">'+pct(Math.abs(compare(g)))+'</div><p>相差 '+fmt(Math.abs(difference))+' 字节。'+
+    (count===0?'本轮未触发局部比较，尚不能评估局部去重的收益。':'G 进行了 '+fmt(count)+' 次局部比较，另有 '+fmt(skip)+' 次大面积变化直接编码。')+'</p>';
+ }
+ html('chart','<div class="block"><div class="series"><span class="axis name">方案</span><span class="axis">HEVC 码流大小</span><span class="axis">实测 MiB</span><span class="axis">相对 E</span>'+
+ pair.map(r=>'<div class="name">'+badge(r.group)+'<span>'+names[G.indexOf(r.group)]+'</span></div><div class="bar '+r.group+'"><i style="width:'+(size(r)*100/max)+'%"></i></div><div>'+fmt(num(size(r))?size(r)/1048576:null,3)+'</div><div>'+ratio(r)+'</div>').join('')+
+ '</div><div class="lede'+(!safe?' quiet':difference>0?' increase':'')+'">'+insight+'</div></div>');
+ html('counts',table(['组别','码流字节','折算 MiB/h','编码帧','无信号跳过','比较去重','保留重复帧','漏采帧'],pair.map(r=>{
+   const v=size(r), m=total(r,'misses',s);
+   return [badge(r.group),fmt(v),fmt(r.seconds>0&&num(v)?v/1048576*3600/r.seconds:null,2),...['kept','skipped','filtered','duplicates'].map(k=>fmt(total(r,k,s))),'<b class="'+(m>0?'bad':m===0?'good':'')+'">'+fmt(m)+'</b>'];
+ })));
+ $('quality').textContent=view+'。首帧必须保留。加速重放只统计实际编码字节，每小时用量按这段采集时长折算，未计容器、索引、OCR 或加密。';
+ for(const b of $('tabs').children)b.setAttribute('aria-pressed',Number(b.dataset.id)===s);
+}
+if(pair.length){
+ $('pair').hidden=false;
+ $('pairHint').textContent='本次采集两块屏幕，共 '+fmt(source.seconds,1)+' 秒，每屏 '+fmt(source.ticks)+' 个采样点。三组分别读取同一批显存纹理，使用 HEVC 硬件编码。';
+ html('tabs',['双屏合计',...screens].map((name,i)=>'<button data-id="'+(i-1)+'">'+name+'</button>').join(''));
+ for(const b of $('tabs').children)b.onclick=()=>draw(Number(b.dataset.id));
+ draw(-1);
+ const gap=ready&&num(pair[2].decisionP95)&&num(pair[1].decisionP95)?pair[2].decisionP95-pair[1].decisionP95:null;
+ if(num(gap)){
+  const [,f,g]=pair;
+  const diff=g.bytes-f.bytes;
+  const bypass=total(g,'compared')===0;
+  const timingNote='双屏合计，G 和 F 的判断 P95 分别为 '+ms(g.decisionP95)+' 和 '+ms(f.decisionP95)+'。';
+  $('pairHint').insertAdjacentHTML('afterend','<p class="hint">'+timingNote+(bypass?'G 没有触发局部比较，未获得可用于判断局部去重耗时的样本。':'G 比 F '+(diff>0?'多编码 '+fmt(diff)+' 字节。':diff<0?'少编码 '+fmt(-diff)+' 字节。':'编码字节数相同。'))+'</p>');
+ }
+ html('timing','<p>每个采样点合计两屏耗时。判断 P95 含等待 GPU 结果，提交 P95 还包括编码提交。初始化和末尾排空单列。分路平均覆盖率不计首帧。</p><div class="scroll after">'+table(['组别','比较次数','大面积直送','判断 P95 ms','提交 P95 ms','初始化 ms','排空 ms','CPU 时间 ms'],pair.map(r=>[badge(r.group),fmt(total(r,'compared')),fmt(total(r,'bypassed')),fmt(r.decisionP95,2),fmt(r.submitP95,2),fmt(r.setupMs,1),fmt(r.drainMs,1),fmt(r.resource?.cpuMs,1)]))+'</div><p>下表为加速重放期间的负载，显存包含样本缓存。</p>'+measure(pair)+pair.map(r=>details(r,'同源')).join(''));
+}
+if(tl.length&&tl.every(t=>Array.isArray(t)&&t.length===2&&t.every(Boolean))){
+ $('audit').hidden=false;
+ const items=pair.filter(r=>r.ticks===tl.length&&r.streams.every(v=>Array.isArray(v.selected)));
+ const palette=['#e2e9e8','#008570','#dfa250','#bd372b'], tags=['无变化，跳过','变化，保留','重复，保留','变化，漏采'];
+ html('legend',tags.map((n,k)=>'<span><i style="--c:'+palette[k]+'"></i>'+n+'</span>').join(''));
+ const state=(r,s,i)=>(tl[i][s].changed?1:0)+(r.streams[s].selected.includes(i)===tl[i][s].changed?0:2);
+ const changed=tl.slice(1).flat().filter(t=>t.changed).length;
+ $('auditHint').textContent='全屏 RGB 校验在首帧后识别出 '+fmt(changed)+' 次变化。'+(items.length?'每列代表一个采样点，可点选或拖动滑块核查。':'未取得完整的编码帧位置。');
+ html('ticks',screens.map((name,s)=>'<div class="ribbon" style="--n:'+tl.length+'"><small>'+name+'</small>'+tl.map((t,i)=>'<i style="--c:'+(i===0?'#385759':'rgba(35,63,71,'+(0.1+Math.min(100,t[s].coverage||0)*.009)+')')+'" data-i="'+i+'" title="'+(i===0?'首帧':'分块覆盖 '+pct(t[s].coverage))+'"></i>').join('')+
+ items.map(r=>'<small>'+r.group+'</small>'+tl.map((t,i)=>{let k=state(r,s,i);return '<i style="--c:'+palette[k]+'" data-i="'+i+'" title="'+name+' · '+r.group+' · 第 '+(i+1)+' 次 · '+tags[k]+'"></i>'}).join('')).join('')+'</div>').join(''));
+ const read=i=>{
+  $('tick').value=i;
+  $('cursor').textContent='第 '+(i+1)+' / '+tl.length+' 次采样';
+  for(const c of $('ticks').querySelectorAll('i'))c.classList.toggle('pick',Number(c.dataset.i)===i);
+  html('sample',tl[i].map((t,s)=>'<div><b>'+screens[s]+' · '+(i===0?'首帧':t.changed?'画面变化':'画面相同')+'</b>　WGC '+fmt(t.frames)+' 帧，'+fmt(t.rects)+' 个矩形，覆盖 '+pct(t.coverage)+(t.unknown?'，回退 '+fmt(t.unknown)+' 次':'')+(items.length?'　保留组别 '+(items.filter(r=>r.streams[s].selected.includes(i)).map(r=>r.group).join(' / ')||'无'):'')+'</div>').join(''));
+ };
+ $('tick').max=tl.length-1;
+ $('tick').oninput=e=>read(Number(e.target.value));
+ $('ticks').onclick=e=>{if(e.target.dataset.i!==undefined)read(Number(e.target.dataset.i))};
+ read(Math.max(0,tl.findIndex((t,i)=>i>0&&items.some(r=>[0,1].some(s=>state(r,s,i)===3)))));
+ const unknown=tl.flat().reduce((n,t)=>n+(t.unknown||0),0);
+ $('coverage').textContent='主、副屏首行的颜色深浅表示采样周期内脏区域覆盖的 32 × 32 像素分块比例。分块有更新不保证像素有变化。'+(unknown?'本轮因元数据不确定而保守回退 '+fmt(unknown)+' 次。':'');
+}
+if(live.length){
+ $('live').hidden=false;
+ html('liveTable',measure(live));
+ $('liveHint').textContent='CPU 按逻辑处理器总数归一化。内存、显存和 GPU 为进程采样峰值。GPU 取最忙引擎，编码列单列 Video Encode。横线表示未取得有效读数。';
+ html('liveDetails','<div class="scroll after">'+table(['组别','采样点 / 屏','WGC 来帧','编码帧','实测 MiB','判断 P95 ms','提交 P95 ms','CPU 时间 ms'],live.map(r=>[badge(r.group),fmt(r.ticks),fmt(total(r,'frames')),fmt(total(r,'kept')),fmt(num(r.bytes)?r.bytes/1048576:null,3),fmt(r.decisionP95,2),fmt(r.submitP95,2),fmt(r.resource?.cpuMs,1)]))+'</div>'+live.map(r=>details(r,'实时')).join(''));
+}
+$('rules').textContent='E 根据 WGC 脏区域决定是否送编码器。F 在此基础上用 GPU 同步比较全屏 RGB。G 异步比较脏区域覆盖的分块，覆盖达到 '+pct(data.thresholdPct,0)+' 时直接编码。只在同源阶段用全屏对照检查漏采。';
+const q=data.pairedCapture;
+html('trace','<p>Windows Graphics Capture · ReportOnly · D3D11 · Media Foundation。目标采样间隔 '+ms(data.intervalMs)+'，逻辑处理器 '+fmt(data.processors)+' 个。'+(num(data.cacheMiB)?'同源样本的纹理缓存为 '+fmt(data.cacheMiB,1)+' MiB。':'')+'</p>'+
+ (q?'<p>同源采集用时 '+fmt(q.durationSec,2,' s')+'，CPU 均值 '+pct(q.cpuPct,3)+'，内存峰值 '+fmt(q.ramMiB,1,' MiB')+'，显存峰值 '+fmt(q.vramMiB,1,' MiB')+'，GPU 峰值 '+pct(q.gpuPct)+'。</p>':'')+
+ '<p>同源阶段对比已取得的桌面采样点，无法判断采样间隔内的短暂变化或 WGC 未交付的画面。实时阶段反映本轮桌面负载，未测量整机功耗。报告没有执行回放画质评估。</p>');
+</script>
+</body>
+</html>

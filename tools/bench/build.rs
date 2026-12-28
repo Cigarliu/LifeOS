@@ -13,7 +13,7 @@ fn main() {
         .define("NOMINMAX", None)
         .define("WIN32_LEAN_AND_MEAN", None);
     for f in [
-        "platform", "scene", "capture", "convert", "encode", "decode",
+        "platform", "scene", "capture", "convert", "encode", "decode", "desktop", "roi",
     ] {
         b.file(format!("native/{f}.cpp"));
     }

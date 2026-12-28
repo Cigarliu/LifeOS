@@ -155,3 +155,23 @@ extern "C" int win_build(){
     OSVERSIONINFOW v{};v.dwOSVersionInfoSize=sizeof(v);
     return fn&&fn(&v)==0?(int)v.dwBuildNumber:0;
 }
+
+// E/F/G phases share one process. The lifetime high-water mark from
+// GetProcessMemoryInfo cannot be used as an individual phase measurement.
+extern "C" void live_sample(Platform* p,double* v) {
+    sample(p,v);
+    PROCESS_MEMORY_COUNTERS mem{};
+    v[0]=GetProcessMemoryInfo(GetCurrentProcess(),&mem,sizeof(mem))
+        ? mem.WorkingSetSize/1048576. : -1.;
+}
+extern "C" double gpu_headroom(Platform* p) {
+    DXGI_QUERY_VIDEO_MEMORY_INFO v{};
+    if (!p || !p->adapter || FAILED(p->adapter->QueryVideoMemoryInfo(
+        0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&v))) return -1.;
+    return std::max(0., (double(v.Budget)-double(v.CurrentUsage))/1048576.);
+}
+extern "C" void live_reset(Platform* p) {
+    if(!p)return;
+    if(p->query) PdhCloseQuery(p->query);
+    p->query=nullptr; p->counter=nullptr; p->last=0;
+}

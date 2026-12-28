@@ -1,4 +1,4 @@
-name: LifeOS Windows A-F Lab
+name: LifeOS Windows Dual Desktop EFG Lab
 on:
   push:
     branches: ['lab/**']
@@ -78,25 +78,31 @@ jobs:
             if ($t.status -eq 'ok' -and $t.stages.Count -ne 3) {throw 'Missing damage measurements'}
             if ($t.status -ne 'ok' -and !$t.reason) {throw 'Missing diagnostic reason'}
           }
-      - name: Package portable x64
+      - name: Check EFG report and failure handling
+        run: |
+          ./target/release/lifeos-efg.exe --check-report
+          if ($LASTEXITCODE) {throw "Report check failed"}
+          $file = Get-ChildItem target/release/results/LifeOS-EFG-*.html | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          $s = Get-Content $file.FullName -Raw -Encoding utf8
+          $data = [regex]::Match($s,'(?s)<script id="bench" type="application/json">(.*?)</script>').Groups[1].Value | ConvertFrom-Json
+          if (!$data.ci -or !$data.complete -or $data.status -ne 'error' -or $data.paired.Count -ne 0 -or ($s -match 'data:image|<img |<video |<script src=')) {throw 'EFG diagnostic did not fail closed'}
+          $js = [regex]::Match($s,'(?s)<script>(.*?)</script>').Groups[1].Value
+          if (!$js) {throw 'Missing embedded report logic'}
+          $js | Set-Content -Encoding utf8 smoke/efg.js
+          node --check smoke/efg.js
+          if ($LASTEXITCODE) {throw 'Report script invalid'}
+      - name: Package portable EFG x64
         run: |
           New-Item -Type Directory dist | Out-Null
-          Copy-Item target/release/lifeos-bench.exe dist/LifeOS-Bench.exe
-          Copy-Item README.md dist/README.md
-          (Get-Content Check-WGC.cmd) | Set-Content dist/Check-WGC.cmd -Encoding ascii
-          $hash = (Get-FileHash dist/LifeOS-Bench.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  LifeOS-Bench.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
-          "Windows x64 executable $((Get-Item dist/LifeOS-Bench.exe).Length) bytes. SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
-          "WGC captured the synthetic HWND on WARP with partial text damage and 72 verified 720p ticks. Physical GPU validation is separate." >> $env:GITHUB_STEP_SUMMARY
+          Copy-Item target/release/lifeos-efg.exe dist/LifeOS-EFG.exe
+          Copy-Item EFG.md dist/README.md
+          $hash = (Get-FileHash dist/LifeOS-EFG.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  LifeOS-EFG.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          "Windows x64 executable $((Get-Item dist/LifeOS-EFG.exe).Length) bytes. SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
+          "WARP tests verified a real single WGC monitor, dual synthetic GPU streams, ROI and a deliberately missed change. Physical dual-display capture and HEVC hardware require a local run." >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-Bench-0.2.1-Windows-x64
+          name: LifeOS-EFG-0.3.0-Windows-x64
           path: tools/bench/dist/
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/upload-artifact@v4
-        with:
-          name: CI-JPEG-smoke
-          path: tools/bench/smoke/*.html
-          if-no-files-found: error
-          retention-days: 7
