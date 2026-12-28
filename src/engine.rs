@@ -51,6 +51,9 @@ pub struct Link {
 }
 impl Link {
     pub fn send(&self, cmd: Cmd) {
+        if crate::probe::enabled() && matches!(cmd, Cmd::Windows | Cmd::Start(..)) {
+            return;
+        }
         match &cmd {
             Cmd::Pause => {
                 self.generation.fetch_add(1, Ordering::SeqCst);
@@ -66,7 +69,7 @@ impl Link {
         let epoch = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.send(Cmd::Start(t, ocr, epoch))
     }
-    pub fn open() -> Self {
+    pub fn open(test_home: Option<PathBuf>) -> Self {
         let (tx, commands) = channel();
         let (events, rx) = channel();
         let generation = Arc::new(AtomicU64::new(0));
@@ -75,9 +78,13 @@ impl Link {
         let desired = wanted.clone();
         std::thread::spawn(move || {
             let outcome = mta(|| {
-                let home =
-                    PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("找不到 LOCALAPPDATA")?)
-                        .join("LifeOS");
+                let home = match test_home {
+                    Some(p) => p,
+                    None => PathBuf::from(
+                        std::env::var_os("LOCALAPPDATA").ok_or("找不到 LOCALAPPDATA")?,
+                    )
+                    .join("LifeOS"),
+                };
                 let mut store = Store::open(home)?;
                 if let Err(e) = store.prune(7, 2048) {
                     let _ = events.send(Event::Error(e));
@@ -140,6 +147,8 @@ fn worker(
         }
     };
     let mut last_id = now().saturating_sub(1);
+    let mut recorded = 0u64;
+    let mut reported = Instant::now();
     list(store);
     loop {
         let wait = if active.is_some() {
@@ -150,7 +159,12 @@ fn worker(
         match rx.recv_timeout(wait) {
             Err(RecvTimeoutError::Disconnected) => break,
             Ok(Cmd::Pause) => {
-                active = None;
+                if let Some(g) = active.take().and_then(|a| a.grabber) {
+                    send(Event::Gpu(format!(
+                        "{} · 写入 {recorded} 帧（本次运行）",
+                        g.status()
+                    )));
+                }
                 set("已暂停".into());
                 send(Event::Stopped);
             }
@@ -219,7 +233,12 @@ fn worker(
             continue;
         }
         if !host::valid(a.handle, &a.app) {
-            a.grabber = None;
+            if let Some(g) = a.grabber.take() {
+                send(Event::Gpu(format!(
+                    "{} · 写入 {recorded} 帧（本次运行）",
+                    g.status()
+                )));
+            }
             set(format!("等待前台  ·  {}", a.app));
             continue;
         }
@@ -251,7 +270,17 @@ fn worker(
         if target != a.handle || app != a.app {
             continue;
         }
-        let (w, h, b) = match a.grabber.as_mut().unwrap().poll() {
+        let g = a.grabber.as_mut().unwrap();
+        let prev_mode = g.uses_compute();
+        let frame = g.poll();
+        if prev_mode != g.uses_compute() || reported.elapsed() >= Duration::from_secs(3) {
+            send(Event::Gpu(format!(
+                "{} · 写入 {recorded} 帧（本次运行）",
+                g.status()
+            )));
+            reported = Instant::now();
+        }
+        let (w, h, b) = match frame {
             Ok(Some(v)) => v,
             Ok(None) => continue,
             Err(e) => {
@@ -311,6 +340,12 @@ fn worker(
             list(store);
             continue;
         }
+        recorded += 1;
+        reported = Instant::now();
+        send(Event::Gpu(format!(
+            "{} · 本次运行写入 {recorded} 帧",
+            g.status()
+        )));
         if store.len() != before + 1 {
             list(store)
         } else {

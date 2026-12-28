@@ -11,7 +11,7 @@ const H: u32 = 720;
 
 // Draw "LIFEOS 2026" at high contrast with tiny embedded glyphs. Avoid
 // depending on installed fonts, a window station, a display or a GPU.
-fn synthetic() -> Vec<u8> {
+pub(crate) fn synthetic() -> Vec<u8> {
     let letters: [[u8; 7]; 11] = [
         [16, 16, 16, 16, 16, 16, 31],
         [31, 4, 4, 4, 4, 4, 31],

@@ -14,6 +14,8 @@ mod native;
 #[cfg(windows)]
 mod ocr;
 #[cfg(windows)]
+mod probe;
+#[cfg(windows)]
 mod qa;
 #[cfg(windows)]
 mod store;
@@ -39,6 +41,22 @@ fn main() {
             .is_some_and(|p| std::fs::write(p, &output).is_ok());
         std::process::exit(if ok && wrote { 0 } else { 1 });
     }
+    if probe::enabled() {
+        let root = match engine::mta(probe::seed) {
+            Ok(p) => p,
+            Err(e) => {
+                probe::write(&e);
+                std::process::exit(1)
+            }
+        };
+        let result = ui::run(Some(root.clone()));
+        let _ = std::fs::remove_dir_all(root);
+        if let Err(e) = result {
+            probe::write(&e);
+            std::process::exit(1);
+        }
+        return;
+    }
     let warn = |s: &str| unsafe {
         MessageBoxW(
             None,
@@ -55,7 +73,7 @@ fn main() {
         warn("LifeOS 正在运行，请从托盘打开，或按 Ctrl + Alt + Space。");
         return;
     }
-    if let Err(e) = ui::run() {
+    if let Err(e) = ui::run(None) {
         warn(&e);
     }
 }

@@ -253,7 +253,12 @@ fn run(state: &Bridge) -> Result<(), &'static str> {
             state.status("锁屏消息注册失败，已请求暂停记录");
         }
         let initial = state.current.borrow().clone();
-        host::tray(hwnd.0 as isize, &initial, true);
+        let tray_ok = host::tray(hwnd.0 as isize, &initial, true);
+        if !tray_ok && !toggle {
+            let _ = DestroyWindow(hwnd);
+            let _ = UnregisterClassW(name, Some(instance));
+            return Err("托盘和显示快捷键均不可用，已禁用隐藏采集。");
+        }
         let mut message = MSG::default();
         loop {
             let result = GetMessageW(&mut message, None, 0, 0).0;

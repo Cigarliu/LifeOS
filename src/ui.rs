@@ -119,6 +119,9 @@ enum Pane {
     Confirm,
 }
 struct View {
+    probe: Option<u8>,
+    renders: u64,
+    last_render: u64,
     link: Link,
     ui_rx: mpsc::Receiver<native::Action>,
     tip: mpsc::Sender<String>,
@@ -154,7 +157,12 @@ struct View {
     diagnostic: String,
 }
 impl View {
-    fn new(raw: isize, w: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        test_home: Option<std::path::PathBuf>,
+        raw: isize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         w.focus(&focus, cx);
         let search = cx.new(|cx| InputState::new(w, cx).placeholder("搜索文字、应用、日期…"));
@@ -174,7 +182,11 @@ impl View {
         })
         .detach();
         let (ev, ui_rx) = mpsc::channel();
-        let tip = native::start(raw, ev);
+        let tip = if test_home.is_some() {
+            mpsc::channel().0
+        } else {
+            native::start(raw, ev)
+        };
         cx.spawn_in(w, async move |view, cx| {
             let mut delay = 30;
             loop {
@@ -203,7 +215,10 @@ impl View {
             })
             .unwrap_or_else(|| "设备信息不可用".into());
         Self {
-            link: Link::open(),
+            probe: test_home.is_some().then_some(0),
+            renders: 0,
+            last_render: 0,
+            link: Link::open(test_home),
             ui_rx,
             tip,
             raw,
@@ -275,7 +290,11 @@ impl View {
     }
     fn go(&mut self, pos: usize, w: &mut Window) {
         self.at = pos.min(self.ids.len().saturating_sub(1));
-        if self.hidden {
+        if self.hidden
+            || unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(self.raw as _)).as_bool()
+            }
+        {
             return;
         }
         let id = self.key();
@@ -347,6 +366,25 @@ impl View {
     }
     fn pump(&mut self, w: &mut Window, cx: &mut Context<Self>) -> u64 {
         let mut dirty = false;
+        if !self.hidden
+            && self.probe.is_none()
+            && unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(self.raw as _)).as_bool()
+            }
+            && self.selected.is_some()
+        {
+            self.discard(w);
+        } else if !self.hidden
+            && self.key() != 0
+            && self.pending == 0
+            && self.selected.is_none()
+            && self.error.is_empty()
+            && !unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(self.raw as _)).as_bool()
+            }
+        {
+            self.go(self.at, w);
+        }
         while let Ok(a) = self.ui_rx.try_recv() {
             dirty = true;
             match a {
@@ -409,6 +447,9 @@ impl View {
                 Event::Frame(k, x, y, b) => {
                     if !self.hidden && k == self.key() {
                         self.pending = 0;
+                        if let Some((_, old)) = self.selected.take() {
+                            let _ = w.drop_image(old);
+                        }
                         if let Some(im) = texture(x, y, b) {
                             self.selected = Some((k, im));
                         }
@@ -451,6 +492,9 @@ impl View {
             self.updated = Instant::now();
             dirty = true
         }
+        if self.probe.is_some() {
+            self.probe_tick(w, cx);
+        }
         if dirty && !self.hidden {
             cx.notify();
         }
@@ -461,6 +505,64 @@ impl View {
         } else {
             70
         }
+    }
+    fn probe_tick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.renders <= self.last_render {
+            return;
+        }
+        let step = self.probe.unwrap();
+        let ready = self
+            .selected
+            .as_ref()
+            .is_some_and(|(id, _)| *id == self.key());
+        match step {
+            0 if self.all.len() == 4 && self.thumbs.len() == 4 && ready => {
+                crate::probe::write(&format!(
+                    "GPUI initial draw · {} · four thumbnails · {}",
+                    self.diagnostic,
+                    host::stats()
+                ));
+                self.shift(-2, w);
+            }
+            1 if self.at == 1 && ready => {
+                self.search
+                    .update(cx, |s, c| s.replace_all("视觉 test_2", w, c));
+            }
+            2 if self.ids.len() == 1
+                && ready
+                && self
+                    .entry()
+                    .is_some_and(|e| e.data.text.ends_with("test_2")) =>
+            {
+                crate::probe::write("Navigation and Chinese query matched the expected frame.");
+                self.link.send(Cmd::Star(self.key()));
+            }
+            3 if self.entry().is_some_and(|e| e.data.star) => {
+                self.panel = Pane::Hardware;
+            }
+            4 if self.panel == Pane::Hardware => {
+                self.panel = Pane::Text;
+            }
+            5 if self.panel == Pane::Text => {
+                self.confirm(vec![self.key()]);
+            }
+            6 if self.panel == Pane::Confirm => {
+                self.link
+                    .send(Cmd::Remove(std::mem::take(&mut self.delete)));
+                self.panel = Pane::Timeline;
+            }
+            7 if self.all.len() == 3 && self.ids.is_empty() && self.selected.is_none() => {
+                crate::probe::write(&format!("Favourite, diagnostics, text, confirmation and deletion · {} renders · {}\nUI CHECK PASS",self.renders,host::stats()));
+                self.probe = None;
+                cx.quit();
+                return;
+            }
+            _ => return,
+        }
+        crate::probe::write(&format!("Stage {} completed", step + 1));
+        self.last_render = self.renders;
+        self.probe = Some(step + 1);
+        cx.notify();
     }
     fn keydown(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
@@ -858,7 +960,7 @@ impl View {
         self.motion = smooth(
             self.motion,
             self.at as f32,
-            self.clock.elapsed().as_secs_f32().max(0.001),
+            self.clock.elapsed().as_secs_f32().clamp(0.001, 0.020),
         );
         self.clock = Instant::now();
         if self.motion != self.at as f32 {
@@ -958,6 +1060,7 @@ impl View {
 }
 impl Render for View {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders = self.renders.wrapping_add(1);
         let main = self.panel == Pane::Timeline;
         let k = self.key();
         let n = self.ids.len();
@@ -1145,9 +1248,9 @@ impl Render for View {
         )
     }
 }
-pub fn run() -> Result<(), String> {
+pub fn run(test_home: Option<std::path::PathBuf>) -> Result<(), String> {
     let platform = gpui_platform_windows::WindowsPlatform::new(false).map_err(|e| e.to_string())?;
-    Application::with_platform(Rc::new(platform)).run(|cx: &mut App| {
+    Application::with_platform(Rc::new(platform)).run(move |cx: &mut App| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         let bounds = Bounds::centered(None, size(px(1100.), px(740.)), cx);
@@ -1156,7 +1259,7 @@ pub fn run() -> Result<(), String> {
             window_min_size: Some(size(px(840.), px(520.))),
             ..Default::default()
         };
-        let task = cx.open_window(opt, |win, c| {
+        let task = cx.open_window(opt, move |win, c| {
             win.set_window_title("LifeOS    /    时光回溯");
             let handle = match HasWindowHandle::window_handle(&*win)
                 .ok()
@@ -1169,11 +1272,16 @@ pub fn run() -> Result<(), String> {
                 cx.quit();
                 true
             });
-            let view = c.new(|cx| View::new(handle, win, cx));
+            let view = c.new(|cx| View::new(test_home, handle, win, cx));
             c.new(|cx| Root::new(view, win, cx))
         });
         cx.spawn(async move |cx| {
             if let Err(e) = task.await {
+                if crate::probe::enabled() {
+                    crate::probe::write(&e.to_string());
+                    let _ = cx.update(|cx| cx.quit());
+                    return;
+                }
                 unsafe {
                     use windows::{
                         core::{w, HSTRING},

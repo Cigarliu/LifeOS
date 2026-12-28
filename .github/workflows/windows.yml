@@ -7,7 +7,7 @@ permissions:
   contents: read
 concurrency:
   group: windows-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   desktop:
     runs-on: windows-2025
@@ -33,6 +33,14 @@ jobs:
         run: cargo build --locked --release
       - name: Validate and package
         run: ./scripts/package.ps1
+      - name: GPUI desktop probe on synthetic history
+        id: window
+        continue-on-error: true
+        run: ./scripts/check-ui.ps1
+      - name: Report window probe independently
+        run: |
+          "GPUI probe outcome: ${{ steps.window.outcome }}" >> $env:GITHUB_STEP_SUMMARY
+          if ("${{ steps.window.outcome }}" -ne 'success') { Write-Warning 'Desktop verification incomplete. Check GPU and session availability.' }
       - uses: actions/upload-artifact@v4
         with:
           name: LifeOS-0.1.0-Windows-x64

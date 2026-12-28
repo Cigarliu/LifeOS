@@ -373,7 +373,7 @@ fn rewind_icon() -> Option<HICON> {
     }
 }
 
-pub fn tray(hwnd: isize, tooltip: &str, add: bool) {
+pub fn tray(hwnd: isize, tooltip: &str, add: bool) -> bool {
     unsafe {
         let mut data = icon_data(hwnd);
         data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
@@ -388,12 +388,12 @@ pub fn tray(hwnd: isize, tooltip: &str, add: bool) {
         } else {
             (NIM_MODIFY, NIM_ADD)
         };
-        if !Shell_NotifyIconW(first, &data).as_bool() {
-            let _ = Shell_NotifyIconW(retry, &data);
-        }
+        let ok =
+            Shell_NotifyIconW(first, &data).as_bool() || Shell_NotifyIconW(retry, &data).as_bool();
         if let Some(icon) = owned_icon {
             let _ = DestroyIcon(icon);
         }
+        ok
     }
 }
 

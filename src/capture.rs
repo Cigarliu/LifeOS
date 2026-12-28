@@ -65,6 +65,9 @@ pub struct Grabber {
     size: SizeInt32,
     next_read: Instant,
     description: String,
+    sampled: u64,
+    avoided: u64,
+    bytes_read: u64,
 }
 
 fn fail(message: &'static str) -> Error {
@@ -220,6 +223,9 @@ impl Grabber {
             winrt_device,
             staging: None,
             previous_cpu: None,
+            sampled: 0,
+            avoided: 0,
+            bytes_read: 0,
             filter: gpu::TileFilter::new(&device, size.Width as u32, size.Height as u32).ok(),
             size,
             next_read: Instant::now(),
@@ -237,13 +243,17 @@ impl Grabber {
         Ok(())
     }
 
+    pub fn uses_compute(&self) -> bool {
+        self.filter.is_some()
+    }
+
     pub fn status(&self) -> String {
         let mode = if self.filter.is_some() {
             "GPU 分块去重"
         } else {
             "CPU 去重"
         };
-        format!("{} · {mode}", self.description)
+        format!("{} · {mode}\n最近窗口会话  {}×{}   /   采样 {}   /   GPU 跳过 {}   /   图像读回 {:.1} MiB",self.description,self.size.Width,self.size.Height,self.sampled,self.avoided,self.bytes_read as f64/1048576.)
     }
 
     pub fn poll(&mut self) -> Result<Option<Sample>, String> {
@@ -312,9 +322,13 @@ impl Grabber {
             return Err(fail("WGC 返回的纹理格式或尺寸异常"));
         }
 
+        self.sampled += 1;
         if let Some(filter) = &mut self.filter {
             match filter.needs_readback(&self.context, &src) {
-                Ok(false) => return Ok(None),
+                Ok(false) => {
+                    self.avoided += 1;
+                    return Ok(None);
+                }
                 Ok(true) => (),
                 // Keep the full image on failure, never a duplicate veto.
                 Err(_) => self.filter = None,
@@ -360,6 +374,7 @@ impl Grabber {
         }
         // Confirm periodic full refreshes and provide a duplicate guard when
         // compute shaders are unavailable. Keep only a digest, not a CPU frame.
+        self.bytes_read += bytes.len() as u64;
         let mut digest = DefaultHasher::new();
         digest.write(&bytes);
         let key = digest.finish();
