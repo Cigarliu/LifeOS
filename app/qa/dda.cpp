@@ -159,7 +159,7 @@ extern "C" int test_dda_textures(ID3D11Device* device,ID3D11Texture2D* src,ID3D1
 }
 
 extern "C" int test_dda_pair(ID3D11Device* device,ID3D11Texture2D** src,
-                              ID3D11Texture2D** dst,ID3D11Texture2D* small) noexcept {
+                              ID3D11Texture2D** dst,ID3D11Texture2D* mismatchedTexture) noexcept {
     try{
         Events providers[]{Events(src[0]),Events(src[1])};
         Pixel pixel(device);
@@ -188,14 +188,14 @@ extern "C" int test_dda_pair(ID3D11Device* device,ID3D11Texture2D** src,
             lifeos::Metrics stats{};
             int dims[2]{};
             screen.bind(providers[0].borrow(),device,1920,1080,dims,stats,step);
-            providers[0].image=small;
+            providers[0].image=mismatchedTexture;
             try{screen.take(dst[0],stats,step);return 6;}
             catch(const std::runtime_error& e){
                 if(!std::strstr(e.what(),"Source 4x4")||!std::strstr(e.what(),"expected 1920x1080")||
                    !std::strstr(step,"validate surface")||stats.copies!=0)return 7;
             }
             providers[0].image=src[0];
-            try{screen.take(small,stats,step);return 8;}
+            try{screen.take(mismatchedTexture,stats,step);return 8;}
             catch(const std::runtime_error& e){
                 if(!std::strstr(e.what(),"Destination 4x4")||stats.copies!=0)return 9;
             }
