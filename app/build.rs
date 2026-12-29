@@ -17,7 +17,8 @@ fn main() {
     let packed = pack(&v, 4);
     let root = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let res = root.join("lifeos.res");
-    std::fs::write(&res, icon_resources(include_bytes!("native/LifeOS.ico"))).unwrap();
+    let icon = std::fs::read("native/LifeOS.ico").expect("read the Windows application icon");
+    std::fs::write(&res, icon_resources(&icon)).unwrap();
     println!("cargo:rustc-link-arg={}", res.display());
     for file in ["det.bin", "rec.bin"] {
         let input = format!("model/{file}");
