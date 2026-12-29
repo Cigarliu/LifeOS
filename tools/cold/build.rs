@@ -28,6 +28,7 @@ fn main() {
             "native/scene.cpp",
             "native/av12.cpp",
             "native/trace.cpp",
+            "native/meter.cpp",
         ])
         .compile("cold");
     for lib in [

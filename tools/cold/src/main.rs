@@ -13,6 +13,8 @@ const W: usize = 1920;
 const H: usize = 1080;
 const N: usize = 30;
 const SIZE: usize = W * H * 3 / 2;
+#[cfg(windows)]
+mod meter;
 mod metrics;
 #[cfg(windows)]
 mod native;
@@ -68,6 +70,15 @@ fn new_file(path: &Path, data: &[u8]) -> Res<()> {
 }
 fn launch() -> Res<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    if args.len() == 2 && args[0] == "--meter" {
+        let pid = args[1]
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .filter(|&i| i != 0)
+            .ok_or("无效测量进程")?;
+        return meter::worker(pid);
+    }
     if args.len() == 3
         && (args[0] == "--worker" || args[0] == "--seek-worker")
         && (args[2] == "default" || args[2] == "compat")
@@ -88,7 +99,7 @@ fn launch() -> Res<()> {
     }
     let start = stamp();
     let dir = Temp::new()?;
-    println!("LifeOS   /   COLD STORAGE LAB     ·     0.5.3 R2\n离线合成桌面，对照 60 帧。请保持接通电源，避免同时运行其他测试。");
+    println!("LifeOS   /   COLD STORAGE LAB     ·     0.5.3 R3\n离线合成桌面，对照 60 帧。请保持接通电源，避免同时运行其他测试。");
     let mut rows: Vec<Value> = vec![];
     for id in "RABCDEFGHK".chars() {
         if id == 'K'
@@ -127,7 +138,7 @@ fn launch() -> Res<()> {
         }
         rows.push(row);
     }
-    let data = json!({"revision":2,"version":env!("STAMP"),"time":start as u64,"ms":stamp().saturating_sub(start) as u64,"rows":rows});
+    let data = json!({"revision":3,"version":env!("STAMP"),"time":start as u64,"ms":stamp().saturating_sub(start) as u64,"rows":rows});
     let path = std::env::current_dir()
         .map_err(io)?
         .join(format!("LifeOS-Cold-{start}.html"));

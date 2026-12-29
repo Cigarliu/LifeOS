@@ -178,10 +178,10 @@ extern "C" void cold_conservative() {
 }
 extern "C" void cold_sample(double* values) {
     if (!values) return;
-    // Passing no Platform skips PDH entirely and preserves working set
-    // sampling. Restore just the DXGI allocation metric on this path.
-    live_sample(conservative ? nullptr : owner, values);
-    if (conservative && owner && owner->adapter) {
+    // Never load a counter provider in an encoder or decoder process.
+    // Working set and DXGI allocations still refer to this worker.
+    live_sample(nullptr, values);
+    if (owner && owner->adapter) {
         DXGI_QUERY_VIDEO_MEMORY_INFO v{};
         if (SUCCEEDED(owner->adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &v)))
             values[1] = v.CurrentUsage / 1048576.;
@@ -296,9 +296,6 @@ extern "C" int read_packet(void* handle, const BYTE* data, int len, BYTE* nv12, 
 }
 extern "C" void read_close(void* handle) { delete static_cast<Reader*>(handle); }
 
-extern "C" void cold_reset() {
-    if (owner && !conservative) live_reset(owner);
-}
 
 // A deterministic pitch and plane check that runs even without a hardware MFT.
 extern "C" int cold_upload_test() {

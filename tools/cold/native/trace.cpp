@@ -8,6 +8,7 @@ constexpr unsigned stage_size = 128;
 constexpr unsigned file_size = 384;
 char* view = nullptr;
 volatile LONG fault_seen = 0;
+DWORD worker_thread = 0;
 
 // No heap, locale, file streams or printf in the exception filter. The
 // faulting thread may hold locks. Only the first terminal exception writes.
@@ -72,6 +73,7 @@ LONG WINAPI terminal(EXCEPTION_POINTERS* e) {
         const ULONG_PTR op = r.NumberParameters ? r.ExceptionInformation[0] : 9;
         line.add(op == 0 ? "read" : op == 1 ? "write" : op == 8 ? "execute" : "unknown");
     }
+    line.add(GetCurrentThreadId() == worker_thread ? " thread=worker" : " thread=async");
     line.add(" module=");
     module(line, r.ExceptionAddress);
     FlushViewOfFile(view, file_size);
@@ -116,6 +118,7 @@ extern "C" int trace_init() {
     CloseHandle(mapping);
     if (!view) return 0;
     ZeroMemory(view, file_size);
+    worker_thread = GetCurrentThreadId();
     trace_mark("worker", 0, 0);
     SetUnhandledExceptionFilter(terminal);
     return 1;

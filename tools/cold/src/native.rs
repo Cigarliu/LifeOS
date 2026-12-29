@@ -37,7 +37,6 @@ extern "C" {
     fn cold_conservative();
     fn cold_init(s: *mut u8, n: i32) -> Handle;
     fn cold_done(d: Handle);
-    fn cold_reset();
     fn cold_sample(v: *mut f64);
     fn process_ms() -> f64;
     fn win_build() -> i32;
@@ -81,8 +80,6 @@ pub struct Sample {
 }
 impl Sample {
     pub fn new() -> Self {
-        mark(c"sample.reset", 0);
-        unsafe { cold_reset() }
         Self { peak: [-1.; 6] }
     }
     pub fn tick(&mut self) {
@@ -397,6 +394,7 @@ fn isolated_exception_keeps_stage() {
     println!("exception probe {status} {detail}");
     assert_eq!(status.code().map(|v| v as u32), Some(0xc0000005));
     assert!(detail.contains("probe track=2 frame=7") && detail.contains("code=0xC0000005"));
+    assert!(detail.contains("thread=worker"));
     assert!(detail.contains("op=write") && detail.contains("module=") && detail.contains("+0x"));
     assert!(!detail.contains(":\\"));
 }

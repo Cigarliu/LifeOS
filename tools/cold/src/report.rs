@@ -120,6 +120,30 @@ pub fn summarize(r: &mut Value, prev: &[Value]) -> Res<()> {
         }
     }
     if let Some(b) = a {
+        let base = b["samples"].as_array().ok_or("无 A 组 OCR")?;
+        let trial = r["samples"].as_array().ok_or("无对照 OCR")?;
+        let comparable = m::scores(trial, Some(base))?;
+        let lost = comparable["lost"].as_u64().unwrap();
+        let gained =
+            comparable["keys"].as_u64().unwrap() + lost - b["ocr"]["keys"].as_u64().unwrap();
+        let same_rows = trial
+            .iter()
+            .zip(base)
+            .map(|(left, right)| (0..6).filter(|&j| left[j] == right[j]).count())
+            .sum::<usize>();
+        let mut gains = vec![];
+        for (lane, orig) in r["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(b["lanes"].as_array().unwrap())
+        {
+            gains.push(
+                100. * (1. - lane["bytes"].as_f64().unwrap() / orig["bytes"].as_f64().unwrap()),
+            );
+        }
+        r["againstA"] =
+            json!({"lost":lost,"restored":gained,"sameRows":same_rows,"gainByTrack":gains});
         let gain = 100. * (1. - bytes as f64 / b["bytes"].as_f64().unwrap());
         r["gain"] = json!(gain);
         if cold && gain < 30. {
@@ -212,6 +236,33 @@ mod tests {
         summarize(&mut d, &prev).unwrap();
         assert_eq!(d["gain"], 35.0);
         assert_eq!(d["gates"].as_array().unwrap().len(), 1);
+    }
+    #[test]
+    fn net_accuracy_does_not_hide_regressions_against_a() {
+        let mut r = sample('R', 0);
+        summarize(&mut r, &[]).unwrap();
+        let mut prev = vec![r];
+        let mut a = sample('A', 100);
+        a["samples"][1][3] = json!("A1titude=128.65");
+        summarize(&mut a, &prev).unwrap();
+        prev.push(a);
+        let mut f = sample('F', 75);
+        f["lanes"][0]["bytes"] = json!(102400);
+        f["lanes"][1]["bytes"] = json!(51200);
+        f["samples"] = prev[1]["samples"].clone();
+        summarize(&mut f, &prev).unwrap();
+        assert_eq!(f["ocr"]["lost"], 1);
+        assert_eq!(
+            f["againstA"],
+            json!({"lost":0,"restored":0,"sameRows":360,"gainByTrack":[0.,50.]})
+        );
+        let mut c = sample('C', 70);
+        c["samples"][3][1] = json!("wrong");
+        summarize(&mut c, &prev).unwrap();
+        assert_eq!(c["ocr"]["keys"], prev[1]["ocr"]["keys"]);
+        assert_eq!(c["againstA"]["sameRows"], 358);
+        assert_eq!(c["againstA"]["restored"], 1);
+        assert_eq!(c["againstA"]["lost"], 1);
     }
     #[test]
     fn no_passing_missing_evidence_or_hiding_prior_loss() {

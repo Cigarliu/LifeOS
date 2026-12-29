@@ -109,13 +109,14 @@ fn route(
     row["policy"] = json!(elapsed(policy));
     let mut tried = vec![];
     let paths: &[bool] = match id {
-        'C' | 'D' if compat => &[true],
+        'C' if compat => &[true],
         'C' | 'D' => &[false, true],
         'E' | 'K' => &[true],
         _ => &[false],
     };
     for &dx12 in paths {
         let attempt = (|| -> Res<ResultSet> {
+            let probe = crate::meter::Probe::start(lane, dx12, compat);
             let mut peaks = Sample::new();
             peaks.tick();
             let cpu = native::cpu();
@@ -155,6 +156,7 @@ fn route(
             peaks.tick();
             let cpu_ms = native::cpu() - cpu;
             let mut r = row.clone();
+            r["meter"] = probe.finish(&mut peaks.peak);
             r["path"] = json!(stream.details);
             r["d12"] = json!(stream.d12);
             r["decoder"] = json!(dec.details);

@@ -9,7 +9,7 @@ block = re.search(r'<script type="application/json" id="data">(.*?)</script>', t
 assert '<' not in block
 data = json.loads(block)
 assert data['version'] == os.environ['GITHUB_SHA']
-assert data['revision'] == 2 and '0.5.3 R2' in text
+assert data['revision'] == 3 and '0.5.3 R3' in text
 rows = data['rows']
 assert ''.join(r['id'] for r in rows) in ('RABCDEFGH','RABCDEFGHK')
 ref = rows[0]
@@ -33,3 +33,29 @@ if 'WARP' in ref['gpu']:
 assert not list(root.glob('*.seg')) and not list(root.glob('*.part'))
 report.rename(Path('hosted-smoke.html'))
 print('Hosted fixture only, not GPU acceptance. OCR exact', ref['ocr']['keys'], 'out of 240')
+
+
+# Exercise delivery of the real helper process even when there is no GPU.
+import subprocess, tempfile, time
+exe = (root/'LifeOS-Cold.exe').resolve()
+with tempfile.TemporaryDirectory() as tmp:
+    place=Path(tmp)
+    with subprocess.Popen([str(exe),'--meter',str(os.getpid())],cwd=tmp) as child:
+        try:
+            for _ in range(150):
+                if (place/'ready').exists() or child.poll() is not None:
+                    break
+                time.sleep(.05)
+            assert (place/'ready').exists()
+            time.sleep(.35)
+            (place/'stop').touch()
+            assert child.wait(timeout=8)==0
+        finally:
+            if child.poll() is None:
+                child.kill()
+    measured=json.loads((place/'meter.json').read_bytes())
+    assert 0<=measured['valid']<=measured['ticks'] and len(measured['peaks'])==3
+    assert not measured['enabled'] or measured['ticks']>0
+    if not measured['valid']:
+        assert measured['peaks']==[-1,-1,-1]
+    print('Isolated meter startup and shutdown OK', measured)
