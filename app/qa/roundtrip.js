@@ -47,8 +47,20 @@
  $('hot0').click();
  chord('F9','F9',{ctrlKey:true,altKey:true,shiftKey:true,repeat:true});
  if(watchKey!==0)throw Error('auto-repeat during key capture');
+ for(const [code,vk,name] of [
+   ['Semicolon',186,';'],['ArrowRight',39,'→'],['Numpad4',100,'Num 4'],['NumpadDivide',111,'Num /'],
+   ['Tab',9,'Tab'],['F24',135,'F24'],['Backspace',8,'Backspace'],['Enter',13,'Enter']
+ ]){
+   if(shortcutVK({code})!==vk||keyLabel(0x300|vk)!=='Ctrl + Alt + '+name)throw Error('shortcut label '+code)
+ }
+ chord('F12','F12',{ctrlKey:true,altKey:true});
+ if(watchKey!==0||globalKeys[0]!==0x320)throw Error('reserved key changed binding');
  chord('Escape','Escape');
  if(watchKey!==-1||!inSettings())throw Error('escape during shortcut capture');
+ $('hot0').click();chord(';','Semicolon',{ctrlKey:true,altKey:true});
+ await expect('register punctuation hotkey',()=>changingKey===-1&&globalKeys[0]===0x3ba&&$('hot0').textContent==='Ctrl + Alt + ;');
+ $('hot0').click();chord('+','NumpadAdd',{ctrlKey:true,altKey:true});
+ await expect('register numpad hotkey',()=>changingKey===-1&&globalKeys[0]===0x36b&&$('hot0').textContent==='Ctrl + Alt + Num +');
  $('hot0').click();chord('F9','F9',{ctrlKey:true,altKey:true,shiftKey:true});
  await expect('register global rewind shortcut',()=>changingKey===-1&&$('hot0').textContent==='Ctrl + Alt + Shift + F9');
  $('hot1').click();chord('F9','F9',{ctrlKey:true,altKey:true,shiftKey:true});

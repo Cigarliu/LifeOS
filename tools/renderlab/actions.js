@@ -72,6 +72,10 @@ async function operate(op,n=0){
  case 'code':document.querySelector('[data-scope="app/code"]').click();break;
  case 'view':document.querySelector('[data-act="@'+n+'"]').click();break;
  case 'bind':keyLab('F9',{code:'F9',ctrlKey:true,altKey:true});break;
+ case 'chord':{
+    const code=({37:'ArrowLeft',107:'NumpadAdd',186:'Semicolon',123:'F12',8:'Backspace'})[n];
+    keyLab(code,{code,ctrlKey:true,altKey:true});break
+ }
  case 'picknext':keyLab('ArrowDown');keyLab('Enter');break;
  case 'jumptime':$('t1').value='08';$('t2').value='24';$('jumpGo').click();break;
  case 'result':document.querySelector('.hit').click();break;

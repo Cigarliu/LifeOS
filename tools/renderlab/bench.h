@@ -70,8 +70,8 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
    if((lp&(1LL<<30))&&wp!=VK_LEFT&&wp!=VK_RIGHT)return 0;
    if(model.watch&&wp!=VK_ESCAPE){
      auto mod=(GetKeyState(VK_CONTROL)<0?2:0)|(GetKeyState(VK_MENU)<0?1:0)|(GetKeyState(VK_SHIFT)<0?4:0);
-     if(wp==VK_TAB)act("esc");
-     else if((mod&3)&&((wp>='A'&&wp<='Z')||(wp>='0'&&wp<='9')||wp==VK_SPACE||(wp>=VK_F1&&wp<=VK_F11))){
+     if(wp==VK_TAB&&!(mod&3))act("esc");
+     else if(wp<256&&shortcuts::valid((mod<<8)|int(wp))){
        model.bindKey((mod<<8)|int(wp));dirtyUI=true;
      }
      return 0;

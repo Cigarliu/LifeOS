@@ -33,6 +33,7 @@
 #include <shlwapi.h>
 #include "WebView2.h"
 #include "intro.h"
+#include "shortcuts.h"
 #undef DrawText
 using Microsoft::WRL::ComPtr;
 using Microsoft::WRL::Callback;

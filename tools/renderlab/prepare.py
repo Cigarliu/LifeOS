@@ -56,7 +56,10 @@ steps=[
  ('screens','screens'),('view','-',0),('when','-'),('jumptime','jump'),
  ('seek','-',600),('search','-'),('code','code'),('result','-'),('seek','-',600),
  ('more','-'),('prefs','-'),('gib','gib'),('picknext','-'),('hot0','-'),('bind','-'),
- ('hot1','-'),('bind','-'),('resetKey0','-'),('esc','-'),('backtab','-')]
+ ('hot1','-'),('bind','-'),('hot0','-'),('chord','-',186),
+ ('hot1','-'),('chord','-',107),('hot0','-'),('chord','-',37),
+ ('hot1','-'),('chord','-',123),('chord','-',8),
+ ('resetKey0','-'),('resetKey1','-'),('esc','-'),('backtab','-')]
 # End with consent UI after the performance run. No real preferences or grants.
 end=[('welcome','welcome'),('wgc','compatible')]
 def video(img,m,ext):

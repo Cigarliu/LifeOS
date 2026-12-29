@@ -1,7 +1,8 @@
 name: LifeOS Rewind
 on:
   push:
-    branches: [feature/rewind, feature/rewind-ocr-045]
+    branches: [feature/rewind, feature/rewind-ocr-045, lab/render-abc-045]
+    paths-ignore: ['tools/renderlab/**', '.github/workflows/renderlab.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -49,6 +50,7 @@ jobs:
           if ($LASTEXITCODE) {exit 1}
           cargo test --locked --bin lifeos abc_report_snapshot -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
+          if (!(Test-Path target/tray.png)) {throw 'Tray bitmap missing'}
           if ((Get-ChildItem target/evidence/*.png).Count -ne 10) {throw 'Missing screenshots'}
           cargo test --release --locked --bin lifeos native_ui_roundtrip -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
@@ -75,7 +77,10 @@ jobs:
         if: always()
         with:
           name: UI-evidence
-          path: app/target/evidence/*.png
+          path: |
+            app/target/evidence/*.png
+            app/target/tray.png
+          if-no-files-found: error
       - name: Compile Windows x64 and check size
         run: |
           cargo build --release --locked

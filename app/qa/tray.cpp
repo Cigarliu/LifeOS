@@ -1,34 +1,76 @@
 #include <windows.h>
 #include <cstdio>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include "../native/tray_menu.h"
 
-// Exercise the real renderer on a memory bitmap, without showing a menu or
-// reading the desktop. Check dimensions, selection color and DC restoration.
+namespace {
+using Microsoft::WRL::ComPtr;
+bool saveFlyout(UINT w,UINT h,UINT stride,BYTE* pixels){
+    ComPtr<IWICImagingFactory> f;
+    ComPtr<IWICStream> file;
+    ComPtr<IWICBitmapEncoder> enc;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    WICPixelFormatGUID fmt=GUID_WICPixelFormat32bppBGRA;
+    CreateDirectoryW(L"target",nullptr);
+    for(UINT y=0;y<h;y++)for(UINT x=0;x<w;x++)pixels[y*stride+x*4+3]=255;
+    return SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&f)))&&
+        SUCCEEDED(f->CreateStream(&file))&&
+        SUCCEEDED(file->InitializeFromFilename(L"target\\tray.png",GENERIC_WRITE))&&
+        SUCCEEDED(f->CreateEncoder(GUID_ContainerFormatPng,nullptr,&enc))&&
+        SUCCEEDED(enc->Initialize(file.Get(),WICBitmapEncoderNoCache))&&
+        SUCCEEDED(enc->CreateNewFrame(&frame,nullptr))&&SUCCEEDED(frame->Initialize(nullptr))&&
+        SUCCEEDED(frame->SetSize(w,h))&&SUCCEEDED(frame->SetPixelFormat(&fmt))&&fmt==GUID_WICPixelFormat32bppBGRA&&
+        SUCCEEDED(frame->WritePixels(h,stride,h*stride,pixels))&&SUCCEEDED(frame->Commit())&&SUCCEEDED(enc->Commit());
+}
+}
+
+// Draw the exact production items on a memory bitmap, never screen content.
 extern "C" int test_tray_render(){
     HDC dc=CreateCompatibleDC(nullptr);
     if(!dc)return 1;
     BITMAPINFO bi{};
-    bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);bi.bmiHeader.biWidth=640;
-    bi.bmiHeader.biHeight=-128;bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;
+    bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);bi.bmiHeader.biWidth=800;
+    bi.bmiHeader.biHeight=-512;bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;
     void* pixels{};
     HBITMAP image=CreateDIBSection(dc,&bi,DIB_RGB_COLORS,&pixels,nullptr,0);
     if(!image){DeleteDC(dc);return 2;}
     HGDIOBJ old=SelectObject(dc,image);
     HGDIOBJ font=GetCurrentObject(dc,OBJ_FONT);
     flyout::active=CreatePopupMenu();
+    const HRESULT init=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     int code=0;
-    for(UINT dpi=96;dpi<=192;dpi+=48){
-        flyout::Item it{1,L"打开回溯",L"Ctrl + Alt + Space",L"\ue81c",dpi};
-        MEASUREITEMSTRUCT m{};m.CtlType=ODT_MENU;m.itemData=reinterpret_cast<ULONG_PTR>(&it);
-        if(!flyout::measure(&m)||m.itemHeight!=it.px(40)||m.itemWidth!=it.px(258)){code=3;break;}
-        DRAWITEMSTRUCT d{};d.CtlType=ODT_MENU;d.itemData=m.itemData;
-        d.hwndItem=reinterpret_cast<HWND>(flyout::active);d.hDC=dc;
-        d.rcItem={0,0,LONG(m.itemWidth),LONG(m.itemHeight)};
-        if(!flyout::draw(&d)||GetPixel(dc,it.px(14),it.px(20))!=flyout::paper){code=4;break;}
-        d.itemState=ODS_SELECTED;
-        if(!flyout::draw(&d)||GetPixel(dc,it.px(14),it.px(20))!=flyout::hover){code=5;break;}
-        if(font!=GetCurrentObject(dc,OBJ_FONT)){code=6;break;}
+    for(UINT dpi=96;dpi<=192;dpi+=24){
+        flyout::Rows rows(dpi,dpi==120,dpi==168,L"正在记录",
+            dpi==144?L"Ctrl + Alt + Shift + Backspace":L"Ctrl + Alt + Space",L"Ctrl + Alt + P");
+        int w=0,y=0;
+        for(const auto& it:rows.list){
+            MEASUREITEMSTRUCT m{};m.CtlType=ODT_MENU;m.itemData=reinterpret_cast<ULONG_PTR>(&it);
+            if(!flyout::measure(&m)||m.itemHeight!=UINT(it.height())||
+                int(m.itemWidth)<it.px(138)+flyout::keyWidth(it,dc)){code=3;break;}
+            if(w<int(m.itemWidth))w=int(m.itemWidth);
+        }
+        if(code||w>800){code=3;break;}
+        for(const auto& it:rows.list){
+            DRAWITEMSTRUCT d{};d.CtlType=ODT_MENU;d.itemData=reinterpret_cast<ULONG_PTR>(&it);
+            d.hwndItem=reinterpret_cast<HWND>(flyout::active);d.hDC=dc;
+            d.rcItem={0,y,w,y+it.height()};
+            if(!flyout::draw(&d)||GetPixel(dc,it.px(14),y+it.px(20))!=flyout::paper){code=4;break;}
+            if(it.id==1){
+                d.itemState=ODS_SELECTED;
+                const auto color=it.disabled?flyout::paper:flyout::hover;
+                if(!flyout::draw(&d)||GetPixel(dc,it.px(14),y+it.px(20))!=color){code=5;break;}
+            }
+            if(font!=GetCurrentObject(dc,OBJ_FONT)){code=6;break;}
+            y+=it.height();
+        }
+        if(code)break;
+        if(dpi==192){
+            GdiFlush();
+            if(!saveFlyout(w,y,800*4,static_cast<BYTE*>(pixels)))code=7;
+        }
     }
+    if(SUCCEEDED(init))CoUninitialize();
     DestroyMenu(flyout::active);flyout::active=nullptr;
     SelectObject(dc,old);DeleteObject(image);DeleteDC(dc);
     return code;
@@ -50,6 +92,11 @@ extern "C" int test_shortcuts(){
     if(!g.accept(0,0x100000100ULL,0xFF))return 7;
     if(valid('A')||valid(0x37B)||valid(0x120)||valid(0x842))return 8;
     if(!valid(0x77A)||label(0x77A)!=L"Ctrl + Alt + Shift + F11")return 9;
+    for(UINT k=VK_F1;k<=VK_F24;++k)if(valid(0x300|k)!=(k!=VK_F12))return 20;
+    for(UINT k=VK_NUMPAD0;k<=VK_DIVIDE;++k)if(!valid(0x300|k))return 21;
+    if(!valid(0x325)||label(0x325)!=L"Ctrl + Alt + ←"||!valid(0x309)||!valid(0x30D)||!valid(0x308))return 22;
+    if(valid(0x31B)||valid(0x311)||valid(0x32E)||valid(0x35B)||valid(0x3FF))return 23;
+    if(!valid(0x3BA)||label(0x3BA)!=L"Ctrl + Alt + ;"||label(0x36B)!=L"Ctrl + Alt + Num +")return 24;
     HWND w=CreateWindowExW(0,L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,nullptr,nullptr);
     if(!w)return 10;
     HKEY reg{};

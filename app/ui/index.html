@@ -212,21 +212,28 @@ header{display:flex;gap:10px}.findBox{flex:1;width:0;min-width:0;font-size:12px;
 .cta:hover,#copyText:hover{box-shadow:0 5px 16px #2167ee45,inset 0 0 0 50px #17244b10}
 .quiet,.soft{background:#dce6fc94;color:#3155a2}
 .quiet:hover,.soft:hover{background:#d9e6ff}
-.helpInner:has(#prefs){width:548px;padding:23px 24px 19px}
-.helpInner:has(#prefs) h2{padding-left:4px;font-size:21px;margin-bottom:19px}
-#prefs{font-size:14px}
-#prefs h3{display:flex;align-items:center;justify-content:space-between;color:#50658a;font-size:12px;font-weight:550;margin:19px 5px 8px}
-#prefs h3:first-child{margin-top:0}
-#prefs .group{border-radius:18px;background:#ffffffd1;box-shadow:0 1px 4px #28457307,0 0 0 1px #173d7d0d;padding:0 15px}
-#prefs section{display:flex;align-items:center;gap:12px;min-height:68px;padding:13px 0}
-#prefs section+section{border-top:1px solid var(--rule)}
+.helpInner:has(#prefs){width:516px;padding:20px 28px 21px;background:#f7f9fff0;border:1px solid #ffffffed;border-radius:23px;box-shadow:0 22px 62px #1b30512e,0 2px 6px #2638520c}
+.helpInner:has(#prefs) h2{font-size:19px;font-weight:600;margin:0 -6px 14px 0}
+.helpInner:has(#prefs) .exitMini{background:transparent;color:#394865}
+.helpInner:has(#prefs) .exitMini:hover{background:#344e7f10}
+#prefs{font-size:14px;color:#192338}
+#prefs h3{display:flex;align-items:center;justify-content:space-between;color:#596987;font-size:12px;font-weight:500;margin:0 0 3px}
+#prefs hr{height:1px;border:0;background:#364e7b21;margin:12px 0 17px}
+#prefs section{display:flex;align-items:center;gap:12px;min-height:46px;padding:7px 0}
 .settingIcon{width:34px;height:34px;border-radius:11px;color:#2d6adc;background:#e6efff}
 .settingIcon.violet{color:#7654ca;background:#eee9ff}
-.settingIcon.aqua{color:#0d817b;background:#def6f1}
-.settingIcon.gold{color:#b6701b;background:#fff0db}
-#prefs section>div:first-of-type{flex:1;min-width:0;font-weight:550}
-#prefs small,#prefs .sub,#prefs footer{display:block;font-size:12px;font-weight:400;color:var(--muted);margin-top:4px;line-height:1.5}
+#choice .settingIcon{width:22px;background:none;color:#50607d}
+#prefs section>div:first-of-type{flex:1;min-width:0;font-weight:450}
+#prefs small,#prefs .sub,#prefs footer{display:block;font-size:12px;font-weight:400;color:#596780;margin-top:4px;line-height:1.45}
+#prefs small:empty{display:none}
+#prefs section:has(.hot){min-height:51px;padding:4px 0}
+#prefs .hot[aria-pressed=true]:focus-visible{outline:none}
 #prefs #folder{user-select:text;overflow-wrap:anywhere;font-family:inherit}
+#prefs .picker,#prefs .soft{min-height:31px;padding:6px 10px;background:#ffffffa6;border:1px solid #364e7b24;border-radius:10px;box-shadow:0 1px 2px #23345708;color:#23324e;font-weight:450}
+#prefs .picker:hover,#prefs .soft:hover{background:#fff;border-color:#405b8b42}
+#prefs .picker[aria-expanded=true]{color:#145ed7;background:#fff;border-color:#548bffb0;box-shadow:0 0 0 3px #478cff19}
+#prefs #choose{background:none;border-color:transparent;color:#215cbf;box-shadow:none;gap:3px;padding:6px}
+#prefs #choose:hover{background:#4879d610}
 #prefs .switch{width:40px;height:24px;border-radius:16px;flex:none;background:#aebbd0;justify-content:start;padding:3px;box-shadow:inset 0 1px 3px #293d6914}
 #prefs .switch:after{content:'';height:18px;width:18px;border-radius:50%;background:white;transition:transform .18s var(--swoop);box-shadow:0 1px 4px #25305442}
 #prefs [aria-checked=true]{background:#2176f7}#prefs [aria-checked=true]:after{transform:translateX(16px)}
@@ -235,15 +242,16 @@ header{display:flex;gap:10px}.findBox{flex:1;width:0;min-width:0;font-size:12px;
 #prefs #applyBox.shrink{background:#fff1e4}#prefs #applyBox.shrink #warning{color:#914810}
 #prefs #warning{margin:0}
 #prefs #apply{padding:8px 13px;min-height:34px;font-size:13px}
-#prefs footer{margin:14px 5px 0;display:flex;align-items:center;gap:7px}
+#prefs footer{margin:11px 0 0;display:flex;align-items:center;gap:6px}
 #prefs #moveNote:empty{display:none}#moveNote{padding:8px 0 13px}
-#prefs .hot{font-variant-numeric:tabular-nums;white-space:nowrap;min-width:126px;background:#edf3ff;box-shadow:inset 0 0 0 1px #385b971a}
-#prefs .hot:hover{background:#dfeaff}
-#prefs .hot[aria-pressed=true]{background:#206cf2;color:white}
-#prefs .resetKey{font-size:12px;color:#3565b5;padding:7px;white-space:nowrap}
-#prefs .resetKey:disabled{opacity:.45}
-#prefs small.warnKey{color:#a64221}
-#prefs .used{font-size:12px;color:#5c749b;font-weight:400;font-variant-numeric:tabular-nums}
+#prefs .hot{font-variant-numeric:tabular-nums;white-space:nowrap;min-width:132px;letter-spacing:.1px}
+#prefs .hot[aria-pressed=true]{background:#fff;color:#1967df;border-color:#488af3;box-shadow:0 0 0 3px #478cff19}
+#prefs .resetKey{font-size:12px;color:#215cbf;padding:7px 0 7px 6px;white-space:nowrap}
+#prefs .resetKey:disabled{color:#7c889f;opacity:.8}
+#prefs .resetKey:enabled:hover{text-decoration:underline}
+#prefs small.warnKey{color:#9d431c}
+#prefs section:has(.warnKey) .hot{border-color:#bb6a405e}
+#prefs .used{font-weight:400;font-variant-numeric:tabular-nums}
 .picker{background:#f0f4fc;border:1px solid #dfe7f7;color:#243858;gap:10px;justify-content:space-between;font-variant-numeric:tabular-nums;min-width:80px;padding:8px 10px 8px 12px}
 #backend{min-width:144px}#gib{min-width:88px}
 .picker>svg{color:#637aa5;transition:transform .16s var(--swoop)}
@@ -272,7 +280,8 @@ header{display:flex;gap:10px}.findBox{flex:1;width:0;min-width:0;font-size:12px;
 #appStrip button b{font-weight:500;text-overflow:ellipsis;overflow:hidden}
 #appStrip .chosen{background:#fff;color:#1463db;border-color:#4f91ff;box-shadow:0 0 0 2px #2976f015}
 #appStrip button:hover{background:#fff}#appSelect{margin-left:auto}
-@media(max-width:540px){.settingIcon{display:none}.helpInner:has(#prefs){padding:18px 15px}#prefs section:has(.pair){align-items:start;flex-direction:column}#prefs .group{padding:0 11px}#backend{min-width:auto}}
+@media(max-width:540px){.settingIcon{display:none}.helpInner:has(#prefs){padding:18px 19px}#backend{min-width:auto}}
+@media(max-width:425px){#prefs section:has(.pair,#backend,#access){align-items:start;flex-direction:column;gap:7px}#prefs .hot{white-space:normal}#prefs #applyBox{flex-wrap:wrap}}
 /* Welcome */
 #welcome{z-index:52;background:radial-gradient(ellipse at 12% 86%,#9ce8ffab,transparent 54%),radial-gradient(ellipse at 93% 0%,#ffe1d5,transparent 55%),linear-gradient(130deg,#b2cff7 0%,#e5e4fe 51%,#e2d9fc)}
 .welcomeCard{width:480px;text-align:center;padding:0 30px 26px;background:linear-gradient(154deg,#ffffffc7,#fbfbfff5 54%,#f8faffed);border-radius:30px;box-shadow:0 35px 95px #273d792b,0 5px 21px #344c8021;isolation:isolate}
@@ -750,7 +759,7 @@ function updateLogin(code){
  $('login').disabled=code==null||code<0||code===2||code===3;
  const on=code===1||code===3||code===4;
  $('login').setAttribute('aria-checked',String(on));
- $('loginInfo').textContent=code==null?'读取启动项…':code===2?'已被 Windows 禁用，请在系统启动应用中检查':code===3?'系统策略要求启动':code===4?'启动项指向其他位置，可关闭后重新开启':code===-2?'路径超过 260 字符，请移至较短目录':code<0?'无法访问启动项，请检查系统策略':on?'已注册，登录后进入托盘，沿用暂停状态':'仅手动启动时运行';
+ $('loginInfo').textContent=code==null?'读取启动项…':code===2?'已被 Windows 禁用，请在系统启动应用中检查':code===3?'系统策略要求启动':code===4?'启动项指向其他位置，可关闭后重新开启':code===-2?'路径超过 260 字符，请移至较短目录':code<0?'无法访问启动项，请检查系统策略':'';
 }
 Object.assign(path,{
   folder:'M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18',
@@ -920,9 +929,54 @@ document.addEventListener('scroll',e=>{
 },true);
 const stockKeys=[0x320,0x350], keyTitles=['呼出或收回回溯','暂停或恢复记录'];
 let ignoredKeys=0,globalKeys=[...stockKeys],keyActive=[true,true],watchKey=-1,changingKey=-1;
+// Windows WebView2 provides the Windows VK. The code fallback also
+// supports keyboard events without a legacy numeric keyCode.
+const shortcutCodes={
+ Cancel:3, Backspace:8, Tab:9, Clear:12, Enter:13,
+ Pause:19, CapsLock:20, Space:32, PageUp:33, PageDown:34,
+ End:35, Home:36, ArrowLeft:37, ArrowUp:38, ArrowRight:39,
+ ArrowDown:40, PrintScreen:44, Insert:45, Delete:46, ContextMenu:93,
+ NumpadMultiply:106, NumpadAdd:107, NumpadComma:108, NumpadSubtract:109, NumpadDecimal:110,
+ NumpadDivide:111, NumLock:144, ScrollLock:145, BrowserBack:166, BrowserForward:167,
+ BrowserRefresh:168, BrowserStop:169, BrowserSearch:170, BrowserFavorites:171, BrowserHome:172,
+ AudioVolumeMute:173, AudioVolumeDown:174, AudioVolumeUp:175, MediaTrackNext:176, MediaTrackPrevious:177,
+ MediaStop:178, MediaPlayPause:179, LaunchMail:180, MediaSelect:181, LaunchApp1:182,
+ LaunchApp2:183, Semicolon:186, Equal:187, Comma:188, Minus:189,
+ Period:190, Slash:191, Backquote:192, BracketLeft:219, Backslash:220,
+ BracketRight:221, Quote:222, IntlBackslash:226, NumpadEnter:13
+};
+const shortcutNames={
+ 3:"Break", 8:"Backspace", 9:"Tab", 12:"Clear", 13:"Enter",
+ 19:"Pause", 20:"CapsLock", 32:"Space", 33:"PgUp", 34:"PgDn",
+ 35:"End", 36:"Home", 37:"←", 38:"↑", 39:"→",
+ 40:"↓", 44:"PrtSc", 45:"Insert", 46:"Delete", 93:"Menu",
+ 106:"Num *", 107:"Num +", 108:"Num ,", 109:"Num -", 110:"Num .",
+ 111:"Num /", 144:"NumLock", 145:"ScrollLock", 166:"浏览后退", 167:"浏览前进",
+ 168:"刷新", 169:"停止", 170:"搜索", 171:"收藏夹", 172:"主页",
+ 173:"静音", 174:"音量 -", 175:"音量 +", 176:"下一首", 177:"上一首",
+ 178:"停止播放", 179:"播放/暂停", 180:"邮件", 181:"媒体", 182:"应用 1",
+ 183:"应用 2", 186:";", 187:"=", 188:",", 189:"-",
+ 190:".", 191:"/", 192:"`", 219:"[", 220:"\\",
+ 221:"]", 222:"'", 223:"OEM 8", 226:"OEM 102"
+};
+function shortcutVK(e){
+ const code=e.code||'';
+ if(e.keyCode>0&&e.keyCode<256)return e.keyCode;
+ if(/^Key[A-Z]$/.test(code))return code.charCodeAt(3);
+ if(/^Digit[0-9]$/.test(code))return code.charCodeAt(5);
+ if(/^Numpad[0-9]$/.test(code))return 96+Number(code.slice(6));
+ if(/^F([1-9]|1[0-9]|2[0-4])$/.test(code))return 111+Number(code.slice(1));
+ return shortcutCodes[code]||0
+}
+function shortcutName(vk){
+ if(vk>=112&&vk<=135)return 'F'+(vk-111);
+ if(vk>=96&&vk<=105)return 'Num '+(vk-96);
+ if((vk>=48&&vk<=57)||(vk>=65&&vk<=90))return String.fromCharCode(vk);
+ return shortcutNames[vk]||''
+}
 function keyLabel(value){
- const vk=value&255,m=value>>8;
- return [m&2?'Ctrl':'',m&1?'Alt':'',m&4?'Shift':'',vk===32?'Space':vk>=112?'F'+(vk-111):String.fromCharCode(vk)].filter(Boolean).join(' + ')
+ const m=value>>8;
+ return [m&2?'Ctrl':'',m&1?'Alt':'',m&4?'Shift':'',shortcutName(value&255)].filter(Boolean).join(' + ')
 }
 const shownKey=i=>keyActive[i]?keyLabel(globalKeys[i]):'未注册';
 function keyRows(){
@@ -936,7 +990,10 @@ function keyRows(){
    btn.disabled=changingKey>=0;
    reset.disabled=changingKey>=0||active&&globalKeys[i]===stockKeys[i];
    note.classList.toggle('warnKey',!active&&!listening);
-   note.textContent=listening?'含 Ctrl 或 Alt，Esc 取消':!active?'注册失败，点击更换或重试':i?'在其他应用中也能使用':'点击右侧组合键修改'
+   note.textContent=listening?'Esc 取消':!active?'未注册，请换一组键或重试':'';
+   btn.dataset.tip=listening?'按下新的组合键，Esc 取消':'点击更改快捷键';
+   btn.setAttribute('aria-describedby',note.id);
+   note.setAttribute('aria-live','polite')
  }
 }
 function cancelKey(sendCancel=true){
@@ -969,13 +1026,16 @@ function handleKeys(d){
 }
 document.addEventListener('keydown',e=>{
  if(watchKey<0)return;
- if(e.key==='Tab'){cancelKey();return}
+ if(e.key==='Tab'&&!e.ctrlKey&&!e.altKey){cancelKey();return}
  e.preventDefault();e.stopImmediatePropagation();
- if(e.repeat||['Control','Shift','Alt','Meta','AltGraph'].includes(e.key))return;
+ if(e.repeat||e.isComposing||['Control','Shift','Alt','Meta','AltGraph'].includes(e.key))return;
  if(e.key==='Escape'){cancelKey();return}
- const code=e.code||'',vk=code==='Space'?32:/^Key[A-Z]$/.test(code)?code.charCodeAt(3):/^Digit[0-9]$/.test(code)?code.charCodeAt(5):/^F([1-9]|10|11)$/.test(code)?111+Number(code.slice(1)):0;
- if(!vk||e.metaKey||!(e.ctrlKey||e.altKey)){
-   notice('请用 Ctrl 或 Alt 搭配字母、数字、空格或 F1–F11，可加 Shift');return
+ const vk=shortcutVK(e);
+ if(vk===123||vk===46&&e.ctrlKey&&e.altKey){
+   notice('系统保留此组合，原快捷键未变');return
+ }
+ if(!shortcutName(vk)||e.metaKey||!(e.ctrlKey||e.altKey)){
+   notice('请按住 Ctrl 或 Alt，再按一个键。Esc 取消');return
  }
  setKey(watchKey,((+e.altKey+2*e.ctrlKey+4*e.shiftKey)<<8)|vk)
 },true);
@@ -1017,22 +1077,25 @@ function preferences(refresh=true){
  const old=inSettings()&&!refresh;
  const draft=old&&$('days').dataset.base==p.days&&$('gib').dataset.base==p.gib?[$('days').value,$('gib').value]:[p.days,p.gib];
  const focused=old?document.activeElement.id:'',top=old?$('prefs').parentElement.scrollTop:0;
- const cell=(icon,color,title,subtitle,control,id='',attrs='')=>'<section '+attrs+'>'+tint(icon,color)+'<div>'+title+'<small '+(id?'id="'+id+'"':'')+'>'+subtitle+'</small></div>'+control+'</section>';
- modal('设置','<div id="prefs"><h3>启动与记录</h3><div class="group">'+
-   cell('power','','登录 Windows 时启动','',toggle('login','登录时启动',false),'loginInfo')+
-   cell('scan','violet','屏幕文字索引','本地增量识别，关闭后保留已有索引',toggle('indexing','文字索引',state.ocr))+
-   cell('display','','桌面采集','',picker('backend','采集方式',captureModes,state.backend??1),'pathNote')+
-   cell('shield','aqua','系统采集黄边',esc(state.diag['无边框授权']||'不可用'),'<button id="access" class="soft" '+(!b||b.pending?'disabled':'')+'>'+(b?.allowed?'恢复黄边':'申请无黄边')+'</button>','','id="borderRow"')+
-   '</div><h3>全局快捷键</h3><div class="group">'+
-   cell('keys','violet',keyTitles[0],'',keyButtons(0),'keyHint0')+
-   cell('pause','',keyTitles[1],'',keyButtons(1),'keyHint1')+
-   '</div><h3>本地历史<span class="used">'+esc(state.diag['历史库']||'')+'</span></h3><div class="group">'+
-   cell('folder','gold','存储目录',esc(p.folder||'未连接'),'<button id="choose" class="soft" '+(!p.folder||moving?'disabled':'')+'>'+(moving?'迁移中…':'更改'+symbol('chev',13))+'</button>','folder')+
-   cell('clock','violet','保留范围','超限时从最早的记录开始清理','<div class="pair">'+picker('days','保留时间',days,draft[0])+picker('gib','保留容量',gib,draft[1])+'</div>')+
+ const cell=(title,subtitle,control,id='',attrs='')=>'<section '+attrs+'><div>'+title+'<small '+(id?'id="'+id+'"':'')+'>'+subtitle+'</small></div>'+control+'</section>';
+ modal('设置','<div id="prefs"><h3>记录</h3><div class="group">'+
+   cell('登录 Windows 时启动','',toggle('login','登录 Windows 时启动',false),'loginInfo')+
+   cell('屏幕文字索引','关闭后仍可搜索已有文字',toggle('indexing','屏幕文字索引',state.ocr))+
+   cell('桌面采集','',picker('backend','采集方式',captureModes,state.backend??1),'pathNote')+
+   cell('系统采集黄边',esc(state.diag['无边框授权']||'不可用'),'<button id="access" class="soft" '+(!b||b.pending?'disabled':'')+'>'+(b?.allowed?'恢复黄边':'申请无黄边')+'</button>','','id="borderRow"')+
+   '</div><hr><h3>全局快捷键</h3><div class="group">'+
+   cell(keyTitles[0],'',keyButtons(0),'keyHint0')+
+   cell(keyTitles[1],'',keyButtons(1),'keyHint1')+
+   '</div><hr><h3>本地历史<span class="used">'+esc(state.diag['历史库']||'')+'</span></h3><div class="group">'+
+   cell('存储目录',esc(p.folder||'未连接'),'<button id="choose" class="soft" '+(!p.folder||moving?'disabled':'')+'>'+(moving?'迁移中…':'更改'+symbol('chev',13))+'</button>','folder')+
+   cell('保留范围','','<div class="pair">'+picker('days','保留时间',days,draft[0])+picker('gib','保留容量',gib,draft[1])+'</div>')+
    '<div id="moveNote" class="sub" aria-live="polite"></div></div>'+
    '<div id="applyBox" hidden><div id="warning" class="sub"></div><button id="apply" class="cta">应用</button></div>'+
-   '<footer>'+symbol('lock',14)+'仅在本机保存，自动清理时保留收藏所在的视频段。</footer></div>');
+   '<footer>'+symbol('lock',14)+'历史保存在本机，自动清理时保留收藏片段。</footer></div>');
  $('moveNote').textContent=moving?'正在校验历史，完成前暂停采集。':moveNote;
+ $('login').dataset.tip='登录后进入托盘，保留此前的暂停状态';
+ $('login').setAttribute('aria-describedby','loginInfo');
+ $('days').dataset.tip=$('gib').dataset.tip='超出任一限制，从最早的记录开始清理';
  updateLogin(refresh?null:startup);
  if(refresh)send('startup');
  $('login').onclick=()=>{const enable=startup!==1&&startup!==4;updateLogin(null);send('startup',{enable})};
@@ -1044,7 +1107,7 @@ function preferences(refresh=true){
  keyRows();
  const backend=$('backend');
  backend.disabled=!b||b.pending||moving;
- $('pathNote').textContent=state.backend===0?'恢复时确认记录方式':state.backend===3?'记录所有活动屏幕，无系统黄边':'记录所有活动屏幕，黄边按授权状态显示';
+ $('pathNote').textContent=state.backend===0?'恢复时确认记录方式':state.backend===3?'所有屏幕，无黄边':'所有屏幕，黄边取决于系统授权';
  $('borderRow').hidden=state.backend===3||state.backend===0;
  attachPicker('backend','采集方式',captureModes,()=>send('backend',{path:+backend.value}));
  $('access').onclick=()=>b.allowed?send('keepBorder'):requestAccess();

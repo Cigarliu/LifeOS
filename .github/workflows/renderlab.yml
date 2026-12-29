@@ -7,7 +7,7 @@ permissions:
   contents: read
 concurrency:
   group: renderlab-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   comparison:
     runs-on: windows-2025
@@ -28,7 +28,7 @@ jobs:
       - name: Verify base and pinned Windows SDK
         working-directory: app
         run: |
-          if ((git hash-object ui/index.html) -ne 'cf048e9d1a6350c1f525215b57c2da4f6291a1ed') {throw 'UI source changed'}
+          if ((git hash-object ui/index.html) -ne '60142eff45243546ef87087700b3ed3a46927340') {throw 'UI source changed'}
           ./sdk.ps1
       - name: Compile vector controls and two synthetic 1080p streams
         run: |

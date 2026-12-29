@@ -22,7 +22,7 @@ struct Model {
  vector<Slot> results;
  string sheet="-",picker="-";
  void bindKey(int k){
-   if(!watch)return;
+   if(!watch||!shortcuts::valid(k))return;
    if(keys[1-hot]!=k)keys[hot]=k;
    watch=false;
  }
@@ -57,7 +57,11 @@ struct Model {
    else if(sheet!="-"){if(sheet=="text")days=7;sheet="-";}
    else if(large)large=false;
    else if(inspectMode)quitting=true;
-  }else if(watch){if(op=="bind")bindKey(0x378);return;}
+  }else if(watch){
+   if(op=="bind")bindKey(0x378);
+   else if(op=="chord")bindKey(0x300|n);
+   return;
+  }
   else if(op=="tab"||op=="backtab")lane=(lane+(op=="tab"?1:2))%3;
   else if(op=="screens")sheet="screens";
   else if(op=="view"||op.starts_with("@")){lane=op=="view"?n:op.back()-'0';sheet="-";}
@@ -311,14 +315,10 @@ struct Surface {
        if(t==L"2 GiB")t=std::to_wstring(model.gib)+L" GiB";
        if(t==L"DDA · 桌面复制"&&model.backend!=3)t=model.backend==2?L"WGC · 限频":L"WGC · 原速";
        if(a.id=="hot0"||a.id=="hot1"){
-         int id=a.id.back()-'0',key=model.keys[id],k=key&255;
-         if(!model.watch||id!=model.hot){
-           t=wstring(key&512?L"Ctrl + ":L"")+(key&256?L"Alt + ":L"")+(key&1024?L"Shift + ":L"");
-           t+=k==32?L"Space":k>=112?L"F"+std::to_wstring(k-111):wstring(1,wchar_t(k));
-         }
+         int id=a.id.back()-'0';
+         if(!model.watch||id!=model.hot)t=shortcuts::label(model.keys[id]);
        }
      }
-     if(a.id=="loginInfo"&&model.login)t=L"已注册，登录后进入托盘，沿用暂停状态";
      text(r,t,a.font,a.weight,a.fill);
     }
    }
