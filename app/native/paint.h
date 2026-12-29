@@ -501,7 +501,6 @@ struct Surface {
        auto fill=a.fill;
        if(fill==0x12a777ff)fill=!model.error.empty()?0xe67355ff:model.paused?0x8392aeff:fill;
        if(r.right==W&&r.bottom==H)r=viewport();
-       if(name=="search"&&a.stroke&&r.left>370&&r.left<380)fill=0x5998ffa6;
        if(picker&&fill==0xd9e7ffff)continue;
        if(name=="keys"&&r.top>220){
          if(r.left<700){r.top+=.5f;r.bottom+=.5f;}
