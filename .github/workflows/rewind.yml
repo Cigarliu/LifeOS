@@ -1,7 +1,7 @@
 name: LifeOS Native 0.5.3
 on:
   push:
-    branches: [feature/native-053]
+    branches: [main, feature/native-053]
   workflow_dispatch:
 permissions:
   contents: read
@@ -120,3 +120,79 @@ jobs:
           name: LifeOS-0.5.3-Hardware-QA
           path: app/target/hardware/*
           if-no-files-found: error
+
+  publish:
+    name: Publish v0.5.3 and verify public downloads
+    needs: windows
+    if: >-
+      github.repository == 'Cigarliu/LifeOS' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release: v0.5.3'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: v0.5.3
+      PORTABLE: LifeOS-0.5.3-Windows-x64
+      QA: LifeOS-0.5.3-Hardware-QA
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: LifeOS-0.5.3-*
+          path: packages
+      - name: Check provenance and assemble public ZIPs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd packages
+          cmp "$PORTABLE/LifeOS.exe" "$QA/LifeOS.exe"
+          for dir in "$PORTABLE" "$QA"; do
+            test "$(tr -d '\r\n' < "$dir/COMMIT")" = "$GITHUB_SHA"
+            (cd "$dir" && tr -d '\r' < SHA256SUMS* | sha256sum --check --strict -)
+            (cd "$dir" && zip -q -9 "../$dir.zip" ./*)
+            unzip -tq "$dir.zip"
+          done
+          sha256sum "$PORTABLE.zip" "$QA.zip" | tee SHA256SUMS
+          sha256sum "$PORTABLE/LifeOS.exe"
+      - name: Create the release at the tested commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd packages
+          api="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$api/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          gh api "$api/git/matching-refs/tags/$TAG" > refs.json
+          jq -e --arg ref "refs/tags/$TAG" 'all(.[]; .ref != $ref)' refs.json
+          cat > notes.md <<'EOF'
+          **[下载 Windows x64 便携版](https://github.com/Cigarliu/LifeOS/releases/download/v0.5.3/LifeOS-0.5.3-Windows-x64.zip)**
+
+          解压后启动 `LifeOS.exe`。需要 Windows 11 24H2 或更高版本、D3D11 视频处理和系统媒体组件。支持一块屏幕或两块扩展屏幕。此版本未签名，两个 ZIP 均可用下方的 `SHA256SUMS` 核对。
+
+          首次请在有权记录的桌面关闭敏感内容，确认「开始记录」后才会采集。按 **Ctrl + Alt + 空格** 回溯，**Ctrl + K** 搜索，**Tab** 切换屏幕，**Ctrl + Alt + P** 暂停或恢复记录。文字识别和回放在本机完成。短暂出现的内容可能没有被采样或识别。
+
+          ### 0.5.3 更新
+
+          - 60× 快放按两屏实际变化时间预取下一组画面，切屏或重新定位时取消旧请求。
+          - 复用空闲纹理和颜色转换缓冲，限制回放缓存。采集质量和历史库格式保持不变。
+          - 旧版用户请先从托盘退出，再运行新版本。移动程序后请重新设置开机自启。
+
+          硬件验证包 `LifeOS-0.5.3-Hardware-QA.zip` 供测试使用。退出 LifeOS 后运行 `STRESS.cmd` 可测试合成双屏回放。正常使用只需便携版。
+          EOF
+          gh release create "$TAG" "$PORTABLE.zip" "$QA.zip" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title 'LifeOS 0.5.3 · Windows 双屏回溯' --notes-file notes.md
+          test "$(gh api "$api/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh api "$api/releases/tags/$TAG" --jq '.html_url, (.assets[] | .browser_download_url)'
+      - name: Download without credentials and check both archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir verify && cd verify
+          for file in SHA256SUMS "$PORTABLE.zip" "$QA.zip"; do
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 4 --max-time 90 \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/$file" -o "$file"
+          done
+          cmp SHA256SUMS ../packages/SHA256SUMS
+          sha256sum --check --strict SHA256SUMS

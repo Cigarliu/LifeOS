@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="254" height="76" viewBox="0 0 254 76" role="img" aria-label="LifeOS">
+  <style>text{fill:#192944}@media (prefers-color-scheme:dark){text{fill:#edf3ff}}</style>
+  <g transform="translate(4 12) scale(2)"><path fill="#1671f5" d="M13.3 2a2.8 2.8 0 0 1 4.5 2.2v17.6a2.8 2.8 0 0 1-4.5 2.2L1.7 15.3a2.9 2.9 0 0 1 0-4.6z"/><path fill="#7552f2" d="M26 2a2.8 2.8 0 0 1 4.5 2.2v17.6A2.8 2.8 0 0 1 26 24l-11.6-8.7a2.9 2.9 0 0 1 0-4.6z"/><path fill="#3b33b7" d="M17.8 7.74v10.52l-3.4-2.96a2.9 2.9 0 0 1 0-4.6z"/></g>
+  <text x="79" y="57" font-family="Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="54" font-weight="700" letter-spacing="-2">LifeOS</text>
+</svg>

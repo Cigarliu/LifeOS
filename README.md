@@ -1,71 +1,102 @@
-# LifeOS 0.5.3 · Windows 原生回溯
+<p align="center">
+  <img src="docs/assets/lifeos.svg" alt="LifeOS" width="212">
+</p>
 
-[运行说明](app/README.md) · [验收标准](app/GATES.md) · [0.6 架构准备](app/EVIDENCE.md) · [Windows x64 构建](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Fnative-053)
+<p align="center">
+  <strong>给 Windows 桌面加一条可以搜索的时间轴。</strong><br>
+  记得屏幕上出现过的几个字，就能从本机历史里找回当时的画面。
+</p>
 
-此分支的客户端和构建入口在 `app/`。解压便携包，退出旧版本，运行 LifeOS.exe。首次确认后在本机记录一台或两台显示器。用 **Ctrl + Alt + Space** 回溯，**Ctrl + Alt + P** 暂停，**Ctrl + K** 按应用和文字检索。测试时请避开敏感内容。
+<p align="center">
+  <a href="https://github.com/Cigarliu/LifeOS/releases/download/v0.5.3/LifeOS-0.5.3-Windows-x64.zip"><strong>下载 Windows x64 便携版 ↓</strong></a>
+  &nbsp; · &nbsp; <a href="https://github.com/Cigarliu/LifeOS/releases/tag/v0.5.3">0.5.3 更新说明</a>
+  &nbsp; · &nbsp; <a href="app/README.md">使用指南</a>
+  &nbsp; · &nbsp; <a href="https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Amain">构建记录</a>
+</p>
 
-界面以 Direct2D、DirectWrite、DirectComposition 绘制。Rust 管理采集、历史、异步回放请求和本地文字识别。视频经 Media Foundation 解码，优先交付 D3D11 纹理。原 A/B/C 比较实验保存在 [独立分支](https://github.com/Cigarliu/LifeOS/tree/lab/render-abc-045)。
+<p align="center">
+  <img src="docs/assets/rewind.webp" width="100%" alt="LifeOS 交互原型。拖动时间轴，从山景网页切到双屏工作现场，再搜索「山脊」回到 15:42:52 的原网页。"><br>
+  <sub>交互原型 · 拖动时间轴，切换双屏，搜索「山脊」回到 15:42:52</sub>
+</p>
 
-硬件验证包单独提供。正常记录时用同目录 OFFICE.cmd 连续测三轮，也可用 BACKGROUND.cmd 快速测 120 秒。退出托盘后可用 STRESS.cmd 测量合成双屏 100 次呼出和回放。退出托盘后在可写的本地目录双击 RUN.cmd，只读测量真实双屏历史。报告 `LifeOS-053-results.html` 只含指标。COVERAGE.cmd 经确认后用双屏临时测试库核对 100 个数字事件。GitHub Actions 验证功能，独显性能以本机实测为准。
+## 刚才那条报错，在哪个窗口？
 
----
+终端已经滚过好几屏，浏览器也关了。你只记得报错里有个 `timeout`。
+
+1. 按 <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>空格</kbd> 呼出回溯，按 <kbd>Ctrl</kbd> + <kbd>K</kbd> 搜索 `timeout`。
+2. 选中终端应用，打开匹配画面。有文字坐标时，LifeOS 会在图上标出命中位置。
+3. 按 <kbd>Tab</kbd> 看同一时刻的另一块屏幕，核对当时打开的文档。按 <kbd>F</kbd> 收藏，按 <kbd>Esc</kbd> 返回。
+
+| 在画面里找文字 | 在同一时刻看两块屏幕 |
+| :---: | :---: |
+| [![原生搜索界面](docs/assets/search.webp)](docs/assets/search.webp) | [![原生双屏回溯界面](docs/assets/dual.webp)](docs/assets/dual.webp) |
+
+<sub>两图取自 0.5.3 原生渲染测试。桌面为合成素材，底部黑白条用来核对屏幕和帧位置。</sub>
+
+## 开始记录
+
+**Windows 11 24H2 或更高版本 · x64 · 一块屏幕或两块扩展屏幕**。需要系统媒体组件和支持 D3D11 视频处理的 GPU，当前面向 SDR 桌面。
+
+从 [Releases](https://github.com/Cigarliu/LifeOS/releases/tag/v0.5.3) 下载 `LifeOS-0.5.3-Windows-x64.zip`，解压后运行 **LifeOS.exe**。单文件约 5.15 MiB，内含中英文识别模型。无需安装、登录或另行下载模型。程序尚未签名，下载后可核对 [SHA256SUMS](https://github.com/Cigarliu/LifeOS/releases/download/v0.5.3/SHA256SUMS)。
+
+> [!IMPORTANT]
+> 只在有权记录的桌面上使用。首次确认「开始记录」后，LifeOS 会在托盘记录所有活动屏幕。**应用筛选只影响搜索**，当前版本没有排除敏感应用的功能。处理敏感内容前请先暂停，确认托盘状态后再继续。
+
+| 默认按键 | 用途 |
+| --- | --- |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>P</kbd> | 暂停或恢复记录 |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>空格</kbd> | 呼出或收起回溯，回溯时暂停采集 |
+| <kbd>Ctrl</kbd> + <kbd>K</kbd> | 搜文字、应用或日期，也可以筛选屏幕与收藏 |
+| <kbd>←</kbd>　<kbd>→</kbd>　<kbd>空格</kbd> | 往前、往后、播放或暂停，最高支持 60× 回放 |
+| <kbd>Tab</kbd>　<kbd>F</kbd>　<kbd>F1</kbd> | 切换屏幕、收藏当前时刻、查看快捷键 |
+
+右键托盘进入设置，可更换全局快捷键、开启登录自启、调整桌面透出比例或迁移历史。升级时先在托盘退出旧版，保留原来的历史目录。
+
+## 哪些内容会留下来？
+
+**画面和文字的采样频率不同。** 每块屏幕约两秒采样一次，静止时延长上一帧的有效时间。文字识别在后台以较低频率运行，短暂闪过的内容可能漏录或搜不到。有画面但搜不到文字时，可以回到原图右键重新识别。当前搜索最多显示最近 60 条结果。
+
+**历史保存在本机。** 默认目录为 `%LOCALAPPDATA%\LifeOS\Rewind`。视频、应用名与图标、识别文字与坐标由当前 Windows 用户的 DPAPI 保护。时间、屏号、尺寸与收藏位置等元数据仍可见。0.5.3 没有云同步或在线问答。
+
+**默认保留目标为 7 天、2 GiB。** 达到任一限制时开始清理，自动保留最近视频段与收藏所在段，实际占用可能超过目标。手动删除可移除对应收藏，操作不可撤销。
+
+## 接近原生桌面的速度
+
+Rust 负责采集调度、离线识别、SQLite 历史和异步回放，界面由 Direct2D、DirectWrite 与 DirectComposition 绘制。无需 WebView2。
+
+- **记录**　优先使用 DXGI Desktop Duplication，也可选择 Windows.Graphics.Capture。通过 D3D11 和 Media Foundation 尝试硬件 HEVC，条件不满足时尝试硬件 H.264。
+- **快放**　按两屏实际变化时间预取下一组画面，静止屏复用旧帧。解码后优先直接显示 D3D11 纹理。切屏或重新定位时取消旧请求。
+- **验证**　一次 RTX 4060 Ti 双路 1080p 合成 AVC 测试中，60× 连续播放 30 秒完成 **900 / 900 组**同步换画，进程工作集峰值 **141 MiB**。该结果仅反映这组固定素材的回放，后台记录和个人历史需分别测量。
 
 <details>
-<summary>保留的旧版 0.1 单窗口原型与实验说明</summary>
+<summary><strong>复现实测与反馈问题</strong></summary>
 
-# LifeOS · 时光回溯
+下载 [硬件验证包](https://github.com/Cigarliu/LifeOS/releases/download/v0.5.3/LifeOS-0.5.3-Hardware-QA.zip)，解压到可写目录。日常使用只需上面的便携版。
 
-[![Windows x64](https://github.com/Cigarliu/LifeOS/actions/workflows/windows.yml/badge.svg)](https://github.com/Cigarliu/LifeOS/actions/workflows/windows.yml)
-
-Windows 11 x64 技术预览版，Rust + GPUI。把一个授权窗口的关键画面保存在本机，用滚轮回看、按文字找回片段。无需账号、外部模型或常驻网络服务。默认关闭记录，每次启动都须重新选择。
-
-## 快速体验
-
-1. 打开 [Windows 构建](https://github.com/Cigarliu/LifeOS/actions/workflows/windows.yml) 中成功且包含打包步骤的一次运行，下载 Artifacts 下的 LifeOS 压缩包。解压内层 Portable.zip，运行 LifeOS.exe。预览件未签名，请先核对来源与 SHA256SUMS。
-2. 打开含虚构文字的记事本，保持窗口可见。在 LifeOS 点「选择窗口」，选中记事本即授权。回到记事本，输入几行中文和编号，每次修改后停留 2–3 秒。初次测试请避免浏览器和任何敏感内容。
-3. 按 Ctrl + Alt + P 暂停，按 Ctrl + Alt + Space 呼出。滚轮浏览、拖动底部刻度或点击缩略图。按日期（例如 2026-12-28）、应用名、标题或已识别文字查找。多个词按空格分隔，大小写不敏感。
-4. 「画面文字」复制 OCR 全文，先核对再使用。若 OCR 不可用，窗口标题、应用、日期和画面回看仍可用。Windows.Media.Ocr 依赖包标识与语言包，便携版不能保证可用。需要包标识的开发测试可用随附的未签名测试 MSIX（如果构建提供）。
-5. 进入「硬件诊断」查看渲染器、最近一次采集路径、编码能力、实际 OCR 状态、进程资源和历史用量。可复制不含窗口标题的诊断信息。
-
-| 快捷键 | 功能 |
+| 想验证什么 | 操作 |
 | --- | --- |
-| Ctrl + Alt + Space | 呼出或收起，冲突时可用托盘 |
-| Ctrl + Alt + P | 仅暂停，恢复需重新选择 |
-| Ctrl + F | 搜索，Enter 回到浏览 |
-| ← / →，Home / End | 逐帧或跳至首尾 |
-| 空格 | 收藏，收藏不参与自动清理 |
-| F11，Esc | 时间轴全屏，退出全屏或收起 |
+| 双屏快放与回放内存 | 退出托盘后运行 `STRESS.cmd`，使用固定合成素材 |
+| 后台开销 | 启动同目录程序并确认正在记录，运行 `BACKGROUND.cmd`，正常工作 120 秒 |
+| 采集与检索覆盖 | 先关闭敏感内容和屏幕共享，退出托盘后运行 `COVERAGE.cmd`，按提示确认 |
 
-收起与最小化允许继续采集。关闭主窗口或托盘退出会结束进程。时间轴按记录顺序等距显示，间隔不代表真实时长。画面下方时间为本地时间。
+[验收标准](app/GATES.md) · [详细测试说明](app/README.md) · [反馈问题](https://github.com/Cigarliu/LifeOS/issues)
 
-## 数据边界
+反馈时请附系统版本、显示器布局、采集方式与复现步骤。请勿上传个人历史库、密钥或含敏感内容的截图。
 
-- 只采集明确选定、属于当前交互会话且处于前台的单个窗口。系统采集边框保留。窗口切到后台时等待，锁屏和会话断开时暂停。无自动整屏、麦克风、键盘输入或剪贴板采集。程序没有上传、云同步和 AI 调用。
-- **窗口授权覆盖该窗口后续出现的内容**，包括切换标签、通知、弹层。标题与进程过滤只提供有限保护，无法可靠识别隐私标签或所有密码框。处理机密前请先暂停。仅在获得授权的设备和内容上使用。
-- 数据存放于当前用户 %LOCALAPPDATA% 下的 LifeOS/frames，MSIX 的路径可能被重定向。画面和文字分别用 Windows 当前用户 DPAPI 加密。时间戳文件名、文件长度可见。同一登录用户权限下的进程仍可能解密。复制到系统剪贴板后由系统管理。
-- 启动及保存时按 7 天、2048 MiB 清理非收藏记录。收藏本身超限会阻止继续写入。硬件诊断支持删除最近 15 分钟或全部可读历史，包括范围内的收藏。删除是文件级删除，不承诺物理擦除或清理系统备份。不可读文件请退出程序后检查数据目录。
-- 首版采用低频关键画面，短暂弹窗可能漏记。Windows Graphics Capture → D3D11 计算着色器分块比较 → 变化帧回读 → 本地 OCR 与 CPU JPEG 4:4:4。未使用 H.264 连续录制、DXVA 解码或 NPU。诊断中的硬编枚举结果只说明注册情况。
-- 历史索引在内存中，缩略图按可见范围解码。未实现向量搜索、Agent、逐字框选或多屏同步。未引入 Argus 的定制代码。
+</details>
 
-## 构建与检查
+<details>
+<summary><strong>从源码构建</strong></summary>
 
-使用稳定版 Rust MSVC、Visual Studio C++ Build Tools、Windows SDK（含 fxc.exe）和 PowerShell 7。在仓库根目录执行
+当前客户端在 [app/](app/)。根目录的 Cargo 工程保留早期 GPUI 实验。安装 Visual Studio C++ 构建工具、Windows SDK 26100 和 Rust stable MSVC 后，在仓库根目录打开 PowerShell。
 
 ```powershell
-cargo test --locked --no-default-features
+Set-Location app
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
+cargo test --release --locked
 cargo build --release --locked
-./scripts/package.ps1
 ```
 
-打包先执行离线合成图自检，验证当前用户加密、保存、读回、收藏、清理和删除，再生成 dist 及校验清单。直接运行自检可使用下列命令，输出指定到新的报告路径。
-
-```powershell
-Start-Process .\LifeOS.exe -ArgumentList '--self-test selftest.txt' -Wait -PassThru
-Get-Content .\selftest.txt
-```
-
-CI 中的 WARP 是软件参考设备。实际独显与核显、混合 DPI、多显示器、热键冲突、OCR 语言包、空闲功耗及高刷新率需另行实测。请使用包内 Manual-Testing.md。请勿将自己的屏幕画面、历史文件或识别文字提交到公开 Issue。
-
-可额外运行 `./scripts/check-ui.ps1` 进行 GPUI 冒烟检查。该模式使用独立临时目录和四条合成记录，测试缩略图、切帧、中文搜索、收藏、诊断、文字与删除。它不启动采集或托盘。CI 中窗口测试单独报告，非交互式 Windows Server 上不能打开窗口时仍提供打包产物，请单独核对该步骤。
+产物位于 `app/target/release/lifeos.exe`。完整验证流程见 [Windows 构建](.github/workflows/rewind.yml)。感谢 [qppocr](https://github.com/qinwenhui/qppocr) 与 [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) 提供离线识别能力。详见 [第三方声明](app/model/NOTICE.txt) 与 [模型和相关组件许可](app/model/LICENSE.txt)。
 
 </details>

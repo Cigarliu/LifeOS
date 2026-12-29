@@ -1,7 +1,5 @@
-name: Windows x64
+name: Legacy GPUI 0.1.0 · Windows x64
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
