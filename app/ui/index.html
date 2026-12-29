@@ -666,7 +666,7 @@ function diagnostics(){
  const b=state.border;
  const action=state.backend===0?row('display','选择采集方式','prefs'):state.backend===3?row('display','更改采集方式','prefs','DDA'):b?.pending?'<div class="noteLine">正在等待 Windows 授权</div>':b?.allowed?row('display','恢复系统黄边','keepBorder'):b?row('lock','申请无黄边采集','requestBorder'):'';
  const note=state.backend===3?'':b?.partial?'部分屏幕未确认无黄边，请查看逐屏回读。':b?.hint?'便携版未获得权限。若系统要求包身份，可用同版 MSIX 测试。':b?.allowed?'回读显示本应用的请求。其他采集工具仍可能要求黄边。':'';
- showMenu('diag',$('more'),head('硬件诊断','LifeOS 0.4.2')+row('chip','双屏采集对比','lab','A / B / C')+(state.report?row('arrow','打开上次对比报告','labOpen'):'')+action+(note?'<div class="noteLine">'+note+'</div>':'')+(state.error?'<div class="noteLine danger">'+esc(state.error)+'</div>':'')+
+ showMenu('diag',$('more'),head('硬件诊断','LifeOS 0.4.3')+row('chip','双屏采集对比','lab','A / B / C')+(state.report?row('arrow','打开上次对比报告','labOpen'):'')+action+(note?'<div class="noteLine">'+note+'</div>':'')+(state.error?'<div class="noteLine danger">'+esc(state.error)+'</div>':'')+
  machine+'<hr>'+row('clock','随机定位自测','measure','20 次')+row('copy','复制诊断信息','copy'),'',436)
 }
 function action(c){

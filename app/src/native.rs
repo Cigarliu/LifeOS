@@ -552,6 +552,24 @@ pub(crate) mod integration {
         assert_eq!(unsafe { test_dda_textures(d.dev, src.ptr(), dst.ptr()) }, 0);
     }
     #[test]
+    fn dda_dual_1080p_bind_first_copy_release_and_reopen() {
+        extern "C" {
+            fn test_dda_pair(dev: P, src: *const P, dst: *const P, small: P) -> i32;
+        }
+        let d = Device::open(true).unwrap();
+        let surface = || d.alloc((1920, 1080)).unwrap();
+        let src = [surface(), surface()];
+        let dst = [surface(), surface()];
+        let small = d.alloc((4, 4)).unwrap();
+        let input = src.each_ref().map(|s| s.ptr());
+        let output = dst.each_ref().map(|s| s.ptr());
+        assert_eq!(
+            unsafe { test_dda_pair(d.dev, input.as_ptr(), output.as_ptr(), small.ptr()) },
+            0
+        );
+        println!("DDA 2 x 1920x1080: synthetic DXGI output, WARP D3D11, two first-frame cycles and genuine size mismatch rejected");
+    }
+    #[test]
     fn wgc_first_frame_then_reuse_on_ephemeral_runner() {
         if std::env::var_os("GITHUB_ACTIONS").is_none() {
             return;

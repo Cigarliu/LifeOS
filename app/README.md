@@ -1,6 +1,10 @@
-# LifeOS 0.4.2 · Windows 双屏回溯
+# LifeOS 0.4.3 · Windows 双屏回溯
 
 **启动后会记录本机一台或两台活动显示器。** 只在获授权的个人桌面使用，请先关闭敏感内容。首次运行或从旧版升级后，选择“是”使用 DDA，“否”使用限频 WGC 并保留系统边框，“取消”暂停记录。已暂停的旧用户先恢复才会询问。以后会记住选择。随时按 Ctrl + Alt + P 暂停或恢复。托盘可退出。开机自启默认关闭。应用筛选用于回溯，本版没有逐应用排除规则。
+
+## 从 0.4.2 升级
+
+先在托盘退出旧版，再运行 0.4.3。保留历史与原采集选择，不必清库。修复了 DDA 首帧误报 “DDA mode changed” 导致两路均未入库的问题。若此前临时切到 WGC，请在「设置 → 桌面采集」切回 C。返回桌面至少 10 秒后打开回溯，核对硬件诊断中两屏各自的「入库」计数。计数只统计本次录制会话中已写入数据库的帧。
 
 ## 第一次回溯
 
@@ -46,8 +50,8 @@
 - MSIX 仅供 Windows 11 本地测试，未签名，含可执行内容，需管理员权限并影响所有用户。请仅在有相应权限的测试机上操作。解压后核对 SHA256SUMS，在该目录打开管理员 Windows PowerShell，按需执行以下命令。不会自动安装或导入证书。
 
 ```powershell
-Get-FileHash .\LifeOS-0.4.2-x64.msix
-Add-AppxPackage -Path ".\LifeOS-0.4.2-x64.msix" -AllowUnsigned
+Get-FileHash .\LifeOS-0.4.3-x64.msix
+Add-AppxPackage -Path ".\LifeOS-0.4.3-x64.msix" -AllowUnsigned
 ```
 
 从开始菜单启动 LifeOS Rewind Test，接受所需系统授权。若权限受策略限制，保留黄边。测试结束按 Windows 应用管理流程卸载，卸载前请保护需要保留的历史。参阅 [WGC 无边框授权](https://learn.microsoft.com/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) 和 [未签名包说明](https://learn.microsoft.com/windows/msix/package/unsigned-package)。

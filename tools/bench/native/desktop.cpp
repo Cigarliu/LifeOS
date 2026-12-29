@@ -320,7 +320,7 @@ struct Desktop {
     com_ptr<ID3D11DeviceContext> ctx;
     dx::Direct3D11::IDirect3DDevice device{nullptr};
     Stream streams[2];
-    Duplicate duplicate[2];
+    lifeos::DdaSession duplicate[2];
     int backend=1;
     uint64_t signals=0,timers=0;
     Clock::time_point last_check{},last_pump{};
@@ -337,10 +337,10 @@ struct Desktop {
         if(backend==3){
             for(int i=0;i<topology.count;i++){
                 screen_id=i+1;
-                auto& src=duplicate[i];
-                src.open(i&&second?static_cast<ID3D11Device*>(second):d.get(),
-                         topology.displays[i],streams[i].metrics);
-                dims[2*i]=src.width;dims[2*i+1]=src.height;
+                auto* owner=i&&second?static_cast<ID3D11Device*>(second):d.get();
+                const auto& monitor=topology.displays[i];
+                duplicate[i].bind(duplicate_output(owner,monitor),owner,monitor.width(),monitor.height(),
+                                  dims+2*i,streams[i].metrics,step);
             }
             return;
         }
@@ -440,7 +440,7 @@ extern "C" int duplicate_take(void* h,int i,void* tex,char* err,int cap){
         auto& p=*static_cast<Desktop*>(h);
         require(p.backend==3&&i>=0&&i<p.topology.count,"Invalid DDA lane");
         p.check(true);screen_id=i+1;
-        return p.duplicate[i].take(static_cast<ID3D11Texture2D*>(tex),p.streams[i].metrics);
+        return p.duplicate[i].take(static_cast<ID3D11Texture2D*>(tex),p.streams[i].metrics,step);
     }catch(...){error(err,cap);return -1;}
 }
 

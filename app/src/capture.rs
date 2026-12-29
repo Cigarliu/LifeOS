@@ -90,6 +90,7 @@ struct Stream {
     key: Option<i64>,
     idr_request: i64,
     video_bytes: u64,
+    committed: u64,
 }
 impl Stream {
     fn new(device: &Device, size: Size, hevc: bool) -> Res<Self> {
@@ -105,6 +106,7 @@ impl Stream {
             key: None,
             idr_request: 0,
             video_bytes: 0,
+            committed: 0,
         })
     }
     fn packet(&mut self, db: &Archive, pkt: Vec<u8>) -> Res<()> {
@@ -114,6 +116,7 @@ impl Stream {
         }
         let key = self.key.ok_or("首包没有可独立解码的 IDR")?;
         db.store(&s, key, self.previous, &pkt)?;
+        self.committed += 1;
         self.video_bytes += pkt.len() as u64;
         self.previous = Some(s.t);
         Ok(())
@@ -224,8 +227,18 @@ impl Recorder {
         } else {
             None
         };
-        for old in ["本段平均 CPU", "编码引擎采样峰值", "屏幕 2", "本段视频净量"]
-        {
+        for old in [
+            "本段平均 CPU",
+            "编码引擎采样峰值",
+            "屏幕 2",
+            "本段视频净量",
+            "采集统计 1",
+            "采集统计 2",
+            "采样提交 P95",
+            "工作集 / 显存峰值",
+            "本段时长",
+            "提交 / 复用",
+        ] {
             diag.as_object_mut().unwrap().remove(old);
         }
         diag["图形设备"] = json!(device.name);
@@ -449,16 +462,27 @@ impl Recorder {
         if secs >= 2. {
             diag["本段平均 CPU"] = json!(format!("{cpu:.3}%"))
         }
-        diag["工作集 / 显存峰值"] = json!(format!("{:.1} / {:.1} MiB", self.peak[0], self.peak[1]));
+        let mib = |value: f64| {
+            if value >= 0. {
+                format!("{value:.1} MiB")
+            } else {
+                "未采样".to_owned()
+            }
+        };
+        diag["工作集 / 显存峰值"] = json!(format!("{} / {}", mib(self.peak[0]), mib(self.peak[1])));
         if self.peak[4] >= 0. {
             diag["编码引擎采样峰值"] = json!(format!("{:.2}%", self.peak[4]))
         }
         diag["提交 / 复用"] = json!(format!("{} / {} 帧", self.submitted, self.reused));
-        diag["采样提交 P95"] = json!(format!(
-            "{:.2} ms · {} 次",
-            pct(&self.latencies),
-            self.latencies.len()
-        ));
+        diag["采样提交 P95"] = json!(if self.latencies.is_empty() {
+            "尚无完整采样".to_owned()
+        } else {
+            format!(
+                "{:.2} ms · {} 次",
+                pct(&self.latencies),
+                self.latencies.len()
+            )
+        });
     }
     pub fn metrics(&self) -> Value {
         let millis = self.start.elapsed().as_secs_f64() * 1000.;
@@ -498,8 +522,8 @@ impl Recorder {
         for i in 0..self.streams.len() {
             let a = self.desktop.stats(i);
             diag[format!("采集统计 {}", i + 1)] = json!(format!(
-                "取帧 {} · 拷贝 {} · 脏区 {} · 移动 {} · 指针 {} · 超时 {} · 受保护 {}",
-                a[0], a[1], a[2], a[3], a[5], a[7], a[11]
+                "取帧 {} · 拷贝 {} · 入库 {} · 脏区 {} · 移动 {} · 指针 {} · 超时 {} · 受保护 {}",
+                a[0], a[1], self.streams[i].committed, a[2], a[3], a[5], a[7], a[11]
             ));
         }
         result

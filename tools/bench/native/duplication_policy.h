@@ -3,6 +3,8 @@
 #include <winrt/base.h>
 #include <vector>
 #include <cstdint>
+#include <cstdio>
+#include <utility>
 #include <d3d11.h>
 #include <stdexcept>
 namespace lifeos {
@@ -43,14 +45,45 @@ struct Metrics {
 };
 static_assert(sizeof(Metrics)==13*sizeof(uint64_t));
 
-struct DdaState {
+// A single owner from DuplicateOutput through final ReleaseFrame. The
+// production path and QA use the same bind, take and destruction code.
+class DdaSession final {
+    winrt::com_ptr<IDXGIOutputDuplication> api;
     winrt::com_ptr<ID3D11DeviceContext> context;
     std::vector<DXGI_OUTDUPL_MOVE_RECT> moves;
     std::vector<RECT> dirty;
     bool held=false, seeded=false;
-    int width=0,height=0;
-    template<class Api>
-    int acquire(Api& source,ID3D11Texture2D* target,Metrics& stats,const char*& step){
+    UINT width=0,height=0;
+    void validate(const char* which,UINT w,UINT h,DXGI_FORMAT format) const {
+        if(w==width && h==height && format==DXGI_FORMAT_B8G8R8A8_UNORM)return;
+        char detail[192]{};
+        std::snprintf(detail,sizeof(detail),"%s %ux%u DXGI %u, expected %ux%u DXGI %u",
+            which,w,h,unsigned(format),width,height,unsigned(DXGI_FORMAT_B8G8R8A8_UNORM));
+        throw std::runtime_error(detail);
+    }
+public:
+    DdaSession()=default;
+    DdaSession(const DdaSession&)=delete;
+    DdaSession& operator=(const DdaSession&)=delete;
+    ~DdaSession(){ if(held)api->ReleaseFrame(); }
+
+    void bind(winrt::com_ptr<IDXGIOutputDuplication> output,ID3D11Device* device,
+              int w,int h,int* dims,Metrics& stats,const char*& step){
+        step="DDA / bind output";
+        if(api||!output||!device||!dims||w<=0||h<=0)throw std::runtime_error("Invalid DDA binding");
+        width=UINT(w);height=UINT(h);
+        DXGI_OUTDUPL_DESC fmt{};
+        output->GetDesc(&fmt);
+        validate("Output",fmt.ModeDesc.Width,fmt.ModeDesc.Height,fmt.ModeDesc.Format);
+        device->GetImmediateContext(context.put());
+        if(!context)throw std::runtime_error("Missing D3D11 context");
+        api=std::move(output);
+        stats.system=fmt.DesktopImageInSystemMemory?1:0;
+        dims[0]=int(width);dims[1]=int(height);
+    }
+    int take(ID3D11Texture2D* target,Metrics& stats,const char*& step){
+        if(!api||!context)throw std::runtime_error("DDA session not bound");
+        auto& source=*api.get();
         // Keep ownership between samples per IDXGIOutputDuplication::ReleaseFrame.
         // There is no remaining texture reference past the release.
         if(held){
@@ -72,14 +105,17 @@ struct DdaState {
         stats.masked+=!!info.ProtectedContentMaskedOut;
         step="DDA / update metadata";
         lifeos::regions(source,info,stats,moves,dirty);
+        step="DDA / validate surface";
         if(!raw||!target)throw std::runtime_error("Missing DDA texture");
         auto frame=raw.as<ID3D11Texture2D>();
         D3D11_TEXTURE2D_DESC desc{};
         frame->GetDesc(&desc);
-        if(desc.Width!=UINT(width)||desc.Height!=UINT(height)||
-            desc.Format!=DXGI_FORMAT_B8G8R8A8_UNORM)throw std::runtime_error("DDA mode changed");
+        validate("Source",desc.Width,desc.Height,desc.Format);
+        target->GetDesc(&desc);
+        validate("Destination",desc.Width,desc.Height,desc.Format);
         LARGE_INTEGER hz{};QueryPerformanceFrequency(&hz);
         stats.timestamp(info.LastPresentTime.QuadPart*1.0/hz.QuadPart);
+        step="DDA / CopyResource";
         context->CopyResource(target,frame.get());++stats.copies;
         seeded=true;
         return lifeos::frame_action(seeded,true);

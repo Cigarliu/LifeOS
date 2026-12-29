@@ -93,11 +93,11 @@ jobs:
         run: ./package-test.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.4.2-MSIX-Test
+          name: LifeOS-0.4.3-MSIX-Test
           path: app/target/package/*
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.4.2-Windows-x64
+          name: LifeOS-0.4.3-Windows-x64
           path: app/release/*
           if-no-files-found: error
