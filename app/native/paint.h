@@ -696,9 +696,10 @@ struct Surface {
      if(h.id=="backend")y=h.r.top;
      if(h.id=="esc")header=h.r.top;
    }
-   auto exclusions=L"排除应用"+(model.excludedCount?L" · "+std::to_wstring(model.excludedCount):wstring{})+L"  ›";
-   button(rect(571,header,107,30),"excludeApps",exclusions);
-   text(rect(705,header,83,30),L"桌面透出",12,450,0x536784ff,2);
+   auto exclusions=model.excludedCount?L"排除应用 · "+std::to_wstring(model.excludedCount):L"排除应用  ›";
+   button(rect(545,header,81,30),"cfg/open",L"模型配置");
+   button(rect(633,header,94,30),"excludeApps",exclusions);
+   text(rect(740,header,50,30),L"桌面透出",12,450,0x536784ff,2);
    round(rect(799,header,106,30),15,0xffffffb0);
    text(rect(826,header,52,30),std::to_wstring(model.transparency)+L"%",13,500,0x243752ff,1);
    for(int k=0;k<2;k++){
@@ -958,6 +959,7 @@ struct Surface {
    }
  }
  #include "diagnosis.h"
+ #include "model_settings_paint.h"
  void dialog(){
    if(model.previewing()){
      card(rect(425,247,590,406),L"命中行");
@@ -1002,7 +1004,7 @@ struct Surface {
  void tooltip(){
    static const std::map<string,wstring> tips={
       {"ask/toggle",L"Ask LifeOS · Ctrl + J"},{"ask/history",L"对话与跟进"},{"ask/new",L"新对话"},
-      {"ask/help",L"模型配置与隐私"},{"ask/attach",L"限定到当前画面附近"},{"ask/stop",L"停止"},
+      {"cfg/open",L"模型配置"},{"ask/help",L"检索与隐私"},{"ask/image",L"本次附加一帧，发送前确认"},{"ask/attach",L"限定到当前画面附近"},{"ask/stop",L"停止"},
       {"ask/copy",L"复制回答与时间"},{"ask/retry",L"重新提问"},{"ask/send",L"发送问题 · Enter"},
       {"status",L"回溯期间暂停记录，返回桌面后继续"},{"screens",L"切换显示器 · Tab"},
       {"more",L"更多操作"},{"closeView",L"返回桌面 · Esc"},{"previous",L"上一段 · ←"},
@@ -1097,6 +1099,7 @@ struct Surface {
        else if(s=="help")widget("keys");
        else if(s=="time")calendar();
        else if(s=="settings")settings();
+       else if(s=="model")modelEditor();
        else dialog();
        // Align pointer and keyboard targets even while the sheet opens.
        for(auto& h:hits){
@@ -1107,7 +1110,7 @@ struct Surface {
        dc->SetTransform(base);
      }
    }
-   if(!model.focus.empty()){
+   if(!model.focus.empty()&&!model.focus.starts_with("cfg/field")){
      for(const auto& h:hits)if(h.id==model.focus)round(h.r,8,0x3487fcb0,1.4f);
    }
    tooltip();notice();

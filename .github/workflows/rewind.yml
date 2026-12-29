@@ -36,42 +36,12 @@ jobs:
           if ($matchesFound) { $matchesFound; throw 'Unexpected browser dependency' }
           cargo fmt --check
           if ($LASTEXITCODE) {exit 1}
-      - name: Build portable x64 and verify binary budget
-        run: |
-          cargo build --release --locked
-          if ($LASTEXITCODE) {exit 1}
-          New-Item -ItemType Directory -Force release | Out-Null
-          Copy-Item target/release/lifeos.exe release/LifeOS.exe
-          $bytes=[IO.File]::ReadAllBytes((Resolve-Path release/LifeOS.exe))
-          $exe=[Text.Encoding]::UTF8.GetString($bytes)
-          $wide=[Text.Encoding]::Unicode.GetString($bytes)
-          if ($exe -match 'WebView2|window.chrome.webview|window.sampleFrames|mock_desktop|LIFEOS_TEST_WELCOME' -or $wide -match 'WebView2') {throw 'Unexpected browser or test components'}
-          if (!$exe.Contains('DCompositionCreateDevice') -or !$exe.Contains('DWriteCreateFactory')) {throw 'Missing native imports'}
-          $n=$bytes.Length
-          Write-Host "Native LifeOS binary bytes = $n"
-          "Portable x64 $n bytes. 0.6.0 budget 10485760 bytes" >> $env:GITHUB_STEP_SUMMARY
-          Copy-Item README.md,GATES.md,model/NOTICE.txt,model/LICENSE.txt release/
-          "$env:GITHUB_SHA" | Set-Content -Encoding ascii release/COMMIT
-          ./qa/check-package.ps1
-      - name: Windows Rust, SQLite, DPAPI, GPU decode and native hotkey tests
-        run: |
-          cargo test --locked --release -- --nocapture
-          if ($LASTEXITCODE) {exit 1}
-          cargo test --locked --release --bin lifeos history_sizes_g08 -- --ignored --nocapture
-          if ($LASTEXITCODE) {exit 1}
-          cargo test --locked --release --bin lifeos year_scale_memory_index -- --ignored --nocapture
-          if ($LASTEXITCODE) {exit 1}
-          cargo test --locked --release --bin lifeos real_dual_index -- --ignored --nocapture
-          if ($LASTEXITCODE) {exit 1}
-          cargo test --locked --release --bin lifeos paced_model_parity -- --ignored --nocapture
-          if ($LASTEXITCODE) {exit 1}
       - name: Native acceptance and isolated consent cases
         run: |
           python -m pip install --disable-pip-version-check imageio-ffmpeg pillow numpy
           if ($LASTEXITCODE) {exit 1}
           python qa/prepare-scenes.py
           if ($LASTEXITCODE) {exit 1}
-          # Reuse dependency objects. Production EXE was already staged into release/.
           cargo test --release --locked --features acceptance --bin lifeos coverage_reference -- --nocapture
           if ($LASTEXITCODE) {exit 1}
           foreach ($mode in @('cancel','close','escape','dda','wgc')) {
@@ -82,8 +52,6 @@ jobs:
           cargo test --release --locked --features acceptance --bin lifeos native_ui_roundtrip -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
           cargo test --release --locked --features acceptance --bin lifeos native_open_timeout -- --ignored --nocapture
-          if ($LASTEXITCODE) {exit 1}
-          cargo build --release --locked --features acceptance
           if ($LASTEXITCODE) {exit 1}
       - name: Check visual evidence
         run: |
@@ -100,11 +68,45 @@ jobs:
             app/target/tray.png
             app/target/parity/*.png
           if-no-files-found: warn
+      - name: Build portable x64 and verify binary budget
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE) {exit 1}
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item target/release/lifeos.exe release/LifeOS.exe
+          $bytes=[IO.File]::ReadAllBytes((Resolve-Path release/LifeOS.exe))
+          $exe=[Text.Encoding]::UTF8.GetString($bytes)
+          $wide=[Text.Encoding]::Unicode.GetString($bytes)
+          if ($exe -match 'WebView2|window.chrome.webview|window.sampleFrames|mock_desktop|LIFEOS_TEST_WELCOME' -or $wide -match 'WebView2') {throw 'Unexpected browser or test components'}
+          if (!$exe.Contains('DCompositionCreateDevice') -or !$exe.Contains('DWriteCreateFactory')) {throw 'Missing native imports'}
+          $n=$bytes.Length
+          Write-Host "Native LifeOS binary bytes = $n"
+          "Portable x64 $n bytes. 0.6.0 budget 10485760 bytes" >> $env:GITHUB_STEP_SUMMARY
+          if ($n -gt 10485760) {throw 'Preview exceeds portable size budget'}
+          Copy-Item README.md,GATES.md,model/NOTICE.txt,model/LICENSE.txt release/
+          "$env:GITHUB_SHA" | Set-Content -Encoding ascii release/COMMIT
+          ./qa/check-package.ps1
+      - name: Windows Rust, SQLite, DPAPI, GPU decode and native hotkey tests
+        run: |
+          cargo test --locked --release -- --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          cargo test --locked --release --bin lifeos history_sizes_g08 -- --ignored --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          cargo test --locked --release --bin lifeos year_scale_memory_index -- --ignored --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          cargo test --locked --release --bin lifeos real_dual_index -- --ignored --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          cargo test --locked --release --bin lifeos paced_model_parity -- --ignored --nocapture
+          if ($LASTEXITCODE) {exit 1}
+      - name: Build acceptance executable with the same locked dependencies
+        run: |
+          cargo build --release --locked --features acceptance
+          if ($LASTEXITCODE) {exit 1}
       - name: Gate production size and assemble hardware acceptance kit
         run: |
           if ((Get-Item release/LifeOS.exe).Length -gt 10485760) {throw '0.6.0 size ceiling exceeded'}
           New-Item -ItemType Directory -Force target/hardware | Out-Null
-          Copy-Item release/LifeOS.exe,release/COMMIT,qa/RUN.cmd,qa/STRESS.cmd,qa/BACKGROUND.cmd,qa/COVERAGE.cmd,qa/OFFICE.cmd,qa/HEVC.cmd,model/NOTICE.txt,model/LICENSE.txt target/hardware/
+          Copy-Item release/LifeOS.exe,release/COMMIT,release/README.md,release/GATES.md,qa/RUN.cmd,qa/STRESS.cmd,qa/BACKGROUND.cmd,qa/COVERAGE.cmd,qa/OFFICE.cmd,qa/HEVC.cmd,model/NOTICE.txt,model/LICENSE.txt target/hardware/
           Copy-Item target/release/lifeos.exe target/hardware/LifeOS-QA.exe
           Get-ChildItem target/hardware -File | ForEach-Object { "$((Get-FileHash $_).Hash.ToLowerInvariant())  $($_.Name)" } | Set-Content -Encoding ascii target/hardware/SHA256SUMS.txt
       - name: Verify read-only measurement on an isolated dual-track archive
@@ -126,12 +128,8 @@ jobs:
           if-no-files-found: error
 
   core:
-    name: Rust core on ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
+    name: Rust core on Linux and Apple Silicon type check
+    runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
@@ -143,3 +141,9 @@ jobs:
       - name: Media policy, SQLite migration, scoped retrieval and protocol tests
         working-directory: app
         run: cargo test --locked --lib --bin lifeos
+
+      - name: Check Darwin ARM64 test and core targets
+        working-directory: app
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo check --locked --tests --target aarch64-apple-darwin

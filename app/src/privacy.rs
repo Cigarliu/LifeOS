@@ -1,8 +1,11 @@
 //! User-level policy, deliberately independent of the current archive path.
 //! If an existing rule cannot be read, capture stays off until the user fixes it.
+#[cfg(windows)]
 use crate::db::Db;
 use lifeos::Res;
-use std::{path::Path, sync::RwLock};
+#[cfg(windows)]
+use std::path::Path;
+use std::sync::RwLock;
 pub const BLOCKED: &str = "隐私保护已暂停双屏记录 · 请关闭排除应用及其后台进程，或检查排除设置";
 static POLICY: RwLock<Option<Vec<String>>> = RwLock::new(Some(Vec::new()));
 

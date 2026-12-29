@@ -47,10 +47,11 @@ struct SavedSearch {
 };
 struct Model {
     #include "assistant_state.h"
+    #include "model_settings_state.h"
     int excludedCount=0;
     static constexpr int dayOptions[]={1,3,7,14,30,90,365,1095};
     static constexpr int dayCount=8,capacityCount=10;
-    int64_t windowStart=0,windowEnd=0,windowId=0,requestedAt=0;
+    int64_t windowStart=0,windowEnd=0,windowId=0,requestedAt=-1,failedWindowAt=-1;
     double windowRequested=0;
     bool earlier=false,later=false,waitingWindow=false,appending=false;
     string nextPage;
@@ -67,7 +68,25 @@ struct Model {
     void checkWindow();
     void moreResults();
     bool outside(int64_t t) const{return (earlier&&t<windowStart)||(later&&t>=windowEnd);}
-    int64_t thumbAt(int m,int64_t t) const{return outside(t)?t:frameAt(m,t);}
+    // Bookmarks can lie between frames, and an Ask scope may start in
+    // the middle of a long still. The decoder returns the actual start key.
+    std::map<std::pair<int,int64_t>,int64_t> thumbKeys;
+    int64_t thumbAt(int m,int64_t t) const{
+        if(!outside(t))return frameAt(m,t);
+        auto it=thumbKeys.find({m,t});
+        return it==thumbKeys.end()?t:it->second;
+    }
+    void resolveThumb(int m,int64_t t,int64_t actual){
+        if(actual<0||actual>=t||!outside(t))return;
+        if(thumbKeys.size()>=64)thumbKeys.clear();
+        thumbKeys[{m,t}]=actual;
+        auto resolve=[&](Result& r){
+            if(r.thumbLane==m&&r.t==t)for(auto& mark:r.marks)if(mark.lane==m)mark.at=actual;
+        };
+        if(onSearch()){
+            for(int i=resultOffset;i<int(results.size())&&i<resultOffset+12;++i)resolve(results[i]);
+        }else if(turn())for(auto& r:turn()->refs)resolve(r);
+    }
 
     uint64_t playRun=0;
     int lane=0,zoom=1,rate=30,days=7,hot=0;
@@ -192,8 +211,8 @@ struct Model {
         entered[field]=(entered[field]+delta+count)%count;
         digits=0;
     }
-    bool modal() const{return previewing()||sheet=="settings"||sheet=="help"||sheet=="text"||sheet=="confirm"||sheet=="diag";}
-    bool moving() const{return measuring||gliding||playing||findDue!=0||!toast.empty();}
+    bool modal() const{return previewing()||sheet=="model"||sheet=="settings"||sheet=="help"||sheet=="text"||sheet=="confirm"||sheet=="diag";}
+    bool moving() const{return measuring||gliding||playing||(waitingWindow&&!onSearch())||findDue!=0||!toast.empty();}
     bool starred() const;
     bool tick();
     int64_t span() const;
@@ -311,7 +330,7 @@ wstring Model::gap(int m,int64_t t) const{
         if(!error.empty())return L"记录未就绪 · 请查看硬件诊断";
         return paused?L"已暂停记录":L"还没有记录 · 返回桌面后自动开始";
     }
-    if(outside(t))return L"正在定位…";
+    if(outside(t))return failedWindowAt==t?L"历史定位超时，请重新选择时刻":L"正在定位…";
     if(segment(m,t))return frameError[m];
     auto i=std::upper_bound(gaps.begin(),gaps.end(),t,[](int64_t v,const Gap& g){return v<g.a;});
     if(i!=gaps.begin()){
@@ -334,7 +353,7 @@ void Model::glide(int64_t target,bool animated){
 }
 void Model::move(int64_t t){
     pinned.clear();gliding=false;playing=false;
-    pos=std::clamp(t,first,last);
+    pos=std::clamp(t,first,last);failedWindowAt=-1;
     hoverTime=-1;
 }
 bool Model::starred() const{
@@ -352,11 +371,11 @@ void Model::readTimeline(const Json& j){
     if(measuring)stopProbe(L"历史已更新，自测已停止");
     const bool window=j["windowId"].num()>0;
     const bool reset=!timelineReady||!haveFrames();
-    waitingWindow=false;
+    waitingWindow=false;failedWindowAt=-1;
     earlier=j["hasEarlier"].boolean();later=j["hasLater"].boolean();
     windowStart=j["windowStart"].num();windowEnd=j["windowEnd"].num();
     if(!window){
-        ++windowId; saved={};
+        ++windowId;saved={};thumbKeys.clear();requestedAt=-1;
         excludedCount=int(j["excluded"].size());
         if(onSearch()){clearSearch();sheet="-";}
         paused=j["paused"].boolean();ocr=j["ocr"].boolean(true);report=j["report"].boolean();
@@ -403,6 +422,8 @@ void Model::readTimeline(const Json& j){
     }
     std::stable_sort(apps.begin(),apps.end(),[&](const auto& a,const auto& b){return latest.at(a)>latest.at(b);});
     if(window){
+        if(!outside(pos)&&saved.valid&&saved.selected<int(saved.results.size())&&saved.results[saved.selected].t==pos)
+            for(auto& mark:pinned)mark.at=frameAt(mark.lane,pos);
         if(appsOpen)matchApps();
         return;
     }
@@ -418,6 +439,9 @@ void Model::readTimeline(const Json& j){
 void Model::update(const Json& j){
     string kind=j["type"].str();
     if(kind=="timeline"&&j["windowId"].num()>0&&(j["windowId"].num()!=windowId||!waitingWindow))return;
+    if(kind=="modelConfig"||kind=="modelSaved"||kind=="modelError"||kind=="modelResult"){
+        providerMessage(j);repaint();return;
+    }
     if(kind=="copied"&&j["return"].boolean()&&previewing()){send("close");return;}
     if(kind=="privacy")excludedCount=int(j["excluded"].size());
     else if(kind=="ask"){readAsk(j);return;}
@@ -607,12 +631,18 @@ void Model::moreResults(){
     appending=searching=true;++findId;schedule();
 }
 void Model::checkWindow(){
-    if(!timelineReady||(!earlier&&!later)||measuring||onSearch())return;
-    if(waitingWindow&&ms()-windowRequested<5000)return;
+    if(!timelineReady||(!earlier&&!later)||measuring||onSearch()||failedWindowAt==pos)return;
+    if(waitingWindow){
+        if(ms()-windowRequested<10000)return;
+        waitingWindow=false;failedWindowAt=requestedAt;tell(L"历史定位超时，请重新选择时刻");repaint();
+        if(requestedAt==pos)return;
+    }
     const auto margin=std::clamp<int64_t>((windowEnd-windowStart)/8,0,90000);
     if(!outside(pos)&&!(earlier&&pos<windowStart+margin)&&!(later&&pos>=windowEnd-margin))return;
-    if(waitingWindow&&requestedAt==pos)return;
-    waitingWindow=true;requestedAt=pos;windowRequested=ms();
+    // Across a long idle gap one side may contain no frames close to the
+    // cursor. Do not request an identical window on every repaint.
+    if(!outside(pos)&&requestedAt>=0&&std::abs(pos-requestedAt)<std::max<int64_t>(1,margin/2))return;
+    waitingWindow=true;failedWindowAt=-1;requestedAt=pos;windowRequested=ms();
     send(modelCommand("window","\"id\":"+std::to_string(++windowId)+",\"at\":"+std::to_string(pos)));
 }
 // One outstanding decode at a time, stratified over the full local archive.
@@ -739,6 +769,8 @@ void Model::act(string op,int64_t n){
         if(op=="esc"||op=="status"||op=="more")return;
     }
     if(measuring&&op!="measure"&&op!="diagCopy"&&op!="copy")stopProbe(L"已停止自测");
+    if(op.starts_with("cfg/")){providerAction(op.substr(4));return;}
+    if(sheet=="model"){if(op=="esc")providerAction("esc");return;}
     if(op=="excludeApps"&&(sheet=="settings"||sheet=="welcome")){cancelAsk();send(modelCommand("privacy"));return;}
     if(sheet=="welcome"){
         if(op=="mode2"||op=="wgc")wgc=true;
@@ -917,7 +949,7 @@ void Model::act(string op,int64_t n){
     }else if(op.starts_with("filter")){
         int i=itemIndex(op,6);
         if(i==3)filter="star";
-        else filter=string(filter.starts_with("star")?"star":"")+(i==1?"0":i==2?"1":"");
+        else filter=string(i>0&&filter.starts_with("star")?"star":"")+(i==1?"0":i==2?"1":"");
         find(true);
     }else if(op=="nextPage"||op=="prevPage"){
         scrollBy((op=="nextPage"?1.f:-1.f)*rowPitch*2,intro::motion);
@@ -942,3 +974,4 @@ void Model::act(string op,int64_t n){
 }
 
 #include "assistant_actions.h"
+#include "model_settings.h"

@@ -164,6 +164,18 @@ static void qaStep(){
             ensure(model.turn()&&model.turn()->refs.size()==1,"Ask source");snap("ask-answer");
             ensure(std::any_of(surface.hits.begin(),surface.hits.end(),[](auto& h){return h.id=="ask/ref0";}),"clickable Ask source");
             model.act("ask/history");snap("ask-history");
+            model.act("ask/dismiss");model.act("cfg/open");
+            auto configuration=[](const string& value){
+                OwnedMessage obj(view_parse(value.c_str()),view_drop);model.update(Json{obj.get()});
+            };
+            configuration(R"({"type":"modelConfig","enabled":true,"base":"https://example.invalid/v1","model":"example-vision","hasKey":true,"tools":true,"vision":true,"thinking":true,"effort":"high","context":262144,"output":65536})");
+            ensure(model.provider.input[1].empty(),"no saved key in screenshot");
+            snap("model-editor");
+            model.act("cfg/list");
+            configuration("{\"type\":\"modelResult\",\"id\":"+std::to_string(model.providerId)+",\"ok\":true,\"models\":[\"example-local\",\"example-vision\",\"example-tools\"]}");
+            snap("model-list");model.act("cfg/choice1");
+            model.act("cfg/effort");snap("model-effort");model.act("esc");model.act("esc");
+            model.act("ask/image");ensure(model.chatImage,"explicit attachment");snap("ask-image");
             model=std::move(restore);displays[0]=restoreDisplay;
             parityRendering=false;isolated=previousIsolated;
         }

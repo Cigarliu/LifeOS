@@ -1,0 +1,139 @@
+// Model editor rendered inside Surface. Authored secrets are transient and
+// deliberately excluded from the long-lived DirectWrite layout map.
+void configField(Rect box,int i,const wstring& placeholder){
+    auto& c=model.provider;auto id="cfg/field"+std::to_string(i);
+    const bool active=model.editingProvider()&&c.field==i;
+    round(box,11,0xffffffed);
+    round(box,11,active?0x7597ffff:hover==id?0xb2c5efff:0x415f971e,active?1.4f:1.f);
+    auto field=box;field.left+=12;field.right-=12;
+    if(i==1||i==2)field.right-=30;
+    if(c.loaded&&!c.saving)hit(box,id,false);
+    auto& source=c.input[i];auto k=std::min(source.size(),model.caret);
+    auto value=i==1&&!c.showKey?wstring(source.size(),L'•'):source;
+    if(active)value.insert(k,i==1?wstring(model.composition.size(),L'•'):model.composition);
+    auto size=field.right-field.left;
+    if(value.empty()){
+        text(field,placeholder,13.5f,400,0x7484a4ff);
+        if(active)round(rect(field.left,field.top+11,1.4f,19),1,indigo);
+    }else{
+        ComPtr<IDWriteTextLayout> entry;
+        auto format=layout(L" ",14,400,25,40);
+        OK(write->CreateTextLayout(value.data(),UINT32(value.size()),format.Get(),131072,41,&entry));
+        DWRITE_TEXT_METRICS metrics{};entry->GetMetrics(&metrics);
+        FLOAT advance=0,dy=0;DWRITE_HIT_TEST_METRICS caret{};
+        if(active)entry->HitTestTextPosition(UINT32(k+model.composition.size()),FALSE,&advance,&dy,&caret);
+        auto origin=field.left-std::max(0.f,advance-size+4);
+        dc->PushAxisAlignedClip(field,D2D1_ANTIALIAS_MODE_ALIASED);
+        if(active&&model.selecting)round(rect(origin,field.top+9,metrics.widthIncludingTrailingWhitespace,23),3,0x2176f72b);
+        dc->DrawTextLayout({origin,field.top},entry.Get(),brush(ink));
+        if(active)round(rect(origin+advance,field.top+11,1.4f,19),1,indigo);
+        dc->PopAxisAlignedClip();
+        if(i==1)std::fill(value.begin(),value.end(),0);
+    }
+    if(i==1){
+        float x=box.right-22,y=box.top+20.5f;
+        auto enabled=!source.empty()&&!c.saving;
+        auto penColor=enabled?indigo:0x8d9ab3ff;
+        dc->DrawEllipse({{x,y},8,5.5f},brush(penColor),1.2f);
+        round(rect(x-2.5f,y-2.5f,5,5),2.5f,penColor,1.25f);
+        if(!c.showKey)dc->DrawLine({x-7,y-7},{x+7,y+7},brush(penColor),1.4f);
+        if(enabled)hit(rect(x-16,y-16,32,32),"cfg/eye",false);
+    }
+    if(i==2){
+        auto menu=rect(box.right-38,box.top,36,41);
+        text(menu,L"⌄",16,500,0x415787ff,1);if(c.loaded&&!c.saving)hit(menu,"cfg/models",false);
+    }
+}
+void modelEditor(){
+    auto& c=model.provider;
+    auto box=rect(392,44,656,812);
+    round(viewport(),0,0x26365627);askBackdrop(box);
+    sparkle(436,88,24);
+    text(rect(460,65,160,43),L"编辑模型",20,620,ink);
+    text(rect(614,68,240,38),L"自定义  ·  OpenAI 兼容",13,450,muted);
+    auto close=rect(984,70,33,33);round(close,17,0x536fa411);
+    text(close,L"×",18,400,muted,1);hit(close,"esc");
+    round(rect(423,119,594,1),0,0x3e58871a);
+    text(rect(423,133,125,29),L"Ask LifeOS",15,600,ink);
+    text(rect(423,160,497,21),c.enabled?L"每次发送前确认，密钥仅在此电脑上加密保存。":L"当前仅在本机检索。启用后可使用下方模型。",12.5f,400,muted);
+    auto toggle=rect(974,146,42,25);
+    round(toggle,13,c.enabled?0x2477f7ff:0xaab9cfff);
+    round(rect(toggle.left+(c.enabled?20:3),toggle.top+3,19,19),10,0xffffffff);
+    hit(toggle,"cfg/enabled",false);
+    auto caption=[&](float y,const wstring& textValue){text(rect(423,y,410,24),textValue,13.5f,520,ink);};
+    caption(195,L"接口地址");
+    configField(rect(423,224,594,41),0,L"https://api.example.com/v1");
+    caption(278,L"API Key");
+    if(c.hasKey||!c.input[1].empty()){
+        auto clear=rect(724,277,169,25);
+        text(clear,c.hasKey&&c.input[1].empty()?L"已保存 · 移除密钥":L"清空密钥",12,450,hover=="cfg/remove"?indigo:muted,2);
+        hit(clear,"cfg/remove",false);
+    }
+    configField(rect(423,307,470,41),1,c.hasKey?L"••••••••••••   已保存，输入以替换":L"粘贴密钥，无需认证时可留空");
+    button(rect(903,307,114,41),"cfg/test",c.pending=="test"?L"测试中…":L"测试连接");
+    caption(361,L"模型名称");
+    configField(rect(423,390,470,41),2,L"输入模型 ID 或从列表中选择");
+    button(rect(903,390,114,41),"cfg/list",c.pending=="list"?L"获取中…":L"获取模型");
+    text(rect(424,438,586,26),c.status,12.5f,450,c.error?0xb14134ff:0x4866a4ff);
+    round(rect(423,478,594,1),0,0x3d598b1d);
+    text(rect(423,490,250,32),L"高级配置",15,600,ink);
+    auto check=[&](float x,const string& name,const wchar_t* label,bool checked){
+        auto r=rect(x,534,17,17);
+        round(r,5,checked?0x3774faff:0xffffffff);
+        if(checked){
+            dc->DrawLine({x+4,542},{x+7,545},brush(0xffffffff),1.65f);
+            dc->DrawLine({x+7,545},{x+13,539},brush(0xffffffff),1.65f);
+        }else round(r,5,0x8295b57f,1.1f);
+        text(rect(x+25,526,81,33),label,13.5f,450,ink);
+        hit(rect(x-4,526,108,33),"cfg/"+name,false);
+    };
+    check(423,"tools",L"工具调用",c.tools);
+    check(558,"vision",L"图片输入",c.vision);
+    check(696,"thinking",L"思考模式",c.thinking);
+    auto effort=rect(834,524,183,37);
+    round(effort,11,0xffffffdc);
+    round(effort,11,0x49619226,1);
+    text(effort,L"思考强度    "+wstring(model.effortNames[c.effort])+L"    ⌄",13,450,c.thinking?ink:muted,1);
+    hit(effort,"cfg/effort");
+    for(int col=0;col<2;++col){
+        float x=423+309.f*col;
+        text(rect(x,580,280,24),col?L"最大输出长度":L"上下文长度",13.5f,520,ink);
+        text(rect(x+157,580,126,24),L"Tokens",12,400,muted,2);
+        configField(rect(x,612,285,41),col+3,L"输入 token 数量");
+        for(int n=0;n<4;++n){
+            int k=(col?8:32)<<n;
+            auto choice=rect(x+73.f*n,662,65,30);
+            auto id="cfg/size"+std::to_string(4*col+n);
+            bool active=c.limit(3+col)==k*1024;
+            round(choice,9,active?0xe2ebffff:0xffffffb9);
+            round(choice,9,active?0xb3c8ffff:0x53688a16,1);
+            text(choice,std::to_wstring(k)+L"K",12.5f,500,active?indigo:0x475978ff,1);hit(choice,id);
+        }
+    }
+    auto note=c.vision?L"图片输入需在提问时单独附加，仅包含选择的单屏历史画面。":L"仅在点击获取模型、测试连接或确认发送问题后访问接口。";
+    text(rect(424,708,592,25),note,12.5f,400,muted);
+    round(rect(423,752,594,1),0,0x4961921e);
+    if(!c.tools)text(rect(423,778,316,36),L"工具调用已关闭",12.5f,450,muted);
+    button(rect(784,776,105,41),"cfg/cancel",L"取消");
+    button(rect(900,776,117,41),!c.loaded?"cfg/retry":"cfg/save",!c.loaded?L"重新读取":c.saving?L"保存中…":L"保存",true);
+    if(c.saving){hits.clear();return;}
+    if(c.popup.empty())return;
+    hits.clear();hit(viewport(),"cfg/dismiss",false);
+    bool list=c.popup=="models";
+    const int rows=std::min(6,c.menuCount());
+    Rect drop=list?rect(423,438,470,rows*35+12):rect(834,567,183,222);
+    shadow(drop,14);round(drop,14,0xfcfdffff);round(drop,14,0xffffffff,1);
+    for(int i=0;i<rows;++i){
+        auto j=i+c.offset;auto id="cfg/choice"+std::to_string(j);
+        auto row=rect(drop.left+6,drop.top+6+35*i,drop.right-drop.left-12,34);
+        if(c.index==j||hover==id)round(row,9,0x3c72ff17);
+        auto label=list?c.models[j]:wstring(model.effortNames[j])+L"   "+wide(model.efforts[j]);
+        text(rect(row.left+10,row.top,row.right-row.left-38,34),label,13,450,ink);
+        if(list?c.input[2]==label:c.effort==j)askIcon(row.right-16,row.top+17,"check",indigo);
+        hit(row,id,false);
+    }
+    if(c.menuCount()>rows){
+        auto h=std::max(9.f,210.f*6/c.menuCount());
+        round(rect(drop.right-5,drop.top+6+(210-h)*c.offset/(c.menuCount()-6),3,h),1.5f,0x53638466);
+    }
+}

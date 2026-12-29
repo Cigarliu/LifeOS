@@ -136,9 +136,13 @@ void askComposer(float x,float bottom,bool active){
     dc->PopAxisAlignedClip();
     float y=bottom-42;
     askButton(x+43,y,"attach");askIcon(x+76,y,"clock");
-    auto label=model.chatAttached?L"当前画面附近":model.scopeLabels[model.chatScope];
+    auto label=model.chatImage?L"前后 15 分钟":model.chatAttached?L"当前画面附近":model.scopeLabels[model.chatScope];
     text(rect(x+90,y-15,153,30),wstring(label)+L"  ⌄",12.5f,450,0x415d94ff);
     hit(rect(x+65,y-15,145,30),"ask/scope",false);
+    if(model.visionEnabled&&!model.asking()){
+        auto label=model.chatImage?(wstring(model.imageLane?L"副屏 ":L"主屏 ")+wide(clockLabel(model.imageAt))+L"  ×"):L"＋ 本次附图";
+        askTag(rect(x+221,y-14,159,28),"image",label,model.chatImage);
+    }
     auto send=rect(x+398,y-16,32,32);
     round(send,16,model.asking()||!value.empty()?0x5b74faff:0x9baaffff);
     if(model.asking())round(rect(x+409,y-5,10,10),2,0xffffffff);
@@ -166,9 +170,9 @@ void askMenu(float x,float y,float bottom){
     if(pop=="help"){
         text(rect(x+24,y+26,390,34),L"检索与隐私",18,600,ink);
         wstring body=L"默认仅在本机检索文字、应用与时间。点击相关时刻即可回到原画面。按 Ctrl + J 收起或打开侧栏。\n\n"
-            L"接入模型\n设置以下 Windows 环境变量后重启 LifeOS。\n\n"
+            L"接入模型\n点击顶部的模型名称填写接口地址与密钥，也可设置以下环境变量。\n\n"
             L"LIFEOS_BASE_URL    兼容 OpenAI 的接口地址\nLIFEOS_MODEL          模型名称\nLIFEOS_API_KEY        接口密钥\n\n"
-            L"使用模型前会逐次请求确认。问题、对话上下文和匹配的文字片段可能包含隐私信息，请确认接收方可信。";
+            L"使用模型前会逐次请求确认。问题、历史问题、匹配文字和主动附加的单屏画面可能含隐私信息，请确认接收方可信。";
         auto l=layout(body,14,400,401,430,true);
         l->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,23,17);
         dc->DrawTextLayout({x+25,y+80},l.Get(),brush(0x435878ff),D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -243,6 +247,10 @@ void askBody(float x,float y,float end){
     round(rect(r-16,bubble.bottom-15,16,15),4,0xe5ebffff);
     dc->DrawTextLayout({bubble.left+13,a+9},question.Get(),brush(0x213767ff));
     a=bubble.bottom+14;
+    if(t->image){
+        auto label=(t->lane?wstring(L"附图 · 副屏   "):wstring(L"附图 · 主屏   "))+dayLabel(t->at)+L"  "+wide(clockLabel(t->at));
+        text(rect(l,a-6,418,24),label,12,450,indigo,2);a+=24;
+    }
     if(t->done){
         askIcon(l+7,a+12,"check",indigo);
         auto trace=wstring(t->lane==2?L"已检索双屏记录":t->lane?L"已检索副屏记录":L"已检索主屏记录");
@@ -337,9 +345,14 @@ void askPane(){
     sparkle(x+33,y+28,22);
     text(rect(x+53,y+9,106,38),L"Ask LifeOS",17.5f,600,ink);
     auto t=model.turn();
-    auto label=t&&!t->provider.empty()?t->provider:L"本机检索";
-    text(rect(x+155,y+10,149,38),label+L"  ⓘ",11.5f,400,muted);
-    hit(rect(x+153,y+10,150,38),"ask/help",false);
+    auto label=model.configuredModel.empty()?wstring(L"模型配置"):model.configuredModel;
+    if(label.size()>13)label=label.substr(0,12)+L"…";
+    auto cfg=rect(x+151,y+13,136,30);
+    round(cfg,14,hover=="cfg/open"?0xe6edffff:0x5374cc0f);
+    text(cfg,label+L"  ⌄",12,450,0x4864a3ff,1);
+    hit(cfg,"cfg/open",false);
+    auto help=rect(x+293,y+13,28,30);
+    text(help,L"ⓘ",15,450,muted,1);hit(help,"ask/help",false);
     askButton(x+348,y+28,"new");askButton(x+381,y+28,"history");
     round(rect(x+404,y+20,1,16),0,0x4567a221);askButton(x+428,y+28,"toggle");
     round(rect(x+1,y+56,456,1),0,0x5472aa20);

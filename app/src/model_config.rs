@@ -1,0 +1,654 @@
+//! Model profile and explicit connectivity probes. No history access here.
+//! Keep credentials out of view state, error bodies and redirect requests.
+use crate::db::Db;
+#[cfg(windows)]
+use lifeos::crypt;
+use lifeos::Res;
+use serde_json::{json, Value};
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+// As in archive.rs, only the non-shipping test harness has no Windows vault.
+#[cfg(all(test, not(windows)))]
+fn crypt(b: &[u8], _: bool) -> Res<Vec<u8>> {
+    Ok(b.to_vec())
+}
+
+pub struct Config {
+    pub base: String,
+    pub model: String,
+    pub key: String,
+    pub tools: bool,
+    pub vision: bool,
+    pub thinking: bool,
+    pub effort: String,
+    pub context: u32,
+    pub output: u32,
+    pub enabled: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            base: String::new(),
+            model: String::new(),
+            key: String::new(),
+            tools: true,
+            vision: false,
+            thinking: false,
+            effort: "auto".into(),
+            context: 32768,
+            output: 2048,
+            enabled: false,
+        }
+    }
+}
+
+pub fn validate_base(base: &str) -> Res<String> {
+    let invalid =
+        "仅支持 HTTPS，或使用 HTTP 的本机和私有 IPv4 地址。请移除地址中的凭据、查询参数与锚点。";
+    if !base.contains("://")
+        || base.len() > 2048
+        || base.contains('\\')
+        || base.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid.into());
+    }
+    let url = reqwest::Url::parse(base).map_err(|_| invalid)?;
+    let host = url.host_str().ok_or(invalid)?;
+    let local = host == "localhost"
+        || host == "[::1]"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_private());
+    if !(url.scheme() == "https" || url.scheme() == "http" && local)
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || host.len() > 125
+    {
+        return Err(invalid.into());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn valid_model(model: &str) -> bool {
+    !model.trim().is_empty() && model.len() <= 128 && !model.chars().any(char::is_control)
+}
+
+impl Config {
+    fn fields(&self) -> Value {
+        json!({"base":self.base,"model":self.model,"tools":self.tools,"vision":self.vision,
+            "thinking":self.thinking,"effort":self.effort,"context":self.context,
+            "output":self.output,"enabled":self.enabled})
+    }
+    fn view(&self, kind: &str, env: bool) -> Value {
+        let mut v = self.fields();
+        v["type"] = json!(kind);
+        v["hasKey"] = json!(!self.key.is_empty());
+        v["env"] = json!(env);
+        v
+    }
+    fn parse(v: &Value, mut prior: Self, probe: bool, list: bool) -> Res<Self> {
+        let field = |k: &str| -> Res<&str> {
+            match v.get(k) {
+                None => Ok(""),
+                Some(val) => val.as_str().ok_or_else(|| "模型设置格式无效".into()),
+            }
+        };
+        let flag = |k: &str, default| -> Res<bool> {
+            match v.get(k) {
+                None => Ok(default),
+                Some(val) => val.as_bool().ok_or_else(|| "模型设置格式无效".into()),
+            }
+        };
+        let size = |k: &str, default| -> Res<u32> {
+            match v.get(k) {
+                None => Ok(default),
+                Some(val) => val
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| "令牌数应为正整数".into()),
+            }
+        };
+        let enabled = flag("enabled", prior.enabled)?;
+        let raw = field("base")?.trim();
+        let base = if raw.is_empty() && !enabled && !probe {
+            String::new()
+        } else {
+            validate_base(raw)?
+        };
+        let model = field("model")?.trim().to_owned();
+        if !valid_model(&model) && !(model.is_empty() && (list || !(enabled || probe))) {
+            return Err("请输入有效的模型名称，最多 128 字节。".into());
+        }
+        let effort = if v.get("effort").is_some() {
+            field("effort")?.to_owned()
+        } else {
+            prior.effort
+        };
+        if !matches!(
+            effort.as_str(),
+            "auto" | "none" | "low" | "medium" | "high" | "xhigh"
+        ) {
+            return Err("请选择有效的推理强度。".into());
+        }
+        let context = size("context", prior.context)?;
+        let output = size("output", prior.output)?;
+        if !(4096..=2_000_000).contains(&context)
+            || !(128..=131_072).contains(&output)
+            || output > context
+        {
+            return Err(
+                "上下文应为 4096 至 2000000，输出应为 128 至 131072，且不能超过上下文。".into(),
+            );
+        }
+        let raw_key = field("key")?;
+        if raw_key.chars().any(char::is_control) {
+            return Err("密钥包含无效字符。".into());
+        }
+        let supplied = raw_key.trim();
+        let clear = flag("clearKey", false)?;
+        // Match the entire displayed base including port and path. Do not
+        // inherit even an environment credential when editing the address.
+        let key = if clear {
+            String::new()
+        } else if !supplied.is_empty() {
+            supplied.to_owned()
+        } else if !raw.is_empty() && raw == prior.base && base == prior.base {
+            std::mem::take(&mut prior.key)
+        } else {
+            String::new()
+        };
+        if !key.is_empty()
+            && (base.is_empty() || key.len() > 4096 || !key.bytes().all(|b| b.is_ascii_graphic()))
+        {
+            return Err("请检查服务地址与密钥格式。".into());
+        }
+        Ok(Self {
+            base,
+            model,
+            key,
+            enabled,
+            effort,
+            context,
+            output,
+            tools: flag("tools", prior.tools)?,
+            vision: flag("vision", prior.vision)?,
+            thinking: flag("thinking", prior.thinking)?,
+        })
+    }
+}
+
+fn environment() -> Res<(Config, bool)> {
+    let var = |k| std::env::var(k).unwrap_or_default().trim().to_owned();
+    let base = var("LIFEOS_BASE_URL");
+    let model = var("LIFEOS_MODEL");
+    if base.is_empty() && model.is_empty() {
+        return Ok((Config::default(), false));
+    }
+    let enabled = !base.is_empty() && !model.is_empty();
+    let key = if base.is_empty() {
+        String::new()
+    } else {
+        var("LIFEOS_API_KEY")
+    };
+    let v = json!({"base":base,"model":model,"key":key,"enabled":enabled});
+    Ok((Config::parse(&v, Config::default(), false, false)?, true))
+}
+
+const PROFILE_ERROR: &str = "无法读取模型配置，请检查当前 Windows 用户和本地设置。";
+fn load(root: &Path) -> Res<(Config, bool)> {
+    let file = root.join("location.db");
+    if !file.try_exists().map_err(|_| PROFILE_ERROR)? {
+        return environment();
+    }
+    let db = Db::reader(&file).map_err(|_| PROFILE_ERROR)?;
+    if db
+        .one(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='model_profile'",
+            &[],
+        )
+        .map_err(|_| PROFILE_ERROR)?
+        == 0
+    {
+        return environment();
+    }
+    let mut config = None;
+    db.query("SELECT body FROM model_profile WHERE id=1", &[], |row| {
+        let blob = row.bytes(0);
+        if blob.is_empty() || blob.len() > 65536 {
+            return Err(PROFILE_ERROR.into());
+        }
+        let mut plain = crypt(blob, false)?;
+        let parsed = serde_json::from_slice::<Value>(&plain);
+        plain.fill(0);
+        std::hint::black_box(&plain);
+        let v = parsed.map_err(|_| PROFILE_ERROR)?;
+        if v["v"] != 1 {
+            return Err(PROFILE_ERROR.into());
+        }
+        config = Some(Config::parse(&v, Config::default(), false, false)?);
+        Ok(())
+    })
+    .map_err(|_| PROFILE_ERROR)?;
+    config
+        .map(|c| (c, false))
+        .ok_or_else(|| PROFILE_ERROR.into())
+}
+
+pub fn read(root: &Path) -> Res<Config> {
+    load(root).map(|x| x.0)
+}
+
+fn save(root: &Path, c: &Config) -> Res<()> {
+    let mut data = c.fields();
+    data["v"] = json!(1);
+    data["key"] = json!(c.key);
+    let mut plain = serde_json::to_vec(&data).map_err(|_| "无法保存模型配置。")?;
+    let sealed = crypt(&plain, true);
+    plain.fill(0);
+    std::hint::black_box(&plain);
+    let sealed = sealed?;
+    let db = Db::open(&root.join("location.db"))?;
+    db.exec("PRAGMA synchronous=FULL", &[])?;
+    db.exec("PRAGMA secure_delete=ON", &[])?;
+    db.transaction(|| {
+        // storage::locate_readonly can run before the first folder change.
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS location(id INTEGER PRIMARY KEY, path BLOB NOT NULL)",
+            &[],
+        )?;
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS model_profile(id INTEGER PRIMARY KEY, body BLOB NOT NULL)",
+            &[],
+        )?;
+        db.put(
+            "INSERT OR REPLACE INTO model_profile VALUES(1,?)",
+            &[],
+            &sealed,
+        )
+    })
+}
+
+const INVALID_RESPONSE: &str = "服务未返回兼容的响应，请检查接口地址和模型。";
+const NETWORK_ERROR: &str = "无法连接模型服务，请检查地址、证书和网络。";
+async fn probe(c: &Config, list: bool) -> Res<Vec<String>> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|_| NETWORK_ERROR)?;
+    let mut request = if list {
+        client.get(format!("{}/models", c.base))
+    } else {
+        client.post(format!("{}/chat/completions",c.base))
+            .json(&json!({"model":c.model,"messages":[{"role":"user","content":"Reply OK."}],"stream":false,"max_tokens":16}))
+    };
+    if !c.key.is_empty() {
+        request = request.bearer_auth(&c.key);
+    }
+    let network = |e: reqwest::Error| {
+        if e.is_timeout() {
+            "连接超时，请稍后重试。"
+        } else {
+            NETWORK_ERROR
+        }
+    };
+    let mut response = request.send().await.map_err(network)?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(match status.as_u16() {
+            301..=399 => "为保护密钥已拒绝重定向，请直接填写最终接口地址。".into(),
+            401 | 403 => "认证失败，请检查密钥和模型权限。".into(),
+            404 => "没有找到接口或模型，请检查地址是否包含正确的 API 路径。".into(),
+            429 => "请求过于频繁或额度不足。".into(),
+            other => format!("模型服务返回 HTTP {other}。"),
+        });
+    }
+    let limit = if list { 512 * 1024 } else { 64 * 1024 };
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(network)? {
+        if chunk.len() > limit - bytes.len() {
+            return Err("响应过大，请检查接口地址。".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let body: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID_RESPONSE)?;
+    if !list {
+        let msg = &body["choices"][0]["message"];
+        if !msg["content"].is_string() && !msg["reasoning_content"].is_string() {
+            return Err(INVALID_RESPONSE.into());
+        }
+        return Ok(vec![]);
+    }
+    let rows = body["data"].as_array().ok_or(INVALID_RESPONSE)?;
+    let mut ids = rows
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .filter(|id| valid_model(id) && (c.key.is_empty() || !id.contains(&c.key)))
+        .map(|id| id.trim().to_owned())
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Err("服务未列出可用模型，请手动填写模型名称。".into());
+    }
+    ids.truncate(256);
+    Ok(ids)
+}
+
+fn run_probe(c: Config, list: bool) -> Res<Vec<String>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| NETWORK_ERROR)?;
+    let result = rt.block_on(probe(&c, list));
+    rt.shutdown_timeout(Duration::from_millis(100));
+    result
+}
+
+fn result(id: u64, list: bool, r: Res<Vec<String>>) -> Value {
+    let (ok, models, message) = match r {
+        Ok(models) => {
+            let message = if list {
+                format!("已获取 {} 个模型", models.len())
+            } else {
+                "连接成功，模型已响应".into()
+            };
+            (true, models, message)
+        }
+        Err(message) => (false, vec![], message),
+    };
+    json!({"type":"modelResult","id":id,"models":models,"message":message,"ok":ok})
+}
+
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+struct Permit;
+impl Drop for Permit {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::Release);
+    }
+}
+
+pub fn handle(root: &Path, v: &Value, post: impl Fn(Value) + Send + 'static) {
+    let cmd = v["cmd"].as_str().unwrap_or_default();
+    let list = cmd == "modelList";
+    let id = v["id"].as_u64().unwrap_or(0);
+    let error = |message: String| json!({"type":"modelError","error":message});
+    if cmd == "modelConfig" {
+        post(match load(root) {
+            Ok((c, env)) => c.view("modelConfig", env),
+            Err(e) => error(e),
+        });
+        return;
+    }
+    let probe = list || cmd == "modelTest";
+    // A complete user-supplied replacement can recover a bad profile.
+    // Never silently borrow the environment key on read or decrypt errors.
+    let prior = read(root).unwrap_or_default();
+    let config = Config::parse(v, prior, probe, list);
+    if !probe {
+        if cmd != "modelSave" {
+            post(error("无效的模型设置操作。".into()));
+            return;
+        }
+        post(match config {
+            Ok(c) => match save(root, &c) {
+                Ok(()) => c.view("modelSaved", false),
+                Err(_) => error("无法加密保存模型配置，请检查本地设置。".into()),
+            },
+            Err(e) => error(e),
+        });
+        return;
+    }
+    let fail = |message: &str| result(id, list, Err(message.into()));
+    let c = match config {
+        Ok(c) => c,
+        Err(e) => {
+            post(fail(&e));
+            return;
+        }
+    };
+    if ACTIVE.fetch_add(1, Ordering::AcqRel) >= 2 {
+        ACTIVE.fetch_sub(1, Ordering::Release);
+        post(fail("已有连接请求进行中，请稍后重试。"));
+        return;
+    }
+    let permit = Permit;
+    let post = Arc::new(Mutex::new(post));
+    let worker = Arc::clone(&post);
+    if std::thread::Builder::new()
+        .name("lifeos-profile".into())
+        .spawn(move || {
+            let reply = result(id, list, run_probe(c, list));
+            drop(permit);
+            if let Ok(send) = worker.lock() {
+                send(reply);
+            }
+        })
+        .is_err()
+    {
+        if let Ok(send) = post.lock() {
+            send(fail("暂时无法启动连接测试。"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        path::PathBuf,
+        sync::mpsc,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "lifeos-model-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+        fn dispatch(&self, v: Value) -> Value {
+            let (tx, rx) = mpsc::channel();
+            handle(&self.0, &v, move |reply| {
+                let _ = tx.send(reply);
+            });
+            rx.recv_timeout(Duration::from_secs(14)).unwrap()
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn address_and_fields_are_validated_before_use() {
+        for bad in [
+            "http://example.invalid/v1",
+            "https://user:pass@example.invalid",
+            "https://example.invalid/?key=bad",
+            "http://localhost/v1#part",
+            "file:///tmp/path",
+            "https://abc.invalid\n.invalid",
+        ] {
+            assert!(validate_base(bad).is_err());
+        }
+        for valid in [
+            "http://127.0.0.1/v1",
+            "http://[::1]/v1",
+            "http://192.168.1.2/v1",
+            "https://example.invalid/v1",
+        ] {
+            assert_eq!(validate_base(valid).unwrap(), valid);
+        }
+        for mut v in [
+            json!({"context":4095}),
+            json!({"context":2000001}),
+            json!({"context":4096,"output":4097}),
+            json!({"output":127}),
+            json!({"effort":"bad"}),
+            json!({"output":131073}),
+            json!({"key":"bad\nheader"}),
+        ] {
+            v["base"] = json!("http://localhost/v1");
+            assert!(Config::parse(&v, Config::default(), true, true).is_err());
+        }
+    }
+
+    #[test]
+    fn sealed_roundtrip_never_returns_or_retargets_a_key() {
+        let tmp = Temp::new();
+        let orig = Config {
+            base: "http://localhost/v1".into(),
+            model: "demo".into(),
+            key: "fixture-credential".into(),
+            enabled: true,
+            tools: false,
+            vision: true,
+            thinking: true,
+            effort: "high".into(),
+            context: 8192,
+            output: 512,
+        };
+        save(&tmp.0, &orig).unwrap();
+        let profile = read(&tmp.0).unwrap();
+        assert_eq!(profile.fields(), orig.fields());
+        assert_eq!(profile.key, orig.key);
+        #[cfg(windows)]
+        {
+            let file = std::fs::read(tmp.0.join("location.db")).unwrap();
+            assert!(!file
+                .windows(orig.key.len())
+                .any(|bytes| bytes == orig.key.as_bytes()));
+            assert!(!file
+                .windows(orig.base.len())
+                .any(|bytes| bytes == orig.base.as_bytes()));
+        }
+        let mut view = tmp.dispatch(json!({"cmd":"modelConfig"}));
+        assert_eq!(view["env"], false);
+        assert_eq!(view["hasKey"], true);
+        assert!(!view.to_string().contains(&orig.key));
+        view["cmd"] = json!("modelSave");
+        view["key"] = json!("");
+        assert_eq!(tmp.dispatch(view.clone())["type"], "modelSaved");
+        assert_eq!(read(&tmp.0).unwrap().key, orig.key);
+        view["base"] = json!("http://localhost/other");
+        assert_eq!(tmp.dispatch(view.clone())["hasKey"], false);
+        assert!(read(&tmp.0).unwrap().key.is_empty());
+        view["key"] = json!("another-fixture");
+        assert_eq!(tmp.dispatch(view.clone())["hasKey"], true);
+        view["key"] = json!("");
+        view["clearKey"] = json!(true);
+        assert_eq!(tmp.dispatch(view.clone())["hasKey"], false);
+        view["context"] = json!(10);
+        assert_eq!(tmp.dispatch(view)["type"], "modelError");
+        assert_eq!(read(&tmp.0).unwrap().context, 8192);
+        let db = Db::open(&tmp.0.join("location.db")).unwrap();
+        db.exec("UPDATE model_profile SET body=X'00'", &[]).unwrap();
+        assert!(read(&tmp.0).is_err());
+    }
+
+    fn fixture(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            loop {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+                if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+                    let len = headers
+                        .lines()
+                        .find_map(|s| {
+                            s.strip_prefix("content-length:")?
+                                .trim()
+                                .parse::<usize>()
+                                .ok()
+                        })
+                        .unwrap_or(0);
+                    if bytes.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            write!(socket,"HTTP/1.1 {status}\r\nLocation: /elsewhere\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+            String::from_utf8(bytes).unwrap()
+        });
+        (base, worker)
+    }
+
+    #[test]
+    fn loopback_list_test_and_errors_keep_secrets_out_of_view() {
+        let tmp = Temp::new();
+        let (base, worker) = fixture(
+            "200 OK",
+            r#"{"data":[{"id":"zzz"},{"id":"demo"},{"id":"demo"},{"id":"fixture-credential"}]}"#,
+        );
+        let cfg = Config {
+            base: base.clone(),
+            key: "fixture-credential".into(),
+            ..Config::default()
+        };
+        save(&tmp.0, &cfg).unwrap();
+        let list = tmp.dispatch(json!({"cmd":"modelList","base":base,"id":99}));
+        assert_eq!(list["models"], json!(["demo", "zzz"]));
+        assert_eq!(list["id"], 99);
+        assert_eq!(list["ok"], true);
+        let sent = worker.join().unwrap().to_lowercase();
+        assert!(sent.starts_with("get /v1/models "));
+        assert!(sent.contains("authorization: bearer fixture-credential"));
+        let (base, worker) = fixture("200 OK", r#"{"choices":[{"message":{"content":"OK"}}]}"#);
+        let test=tmp.dispatch(json!({"cmd":"modelTest","base":base,"model":"demo","id":100,"question":"private-marker"}));
+        assert_eq!(test["ok"], true);
+        let sent = worker.join().unwrap().to_lowercase();
+        assert!(sent.starts_with("post /v1/chat/completions "));
+        assert!(!sent.contains("authorization:"));
+        assert!(!sent.contains("private-marker"));
+        assert!(sent.contains("reply ok."));
+        for (status, msg) in [("401 Unauthorized", "认证失败"), ("302 Found", "重定向")] {
+            let (base, worker) = fixture(status, "fixture-credential");
+            let reply = tmp.dispatch(
+                json!({"cmd":"modelList","base":base,"key":"fixture-credential","id":101}),
+            );
+            assert_eq!(reply["ok"], false);
+            assert!(reply["message"].as_str().unwrap().contains(msg));
+            assert!(!reply.to_string().contains("fixture-credential"));
+            assert!(worker.join().unwrap().contains("fixture-credential"));
+        }
+        assert_eq!(read(&tmp.0).unwrap().base, cfg.base);
+    }
+}

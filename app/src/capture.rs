@@ -11,7 +11,7 @@ use crate::{
     border::Border,
     native::{self, Codec, Desktop, Device, Texture},
     now,
-    platform::{self, Format, Media, System},
+    platform::{self, Format, Media, Reconfigure, System},
 };
 #[cfg(feature = "acceptance")]
 pub use hevc_check::{hevc_check, hevc_child};
@@ -218,7 +218,7 @@ impl Stream {
     fn pump(&mut self, db: &Archive, drain: bool) -> Res<()> {
         let mut result = Ok(());
         loop {
-            let packet = match self.codec.poll(drain) {
+            let packet = match System::poll(&mut self.codec, drain) {
                 Ok(Some(packet)) => packet,
                 Ok(None) => break,
                 Err(e) => return result.and(Err(e)),
@@ -271,7 +271,7 @@ impl Stream {
             self.pump(db, true)?;
             // Drain is terminal, even if the requested IDR arrived during
             // the drain. Never try to submit to a drained hardware MFT.
-            self.codec.restart(device, self.hevc)?;
+            System::restart(&mut self.codec, device, Format::from_hevc(self.hevc))?;
             self.adaptive.reset(true);
             self.stored.key = None;
             self.idr_request = t;
@@ -284,21 +284,21 @@ impl Stream {
             // A successful change includes the force-key request. Never rely on
             // a driver's SetValue response alone or discard delayed output.
             let result = if self.stored.pending.is_empty() {
-                self.codec.quality(q)
+                System::reconfigure(&mut self.codec, q)
             } else {
-                -1
+                Reconfigure::RestartRequired
             };
             match result {
-                1 => {
+                Reconfigure::Applied => {
                     self.adaptive.changed(q);
                     self.idr_request = t;
                 }
-                0 => {
+                Reconfigure::Unsupported => {
                     self.adaptive.reset(true);
                 }
-                _ => {
+                Reconfigure::RestartRequired => {
                     self.pump(db, true)?;
-                    self.codec.restart(device, self.hevc)?;
+                    System::restart(&mut self.codec, device, Format::from_hevc(self.hevc))?;
                     self.adaptive.reset(true);
                     self.stored.key = None;
                     self.idr_request = t;
@@ -306,7 +306,7 @@ impl Stream {
             }
         }
         if due && self.idr_request != t {
-            self.codec.force_key();
+            System::request_key(&mut self.codec);
             self.idr_request = t;
         }
         if self.idr_request == 0 {

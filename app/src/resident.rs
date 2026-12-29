@@ -107,8 +107,12 @@ extern "C" fn message(ptr: *const i8) {
                     | "moveApproved"
                     | "retention"
                     | "privacy"
+                    | "modelSave"
             )
         ) {
+            if v["cmd"] != "ask" || v["consent"] != true {
+                crate::ask::revoke();
+            }
             let generation = ask_epoch().fetch_add(1, Ordering::AcqRel) + 1;
             if v["cmd"] == "cancelAsk" {
                 return;
@@ -579,9 +583,24 @@ impl State {
                 }
             }
             _ if !self.shown || self.locked => {}
+            "modelConfig" | "modelSave" | "modelList" | "modelTest" => {
+                let page = PAGE.load(Ordering::Acquire) as u32;
+                if self.path.to_str() == Some(":memory:") {
+                    // Acceptance must never use a runner's real profile.
+                    post(
+                        json!({"type":"modelConfig","enabled":false,"model":"","base":"","tools":true,"vision":false,"thinking":false,"effort":"auto","context":32768,"output":2048,"hasKey":false}),
+                    );
+                } else {
+                    crate::model_config::handle(&self.root, v, move |r| post_to(r, page));
+                }
+            }
             "ask" => {
                 let page = PAGE.load(Ordering::Acquire) as u32;
+                if self.path.to_str() == Some(":memory:") {
+                    return Ok(());
+                }
                 if let Err(e) = crate::ask::launch(
+                    self.root.clone(),
                     self.path.clone(),
                     v.clone(),
                     now(),

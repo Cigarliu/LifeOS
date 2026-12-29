@@ -12,11 +12,14 @@ from PIL import Image, ImageChops
 SCENES = """single secondary dual star zoom drag enlarged calendar menu keys
 settings picker hotkey days warning search filter result text screens jump code gib
 conflict typed welcome compatible diag privacy gap wide portrait hover highlight highlight-open scroll diag-bottom
-ask-empty ask-permission ask-answer ask-history""".split()
+ask-empty ask-permission ask-answer ask-history model-editor model-list model-effort ask-image""".split()
 
 # Region in the reference canvas, minimum pixels of high contrast foreground.
 # Labels, keycaps and dividers can shift a few pixels depending on installed fonts.
 INK = {
+    "model-editor": (422, 67, 1016, 816, 1500),
+    "model-list": (440, 440, 755, 550, 120),
+    "model-effort": (833, 567, 1017, 789, 120),
     "ask-empty": (952, 220, 1370, 605, 380),
     "ask-permission": (952, 146, 1370, 595, 330),
     "ask-answer": (952, 146, 1370, 595, 430),
@@ -158,6 +161,8 @@ def main(root):
     for a, b, rect, minimum in (
         ("welcome", "compatible", (510, 436, 930, 595), 2000),
         ("diag", "diag-bottom", (908, 222, 1355, 702), 3000),
+        ("model-editor", "model-list", (423, 437, 893, 552), 1100),
+        ("model-editor", "model-effort", (833, 567, 1017, 789), 1100),
         ("ask-empty", "ask-answer", (952, 145, 1370, 599), 2000),
         ("ask-answer", "ask-permission", (952, 145, 1370, 599), 1500),
         ("settings", "picker", (662, 389, 950, 569), 1000),

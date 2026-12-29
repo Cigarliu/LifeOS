@@ -29,35 +29,45 @@ static void replaceQuery(wstring text){
         if(!model.appTerm.empty()&&highUnit(model.appTerm.back()))model.appTerm.pop_back();
         model.composition.clear();model.matchApps();return;
     }
-    auto& s=model.chatEditing()?model.chatDraft:model.query;
+    auto& s=model.editBuffer();
+    if(model.editingProvider()){
+        auto field=model.provider.field;
+        if(field>=3&&text.find_first_not_of(L"0123456789")!=wstring::npos)return;
+        if(field<3)while(!text.empty()&&text.back()<L' ')text.pop_back();
+    }
     if(model.selecting){s.clear();model.selecting=false;model.caret=0;}
     auto begin=model.caret=std::min(model.caret,s.size());
-    size_t cap=model.chatEditing()?400:256;
+    size_t cap=model.editingProvider()?(model.provider.field>=3?7:4096):model.chatEditing()?400:256;
     size_t space=s.size()>=cap?0:cap-s.size();
     if(text.size()>space)text.resize(space);
     if(!text.empty()&&highUnit(text.back()))text.pop_back();
     for(auto& c:text)if(c<L' ')c=L' ';
     s.insert(begin,text);model.caret+=text.size();
     model.composition.clear();model.appsOpen=false;
-    if(!model.chatEditing())model.find();
+    if(model.editingProvider())model.providerChanged();else if(!model.chatEditing())model.find();
 }
 static void pasteQuery(HWND w){
     if(!OpenClipboard(w))return;
     wstring t;
     if(auto h=GetClipboardData(CF_UNICODETEXT)){
         if(auto data=static_cast<const wchar_t*>(GlobalLock(h))){
-            const auto size=std::min<size_t>(GlobalSize(h)/sizeof(wchar_t),400);
+            const auto size=std::min<size_t>(GlobalSize(h)/sizeof(wchar_t),model.editingProvider()?4097:400);
             t.assign(data,wcsnlen(data,size));GlobalUnlock(h);
         }
     }
     CloseClipboard();
+    if(model.editingProvider()&&t.size()>4096){model.provider.note(L"输入过长，请检查内容。",true);return;}
     if(!t.empty())replaceQuery(std::move(t));
 }
 static void imePosition(HWND w){
-    if((!model.editingSearch()&&!model.chatEditing())||!surface.dc)return;
-    for(const auto& h:surface.hits)if(h.id==(model.appsOpen?"appFilter":model.chatEditing()?"ask/input":"query")){
-        const auto text=model.appsOpen?model.appTerm:(model.chatEditing()?model.chatDraft:model.query).substr(0,model.caret);
-        const float x=std::min(h.r.right-15,h.r.left+surface.measure(text,14));
+    if(!model.editingText()||!surface.dc)return;
+    for(const auto& h:surface.hits)if(h.id==(model.editingProvider()?"cfg/field"+std::to_string(model.provider.field):model.appsOpen?"appFilter":model.chatEditing()?"ask/input":"query")){
+        const auto text=model.appsOpen?model.appTerm:model.editingProvider()&&model.provider.field==1?
+            wstring(model.caret,L'•'):model.editBuffer().substr(0,model.caret);
+        const auto k=model.editingProvider()?model.provider.field:-1;
+        const float pad=k>=0?12.f:0.f;
+        const float inset=k==1||k==2?46.f:15.f;
+        const float x=std::min(h.r.right-inset,h.r.left+pad+surface.measure(text,14));
         POINT p{LONG((x-surface.left)*surface.scale),LONG((h.r.bottom-surface.top)*surface.scale)};
         if(auto im=ImmGetContext(w)){
             COMPOSITIONFORM f{};f.dwStyle=CFS_POINT;f.ptCurrentPos=p;
@@ -145,6 +155,35 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     if(ctrl&&wp=='J'&&(model.sheet=="-"||model.editingSearch())){
         if(!repeat)model.act("ask/toggle");return true;
     }
+    if(model.sheet=="model"){
+        auto& c=model.provider;
+        if(c.saving)return true;
+        if(!c.popup.empty()){
+            if(wp==VK_HOME||wp==VK_END)c.browse(wp==VK_HOME?0:c.menuCount()-1);
+            else if(wp==VK_UP||wp==VK_DOWN||wp==VK_PRIOR||wp==VK_NEXT)
+                c.browse(c.index+(wp==VK_UP?-1:wp==VK_DOWN?1:wp==VK_NEXT?6:-6));
+            else if(wp==VK_RETURN&&!repeat)model.act("cfg/choice"+std::to_string(c.index));
+            else if(wp==VK_TAB)c.popup.clear();
+            return true;
+        }
+        if(ctrl&&wp==VK_RETURN){if(!repeat)model.act("cfg/save");return true;}
+        if(wp==VK_TAB){
+            keyFocus(shift);
+            if(model.focus.starts_with("cfg/field"))model.providerFocus(itemIndex(model.focus,9));
+            else{c.field=-1;c.showKey=false;model.selecting=false;}
+            return true;
+        }
+        if(!model.editingProvider()){
+            if((wp==VK_RETURN||wp==VK_SPACE)&&!repeat&&!model.focus.empty())model.act(model.focus);
+            return true;
+        }
+        if(wp==VK_RETURN){if(!repeat)model.providerFocus((c.field+1)%5);return true;}
+        if(wp==VK_DOWN||wp==VK_UP||wp==VK_PRIOR||wp==VK_NEXT){
+            if(c.field==2&&wp==VK_DOWN&&!c.models.empty())model.act("cfg/models");
+            return true;
+        }
+        if(c.field==1&&ctrl&&(wp=='C'||wp=='X'))return true;
+    }
     if(ctrl&&wp==VK_RETURN&&!repeat){
         if(model.previewing()){model.act("copyLine");return true;}
         if(model.editingSearch()){model.act("line/"+std::to_string(model.selected));return true;}
@@ -187,8 +226,8 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         }
         imePosition(w);return true;
     }
-    if(model.editingSearch()||model.chatEditing()){
-        auto& s=model.chatEditing()?model.chatDraft:model.query;auto& at=model.caret;at=std::min(at,s.size());
+    if(model.editingText()){
+        auto& s=model.editBuffer();auto& at=model.caret;at=std::min(at,s.size());
         if(ctrl&&(wp=='K'||wp=='F'||wp=='A')){model.selecting=true;at=s.size();}
         else if(ctrl&&wp=='V')pasteQuery(w);
         else if(ctrl&&(wp=='C'||wp=='X')&&model.selecting){
@@ -197,8 +236,8 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             model.act("line/"+std::to_string(model.selected));
         }else if(wp==VK_DELETE||wp==VK_BACK){
             if(model.selecting)replaceQuery({});
-            else if(at>0&&wp==VK_BACK){auto i=beforeCaret(s,at);s.erase(i,at-i);at=i;if(!model.chatEditing())model.find();}
-            else if(at<s.size()&&wp==VK_DELETE){s.erase(at,afterCaret(s,at)-at);if(!model.chatEditing())model.find();}
+            else if(at>0&&wp==VK_BACK){auto i=beforeCaret(s,at);s.erase(i,at-i);at=i;if(model.editingProvider())model.providerChanged();else if(!model.chatEditing())model.find();}
+            else if(at<s.size()&&wp==VK_DELETE){s.erase(at,afterCaret(s,at)-at);if(model.editingProvider())model.providerChanged();else if(!model.chatEditing())model.find();}
         }else if(wp==VK_LEFT||wp==VK_RIGHT||wp==VK_HOME||wp==VK_END){
             bool left=wp==VK_LEFT||wp==VK_HOME;
             if(model.selecting||wp==VK_HOME||wp==VK_END)at=left?0:s.size();
@@ -211,7 +250,7 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         else if(wp==VK_RETURN&&!repeat){
             model.act("result",model.selected);
         }
-        if(model.editingSearch()||model.chatEditing())imePosition(w);
+        if(model.editingText())imePosition(w);
         return true;
     }
     if(model.sheet!="-"){
@@ -269,20 +308,20 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     if(msg==WM_TIMER&&wp==141){KillTimer(w,141);repaint();return true;}
     if(msg==WM_SETCURSOR&&LOWORD(lp)==HTCLIENT){
         if(model.dragging){SetCursor(LoadCursor(nullptr,IDC_SIZEWE));return true;}
-        if(surface.hover=="query"||surface.hover=="appFilter"||surface.hover=="ask/input"){SetCursor(LoadCursor(nullptr,IDC_IBEAM));return true;}
-        if(!surface.hover.empty()&&!surface.hover.starts_with("video")){
+        if(surface.hover=="query"||surface.hover=="appFilter"||surface.hover=="ask/input"||surface.hover.starts_with("cfg/field")){SetCursor(LoadCursor(nullptr,IDC_IBEAM));return true;}
+        if(!surface.hover.empty()&&surface.hover!="cfg/dismiss"&&!surface.hover.starts_with("video")){
             SetCursor(LoadCursor(nullptr,IDC_HAND));return true;
         }
         return false;
     }
-    if((model.editingSearch()||model.chatEditing())&&(msg==WM_IME_COMPOSITION||msg==WM_IME_STARTCOMPOSITION||msg==WM_IME_ENDCOMPOSITION))
+    if(model.editingText()&&(msg==WM_IME_COMPOSITION||msg==WM_IME_STARTCOMPOSITION||msg==WM_IME_ENDCOMPOSITION))
         return queryIME(w,msg,lp);
     if(msg==WM_KEYDOWN||msg==WM_SYSKEYDOWN){
         if(!inputKeys(w,msg,wp,lp))return false;
         repaint();return true;
     }
     if(msg==WM_CHAR||msg==WM_SYSCHAR){
-        if(model.picker=="-"&&(model.editingSearch()||model.chatEditing())&&msg==WM_CHAR&&wp>=32&&wp!=127){
+        if(model.picker=="-"&&model.editingText()&&msg==WM_CHAR&&wp>=32&&wp!=127){
             auto c=wchar_t(wp);
             if(highUnit(c)){model.pendingHigh=c;return true;}
             const auto pending=std::exchange(model.pendingHigh,wchar_t{});
@@ -296,6 +335,7 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     if(msg==WM_CAPTURECHANGED||msg==WM_CANCELMODE||msg==WM_KILLFOCUS){
         model.slidingBar=false;model.dragging=false;model.pressed.clear();
         if(msg==WM_KILLFOCUS){
+            model.provider.showKey=false;
             model.hoverTime=-1;model.composition.clear();model.pendingHigh=0;
             if(model.watch||model.picker!="-"||model.appsOpen)model.act("esc");
             repaint();
@@ -308,6 +348,11 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     if(msg==WM_MOUSEWHEEL||msg==WM_MOUSEHWHEEL){
         int direction=GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1;
         if(msg==WM_MOUSEHWHEEL)direction=-direction;
+        if(model.sheet=="model"){
+            auto& c=model.provider;
+            if(!c.popup.empty())c.browse(c.index+direction);
+            repaint();return true;
+        }
         if(model.chatOpen&&model.sheet=="-"&&!model.large){
             POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};ScreenToClient(w,&p);
             auto pt=surface.point(p.x,p.y);
@@ -410,6 +455,21 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             if(model.sheet=="-"&&(id=="previous"||id=="next"))keyStep(false,id=="next");
             else model.act(id);
             if(model.appsOpen)imePosition(w);
+            if(model.editingProvider()&&id.starts_with("cfg/field")){
+                auto& data=model.editBuffer();
+                if(!data.empty()&&surface.dc&&model.provider.field!=1){
+                    for(auto& h:surface.hits)if(h.id==id){
+                        auto entry=surface.layout(data,14,400,131072,41);
+                        DWRITE_TEXT_METRICS metrics{};entry->GetMetrics(&metrics);
+                        const float width=h.r.right-h.r.left-(model.provider.field==2?54.f:24.f);
+                        float point=std::max(0.f,x-h.r.left-12+std::max(0.f,metrics.widthIncludingTrailingWhitespace-width+4));
+                        BOOL trail=0,inside=0;DWRITE_HIT_TEST_METRICS hit{};
+                        if(SUCCEEDED(entry->HitTestPoint(point,20,&trail,&inside,&hit)))
+                            model.caret=std::min<size_t>(data.size(),hit.textPosition+(trail?hit.length:0));
+                    }
+                }
+                imePosition(w);
+            }
             if((model.editingSearch()&&id=="query")||(model.chatEditing()&&id=="ask/input")){
                 auto& value=model.chatEditing()?model.chatDraft:model.query;
                 if(!value.empty()&&surface.dc){

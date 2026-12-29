@@ -5,13 +5,15 @@ struct AskTurn {
     int scope=0,lane=2,pick=-1;
     int64_t at=0;
     vector<Result> refs;
-    bool follow=false,done=false;
+    bool follow=false,done=false,image=false;
 };
 using Conversation=vector<AskTurn>;
 vector<Conversation> chats;
 int chatCursor=-1,chatIndex=-1,chatScroll=0,chatLimit=0,chatScope=0;
 int64_t chatId=0;
-bool chatOpen=false,chatTrace=false,chatAttached=false;
+int imageLane=0;
+int64_t imageAt=0;
+bool chatImage=false,chatOpen=false,chatTrace=false,chatAttached=false;
 string chatPop,chatState,chatPayload;
 wstring chatDraft;
 float chatLeft=0,chatTop=0,chatBottom=0;

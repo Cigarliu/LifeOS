@@ -141,6 +141,8 @@ static void acceptFrame(const Json& j){
         return;
     }
     if(id==thumbId){
+        if(j["m"].num(-1)==thumbScreen&&j["error"].str().empty())
+            model.resolveThumb(thumbScreen,thumbAt,j["at"].num(-1));
         thumbId=0;repaint();return;
     }
     for(int m=0;m<2;m++){

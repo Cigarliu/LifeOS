@@ -295,6 +295,14 @@ pub struct Archive {
     pub apps: HashMap<i64, (String, String)>,
 }
 impl Archive {
+    #[cfg(windows)]
+    pub(crate) fn media_reader(path: &Path) -> Res<Self> {
+        Ok(Self {
+            db: Db::reader(path)?,
+            memory: None,
+            apps: HashMap::new(),
+        })
+    }
     pub fn reader(path: &Path) -> Res<Self> {
         let db = Db::reader(path)?;
         let mut a = Self {

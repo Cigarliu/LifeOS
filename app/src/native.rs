@@ -497,6 +497,16 @@ impl Decoder {
     }
     pub fn read(&mut self, db: &Archive, m: i64, c: &Clip) -> Res<Vec<u8>> {
         let (w, h) = self.size;
+        let nv12 = self.read_nv12(db, m, c)?;
+        Ok(unpack(&nv12, w as _, h as _))
+    }
+    // Ask can downsample the one selected picture from NV12, without
+    // allocating a second full-resolution desktop-sized BGRA buffer.
+    pub(crate) fn read_nv12(&mut self, db: &Archive, m: i64, c: &Clip) -> Res<Vec<u8>> {
+        if self.size != c.size || self.hevc != c.hevc || !(0..=1).contains(&m) {
+            return Err("解码器与所选画面不匹配".into());
+        }
+        let (w, h) = self.size;
         let mut out = vec![0; w as usize * h as usize * 3 / 2];
         db.packets(m, c, |data, last| {
             let mut e = [0; 1024];
@@ -518,7 +528,7 @@ impl Decoder {
             }
             Ok(())
         })?;
-        Ok(unpack(&out, w as _, h as _))
+        Ok(out)
     }
 }
 // Replay is confined to the resident database thread. The native sink owns

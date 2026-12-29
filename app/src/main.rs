@@ -19,6 +19,8 @@ mod indexing;
 mod inference;
 #[cfg(windows)]
 mod lab;
+#[cfg(any(windows, test))]
+mod model_config;
 #[cfg(windows)]
 mod native;
 mod ocr;
@@ -32,6 +34,8 @@ mod resident;
 mod storage;
 #[cfg(windows)]
 mod view;
+#[cfg(windows)]
+mod vision;
 #[cfg(windows)]
 use resident::{cancelled, now};
 fn main() {

@@ -20,7 +20,7 @@ void Model::cancelAsk(){
     if(turn())chats[chatIndex].pop_back();
 }
 void Model::forgetAsk(){
-    cancelAsk();chats.clear();chatCursor=chatIndex=-1;chatOpen=false;chatAttached=false;
+    cancelAsk();chats.clear();chatCursor=chatIndex=-1;chatOpen=false;chatImage=chatAttached=false;provider.eraseKey();
     setDraft({});chatPop.clear();chatState.clear();chatPayload.clear();
 }
 void Model::sendAsk(bool retry){
@@ -28,12 +28,20 @@ void Model::sendAsk(bool retry){
     AskTurn entry;
     if(retry&&turn()){
         entry.q=turn()->q;entry.scope=turn()->scope;entry.at=turn()->at;entry.lane=turn()->lane;
+        // A retry is a new request. Never reuse an old attachment
+        // (especially across an endpoint change) without a new selection.
+        if(chatImage&&visionEnabled){
+            entry.image=true;entry.lane=imageLane;entry.at=imageAt;entry.scope=1;
+        }
         if(chatCursor<0)chats[chatIndex].pop_back();
     }else{
         auto a=chatDraft.find_first_not_of(L" \r\n\t");
         if(a==wstring::npos)return;
         entry.q=chatDraft.substr(a,chatDraft.find_last_not_of(L" \r\n\t")-a+1);
         entry.scope=chatScope;entry.at=pos;entry.lane=chatAttached?lane:2;
+        if(chatImage&&visionEnabled){
+            entry.image=true;entry.lane=imageLane;entry.at=imageAt;entry.scope=1;
+        }
     }
     chatCursor=-1;
     if(chatIndex<0){
@@ -50,8 +58,8 @@ void Model::sendAsk(bool retry){
     }
     chatPayload="\"id\":"+std::to_string(++chatId)+",\"q\":"+quote(utf(entry.q))+
         ",\"scope\":"+quote(scopes[entry.scope])+",\"at\":"+std::to_string(entry.at)+
-        ",\"lane\":"+std::to_string(entry.lane)+",\"context\":["+context+"]";
-    session.push_back(std::move(entry));setDraft({});chatTrace=false;chatPop.clear();
+        ",\"image\":"+(entry.image?"true":"false")+",\"lane\":"+std::to_string(entry.lane)+",\"context\":["+context+"]";
+    session.push_back(std::move(entry));chatImage=false;setDraft({});chatTrace=false;chatPop.clear();
     chatState="working";chatScroll=0;playing=gliding=false;
     send(modelCommand("ask",chatPayload+",\"consent\":false"));
 }
@@ -70,6 +78,7 @@ void Model::readAsk(const Json& j){
         if(m<0||m>1||at<first||at>last||t->refs.size()>=8)continue;
         Result ref{m,at,wide(r["text"].str()),m};
         ref.app=r["app"].str();
+        resolveThumb(m,at,r["start"].num(-1));
         for(auto u:r["marks"].list()){
             if(u.size()!=5||u[0].num(-1)!=m||ref.marks.size()>=32)continue;
             auto x=u[1].num(-1),y=u[2].num(-1),a=u[3].num(-1),b=u[4].num(-1);
@@ -90,18 +99,25 @@ void Model::askAction(string op){
             setDraft(query);clearSearch();caret=chatDraft.size();sheet="-";
         }
         chatOpen=!chatOpen;chatPop.clear();large=playing=false;composition.clear();
-        if(!chatOpen)cancelAsk();else {chatStart=ms();caret=chatDraft.size();}
+        if(!chatOpen){cancelAsk();chatImage=false;}
+        else {chatStart=ms();caret=chatDraft.size();if(!providerLoaded)loadProvider();}
         return;
     }
     if(!chatOpen)return;
     const auto previous=std::exchange(chatPop,string{});
     auto t=turn();
     if(op=="stop")cancelAsk();
-    else if(op.starts_with("here")||op.starts_with("ocr")){
+    else if(op=="image"){
+        if(!visionEnabled||asking())return;
+        if(chatImage){chatImage=false;return;}
+        if(lane==2){tell(L"请选择主屏或副屏再附图");return;}
+        if(frameAt(lane,pos)<0){tell(L"此刻没有可附加的画面");return;}
+        imageLane=lane;imageAt=pos;chatImage=true;playing=false;
+    }else if(op.starts_with("here")||op.starts_with("ocr")){
         auto m=itemIndex(op,op.starts_with("here")?4:3);
         if(m<0||m>1)return;
         if(op.starts_with("ocr")){act("ocrtext",m);return;}
-        lane=m;chatAttached=true;chatScope=1;setDraft(L"这个画面里有什么？");
+        lane=m;chatImage=false;chatAttached=true;chatScope=1;setDraft(L"这个画面里有什么？");
     }else if((op=="prev"||op=="next")&&t&&!asking()){
         auto latest=int(chats[chatIndex].size())-1;
         auto cursor=chatCursor<0?latest:chatCursor;
@@ -113,13 +129,13 @@ void Model::askAction(string op){
         chatState="working";t->answer=L"正在检索…";chatScroll=0;
         send(modelCommand("ask",chatPayload+",\"consent\":true"));
     }else if(op=="new"){
-        cancelAsk();chatCursor=chatIndex=-1;chatState.clear();setDraft({});chatScroll=chatScope=0;chatAttached=false;
+        cancelAsk();chatCursor=chatIndex=-1;chatState.clear();setDraft({});chatScroll=chatScope=0;chatImage=chatAttached=false;
     }else if(op=="history"||op=="scope"||op=="tasks"||op=="help"||op=="followSheet"){
         if(previous!=op)chatPop=op;
     }else if(op.starts_with("history/")||op.starts_with("task/")){
         int i=itemIndex(op,op.find('/')+1);
         if(i<0||i>=int(chats.size()))return;
-        cancelAsk();chatIndex=i;chatCursor=-1;
+        cancelAsk();chatImage=false;chatIndex=i;chatCursor=-1;
         if(op.starts_with("task/")){
             auto& thread=chats[i];
             for(int k=int(thread.size())-1;k>=0;--k)if(thread[k].follow){chatCursor=k;break;}
@@ -127,9 +143,9 @@ void Model::askAction(string op){
         chatScroll=0;setDraft({});chatState=turn()?(turn()->done?"done":"error"):"";
         if(turn()&&!turn()->refs.empty())askAction("ref0");
     }else if(op.starts_with("setScope")){
-        chatScope=std::clamp(itemIndex(op,8),0,3);chatAttached=false;
+        chatScope=std::clamp(itemIndex(op,8),0,3);chatImage=chatAttached=false;
     }else if(op=="attach"){
-        chatAttached=!chatAttached;chatScope=chatAttached?1:0;
+        chatImage=false;chatAttached=!chatAttached;chatScope=chatAttached?1:0;
 
     }else if(op=="send")sendAsk();
     else if(op=="retry"&&t)sendAsk(true);
