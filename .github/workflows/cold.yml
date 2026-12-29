@@ -1,0 +1,76 @@
+name: LifeOS · Cold storage A-H
+on:
+  push:
+    branches: [lab/cold-053]
+    paths: ['tools/cold/**','tools/bench/native/**','.github/workflows/cold.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cold-native-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 18
+    defaults:
+      run:
+        working-directory: tools/cold
+        shell: pwsh
+    env:
+      RUSTFLAGS: '-C target-feature=+crt-static'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "tools/cold"
+      - name: Verify pinned OCR assets, formatting and offline boundaries
+        run: |
+          Push-Location ../../app
+          ./qa/check-model.ps1
+          Pop-Location
+          cargo fmt --check
+          if ($LASTEXITCODE) {exit 1}
+          if (Get-ChildItem src,native -Recurse -File | Select-String 'history\.db|DuplicateOutput\(|GraphicsCaptureSession|WebView2|nvEncodeAPI|cudart') { throw 'Unexpected desktop, archive or vendor dependency' }
+      - name: Production OCR, MF decode and drain, OBU, DPAPI, fault and report tests
+        run: |
+          cargo test --release --locked -- --test-threads=1
+          if ($LASTEXITCODE) {exit 1}
+          cargo test --release --locked actual_model -- --ignored --nocapture
+          if ($LASTEXITCODE) {exit 1}
+      - name: Build standalone cold lab and inspect executable
+        run: |
+          cargo build --locked --release
+          if ($LASTEXITCODE) {exit 1}
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item target/release/lifeos-cold.exe out/LifeOS-Cold.exe
+          Copy-Item RUN.cmd,RUN-VVC.cmd,README.md,research.md,build-vvc.ps1,../../app/model/NOTICE.txt,../../app/model/LICENSE.txt out/
+          $env:GITHUB_SHA | Set-Content -Encoding ascii out/COMMIT
+          $b=[IO.File]::ReadAllBytes((Resolve-Path out/LifeOS-Cold.exe))
+          $s=[Text.Encoding]::ASCII.GetString($b)
+          if ($b.Length -gt 10MB -or $s -notmatch 'D3D12CreateDevice' -or $s -notmatch 'MFTEnumEx' -or $s -match 'cuda(rt)?\.dll|nvEncodeAPI|WebView2Loader|ffmpeg\.exe') {throw 'Native lab gate failed'}
+          Write-Host "Lab executable $($b.Length) bytes"
+      - name: Execute actual CMD and verify embedded report with no hardware claims
+        run: |
+          cmd.exe /d /c "out\RUN.cmd --no-open"
+          if ($LASTEXITCODE) {exit 1}
+          python -X utf8 smoke.py
+          if ($LASTEXITCODE) {exit 1}
+          Get-ChildItem out -File | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_).Hash.ToLowerInvariant())  $($_.Name)" } | Set-Content -Encoding ascii out/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Cold-Lab-Hosted-Smoke
+          path: |
+            tools/cold/hosted-smoke.html
+            tools/cold/out/*.html
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LifeOS-Cold-053-Windows-x64
+          path: tools/cold/out/*
+          if-no-files-found: error

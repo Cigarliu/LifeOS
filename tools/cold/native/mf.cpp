@@ -1,0 +1,242 @@
+// One translation unit keeps the private encoder and decoder types internal.
+// Only this executable enables the AV1 path in place of the AVC encoder.
+// Do not link separate copies of bench's platform/encode/decode objects.
+#define LIFEOS_COLD 1
+#ifndef LIFEOS_PLAYBACK
+#define LIFEOS_PLAYBACK 1
+#endif
+#include "../../bench/native/platform.cpp"
+#include "../../bench/native/encode.cpp"
+#include "../../bench/native/decode.cpp"
+
+namespace {
+// A device is owned by this thread from cold_init until cold_done. Destroy
+// all MFTs first. As in the recorder, a live Platform owns COM/MF lifetimes.
+thread_local Platform* owner = nullptr;
+
+struct Writer {
+    Encoder encoder;
+    ComPtr<ID3D11Texture2D> upload;
+
+    // Independent of the SetValue return code: some drivers reset controls
+    // during type negotiation. Do not compare two nominally different Qs if
+    // the encoder reports that they were overridden.
+    bool confirm(const GUID& key, ULONG expected) {
+        VARIANT v{};
+        if (!encoder.codec || FAILED(encoder.codec->GetValue(&key, &v))) return false;
+        bool known = v.vt == VT_UI4 || v.vt == VT_I4;
+        ULONG actual = v.vt == VT_UI4 ? v.ulVal : v.vt == VT_I4 ? ULONG(v.lVal) : 0;
+        VariantClear(&v);
+        if (known && actual != expected)
+            throw std::runtime_error("Quality control overridden by driver after negotiation");
+        return known;
+    }
+    void verify(int quality) {
+        ComPtr<IMFMediaType> type;
+        GUID subtype{};
+        check(encoder.mft->GetOutputCurrentType(encoder.outId, &type), "negotiated encoder type");
+        check(type->GetGUID(MF_MT_SUBTYPE, &subtype), "negotiated subtype");
+        if (subtype != (encoder.hevc ? MFVideoFormat_HEVC : MFVideoFormat_AV1))
+            throw std::runtime_error("Wrong negotiated codec");
+        bool rc = confirm(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_Quality);
+        bool q = confirm(CODECAPI_AVEncCommonQuality, quality);
+        encoder.details += rc && q ? " / CQ read back" : " / CQ accepted (readback unavailable)";
+    }
+};
+
+bool dimensions(int w, int h) {
+    return w > 0 && h > 0 && w <= 8192 && h <= 8192 && !((w | h) & 1);
+}
+
+// ordered pump() checks PTS, corruption and discontinuities for every frame.
+// ProcessInput can refuse a packet until more than one sample has been read.
+// In that case keep the extra output (never drop it or the refused packet).
+struct Reader : Decoder {
+    using Decoder::Decoder;
+    std::deque<Sample> buffered;
+    bool finished = false;
+
+    HRESULT push(const BYTE* data, int len) {
+        if (draining || !data || len <= 0 || submitted >= 36) {
+            stage = "invalid or overlong GOP";
+            return E_INVALIDARG;
+        }
+        for (;;) {
+            wanted = received + 1;
+            UINT before = submitted;
+            Sample result;
+            HRESULT hr = feed(data, len, result, false);
+            if (FAILED(hr)) return hr;
+            if (result) buffered.emplace_back(std::move(result));
+            if (submitted != before) return S_OK;
+            // feed() has drained one queued frame on MF_E_NOTACCEPTING.
+            if (received != wanted) {
+                stage = "decoder did not consume packet";
+                return E_FAIL;
+            }
+        }
+    }
+
+    HRESULT tail() {
+        if (!submitted) { stage = "drain before first packet"; return E_UNEXPECTED; }
+        if (finished || !buffered.empty()) return S_OK;
+        if (!draining) {
+            stage = "drain";
+            HRESULT hr = mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            if (SUCCEEDED(hr)) hr = mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+            if (FAILED(hr)) return hr;
+            draining = true;
+        }
+        Sample result;
+        wanted = received + 1;
+        HRESULT hr = pump(result, false);
+        if (FAILED(hr)) return hr;
+        if (result) buffered.emplace_back(std::move(result));
+        else if (submitted != received || !received) {
+            stage = "missing decoded frame(s) at end";
+            return E_FAIL;
+        } else finished = true;
+        return S_OK;
+    }
+};
+} // namespace
+
+extern "C" void* cold_init(char* info, int cap) {
+    if (owner || !info || cap <= 0) {
+        write(info, cap, "cold_init called twice or invalid arguments");
+        return nullptr;
+    }
+    for (int warp : {0, 1}) {
+        int mf = 0;
+        void* device = nullptr;
+        auto* p = static_cast<Platform*>(platform_open(warp, &device, &mf, info, cap));
+        if (!p) continue;
+        if (!mf) {
+            platform_close(p);
+            write(info, cap, "Media Foundation startup failed (requires MTA)");
+            return nullptr;
+        }
+        owner = p;
+        return device;
+    }
+    write(info, cap, "No usable Windows D3D11 device");
+    return nullptr;
+}
+extern "C" void cold_done(void* device) {
+    if (owner && owner->d.Get() == device) {
+        platform_close(owner);
+        owner = nullptr;
+    }
+}
+extern "C" void cold_sample(double* values) {
+    if (values) live_sample(owner, values);
+}
+extern "C" void* mf_open(void* device, int width, int height, int av1, int quality, char* info, int cap) {
+    try {
+        if (!owner || owner->d.Get() != device || !owner->adapter)
+            throw std::runtime_error("No hardware video device (software encode disabled)");
+        if (!dimensions(width, height) || quality < 1 || quality > 100 || (av1 != 0 && av1 != 1))
+            throw std::runtime_error("Invalid encoder parameters");
+        ID3D11Device* d = owner->d.Get();
+        std::string error = av1 ? "No AV1 hardware MFT registered" : "No HEVC hardware MFT registered";
+        for (bool pinned : {true, false}) {
+            Candidates found;
+            HRESULT hr = found.find(d, !av1, pinned);
+            if (pinned && FAILED(hr)) continue;
+            check(hr, "hardware encoder enumeration");
+            for (bool dxgi : {true, false}) for (UINT i = 0; i < found.count; ++i) {
+                IMFActivate* a = found.list[i];
+                try {
+                    auto writer = std::make_unique<Writer>();
+                    auto& enc = writer->encoder;
+                    enc.open(a, d, width, height, !av1, quality, pinned, dxgi);
+                    writer->verify(quality);
+                    D3D11_TEXTURE2D_DESC desc{};
+                    desc.Width = width;
+                    desc.Height = height;
+                    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+                    desc.Format = DXGI_FORMAT_NV12;
+                    desc.Usage = D3D11_USAGE_DEFAULT;
+                    check(d->CreateTexture2D(&desc, nullptr, &writer->upload), "NV12 upload texture");
+                    write(info, cap, enc.details.c_str());
+                    return writer.release();
+                } catch (const std::exception& e) {
+                    error = name(a) + (dxgi ? " / D3D11: " : " / CPU staging: ") + e.what();
+                }
+            }
+        }
+        write(info, cap, error.c_str());
+    } catch (const std::exception& e) { write(info, cap, e.what()); }
+    catch (...) { write(info, cap, "Encoder initialization failed"); }
+    return nullptr;
+}
+
+extern "C" int mf_frame(void* handle, const BYTE* nv12, const BYTE** data, int* len, char* info, int cap) {
+    if (!handle || !nv12 || !data || !len) {
+        write(info, cap, "Invalid encoder input");
+        return -1;
+    }
+    auto& w = *static_cast<Writer*>(handle);
+    w.encoder.dc->UpdateSubresource(w.upload.Get(), 0, nullptr, nv12, w.encoder.w, 0);
+    int r = enc_frame(&w.encoder, w.upload.Get(), data, len, info, cap);
+    return r == 2 ? 0 : r ? 1 : -1;
+}
+extern "C" int mf_flush(void* handle, const BYTE** data, int* len, char* info, int cap) {
+    if (!handle) return -1;
+    int r = enc_flush(&static_cast<Writer*>(handle)->encoder, data, len, info, cap);
+    return r == 2 ? 0 : r ? 1 : -1;
+}
+extern "C" void mf_close(void* handle) { delete static_cast<Writer*>(handle); }
+
+// 0 HEVC, 1 AV1, 2 AVC for the CI fixture only. The decoder on a WARP-only
+// machine is explicitly negotiated in system memory.
+extern "C" void* read_open(void* device, int width, int height, int av1, char* info, int cap) {
+    if (!owner || owner->d.Get() != device || !dimensions(width, height) || av1 < 0 || av1 > 2) {
+        write(info, cap, "Invalid decoder parameters");
+        return nullptr;
+    }
+    try {
+        auto d = std::make_unique<Reader>(owner->adapter ? device : nullptr, width, height);
+        d->av1 = av1 == 1;
+        HRESULT hr = d->open(av1 == 0);
+        if (FAILED(hr)) {
+            if (info && cap > 0) std::snprintf(info, cap, "MF %s (0x%08lX)", d->stage, (ULONG)hr);
+            return nullptr;
+        }
+        d->ordered = true;
+        // Match the recorder's sequential decoder: a buffering hint only.
+        ComPtr<ICodecAPI> codec;
+        if (SUCCEEDED(d->mft.As(&codec))) control(codec.Get(), CODECAPI_AVLowLatencyMode, 1, true);
+        d->describe(info, cap);
+        return d.release();
+    } catch (...) { write(info, cap, "Decoder initialization failed"); }
+    return nullptr;
+}
+
+extern "C" int read_packet(void* handle, const BYTE* data, int len, BYTE* nv12, char* info, int cap) {
+    if (!handle || !nv12 || (!data && len)) {
+        write(info, cap, "Invalid decoder input");
+        return -1;
+    }
+    try {
+        auto& d = *static_cast<Reader*>(handle);
+        HRESULT hr = data ? d.push(data, len) : d.tail();
+        if (SUCCEEDED(hr)) {
+            if (d.buffered.empty()) return 0;
+            hr = d.read(d.buffered.front().Get(), nv12);
+            d.buffered.pop_front();
+            if (SUCCEEDED(hr)) {
+                d.describe(info, cap);
+                return 1;
+            }
+        }
+        if (info && cap > 0) std::snprintf(info, cap, "MF %s (0x%08lX; %u/%u; PTS %lld)",
+            d.stage, (ULONG)hr, d.received, d.submitted, d.actualPts);
+    } catch (...) { write(info, cap, "Decode buffer failed"); }
+    return -1;
+}
+extern "C" void read_close(void* handle) { delete static_cast<Reader*>(handle); }
+
+extern "C" void cold_reset() {
+    if (owner) live_reset(owner);
+}

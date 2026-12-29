@@ -1,0 +1,87 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>LifeOS · 冷存储实验</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse 65% 520px at 5% 0%,#d6e6ff,transparent),radial-gradient(ellipse 55% 500px at 97% 0%,#fde6ea,transparent),#f3f5fb;color:#172442;font:14px/1.6 'Segoe UI','Microsoft YaHei UI',sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1240px;margin:auto;padding:30px clamp(14px,3vw,44px) 60px}header,.line,.controls{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+strong{font-size:20px;letter-spacing:-.5px}header svg{vertical-align:-2px;margin-right:8px}small,.minor,p,th{font-size:13px;color:#536481;font-weight:400}
+h1{font-size:clamp(27px,4vw,41px);letter-spacing:-.04em;line-height:1.25;margin:45px 0 10px}h2{font-size:18px;margin:0;letter-spacing:-.02em}
+section{background:#ffffffed;border:1px solid #ffffff;box-shadow:0 8px 32px #2a42670a,0 2px 4px #2a426708;border-radius:22px;padding:clamp(15px,2.1vw,28px);margin-top:20px;overflow:hidden}
+table{border-collapse:collapse;width:100%;text-align:right;font-size:13px;white-space:nowrap}td,th{padding:11px 9px;border-bottom:1px solid #e8edf5}td:first-child,th:first-child{text-align:left;padding-left:0}td:last-child{padding-right:0}th{font-size:12px}tr:last-child td{border:0}.scroll{overflow:auto}
+b{font-weight:600}p{margin:6px 0 12px}p:last-child{margin-bottom:0}
+.tag,.status{font-size:12px;display:inline-block;padding:4px 10px;border-radius:20px;background:#eaf0fb;color:#425d8c}
+.tag{border:1px solid #ffffffc9;background:#ffffff91}.ok{color:#076d5e;background:#e1f7f2}.fail{color:#ac4422;background:#fff0e9}.skip{color:#61708b;background:#eef1f8}
+.key{display:inline-grid;place-items:center;width:26px;height:26px;border-radius:9px;background:#eaeffc;color:#38549d;margin-right:9px;font-weight:650}
+.gauge{display:inline-block;width:80px;height:7px;background:#ecf0f6;border-radius:9px;overflow:hidden;text-align:left;margin-right:9px}.gauge i{display:block;height:100%;background:#769aff;border-radius:9px}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:24px}.metric{padding:17px 20px;background:#ffffffbc;border:1px solid #ffffffde;border-radius:18px}
+.metric b{font-size:25px;display:block;font-weight:600;line-height:1.55}.metric small{font-size:12px}
+.controls{justify-content:flex-start;margin:13px 0}select,button{background:white;border:1px solid #dae2f3;font:inherit;color:#1f3056;border-radius:11px;padding:7px 12px;max-width:100%}select:focus-visible,button:focus-visible{outline:2px solid #2a6cec}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}figure{margin:0;overflow:auto;background:#f1f4fa;border-radius:12px;padding:10px}img{width:100%;display:block;height:auto;border-radius:4px}figcaption{font-size:12px;color:#40516d;padding:0 0 8px 4px}.zoom img{width:960px;image-rendering:pixelated}
+details{border-top:1px solid #e5ebf4;padding:11px 0}details:first-child{border-top:0}summary{cursor:pointer;overflow-wrap:anywhere}summary:hover{color:#2362cf}.mono{font:12px/1.7 Consolas,monospace;overflow-wrap:anywhere;margin:8px 0;color:#48597b}
+#device,td.wrap{overflow-wrap:anywhere;white-space:normal}#links{display:flex;gap:16px;flex-wrap:wrap}a{color:#304970;text-decoration:none}a:hover{color:#095bce}.note{margin-top:22px;max-width:960px}
+@media(max-width:730px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.metric{padding:11px}.metric b{font-size:21px}.pair{grid-template-columns:1fr}h1{margin-top:28px}header small{font-size:11px}}
+@media print{section{break-inside:avoid}.scroll{overflow:visible}table{font-size:9px}td,th{padding:6px 3px}.gauge{display:none}.controls,header nav{display:none}}
+</style></head><body><main>
+<header><strong><svg viewBox="0 0 30 20" width="28" height="20" aria-hidden="true"><path fill="#7959ef" d="M1 10 14 1v18zM15 10 28 1v18z"/></svg>LifeOS</strong><nav id="links"><a href="#matrix">八组对照</a><a href="#pictures">画质</a><a href="#resources">资源</a><a href="#details">诊断</a></nav><span class="tag">本地实验 · 0.5.3</span></header>
+<h1>三个月后，还能看清吗？</h1><div id="device"></div><small id="stamp"></small>
+<div class="metrics" id="stats"></div>
+<section id="matrix"><div class="line"><h2>体积与可读性</h2><small>两条 1080p 合成轨道 · 各 30 帧 · 每帧代表 2 秒</small></div>
+<p id="verdict"></p><div class="scroll" id="table"></div>
+<p>载荷只计算码流。中文 CER 越低越好，关键字段按整行严格匹配。A、B、C、E、F 与源图比新增错误，D、G、H 与 A 比。每一帧均重新进行本地 OCR。缺测用 “—” 表示。</p></section>
+<section id="pictures"><h2>同帧画质对照</h2><p>第 30 帧的无损 PNG 局部图。可选浅底与深底，重点检查小数点、字母、下划线和细线。</p>
+<div class="controls"><select id="left" aria-label="参考组"></select><span>对比</span><select id="right" aria-label="对比组"></select>
+<select id="crop" aria-label="对比区域"><option>浅底 · 识别区</option><option>浅底 · 小字和细线</option><option>消息窗口</option><option>深底 · 识别区</option><option>深底 · 小字和细线</option><option>移动渐变</option></select><button id="zoom">放大至 2×</button></div>
+<div class="pair" id="images"></div></section>
+<section id="resources"><h2>解码与资源</h2><p>每组使用独立进程，按轨道串行测试。时间为两段合计，顺序解码包括初始化、排空和所有帧的 CPU 回读。</p>
+<div id="perf" class="scroll"></div><p>定位取 20 次独立解码的 P95，含临时文件重读、DPAPI 解密和前缀解码，文件系统缓存可能命中。60 fps 是双轨 60× 所需的吞吐参考，未测实际呈现、掉帧和交互。GPU 为进程引擎采样峰值，短任务可能未采到。工作集含实验帧和 OCR，不能用于推断常驻录制内存。</p></section>
+<section id="details"><h2>路径与逐项校验</h2><p>展开查看编码器、驱动能力、识别差异和跳过原因。已完成表示拿到可验证结果，所有组均需另做实际回放验收。</p><div id="routes"></div></section>
+<div class="note"><small>实验范围　每轨一个独立片段，覆盖代码、文档滚动、聊天、静态背景、应用切换与运动。原图指同一 NV12 输入。PSNR 与 SSIM 是每帧相对原图的均值，PSNR 上限 100 dB。F 按整段变化率调节质量。G、H 只测外部工具往返，耗时含子进程和文件读写。未使用个人历史，未测真实采样覆盖率或全年索引性能。固定参数比较无法推断等画质节省。</small></div></main>
+<script type="application/json" id="data">__REPORT__</script><script>
+'use strict';
+const data=JSON.parse(document.getElementById('data').textContent), rows=data.rows, $=id=>document.getElementById(id)
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
+const names={R:'源图',A:'HEVC · Q82',B:'HEVC · Q72',C:'AV1 直编',D:'HEVC → AV1',E:'AV1 屏幕特性',F:'HEVC 自适应',G:'HEVC → VVC',H:'HEVC → MLVC',K:'AV1 · E 对照'}
+const ok=r=>r?.status==='ok', ext=r=>['G','H'].includes(r.id), fmt=(x,n=1,u='')=>Number.isFinite(x)?x.toFixed(n)+u:'—', size=b=>b?fmt(b/1048576,2,' MiB'):'—'
+const list=rows.slice(1), done=list.filter(ok), valid=rows.filter(ok), ref=rows[0], a=rows[1], d=rows[4]
+const peak=(r,i)=>{const v=Math.max(...r.lanes.map(l=>l.peaks?.[i]??-1));return v<0?null:v}
+const sum=(r,k)=>r.lanes.map(l=>l[k]).reduce((x,y)=>x+y)
+const key=r=>'<span class="key">'+esc(r.id)+'</span>'+esc(names[r.id])
+const status=r=>{let [s,t]=r.status==='skip'?['skip','跳过']:!ok(r)?['fail','未完成']:r.gates?.length?['fail','未达标']:ext(r)?['','仅往返']:r.id==='R'?['','源图']:['ok','已完成'];return '<span class="status '+s+'">'+t+'</span>'}
+const grid=(labels,lines)=>'<table><thead><tr>'+labels.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+lines.map(line=>'<tr>'+line.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table>'
+$('device').textContent=valid[0]?valid[0].gpu+'  ·  Windows '+valid[0].os:'未能初始化基准设备'
+$('stamp').textContent=new Date(data.time).toLocaleString('zh-CN')+'    /    '+fmt(data.ms/1000,1,' s')+'    /    '+data.version.slice(0,10)
+const count=done.filter(x=>x.id!=='K').length
+$('stats').innerHTML=[['有效实测',count+' / 8','不计跳过或失败'],['A · HEVC 基线',size(a.bytes),'两条轨道净载荷'],['D · 二次转码节省',fmt(d.gain,1,'%'),'相对 A 组，负值为变大'],['D · 新增关键字段错误',ok(d)?d.ocr.lost+' 项':'—','逐帧对照 A 组']].map(([k,v,t])=>'<div class="metric"><small>'+k+'</small><b>'+v+'</b><small>'+t+'</small></div>').join('')
+$('verdict').textContent=!ok(a)?'HEVC 基线未完成，暂无相对收益。请先查看 A 组诊断。':!ok(d)?'D 组缺少完整往返结果，暂不能判断旧录像转码收益。':d.gates.length?'D 组暂不建议归档。'+d.gates.join('、'):'D 组通过本次样本筛选，仍需在真实桌面验证画质和回放。'
+const max=Math.max(...done.map(r=>r.bytes),1)
+$('table').innerHTML=grid(['方案','视频载荷','节省 / A','PSNR · dB','SSIM','中文 CER','关键字段正确','新增错项','检查'],list.map(r=>[key(r),...(!ok(r)?Array(7).fill('—'):['<span class="gauge"><i style="width:'+(100*r.bytes/max)+'%"></i></span>'+size(r.bytes),fmt(r.gain,1,'%'),fmt(r.quality[0],2),fmt(r.quality[1],4),fmt(r.ocr.cer,2,'%'),r.ocr.keys+' / '+r.ocr.keyCount,r.ocr.lost]),status(r)]))
+for(const id of ['left','right']){for(const r of valid)$(id).add(new Option(r.id+'  '+names[r.id],r.id));$(id).onchange=paint}
+if(ok(d)){$('left').value='A';$('right').value='D'}else if(done.length)$('right').value=done[0].id
+function paint(){
+ $('images').replaceChildren()
+ if(!valid.length){$('images').textContent='无有效图像';return}
+ for(const side of ['left','right']){
+  const r=valid.find(x=>x.id===$(side).value),i=$('crop').selectedIndex,f=document.createElement('figure'),cap=document.createElement('figcaption'),im=new Image()
+  cap.textContent=r.id+'   '+names[r.id]+'   ·   '+(i<3?'轨道 1':'轨道 2')
+  im.alt=cap.textContent;im.src=r.images[i];f.append(cap,im);$('images').append(f)
+ }
+ const f=$('images').children;for(let i=0;i<2;i++)f[i].onscroll=()=>{f[1-i].scrollLeft=f[i].scrollLeft}
+}
+$('zoom').onclick=()=>{$('zoom').textContent=$('images').classList.toggle('zoom')?'适应宽度':'放大至 2×'}
+$('crop').onchange=paint;paint()
+$('perf').innerHTML=done.length?grid(['方案','编码 ms','解码 ms','解码 fps','定位 P95 ms','CPU ms','工作集 MiB','显存 MiB','编码 %','解码 %'],done.map(r=>[key(r),fmt(sum(r,'enc')),fmt(sum(r,'dec')),fmt(r.fps),fmt(r.seek),fmt(sum(r,'cpu')),...[0,1,4,5].map(i=>fmt(peak(r,i),2))])):'暂无有效测量'
+$('routes').innerHTML=rows.map(r=>{
+ let info=esc(r.error)
+ if(ok(r)){
+ const o=r.ocr
+ info='<p>'+r.frames+' / 60 帧验证一致　·　中文字符编辑距离 '+o.errors+' / '+o.chars+'　·　文字区 PSNR '+fmt(r.quality[2],2)+' dB　·　文字区 SSIM '+fmt(r.quality[3],4)+'</p>'
+ if(r.totalLost!=null)info+='<p>相对未编码源图累计新增错误 '+r.totalLost+' 项　·　累计中文 CER 变化 '+fmt(r.totalDelta,2,' 个百分点')+'</p>'
+ if(r.gates?.length)info+='<p>'+esc(r.gates.join('、'))+'</p>'
+ if(r.id==='E'){const c=rows[3].lanes?.[0]?.d12?rows[3]:rows[9];info+='<p>相对同路径关闭屏幕特性的收益 '+(ok(c)?fmt(100*(1-r.bytes/c.bytes),2,'%'):'缺少同路径对照')+'。启用开关不代表码流中每个块均使用此工具。</p>'}
+ if(r.id!=='R'&&!ext(r))info+='<p>顺序解码输出间隔 P95（含初始化） '+fmt(r.gap,2,' ms')+'　·　CPU 时间包括编码、保存、校验及顺序解码。读取 A 组和定位另计。</p>'
+ if(r.id!=='R')info+=r.lanes.map((l,i)=>'<div class="mono">轨道 '+(i+1)+'　'+esc(l.path)+'<br>'+esc(l.decoder)+'　'+l.bytes.toLocaleString()+' B'+(l.sealed?'　DPAPI 分段 '+l.sealed.toLocaleString()+' B　保存及验证 '+fmt(l.write)+' ms':'')+(l.pre?'　读取 A 并解码 '+fmt(l.pre)+' ms':'')+(l.change!=null?'　像素变化 '+fmt(l.change,2,'%'):'')+(l.prior?.length?'<br>前序路径　'+esc(l.prior.join(' / ')):'')+'</div>').join('')
+ if(o.diff.length)info+='<details><summary>识别差异 · '+o.diff.length+' 行</summary><div class="scroll">'+grid(['轨道','帧','原文','本组 OCR','参照 OCR'],o.diff.map(row=>row.map(esc)))+'</div></details>'
+ }
+ return '<details '+(r.status==='error'?'open':'')+'><summary>'+key(r)+'　'+status(r)+'　<small>'+esc(r.error)+'</small></summary><div class="mono">'+(ok(r)?info:'')+'</div></details>'
+}).join('')
+</script></body></html>

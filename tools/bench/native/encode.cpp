@@ -47,6 +47,9 @@ struct Candidates {
     }
     HRESULT find(ID3D11Device* device, bool hevc, bool pinned) {
         MFT_REGISTER_TYPE_INFO output{MFMediaType_Video,hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264};
+#ifdef LIFEOS_COLD
+        if (!hevc) output.guidSubtype = MFVideoFormat_AV1;
+#endif
         // Ask for video encoders first, negotiate NV12 when configuring each.
         // Some hardware MFTs omit the input subtype at registration.
         if (!pinned)
@@ -174,6 +177,9 @@ struct Encoder {
     }
 
     void readHeader() {
+#ifdef LIFEOS_COLD
+        if (!hevc) return; // AV1 OBUs are not Annex B NAL units.
+#endif
         ComPtr<IMFMediaType> type;
         UINT32 n=0;
         if (FAILED(mft->GetOutputCurrentType(outId,&type)) ||
@@ -218,6 +224,12 @@ struct Encoder {
         check(out->SetUINT32(MF_MT_AVG_BITRATE,bitrate),"target bitrate");
         // A number of hardware encoders require an explicit profile.
         out->SetUINT32(MF_MT_MPEG2_PROFILE,hevc ? 1u : 100u); // HEVC Main / AVC High
+#ifdef LIFEOS_COLD
+        if (!hevc) {
+            check(out->SetGUID(MF_MT_SUBTYPE,MFVideoFormat_AV1),"AV1 output");
+            out->SetUINT32(MF_MT_MPEG2_PROFILE,0); // AV1 Main
+        }
+#endif
         auto in=media(w,h,MFVideoFormat_NV12);
         in->SetUINT32(MF_MT_DEFAULT_STRIDE,w);
         in->SetUINT32(MF_MT_SAMPLE_SIZE,w*h*3/2);
@@ -246,6 +258,10 @@ struct Encoder {
         if (!b0) b0=control(codec.Get(),CODECAPI_AVEncMPVDefaultBPictureCount,0);
         if (!g) g=control(codec.Get(),CODECAPI_AVEncMPVGOPSize,gop);
         if (rc.find("driver")!=std::string::npos) rc=controls();
+#ifdef LIFEOS_COLD
+        if (rc!="Q"+std::to_string(quality))
+            throw std::runtime_error("MFT rejected requested quality control");
+#endif
         check(mft->GetInputStreamInfo(inId,&input),"input stream info");
         check(mft->GetOutputStreamInfo(outId,&output),"output stream info");
         readHeader();
@@ -325,7 +341,12 @@ struct Encoder {
         check(hr,"hardware ProcessOutput");
         if (!raw.pSample || (raw.dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE)==MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) return;
         LONGLONG pts=0;
+#ifdef LIFEOS_COLD
+        check(sample->GetSampleTime(&pts),"unverifiable output order: missing hardware PTS");
+        {
+#else
         if (SUCCEEDED(sample->GetSampleTime(&pts))) {
+#endif
             // Some drivers apply a constant start-time offset. A change in
             // relative order still invalidates timeline and quality metrics.
             if (!received) firstTime=pts;
@@ -342,6 +363,15 @@ struct Encoder {
         check(b->Lock(&data,nullptr,nullptr),"lock encoded bytes");
         std::memcpy(bytes.data(),data,n);
         b->Unlock();
+#ifdef LIFEOS_COLD
+        if (!hevc) {
+            // Keep the driver's AV1 access units byte-for-byte. The lab must
+            // independently decode each GOP from packet zero to accept it.
+            ready.push_back(std::move(bytes));
+            ++received;
+            return;
+        }
+#endif
         if (bytes.size()<4 || bytes[0] || bytes[1] || (bytes[2]!=1 && (bytes[2] || bytes[3]!=1)))
             throw std::runtime_error("Hardware MFT did not produce an Annex B stream");
         if (!received) readHeader();

@@ -41,6 +41,9 @@ struct Decoder {
     MFT_OUTPUT_STREAM_INFO stream{};
     UINT width, height, coded_w = 0, coded_h = 0, stride = 0;
     UINT submitted = 0, received = 0;
+#ifdef LIFEOS_COLD
+    bool av1 = false;
+#endif
     const char* stage = "decoder initialization";
     char name[256] = "Windows Media Foundation";
     const char* output = "output untested";
@@ -77,6 +80,9 @@ struct Decoder {
     HRESULT open(bool hevc) {
         Activations choices;
         MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264};
+#ifdef LIFEOS_COLD
+        if (av1) input.guidSubtype = MFVideoFormat_AV1;
+#endif
         // The synchronous system decoder can use DXVA internally. Its presence
         // alone does not prove that video-engine hardware processed a sample.
         TRY_MF(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
@@ -84,6 +90,9 @@ struct Decoder {
             &input, nullptr, &choices.items, &choices.count));
         HRESULT last = MF_E_TOPO_CODEC_NOT_FOUND;
         stage = hevc ? "No Windows HEVC decoder (check HEVC Video Extensions)" : "No Windows AVC decoder";
+#ifdef LIFEOS_COLD
+        if (av1) stage = "No Windows AV1 decoder (check AV1 Video Extension)";
+#endif
         for (int gpu = device ? 1 : 0; gpu >= 0; --gpu) {
             for (UINT32 i = 0; i < choices.count; ++i) {
                 active = choices.items[i];
