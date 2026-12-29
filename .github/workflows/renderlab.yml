@@ -1,0 +1,63 @@
+name: LifeOS render lab
+on:
+  push:
+    branches: [lab/render-abc-045]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: renderlab-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  comparison:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: tools/renderlab
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: never
+      RUSTFLAGS: '-C target-feature=+crt-static'
+      PYTHONUTF8: '1'
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--disable-features=CalculateNativeWinOcclusion --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify base and pinned Windows SDK
+        working-directory: app
+        run: |
+          if ((git hash-object ui/index.html) -ne 'cf048e9d1a6350c1f525215b57c2da4f6291a1ed') {throw 'UI source changed'}
+          ./sdk.ps1
+      - name: Compile vector controls and two synthetic 1080p streams
+        run: |
+          python -m pip install --quiet playwright==1.51.0 imageio-ffmpeg==0.6.0 pillow==11.3.0
+          if ($LASTEXITCODE) {exit 1}
+          python prepare.py
+      - name: Compile Windows x64
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE) {exit 1}
+          cargo build --release --locked
+          if ($LASTEXITCODE) {exit 1}
+          Copy-Item target/release/lifeos-renderlab.exe stage/LifeOS-RenderLab.exe
+      - name: Execute isolated A B C renderers
+        run: |
+          ./stage/LifeOS-RenderLab.exe --ci
+          $status=$LASTEXITCODE
+          foreach ($f in Get-ChildItem stage/evidence/*/events.tsv) {
+            Write-Host $f.FullName
+            Get-Content $f | Where-Object {$_ -notmatch '^(shot|check|seek|drag)\s'}
+          }
+          exit $status
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: RenderLab-evidence
+          path: |
+            tools/renderlab/stage/evidence/*/events.tsv
+            tools/renderlab/stage/evidence/*/*.png
+            tools/renderlab/stage/evidence/*.html
+            tools/renderlab/stage/evidence/*.json
+          if-no-files-found: warn
