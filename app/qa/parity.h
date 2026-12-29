@@ -97,6 +97,11 @@ static void parity(){
             return -1.f;
         };
         ensure(sourceRow("ask/ref0")>0&&sourceRow("ask/ref1")>sourceRow("ask/ref0"),"both inline sources resolved on distinct lines");
+        t->activity={L"沿时间轴查找  ·  3 个时刻  ·  8 ms",L"查看历史画面  ·  2 张  ·  54 ms",L"放大画面细节  ·  1 张  ·  19 ms"};
+        t->views={{0,center,false,{0,center,0,0,1,1}},{1,center+2000,false,{1,center+2000,0,0,1,1}},{0,center,true,{0,center,.24f,.58f,.52f,.79f}}};
+        v.chatTrace=true;snap("ask-visual-trace");
+        ensure(sourceRow("ask/ref0")>0&&std::any_of(surface.hits.begin(),surface.hits.end(),[](auto& h){return h.id=="ask/seen/2";}),"verified visual trace links");
+        t->views.clear();t->activity.clear();v.chatTrace=false;
         displays[0].frontAt=center;
         t->q=L"把刚才浏览器的画面调出来";t->reveal=0;
         t->answer=L"已提交《**山脊之上**》的定位请求。";t->anchors.clear();

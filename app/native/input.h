@@ -214,11 +214,17 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         auto& c=model.provider;
         if(c.saving)return true;
         if(!c.popup.empty()){
-            if(wp==VK_HOME||wp==VK_END)c.browse(wp==VK_HOME?0:c.menuCount()-1);
-            else if(wp==VK_UP||wp==VK_DOWN||wp==VK_PRIOR||wp==VK_NEXT)
-                c.browse(c.index+(wp==VK_UP?-1:wp==VK_DOWN?1:wp==VK_NEXT?6:-6));
-            else if(wp==VK_RETURN&&!repeat)model.act("cfg/choice"+std::to_string(c.index));
-            else if(wp==VK_TAB)c.popup.clear();
+            const bool imageMenu=c.popup=="visual"||c.popup=="quality";
+            if(wp==VK_HOME||wp==VK_END||wp==VK_UP||wp==VK_DOWN||wp==VK_PRIOR||wp==VK_NEXT){
+                surface.hover.clear();
+                c.browse(wp==VK_HOME?0:wp==VK_END?c.menuCount()-1:
+                         c.index+(wp==VK_UP?-1:wp==VK_DOWN?1:wp==VK_NEXT?6:-6));
+            }else if((wp==VK_RETURN||(imageMenu&&wp==VK_SPACE))&&!repeat){
+                if(imageMenu&&ctrl)return true;
+                auto previous=c.popup;
+                model.act("cfg/choice"+std::to_string(c.index));
+                if(imageMenu)model.focus="cfg/"+previous;
+            }else if(wp==VK_TAB)model.act("cfg/esc");
             return true;
         }
         if(ctrl&&wp==VK_RETURN){if(!repeat)model.act(c.soulPage?"cfg/soulDone":"cfg/save");return true;}
@@ -432,7 +438,7 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         if(model.sheet=="model"){
             auto& c=model.provider;
             if(c.soulPage){c.soulScroll=std::clamp(c.soulScroll+direction*72,0,c.soulLimit);c.soulFollow=false;}
-            else if(!c.popup.empty())c.browse(c.index+direction);
+            else if(!c.popup.empty()){surface.hover.clear();c.browse(c.index+direction);}
             repaint();return true;
         }
         if(model.chatOpen&&model.sheet=="-"&&!model.large){

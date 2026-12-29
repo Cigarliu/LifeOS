@@ -167,7 +167,7 @@ struct Worker {
         }
         return true;
     }
-    HRESULT blit(ID3D11Texture2D* in, UINT index) {
+    HRESULT blit(ID3D11Texture2D* in, UINT index, const RECT* crop=nullptr) {
         D3D11_TEXTURE2D_DESC d{};
         in->GetDesc(&d);
         if (!video || !vctx || !d.MipLevels || index / d.MipLevels >= d.ArraySize)
@@ -187,7 +187,7 @@ struct Worker {
             if (FAILED(hr)) return hr;
             // Only the visible rows are valid. Some 1080p MFTs pad to 1088.
             RECT src{0,0,LONG(width),LONG(height)},dst{0,0,LONG(outW),LONG(outH)};
-            vctx->VideoProcessorSetStreamSourceRect(processor.Get(),0,TRUE,&src);
+            vctx->VideoProcessorSetStreamSourceRect(processor.Get(),0,TRUE,crop ? crop : &src);
             vctx->VideoProcessorSetStreamDestRect(processor.Get(),0,TRUE,&dst);
             vctx->VideoProcessorSetOutputTargetRect(processor.Get(),TRUE,&dst);
             vctx->VideoProcessorSetStreamFrameFormat(processor.Get(),0,D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
@@ -220,6 +220,79 @@ int convert(void* sink,void* input,unsigned index) {
     w.direct=SUCCEEDED(w.conversion);
     return w.direct;
 }
+
+// The Ask worker owns its own decoder and device. Borrow the exact NV12
+// sample only for this callback. Reuse the playback blit without touching
+// the shared surface cache, the playback timeline or its accounting.
+struct Inspection {
+    const UINT* box; // x, y, width, height, target width, target height
+    BYTE* bgr;
+    bool direct=false;
+};
+int inspectTexture(void* sink,void* input,unsigned index) noexcept {
+    auto& task=*static_cast<Inspection*>(sink);
+    auto* tex=static_cast<ID3D11Texture2D*>(input);
+    const UINT x=task.box[0],y=task.box[1],cw=task.box[2],ch=task.box[3];
+    const UINT ow=task.box[4],oh=task.box[5];
+    if (!ow || !oh || ow>2160 || oh>2160 || ow>cw || oh>ch) return 0;
+    D3D11_TEXTURE2D_DESC d{};
+    tex->GetDesc(&d);
+    if (x>=d.Width || y>=d.Height || cw>d.Width-x || ch>d.Height-y)
+        return 0;
+    // NV12 video processors expect chroma-aligned boxes. For native-size
+    // details align outward in the GPU scratch texture and trim the extra
+    // row/column on copy. Never shift or pad what goes into the JPEG.
+    const bool odd=(x|y|cw|ch)&1;
+    if (odd && (ow!=cw || oh!=ch)) return 0; // Exact CPU area resampling.
+    const UINT left=x&~1u, top=y&~1u;
+    const UINT right=(x+cw+1)&~1u, bottom=(y+ch+1)&~1u;
+    if (right>d.Width || bottom>d.Height) return 0;
+    Worker w;
+    tex->GetDevice(&w.device);
+    w.device->GetImmediateContext(&w.context);
+    if (FAILED(w.device.As(&w.video)) || FAILED(w.context.As(&w.vctx))) return 0;
+    w.outW=odd ? right-left : ow;
+    w.outH=odd ? bottom-top : oh;
+    d={};
+    d.Width=w.outW;d.Height=w.outH;
+    d.ArraySize=d.MipLevels=d.SampleDesc.Count=1;
+    d.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+    d.BindFlags=D3D11_BIND_RENDER_TARGET;
+    Image target,staging;
+    if (FAILED(w.device->CreateTexture2D(&d,nullptr,&target))) return 0;
+    try { w.output=playback::Picture(std::move(target)); }
+    catch (const std::bad_alloc&) { return 0; }
+    RECT src{LONG(left),LONG(top),LONG(right),LONG(bottom)};
+    if (FAILED(w.blit(tex,index,&src))) return 0;
+    d.BindFlags=0;
+    d.Usage=D3D11_USAGE_STAGING;
+    d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    if (FAILED(w.device->CreateTexture2D(&d,nullptr,&staging))) return 0;
+    w.context->CopyResource(staging.Get(),w.output.Get());
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if (FAILED(w.context->Map(staging.Get(),0,D3D11_MAP_READ,0,&map))) return 0;
+    if (map.pData && map.RowPitch>=w.outW*4) {
+        BYTE* dst=task.bgr;
+        for (unsigned row=0;row<oh;++row) {
+            auto* p=static_cast<const BYTE*>(map.pData)+size_t(row+y-top)*map.RowPitch+4*(x-left);
+            for (unsigned col=0;col<ow;++col,p+=4) {
+                *dst++=p[0];*dst++=p[1];*dst++=p[2];
+            }
+        }
+        task.direct=true;
+    }
+    w.context->Unmap(staging.Get(),0);
+    return task.direct;
+}
+}
+// 2: packed BGR from the requested rectangle, 1: full NV12 fallback,
+// 0: no valid output. Both buffers belong to the synchronous Rust caller.
+extern "C" int pb_inspect(void* decoder,const BYTE* data,int size,BYTE* fallback,
+                          char* error,int cap,const UINT* box,BYTE* bgr) {
+    if (!box || !bgr) return 0;
+    Inspection task{box,bgr};
+    if (!dec_surface(decoder,data,size,fallback,error,cap,&task,inspectTexture)) return 0;
+    return task.direct ? 2 : 1;
 }
 namespace playback {
 bool attach(ID3D11Device* device) {

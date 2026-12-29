@@ -474,6 +474,10 @@ pub struct Decoder {
     pub hevc: bool,
     pub info: String,
 }
+pub(crate) enum Decoded {
+    Nv12(Vec<u8>),
+    CroppedBgr(Vec<u8>),
+}
 impl Decoder {
     pub fn open(device: &Device, size: Size, hevc: bool) -> Res<Self> {
         Self::on_device(device.dev, size, hevc)
@@ -500,35 +504,112 @@ impl Decoder {
         let nv12 = self.read_nv12(db, m, c)?;
         Ok(unpack(&nv12, w as _, h as _))
     }
-    // Ask can downsample the one selected picture from NV12, without
-    // allocating a second full-resolution desktop-sized BGRA buffer.
-    pub(crate) fn read_nv12(&mut self, db: &Archive, m: i64, c: &Clip) -> Res<Vec<u8>> {
+    fn read_nv12(&mut self, db: &Archive, m: i64, c: &Clip) -> Res<Vec<u8>> {
+        match self.read_target(db, m, c, None)? {
+            Decoded::Nv12(v) => Ok(v),
+            Decoded::CroppedBgr(_) => Err("解码器返回了错误的像素格式".into()),
+        }
+    }
+    // Decode one archive frame, optionally allowing D3D11 to crop, convert
+    // and reduce it before readback. No NV12 pages are touched on success.
+    pub(crate) fn read_target(
+        &mut self,
+        db: &Archive,
+        m: i64,
+        c: &Clip,
+        crop: Option<[u32; 6]>,
+    ) -> Res<Decoded> {
+        extern "C" {
+            fn pb_inspect(
+                decoder: P,
+                data: *const u8,
+                size: i32,
+                fallback: *mut u8,
+                error: *mut u8,
+                cap: i32,
+                rect: *const u32,
+                bgr: *mut u8,
+            ) -> i32;
+        }
         if self.size != c.size || self.hevc != c.hevc || !(0..=1).contains(&m) {
             return Err("解码器与所选画面不匹配".into());
         }
         let (w, h) = self.size;
-        let mut out = vec![0; w as usize * h as usize * 3 / 2];
+        let bytes = w as usize * h as usize * 3 / 2;
+        let mut out = Vec::new();
+        out.try_reserve_exact(bytes)
+            .map_err(|_| "无法分配解码缓冲区")?;
+        let mut bgr = Vec::new();
+        let mut packed = 0;
+        if let Some([x, y, cw, ch, ow, oh]) = crop {
+            if x >= w as u32
+                || y >= h as u32
+                || cw > w as u32 - x
+                || ch > h as u32 - y
+                || ow > cw
+                || oh > ch
+                || !(1..=2160).contains(&ow)
+                || !(1..=2160).contains(&oh)
+            {
+                return Err("画面裁剪范围无效".into());
+            }
+            packed = ow as usize * oh as usize * 3;
+            bgr.try_reserve_exact(packed)
+                .map_err(|_| "无法分配裁剪缓冲区")?;
+        }
+        let mut direct = false;
         db.packets(m, c, |data, last| {
             let mut e = [0; 1024];
-            if unsafe {
-                dec_frame(
-                    self.handle.0,
-                    data.as_ptr(),
-                    data.len() as _,
-                    if last { out.as_mut_ptr() } else { null_mut() },
-                    e.as_mut_ptr(),
-                    1024,
-                )
-            } != 1
-            {
+            let n = i32::try_from(data.len()).map_err(|_| "视频包过大")?;
+            let target = if last { out.as_mut_ptr() } else { null_mut() };
+            // SAFETY: all buffers and the optional geometry remain alive
+            // throughout this synchronous call. Only the last packet has
+            // a target, with space for every byte of its respective format.
+            let code = unsafe {
+                if let Some(rect) = crop.as_ref().filter(|_| last) {
+                    pb_inspect(
+                        self.handle.0,
+                        data.as_ptr(),
+                        n,
+                        target,
+                        e.as_mut_ptr(),
+                        1024,
+                        rect.as_ptr(),
+                        bgr.as_mut_ptr(),
+                    )
+                } else {
+                    dec_frame(
+                        self.handle.0,
+                        data.as_ptr(),
+                        n,
+                        target,
+                        e.as_mut_ptr(),
+                        1024,
+                    )
+                }
+            };
+            if code != 1 && !(code == 2 && last && crop.is_some()) {
                 return Err(msg(&e));
             }
             if last {
-                self.info = msg(&e)
+                direct = code == 2;
+                self.info = msg(&e);
+                // Only a successful final output initializes these bytes.
+                unsafe {
+                    if direct {
+                        bgr.set_len(packed)
+                    } else {
+                        out.set_len(bytes)
+                    }
+                }
             }
             Ok(())
         })?;
-        Ok(out)
+        Ok(if direct {
+            Decoded::CroppedBgr(bgr)
+        } else {
+            Decoded::Nv12(out)
+        })
     }
 }
 // Replay is confined to the resident database thread. The native sink owns

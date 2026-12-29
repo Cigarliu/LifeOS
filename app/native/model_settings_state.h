@@ -9,18 +9,32 @@ struct ProviderEdit {
         input[5].clear();originalSoul.clear();soulEdited=false;soulScroll=0;
     }
     bool enabled=false,hasKey=false,clearKey=false,showKey=false;
-    bool confirmText=true,directTextChosen=false;
+    bool confirmText=true,directTextChosen=false,alwaysChosen=false;
+    int visual=1,quality=0;
     bool tools=true,vision=false,thinking=false,env=false;
     bool loaded=false,error=false,saving=false;
     int field=-1,effort=0,offset=0,index=0;
     string popup,pending;
     wstring status;
     vector<wstring> models;
-    void resetConfirmation(){confirmText=true;directTextChosen=false;}
+    void resetConfirmation(){
+        confirmText=true;directTextChosen=false;
+        if(visual==2)visual=1;
+        alwaysChosen=false;
+    }
     string confirmationFields(bool save)const{
         string fields=confirmText?",\"confirmText\":true":",\"confirmText\":false";
         if(save&&directTextChosen&&!confirmText)fields+=",\"directTextChosen\":true";
         return fields;
+    }
+    bool plainHttp() const{
+        size_t pos=0;
+        const auto& url=input[0];
+        while(pos<url.size()&&std::iswspace(url[pos]))++pos;
+        constexpr wchar_t scheme[]=L"http:";
+        for(size_t i=0;scheme[i];++i)
+            if(pos==url.size()||std::towlower(url[pos++])!=scheme[i])return false;
+        return true;
     }
     void eraseKey(){
         auto& key=input[1];
@@ -39,7 +53,11 @@ struct ProviderEdit {
         }
         return value;
     }
-    int menuCount() const{return popup=="models"?int(models.size()):6;}
+    int menuCount() const{
+        if(popup=="visual")return 3;
+        if(popup=="quality")return 4;
+        return popup=="models"?int(models.size()):6;
+    }
     void browse(int target){
         index=std::clamp(target,0,std::max(0,menuCount()-1));
         offset=std::clamp(offset,index-5,index);
@@ -48,6 +66,10 @@ struct ProviderEdit {
 } provider;
 static constexpr const char* efforts[]={"auto","none","low","medium","high","xhigh"};
 static constexpr const wchar_t* effortNames[]={L"自动",L"关闭",L"低",L"中",L"高",L"极高"};
+static constexpr const char* visualModes[]={"off","ask","always"};
+static constexpr const wchar_t* visualNames[]={L"禁止自主查看",L"每轮询问",L"始终允许此模型"};
+static constexpr const char* qualityModes[]={"auto","preview","detail","native"};
+static constexpr const wchar_t* qualityNames[]={L"自动",L"预览  ·  640 px",L"清晰  ·  1280 px",L"精细  ·  ≤ 2160 px"};
 int64_t providerId=0;
 bool providerLoaded=false,providerReadFailed=false,visionEnabled=false,historyTools=false;
 int64_t configRevision=0;

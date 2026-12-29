@@ -157,9 +157,9 @@ void modelEditor(){
     };
     toggle(423,"cfg/enabled",L"启用 Ask LifeOS",c.enabled);
     toggle(732,"cfg/confirmText",L"发送文字前确认",c.confirmText);
-    auto policy=c.confirmText?L"发送前可核对模型和内容。关闭文字确认后，发送截图仍需单独确认。":
-        c.tools?L"问题、最近问答和按需检索的文字将直接发给此模型。附图仍需确认。":
-                L"问题与最近问答将直接发给此模型。附图仍需确认。";
+    auto policy=c.confirmText?L"发送文字前可核对模型和内容。手动添加的截图每次都需确认。":
+        c.tools?L"问题、最近问答和按需检索的文字将直接发给此模型。手动附图仍需确认。":
+                L"问题与最近问答将直接发给此模型。手动附图仍需确认。";
     text(rect(423,164,594,22),policy,12.5f,400,muted);
     auto caption=[&](float y,const wstring& textValue){text(rect(423,y,410,24),textValue,13.5f,520,ink);};
     caption(195,L"接口地址");
@@ -215,15 +215,65 @@ void modelEditor(){
             text(choice,std::to_wstring(k)+L"K",12.5f,500,active?indigo:0x475978ff,1);hit(choice,id);
         }
     }
-    auto note=c.vision?L"用对话框左下角的加号选择截图，每次只发送一张。":L"密钥仅在此电脑上加密保存。请只使用可信的模型服务。";
-    text(rect(424,708,592,25),note,12.5f,400,muted);
+    if(c.tools&&c.vision){
+        auto select=[&](float x,const wchar_t* label,const string& id,const wchar_t* value,bool enabled){
+            auto field=rect(x+99,707,186,36);
+            text(rect(x,707,98,36),label,13.5f,520,enabled?ink:muted);
+            const bool active=c.popup==id.substr(4);
+            round(field,11,enabled?0xffffffdc:0xffffff65);
+            round(field,11,active?0x7597ffff:hover==id&&enabled?0xaac3f7ff:0x49619226,1);
+            text(rect(field.left+13,707,143,36),value,13,450,enabled?ink:muted);
+            chevron(field.right-17,725,active,enabled?0x627799ff:0x96a4bdff);
+            if(enabled)hit(field,id,false);
+        };
+        select(423,L"查看历史画面","cfg/visual",model.visualNames[c.visual],true);
+        select(732,L"清晰度","cfg/quality",model.qualityNames[c.quality],c.visual!=0);
+    }else{
+        auto note=c.vision?L"可在对话中手动附图。启用「工具调用」后可设置历史画面权限。":
+                          L"启用「图片输入」和「工具调用」后，可允许模型按需查看历史画面。";
+        text(rect(424,708,592,25),note,12.5f,400,muted);
+    }
     round(rect(423,752,594,1),0,0x4961921e);
-    if(!c.tools)text(rect(423,778,316,36),L"已关闭工具调用，模型无法检索历史。",12.5f,450,muted);
+    auto foot=!c.tools?L"已关闭工具调用，模型无法检索历史。":
+        !c.vision?L"密钥仅在此电脑上加密保存。":
+        c.visual==2&&c.plainHttp()?L"范围内的画面可直接发送，HTTP 传输未加密。":
+        c.visual==2?L"每轮可直接发送所选时段和屏幕内最多 6 张图。":
+        c.visual==1?L"每轮提问先征得同意，再按需发送历史画面。":
+                    L"模型只能查看你手动附加的图片。";
+    text(rect(423,778,344,36),foot,12.5f,450,c.vision&&c.tools&&c.visual==2?0x8a531cff:muted);
     button(rect(784,776,105,41),"cfg/cancel",L"取消");
     button(rect(900,776,117,41),!c.loaded?"cfg/retry":"cfg/save",!c.loaded?L"重新读取":c.saving?L"保存中…":L"保存",true);
     if(c.saving){hits.clear();return;}
     if(c.popup.empty())return;
     hits.clear();hit(viewport(),"cfg/dismiss",false);
+    if(c.popup=="visual"||c.popup=="quality"){
+        static constexpr const wchar_t* accessHints[]={
+            L"只允许你手动选择并确认的截图",
+            L"同一轮提问只请求一次历史画面权限",
+            L"所选时间和屏幕内的画面可直接发送"};
+        static constexpr const wchar_t* qualityHints[]={
+            L"由模型按需选择画面精度",
+            L"快速浏览，减少传输量",
+            L"看清画面主体，兼顾传输量",
+            L"尽量保留细节，长边上限 2160 px"};
+        const bool access=c.popup=="visual";
+        const int n=c.menuCount(),selected=access?c.visual:c.quality;
+        const auto height=12.f+60*n;
+        auto drop=rect(access?423.f:732.f,700-height,285,height);
+        shadow(drop,14);round(drop,14,0xfcfdffff);round(drop,14,0xffffffff,1);
+        for(int i=0;i<n;++i){
+            auto row=rect(drop.left+6,drop.top+6+60*i,273,59);
+            auto id="cfg/choice"+std::to_string(i);
+            if(c.index==i)round(row,10,0x3c72ff17);
+            else if(hover==id)round(row,10,0x3c72ff0d);
+            text(rect(row.left+11,row.top+5,220,24),access?model.visualNames[i]:model.qualityNames[i],
+                 13.5f,550,selected==i?indigo:ink);
+            text(rect(row.left+11,row.top+29,231,22),access?accessHints[i]:qualityHints[i],12,400,muted);
+            if(selected==i)askIcon(row.right-18,row.top+29,"check",indigo);
+            hit(row,id,false);
+        }
+        return;
+    }
     bool list=c.popup=="models";
     const int rows=std::min(6,c.menuCount());
     Rect drop=list?rect(423,438,470,rows*35+12):rect(834,567,183,222);

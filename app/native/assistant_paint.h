@@ -157,7 +157,7 @@ void askComposer(float x,float bottom,bool active,const AskEdit& edit){
     round(box,17,active?0xadc2ffff:0xdce3f3ff,1);
     if(pinned){
         auto label=wstring(model.imageLane==2?L"双屏":model.imageLane?L"副屏":L"主屏")+
-            (model.chatImage?L"截图  ":L"文字  ")+dayLabel(model.imageAt)+L"  "+wide(clockLabel(model.imageAt));
+            (model.chatImage?L"截图  ":model.chatNearbyText?L"文字  ":L"画面  ")+dayLabel(model.imageAt)+L"  "+wide(clockLabel(model.imageAt));
         const auto chip=rect(x+28,box.top+10,measure(label,12,450)+55,27);
         const bool hot=hover=="ask/detach"||model.focus=="ask/detach";
         round(chip,10,hot?0xe4ecffff:0xeff3ffff);
@@ -295,7 +295,7 @@ void askMenu(float x,float y,float bottom){
         section(L"本机搜索与对话",L"Ctrl + K 在本机搜索。Ctrl + J 呼出或收起对话。回到桌面时，清除本次对话与跟进。");
         section(L"查找历史",L"启用工具调用后，模型能在所选范围内检索。展开回答上方的活动可查看检索记录，点击引用时间可回到画面。");
         section(L"文字发送",L"模型可能收到问题、最近三轮问答、匹配的文字与应用名。可在设置里的模型配置中恢复逐次确认。");
-        section(L"附加截图",L"开启图片输入后，点输入框左下角的加号选择单屏截图。每次发送截图前都要确认，后续追问不会自动附图。");
+        section(L"画面权限",L"模型可按设置请求查看历史画面和局部。展开活动可核对来源。加号里的手动截图仍逐次确认，附近文字只查文字。");
     }else{
         bool any=false;
         for(int i=int(model.chats.size())-1;i>=0;--i){
@@ -406,6 +406,7 @@ void askBody(float x,float y,float end){
             if(t->searched){
                 label=L"已检索历史";
                 if(t->searches>0)label+=L"  ·  "+std::to_wstring(t->searches)+L" 次";
+                if(!t->views.empty())label+=L"   ·   "+std::to_wstring(t->views.size())+L" 张图";
                 if(!t->refs.empty())label+=L"   ·   "+std::to_wstring(t->refs.size())+L" 个引用";
             }else label=t->done?L"查看活动":L"查看已执行的操作";
         }
@@ -434,6 +435,29 @@ void askBody(float x,float y,float end){
                 item(range);
             }
             for(const auto& step:t->activity)item(step);
+            if(!t->views.empty()){
+                for(int i=0;i<int(t->views.size());i++){
+                    const auto& f=t->views[i];
+                    float left=l+22+(i%3)*133.f;
+                    const auto id="ask/seen/"+std::to_string(i);
+                    if(a<end&&a+98>y){
+                        auto target=rect(left,a,125,96);
+                        round(target,11,hover==id?0xe7edffff:0xffffffba);
+                        round(target,11,hover==id?0xadc3ffff:0xe6ecf8ee,1);
+                        auto box=video(rect(left+6,a+5,113,63),f.lane,f.at,6,true);
+                        if(f.crop){
+                            const auto& b=f.area;
+                            float w=box.right-box.left,h=box.bottom-box.top;
+                            Rect part{box.left+w*b.x,box.top+h*b.y,box.left+w*b.right,box.top+h*b.bottom};
+                            round(part,1,0xffffffff,2.8f);round(part,1,indigo,1.4f);
+                        }
+                        auto tag=wstring(f.crop?L"局部":f.lane?L"副屏":L"主屏")+L"  "+wide(clockLabel(f.at));
+                        text(rect(left+3,a+68,119,26),tag,11.5f,450,f.crop?indigo:muted,1);
+                        hit(target,id,false);
+                    }
+                    if(i%3==2||i+1==int(t->views.size()))a+=104;
+                }
+            }
             a+=7;
         }
     }
@@ -457,7 +481,7 @@ void askBody(float x,float y,float end){
     }
     if(confirm||(!t->done&&!live)){
         sparkle(l+10,a+12,18);
-        text(rect(l+27,a,358,24),confirm?L"发送前确认":L"未能完成回答",14,550,indigo);
+        text(rect(l+27,a,358,24),confirm?(t->visualToken?L"允许查看历史画面？":L"发送前确认"):L"未能完成回答",14,550,indigo);
         a+=33;
         // Never interpret authentication targets and errors as Markdown.
         auto note=layout(t->answer,14,400,412,4096,true);
@@ -467,7 +491,11 @@ void askBody(float x,float y,float end){
     }else if(!t->answer.empty()){
         a+=askMarkdown(t->answer,l,a,416.f,y,end)+12;
     }
-    if(confirm){
+    if(confirm&&t->visualToken){
+        button(rect(l,a,125,36),"ask/skipVision",L"只用文字");
+        button(rect(r-142,a,142,36),"ask/see",L"仅允许本轮",true);
+        a+=52;
+    }else if(confirm){
         askTag(rect(l,a,78,34),"stop",L"取消");
         if(t->canRemember){
             button(rect(r-266,a,112,34),"ask/allow",L"仅本次发送");

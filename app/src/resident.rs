@@ -90,6 +90,10 @@ extern "C" fn message(ptr: *const i8) {
         return;
     }
     if let Ok(mut v) = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(ptr) }.to_bytes()) {
+        if v["cmd"] == "visualDecision" {
+            crate::ask::visual_decision(ask_epoch().load(Ordering::Acquire), &v);
+            return;
+        }
         // View actions must never supply the trusted native grant result.
         if matches!(v["cmd"].as_str(), Some("_wgc" | "_folder" | "_ocrReady")) {
             return;

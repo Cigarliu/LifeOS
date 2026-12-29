@@ -285,6 +285,27 @@ static void exerciseControls(){
         trial=x;trial.act("ask/attach");trial.act("ask/dismiss");
         test(trial.chatEditing()&&!trial.chatAttached&&!trial.chatImage&&trial.chatDraft==L"你好","dismiss preserves draft");
     }
+    {
+        auto before=x;
+        x.visionEnabled=true;act("view",1);act("seek",a+600000);
+        act("ask/send");
+        auto msg=payload();
+        test(Json{msg.get()}["cursorLane"].num()==1&&Json{msg.get()}["at"].num()==a+600000,"bind playback cursor at submit");
+        askReply(x.chatId,R"("state":"confirm","visualToken":12,"text":"test","canRemember":true)");
+        test(x.turn()->visualToken==12&&!x.turn()->canRemember,"image and text permissions distinct");
+        act("ask/allow");act("ask/remember");
+        test(x.chatState=="confirm"&&x.turn()->visualToken==12,"text cannot approve historical images");
+        auto pending=x;
+        act("ask/skipVision");
+        test(x.chatState=="working"&&!x.turn()->visualToken,"continue text-only");
+        x=pending;act("ask/see");test(x.chatState=="working"&&!x.turn()->visualToken,"resume in place");
+        askReply(x.chatId,"\"state\":\"done\",\"text\":\"ok\",\"searched\":true,\"views\":[{\"lane\":1,\"at\":"+s(100000)+",\"bounds\":[100,200,7000,8000],\"crop\":true},{\"lane\":1,\"at\":"+s(100000)+",\"bounds\":[100,0,20000,500]}]");
+        test(x.turn()->views.size()==1&&x.pos==a+600000,"keep validated receipt without implicit navigation");
+        act("ask/seen/0");test(x.lane==1&&x.pos==a+100000&&x.pinned.size()==1,"view exact source with crop");
+        x=pending;askReply(x.chatId,R"("state":"error","text":"expired")");
+        test(!x.asking()&&!x.turn()->visualToken,"approval timeout cannot strand UI");
+        x=before;
+    }
     auto originalPos=x.pos;
     act("ask/send");
     askReply(x.chatId,"\"state\":\"done\",\"text\":\"嗨 [1]\",\"searched\":false,\"refs\":[{\"lane\":0,\"at\":"+s(100000)+"}]");

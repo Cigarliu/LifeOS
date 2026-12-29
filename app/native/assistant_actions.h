@@ -30,7 +30,7 @@ void Model::sendAsk(bool retry){
     AskTurn entry;
     entry.scope=chatScope;entry.at=pos;entry.lane=2;
     if(chatAttached&&historyTools){
-        entry.lane=imageLane;entry.at=imageAt;entry.scope=1;
+        entry.lane=imageLane;entry.at=imageAt;entry.scope=1;entry.textOnly=chatNearbyText;
     }
     if(chatImage&&visionEnabled){
         entry.image=true;entry.lane=imageLane;entry.at=imageAt;entry.scope=1;
@@ -41,7 +41,7 @@ void Model::sendAsk(bool retry){
         std::chrono::system_clock::now().time_since_epoch()).count();
     auto sameGrant=[&](const AskTurn& prior){
         return providerLoaded&&prior.revision==entry.revision&&prior.scope==entry.scope&&
-            prior.lane==entry.lane&&(entry.scope!=1||prior.at==entry.at)&&
+            prior.lane==entry.lane&&prior.textOnly==entry.textOnly&&(entry.scope!=1||prior.at==entry.at)&&
             ((entry.scope!=0&&entry.scope!=2)||dateLabel(prior.issued)==dateLabel(entry.issued));
     };
     if(retry){
@@ -90,6 +90,10 @@ void Model::sendAsk(bool retry){
             if(!pointers.empty())pointers+=",";
             pointers+="{\"at\":"+std::to_string(ref.t)+",\"lane\":"+std::to_string(ref.lane)+"}";
         }
+        if(historyTools)for(const auto& image:i->views){
+            auto pointer="{\"at\":"+std::to_string(image.at)+",\"lane\":"+std::to_string(image.lane)+"}";
+            if(pointers.find(pointer)==string::npos){if(!pointers.empty())pointers+=",";pointers+=pointer;}
+        }
         context="{\"refs\":["+pointers+"],\"q\":"+quote(utf(i->q))+",\"answer\":"+quote(utf(i->answer))+
             ",\"scope\":"+quote(scopes[i->scope])+",\"lane\":"+std::to_string(i->lane)+
             ",\"at\":"+std::to_string(i->at)+",\"issued\":"+std::to_string(i->issued)+
@@ -100,6 +104,8 @@ void Model::sendAsk(bool retry){
     }
     chatPayload="\"id\":"+std::to_string(++chatId)+",\"q\":"+quote(utf(entry.q))+
         ",\"scope\":"+quote(scopes[entry.scope])+",\"at\":"+std::to_string(entry.at)+
+        ",\"cursorLane\":"+std::to_string(chatAttached||entry.image?entry.lane:lane)+
+        ",\"textOnly\":"+(entry.textOnly?"true":"false")+
         ",\"image\":"+(entry.image?"true":"false")+",\"lane\":"+std::to_string(entry.lane)+",\"context\":["+context+"]";
     session.push_back(std::move(entry));chatImage=false;setDraft({});chatTrace=false;chatPop.clear();
     chatState="working";chatScroll=0;chatTail=true;turn()->started=ms();playing=gliding=false;
@@ -107,8 +113,10 @@ void Model::sendAsk(bool retry){
 }
 void Model::readAsk(const Json& j){
     auto t=turn();
-    if(!t||j["id"].num(-1)!=chatId||chatState!="working")return;
+    if(!t||j["id"].num(-1)!=chatId)return;
     auto state=j["state"].str();
+    if(chatState!="working"&&!(chatState=="confirm"&&t->visualToken&&state=="error"))return;
+    t->visualToken=state=="confirm"?std::max<int64_t>(0,j["visualToken"].num()):0;
     if(state=="setup"){
         if(chatDraft.empty())setDraft(t->q);
         chats[chatIndex].pop_back();
@@ -134,7 +142,7 @@ void Model::readAsk(const Json& j){
         repaint();return;
     }
     t->answer=wide(j["text"].str());t->provider=wide(j["model"].str());t->status.clear();
-    t->canRemember=state=="confirm"&&!t->image&&j["canRemember"].boolean();
+    t->canRemember=state=="confirm"&&!t->visualToken&&!t->image&&j["canRemember"].boolean();
     if(state=="confirm"){
         chatTail=false;chatScroll=0;chatPop.clear();chatTrace=false;repaint();return;
     }
@@ -148,6 +156,15 @@ void Model::readAsk(const Json& j){
     if(!t->searched){repaint();return;}
     t->searches=int(std::clamp<int64_t>(j["searches"].num(),0,INT_MAX));
     t->keyword=wide(j["keyword"].str());
+    for(auto image:j["views"].list()){
+        int m=int(image["lane"].num(-1));auto at=image["at"].num(-1);
+        if(m<0||m>1||at<first||at>last||t->views.size()>=6)continue;
+        auto b=image["bounds"];if(b.size()!=4)continue;
+        auto x=b[0].num(-1),y=b[1].num(-1),u=b[2].num(-1),v=b[3].num(-1);
+        if(x<0||y<0||u>10000||v>10000||u<=x||v<=y)continue;
+        resolveThumb(m,at,image["start"].num(-1));
+        t->views.push_back({m,at,image["crop"].boolean(),{m,thumbAt(m,at),x/10000.f,y/10000.f,u/10000.f,v/10000.f}});
+    }
     vector<int> slots;
     for(auto r:j["refs"].list()){
         slots.push_back(-1);
@@ -215,7 +232,7 @@ void Model::askAction(string op){
         if(previous!="attach")chatPop="attach";
     }else if(op=="pin"){
         if(previous!="attach"||asking()||!historyTools)return;
-        imageLane=lane;imageAt=pos;chatImage=false;chatAttached=true;playing=false;
+        imageLane=lane;imageAt=pos;chatImage=false;chatAttached=true;chatNearbyText=true;playing=false;
     }else if(op=="image"||op=="image0"||op=="image1"){
         if(asking())return;
         if(!visionEnabled){tell(L"请在模型配置中开启图片输入");return;}
@@ -233,7 +250,7 @@ void Model::askAction(string op){
         if(!historyTools&&!visionEnabled){tell(L"请在模型配置中开启工具调用或图片输入");return;}
         lane=m;playing=false;
         if(!historyTools){chatPop="attach";return;}
-        imageAt=pos;imageLane=m;chatImage=false;chatAttached=true;
+        imageAt=pos;imageLane=m;chatImage=false;chatAttached=true;chatNearbyText=false;
         if(chatDraft.empty())setDraft(L"这个画面里有什么？");
     }else if((op=="prev"||op=="next")&&t&&!asking()){
         auto latest=int(chats[chatIndex].size())-1;
@@ -241,7 +258,12 @@ void Model::askAction(string op){
         chatCursor=std::clamp(cursor+(op=="prev"?-1:1),0,latest);
         if(chatCursor==latest)chatCursor=-1;
         chatScroll=0;chatTrace=false;
-    }else if((op=="allow"||op=="remember")&&chatState=="confirm"&&t){
+    }else if((op=="see"||op=="skipVision")&&chatState=="confirm"&&t&&t->visualToken>0){
+        auto token=std::exchange(t->visualToken,int64_t{0});
+        t->answer.clear();chatScroll=0;chatTail=true;chatState="working";
+        t->status=op=="see"?L"正在读取画面":L"继续使用文字";
+        send(modelCommand("visualDecision","\"token\":"+std::to_string(token)+",\"allow\":"+(op=="see"?"true":"false")));
+    }else if((op=="allow"||op=="remember")&&chatState=="confirm"&&t&&!t->visualToken){
         if(op=="remember"&&(!t->canRemember||t->image))return;
         chatState="working";chatTail=true;t->started=ms();t->canRemember=false;t->answer.clear();chatScroll=0;
         send(approvedAsk(chatPayload,op=="remember"));
@@ -282,7 +304,13 @@ void Model::askAction(string op){
         t->follow=!t->follow;
         tell(t->follow?L"已加入本次回溯的跟进列表":L"已移除跟进");
     }else if(op=="trace"){chatTrace=!chatTrace;chatTail=false;}
-    else if(op.starts_with("ref")&&t){
+    else if(op.starts_with("seen/")&&t&&t->done&&!asking()){
+        int i=itemIndex(op,5);if(i<0||i>=int(t->views.size()))return;
+        const auto& frame=t->views[i];lane=frame.lane;move(frame.at);
+        if(frame.crop)pinned={frame.area};
+        else pinned.clear();
+        t->pick=-1;
+    }else if(op.starts_with("ref")&&t){
         int i=itemIndex(op,3);if(i<0||i>=int(t->refs.size()))return;
         const auto& ref=t->refs[i];lane=ref.lane;move(ref.t);pinned=ref.marks;t->pick=i;
     }else if(op=="expand"&&t){

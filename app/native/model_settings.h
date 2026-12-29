@@ -58,6 +58,8 @@ void Model::providerMessage(const Json& j){
         c.env=j["env"].boolean();c.tools=j["tools"].boolean(true);
         c.vision=j["vision"].boolean();c.thinking=j["thinking"].boolean();
         for(int n=0;n<6;++n)if(j["effort"].str()==efforts[n])c.effort=n;
+        for(int n=0;n<3;++n)if(j["visual"].str()==visualModes[n])c.visual=n;
+        for(int n=0;n<4;++n)if(j["quality"].str()==qualityModes[n])c.quality=n;
         if(kind=="modelSaved"){
             providerAction("cancel");tell(configuredModel.empty()?L"已关闭模型 · Ctrl + K 在本机搜索":L"已保存模型配置");
         }else if(c.env)c.note(L"已读取环境变量。保存后优先使用这里的配置。");
@@ -111,7 +113,10 @@ void Model::providerAction(const string& action){
         c.soulPage=true;c.originalSoul=c.input[5];c.soulScroll=0;c.soulFollow=true;
         providerFocus(5);return;
     }
-    if(action=="esc"&&!c.popup.empty()){c.popup.clear();return;}
+    if(action=="esc"&&!c.popup.empty()){
+        if(c.popup=="visual"||c.popup=="quality")focus="cfg/"+c.popup;
+        c.popup.clear();return;
+    }
     if(action=="cancel"||action=="esc"){
         ++providerId;c.eraseKey();c=ProviderEdit{};sheet=configReturn;
         pendingHigh=0;composition.clear();selecting=false;caret=chatDraft.size();focus.clear();return;
@@ -122,17 +127,25 @@ void Model::providerAction(const string& action){
     auto popup=std::exchange(c.popup,string{});
     c.showKey=false;c.field=-1;composition.clear();selecting=false;pendingHigh=0;
     if(action=="dismiss")return;
-    if(action=="effort"||action=="models"){
+    if(action=="effort"||action=="models"||action=="visual"||action=="quality"){
         if(popup==action)return;
+        if((action=="visual"||action=="quality")&&(!c.vision||!c.tools))return;
+        if(action=="quality"&&!c.visual)return;
         if(action=="models"&&c.models.empty()){providerAction("list");return;}
-        c.popup=action;c.offset=0;c.browse(action=="effort"?c.effort:0);return;
+        if(!c.pending.empty()){++providerId;c.pending.clear();c.note(L"");}
+        c.popup=action;c.offset=0;
+        c.browse(action=="visual"?c.visual:action=="quality"?c.quality:action=="effort"?c.effort:0);
+        return;
     }
     if(action.starts_with("choice")){
         int n=itemIndex(action,6);
         if(popup=="models"&&n>=0&&n<int(c.models.size())){
             if(c.input[2]!=c.models[n]){c.resetConfirmation();c.resetSoul();}
             c.input[2]=c.models[n];providerFocus(2);
-        }else if(popup=="effort"&&n>=0&&n<6)c.effort=n;
+        }else if(popup=="visual"&&n>=0&&n<3&&c.tools&&c.vision){
+            c.visual=n;c.alwaysChosen=n==2;
+        }else if(popup=="quality"&&n>=0&&n<4&&c.tools&&c.vision&&c.visual)c.quality=n;
+        else if(popup=="effort"&&n>=0&&n<6)c.effort=n;
         else return;
     }else if(action=="remove"){
         c.resetConfirmation();
@@ -166,6 +179,8 @@ void Model::providerAction(const string& action){
             ",\"context\":"+std::to_string(context)+",\"output\":"+std::to_string(output)+
             ",\"key\":"+quote(utf(c.input[1]));
         if(action=="save"){
+            args+=",\"visual\":"+quote(visualModes[c.visual])+",\"quality\":"+quote(qualityModes[c.quality]);
+            if(c.visual==2&&c.alwaysChosen&&c.tools&&c.vision)args+=",\"alwaysChosen\":true";
             args+=",\"soul\":"+quote(utf(c.input[5]))+",\"soulEdited\":"+tf(c.soulEdited);
         }
         c.saving=action=="save";c.pending=c.saving?"":action;

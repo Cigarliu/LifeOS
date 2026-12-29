@@ -195,6 +195,11 @@ static void qaStep(){
             configuration(R"({"type":"modelConfig","enabled":true,"base":"https://example.invalid/v1","model":"example-vision","hasKey":true,"tools":true,"vision":true,"thinking":true,"effort":"high","context":262144,"output":65536})");
             ensure(model.provider.input[1].empty(),"no saved key in screenshot");
             snap("model-editor");
+            model.act("cfg/visual");snap("model-visual");model.act("cfg/choice2");
+            model.act("cfg/quality");snap("model-quality");model.act("cfg/choice3");
+            ensure(model.provider.visual==2&&model.provider.alwaysChosen&&model.provider.quality==3,"explicit visual grant");
+            model.act("cfg/visual");model.act("cfg/choice1");model.act("cfg/quality");model.act("cfg/choice0");
+            surface.native();
             ensure(hasHit("cfg/soul"),"personal style in model settings");
             model.act("cfg/soul");replaceQuery(L"用中文回答，先给结论和可信时间。\r\n\r\n我提出技术判断时，请直接指出问题。\n信息不足时，说明还缺哪些证据。");
             ensure(model.provider.soulPage&&model.provider.input[5].find(L'\r')==wstring::npos,"multiline prompt normalization");
@@ -224,6 +229,11 @@ static void qaStep(){
             ensure(!hasHit("ask/remember")&&hasHit("ask/allow")&&hasHit("ask/stop"),"image has no persistent approval");
             model.act("ask/stop");
             ensure(model.chatEditing()&&model.chatDraft==L"帮我看一下这张图","decline returns to editable draft");
+            model.setDraft(L"这里是什么？");model.act("ask/send");
+            reply(R"("state":"confirm","visualToken":44,"text":"模型想查看主屏 12月28日 15:10:00 的画面。允许后，本轮可向 https://example.invalid 发送双屏范围内最多 6 张历史画面或局部。")");
+            snap("ask-visual-permission");
+            ensure(hasHit("ask/see")&&hasHit("ask/skipVision")&&!hasHit("ask/allow")&&!hasHit("ask/remember"),"only this turn or text only");
+            model.act("ask/skipVision");ensure(model.chatState=="working"&&!model.turn()->visualToken,"continue without pixels");model.act("ask/stop");
             model=std::move(restore);displays[0]=restoreDisplay;
             parityRendering=false;isolated=previousIsolated;
         }

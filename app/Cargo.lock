@@ -603,7 +603,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "lifeos"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -614,6 +614,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "tokio",
+ "tokio-util",
  "yoagent",
 ]
 

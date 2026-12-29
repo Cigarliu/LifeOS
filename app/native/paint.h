@@ -1079,7 +1079,7 @@ struct Surface {
       if(hover=="ask/attach"&&!model.visionEnabled)label=L"添加附近的文字";
       if(hover=="ask/attach"&&!model.historyTools)label=L"添加截图";
       if(hover=="ask/stop"&&model.chatState=="confirm")label=L"取消发送";
-      if(hover=="ask/detach"&&!model.chatImage)label=L"移除文字范围";
+      if(hover=="ask/detach"&&!model.chatImage)label=L"移除所选范围";
       if(hover=="ask/send"&&model.chatDraft.find_first_not_of(L" \r\n\t")==wstring::npos)label=L"请先输入问题";
       if(hover=="status"&&model.paused)label=L"已暂停记录";
       if(hover=="status"&&!model.error.empty())label=model.error;

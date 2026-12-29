@@ -28,6 +28,9 @@ pub struct Config {
     pub soul: String,
     pub tools: bool,
     pub vision: bool,
+    /// Independent of text confirmation and the user's manual attachment.
+    pub visual: String,
+    pub quality: String,
     pub thinking: bool,
     pub effort: String,
     pub context: u32,
@@ -45,6 +48,8 @@ impl Default for Config {
             soul: String::new(),
             tools: true,
             vision: false,
+            visual: "ask".into(),
+            quality: "auto".into(),
             thinking: false,
             effort: "auto".into(),
             context: 32768,
@@ -91,6 +96,7 @@ fn valid_model(model: &str) -> bool {
 impl Config {
     fn fields(&self) -> Value {
         json!({"base":self.base,"model":self.model,"soul":self.soul,"tools":self.tools,"vision":self.vision,
+            "visual":self.visual,"quality":self.quality,
             "thinking":self.thinking,"effort":self.effort,"context":self.context,
             "output":self.output,"enabled":self.enabled,"confirmText":self.confirm_text})
     }
@@ -145,6 +151,22 @@ impl Config {
         ) {
             return Err("请选择有效的推理强度。".into());
         }
+        // Older sealed profiles may already have vision and direct text
+        // enabled. Neither preference authorizes automatic image delivery.
+        let visual = match v.get("visual") {
+            None => "ask",
+            Some(_) => match field("visual")? {
+                s @ ("off" | "ask" | "always") => s,
+                _ => return Err("请选择有效的历史画面权限。".into()),
+            },
+        };
+        let quality = match v.get("quality") {
+            None => "auto",
+            Some(_) => match field("quality")? {
+                s @ ("auto" | "preview" | "detail" | "native") => s,
+                _ => return Err("请选择有效的画面清晰度。".into()),
+            },
+        };
         let context = size("context", prior.context)?;
         let output = size("output", prior.output)?;
         if !(4096..=2_000_000).contains(&context)
@@ -213,6 +235,8 @@ impl Config {
             output,
             tools: flag("tools", prior.tools)?,
             vision: flag("vision", prior.vision)?,
+            visual: visual.into(),
+            quality: quality.into(),
             thinking: flag("thinking", prior.thinking)?,
         })
     }
@@ -480,16 +504,29 @@ fn update_profile(root: &Path, v: &Value) -> Res<Config> {
     // A complete replacement can recover a bad profile without borrowing
     // credentials or a previous grant when decryption fails.
     let prior = read(root).unwrap_or_default();
-    let unchanged_grant = !prior.confirm_text
-        && v["base"] == prior.base
+    let unchanged_target = v["base"] == prior.base
         && v["model"] == prior.model
         && v["tools"] == prior.tools
         && v["vision"] == prior.vision
         && v["clearKey"] != true
         && v["key"].as_str().unwrap_or("").is_empty();
+    let unchanged_grant = !prior.confirm_text && unchanged_target;
+    let trusted_visual = prior.visual == "always" && unchanged_target;
     let mut c = Config::parse(v, prior, false, false)?;
     if !unchanged_grant && v["directTextChosen"] != true {
         c.confirm_text = true;
+    }
+    // A saved permission may survive unrelated edits, never a change of
+    // credentials, endpoint, model or capabilities. The editor only emits
+    // alwaysChosen on an explicit selection after the last such change.
+    if c.visual == "always"
+        && (!c.tools
+            || !c.vision
+            || c.base.is_empty()
+            || c.model.is_empty()
+            || (!trusted_visual && v["alwaysChosen"] != true))
+    {
+        c.visual = "ask".into();
     }
     save(root, &c).map_err(|_| "无法加密保存模型配置，请检查本地设置。")?;
     Ok(c)
@@ -639,6 +676,77 @@ mod tests {
     }
 
     #[test]
+    fn visual_grants_need_explicit_consent_and_follow_the_target() {
+        let temp = Temp::new();
+        let mut v = json!({"cmd":"modelSave","base":"https://example.invalid/v1","model":"demo",
+            "enabled":true,"key":"test-key","tools":true,"vision":true,"confirmText":false,
+            "directTextChosen":true});
+        // A legacy profile must not turn a text grant into a visual grant.
+        let old = Config::parse(&v, Config::default(), false, false).unwrap();
+        assert!(!old.confirm_text && old.vision && old.tools);
+        assert_eq!((old.visual.as_str(), old.quality.as_str()), ("ask", "auto"));
+        assert_eq!(temp.dispatch(v.clone())["visual"], "ask");
+        v["directTextChosen"] = json!(false);
+        v["key"] = json!("");
+        v["visual"] = json!("always");
+        assert_eq!(temp.dispatch(v.clone())["visual"], "ask");
+        v["alwaysChosen"] = json!(true);
+        v["quality"] = json!("native");
+        let reply = temp.dispatch(v.clone());
+        assert_eq!(reply["visual"], "always");
+        assert_eq!(reply["confirmText"], false);
+        assert!(reply.get("alwaysChosen").is_none());
+        v["alwaysChosen"] = json!(false);
+        let saved = read(&temp.0).unwrap();
+        assert_eq!(saved.visual, "always");
+        assert_eq!(saved.quality, "native");
+        for quality in ["preview", "detail", "native", "auto"] {
+            v["quality"] = json!(quality);
+            let reply = temp.dispatch(v.clone());
+            assert_eq!(reply["visual"], "always");
+            assert_eq!(read(&temp.0).unwrap().quality, quality);
+        }
+        for (field, changed) in [
+            ("model", json!("different")),
+            ("base", json!("https://example.invalid/v2")),
+            ("base", json!("https://example.invalid:8443/v1")),
+            ("key", json!("rotated")),
+            ("clearKey", json!(true)),
+            ("tools", json!(false)),
+            ("vision", json!(false)),
+        ] {
+            save(&temp.0, &saved).unwrap();
+            let mut edit = v.clone();
+            edit[field] = changed;
+            assert_eq!(temp.dispatch(edit)["visual"], "ask", "{field}");
+        }
+        // No escalation with a string flag or without both capabilities.
+        v["alwaysChosen"] = json!("true");
+        assert_eq!(temp.dispatch(v.clone())["visual"], "ask");
+        v["alwaysChosen"] = json!(true);
+        v["vision"] = json!(false);
+        assert_eq!(temp.dispatch(v.clone())["visual"], "ask");
+        v["vision"] = json!(true);
+        v["tools"] = json!(false);
+        assert_eq!(temp.dispatch(v.clone())["visual"], "ask");
+        v["tools"] = json!(true);
+        v["visual"] = json!("off");
+        assert_eq!(temp.dispatch(v.clone())["visual"], "off");
+        assert_eq!(temp.dispatch(json!({"cmd":"modelConfig"}))["visual"], "off");
+        for (key, bad) in [
+            ("visual", json!(true)),
+            ("visual", json!("all")),
+            ("quality", json!(null)),
+            ("quality", json!("original")),
+        ] {
+            let mut edit = v.clone();
+            edit[key] = bad;
+            assert_eq!(temp.dispatch(edit)["type"], "modelError");
+            assert_eq!(read(&temp.0).unwrap().visual, "off");
+        }
+    }
+
+    #[test]
     fn stale_or_cancelled_requests_cannot_change_the_profile() {
         let temp = Temp::new();
         let mut c = Config {
@@ -778,6 +886,8 @@ mod tests {
             confirm_text: true,
             tools: false,
             vision: true,
+            visual: "off".into(),
+            quality: "detail".into(),
             thinking: true,
             effort: "high".into(),
             context: 8192,

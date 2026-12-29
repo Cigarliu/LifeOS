@@ -8,7 +8,7 @@ using Microsoft::WRL::ComPtr;
 
 extern "C" UINT vision_jpeg(BYTE* bgr, UINT len, UINT width, UINT height,
                             BYTE* out, UINT capacity) noexcept {
-    if (!bgr || !out || !width || !height || width > 1440 || height > 1440 ||
+    if (!bgr || !out || !width || !height || width > 2160 || height > 2160 ||
         len != width * height * 3 || !capacity) return 0;
 
     // Device::open has already initialized COM/MF on this thread. Write to

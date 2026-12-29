@@ -1,6 +1,15 @@
 // Members of Model. Conversations have the lifetime of the open overlay.
 // No prompt, citation or task is serialized into the user's history.
+struct ViewedFrame {
+    int lane;
+    int64_t at;
+    bool crop;
+    Mark area;
+};
 struct AskTurn {
+    int64_t visualToken=0;
+    vector<ViewedFrame> views;
+    bool textOnly=false;
     wstring q,answer,provider,keyword;
     wstring status;
     vector<wstring> activity;
@@ -19,7 +28,7 @@ int chatCursor=-1,chatIndex=-1,chatScroll=0,chatLimit=0,chatScope=0;
 int64_t chatId=0;
 int imageLane=0;
 int64_t imageAt=0;
-bool chatImage=false,chatOpen=false,chatTrace=false,chatAttached=false;
+bool chatNearbyText=false,chatImage=false,chatOpen=false,chatTrace=false,chatAttached=false;
 int chatMenuScroll=0,chatMenuLimit=0;
 bool chatTail=false;
 string chatPop,chatState,chatPayload;
