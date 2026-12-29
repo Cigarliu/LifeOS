@@ -59,7 +59,19 @@ struct Run {
         if(rows.size()!=120||total()<120000)return {};
         const auto cpu=summarize(&Row::percent), ws=summarize(&Row::ws), commit=summarize(&Row::commit);
         const auto ten=worst(10000), minute=worst(60000);
-        const auto above=std::count_if(rows.begin(),rows.end(),[](auto& r){return r.percent>2;});
+        // Rank by the measured per-interval CPU rate, then account for the
+        // actual CPU time, including irregular wall intervals and idle samples.
+        auto ranked=rows;
+        std::stable_sort(ranked.begin(),ranked.end(),[](const Row& a,const Row& b){return a.percent>b.percent;});
+        double allMs=0,overMs=0,topMs=0;
+        size_t above=0;
+        for(size_t i=0;i<ranked.size();++i){
+            auto& r=ranked[i];
+            allMs+=r.cpuMs;
+            if(i<6)topMs+=r.cpuMs;
+            if(r.percent>2){++above;overMs+=r.cpuMs;}
+        }
+        auto share=[&](double part){return allMs>0?part*100/allMs:0.;};
         std::ostringstream out;
         out.imbue(std::locale::classic());
         out<<std::fixed<<std::setprecision(3)<<R"(<!doctype html><html lang="zh-CN"><meta charset="utf-8">
@@ -68,15 +80,19 @@ struct Run {
 <title>LifeOS · 后台占用实测</title>
 <style>body{max-width:940px;margin:32px auto;padding:0 18px;font:15px/1.7 system-ui,'Microsoft YaHei';color:#182940;background:#f6f8fc;font-variant-numeric:tabular-nums}
 h1{font-size:25px}h2,summary{font-weight:600;font-size:18px}small,p{color:#53667c}table{border-collapse:collapse;width:100%;background:white}th,td{padding:8px;border-bottom:1px solid #e3eaf2;text-align:right}th:first-child,td:first-child{text-align:left}th{background:#eaf0f7;position:sticky;top:0}svg{width:100%;background:white}text{fill:#53667c;font-size:12px}details{overflow:auto}summary{cursor:pointer}strong{color:#086f63}em,.over td:nth-child(4){color:#b14423;font-style:normal;font-weight:bold}</style>
-<h1>LifeOS 0.5.1 · 后台占用实测</h1>)";
-        out<<(cpu.mean<=2&&minute<=2?"<strong>CPU 达标</strong>":"<em>CPU 未达标</em>")
-           <<"　平均和最差连续 60 秒的 CPU 均须 ≤ 2%。<p>采样 "<<total()/1000
+<h1>LifeOS 0.5.2 · 后台占用实测</h1>)";
+        out<<(cpu.mean<=2&&minute<=2&&cpu.p95<=2?"<strong>CPU 达标</strong>":"<em>CPU 未达标</em>")
+           <<"　平均、最差连续 60 秒和逐秒 P95 均须 ≤ 2%。<br>"
+           <<(ws.mean<=120?"<strong>工作集达标</strong>":"<em>工作集未达标</em>")
+           <<"　平均工作集须 ≤ 120 MiB。<p>采样 "<<total()/1000
            <<" 秒 · "<<cores<<" 个逻辑处理器 · 120 次采样。仅统计同目录运行的 LifeOS.exe 本进程。</p>"
            <<"<table><tr><th>指标<th>时间加权均值<th>P95<th>峰值";
         auto line=[&](const char* name,Stats v){out<<"<tr><td>"<<name<<"<td>"<<v.mean<<"<td>"<<v.p95<<"<td>"<<v.peak;};
         line("CPU (%)",cpu);line("工作集 (MiB)",ws);line("私有提交 (MiB)",commit);
         out<<"</table><p>最差连续 10 秒 "<<ten<<"%　最差连续 60 秒 "<<minute
-           <<"%　单次超过 2% 的样本 "<<above<<" / 120（"<<above*100./120<<"%）</p>";
+           <<"%　单次超过 2% 的样本 "<<above<<" / 120（"<<above*100./120<<"%）</p>"
+           <<"<p>CPU 占用最高的 6 个样本消耗了进程 CPU 时间的 "<<share(topMs)
+           <<"%，超过 2% 的样本消耗了 "<<share(overMs)<<"%。两组样本可能重叠。</p>";
         double top=std::max(3.,std::ceil(cpu.peak));
         auto y=[&](double p){return 177-153*p/top;};
         out<<R"(<svg viewBox="0 0 860 211" role="img" aria-label="每秒 CPU 占用，橙色虚线为百分之二">
@@ -139,7 +155,7 @@ static bool snapshotTime(HANDLE h,uint64_t& ticks){
 }
 static bool save(const Path& folder,const std::string& text){
     if(text.empty())return false;
-    auto path=folder/L"LifeOS-051-background.html",temp=path;
+    auto path=folder/L"LifeOS-052-background.html",temp=path;
     temp+=L".tmp-"+std::to_wstring(GetCurrentProcessId());
     HANDLE file=CreateFileW(temp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(file==INVALID_HANDLE_VALUE)return false;
@@ -193,11 +209,14 @@ extern "C" int benchmark_background() noexcept {
 extern "C" int benchmark_background_test() noexcept {
     try {
         using namespace background;
-        Run a{8,{}},b{8,{}},c{8,{}};
+        Run a{8,{}},b{8,{}},c{8,{}},spikes{8,{}},idle{8,{}},boundary{8,{}};
         if(a.append(0,0,0,0)||a.append(2000,100,0,0)||!a.html().empty())return 1;
         for(int i=1;i<=120;i++){
             if(!a.append(i*1000.,i>70&&i<=80?960.:40.,122.,304.)||
-               !b.append(i*1000.,160.,80.,220.))return 2;
+               !b.append(i*1000.,160.,120.,220.)||
+               !spikes.append(i*1000.,i<=7?240.:0.,100.,200.)||
+               !boundary.append(i*1000.,i<=6?240.:0.,100.,200.)||
+               !idle.append(i*1000.,0.,120.1,200.))return 2;
             double end=i*1000.+(i%2?100.:0.);
             if(!c.append(end,(end-c.total())*.08,12.,30.))return 3;
         }
@@ -209,6 +228,15 @@ extern "C" int benchmark_background_test() noexcept {
         auto result=a.html();
         if(result.find("CPU 未达标")==std::string::npos||result.find("10 / 120")==std::string::npos||
            b.html().find("CPU 达标")==std::string::npos||result.find("<polyline")==std::string::npos)return 5;
+        if(spikes.worst(60000)>2||spikes.html().find("CPU 未达标")==std::string::npos||
+           spikes.html().find("工作集达标")==std::string::npos||
+           spikes.html().find("85.714%")==std::string::npos||
+           spikes.html().find("消耗了 100.000%")==std::string::npos||
+           boundary.html().find("CPU 达标")==std::string::npos||
+           b.html().find("工作集达标")==std::string::npos||
+           idle.html().find("工作集未达标")==std::string::npos||
+           idle.html().find("CPU 达标")==std::string::npos||
+           idle.html().find("CPU 时间的 0.000%")==std::string::npos)return 7;
 #ifdef _WIN32
         if(!sameFile(L"C:\\apps\\LifeOS.exe",L"c:\\APPS\\lifeos.exe")||
            sameFile(L"C:\\apps\\LifeOS.exe",L"C:\\other\\LifeOS.exe"))return 6;

@@ -39,6 +39,12 @@ struct Converter {
     ComPtr<ID3D11VideoProcessor> processor;
     ComPtr<ID3D11Texture2D> source, target;
     ComPtr<ID3D11VideoProcessorInputView> input;
+#ifdef LIFEOS_PLAYBACK
+    // A recorder with equal displays alternates between two already-live
+    // BGRA surfaces. Reuse both views, not two processors and NV12 targets.
+    ComPtr<ID3D11Texture2D> alternate;
+    ComPtr<ID3D11VideoProcessorInputView> alternateInput;
+#endif
     ComPtr<ID3D11VideoProcessorOutputView> output;
     UINT index = 0, width = 0, height = 0;
 
@@ -105,6 +111,12 @@ struct Converter {
 
     ID3D11Texture2D* frame(ID3D11Texture2D* texture) {
         if (!texture) throw std::runtime_error("D3D11 VideoProcessor input missing");
+#ifdef LIFEOS_PLAYBACK
+        if (alternate.Get() == texture) {
+            source.Swap(alternate);
+            input.Swap(alternateInput);
+        }
+#endif
         if (source.Get() != texture) {
             D3D11_TEXTURE2D_DESC desc{};
             texture->GetDesc(&desc);
@@ -116,6 +128,10 @@ struct Converter {
             ComPtr<ID3D11VideoProcessorInputView> next;
             check(video->CreateVideoProcessorInputView(texture,formats.Get(),&view,&next),
                   "BGRA input view");
+#ifdef LIFEOS_PLAYBACK
+            source.Swap(alternate);
+            input.Swap(alternateInput);
+#endif
             input = next;
             source = texture;
         }

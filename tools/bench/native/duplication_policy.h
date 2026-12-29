@@ -19,6 +19,17 @@ namespace lifeos {
         // skipping a desktop update. No block diff or CPU image readback.
         UINT size=info.TotalMetadataBufferSize;
         if(!size||size>4*1024*1024){++stats.missing;return;}
+        // A rare large invalidation must not permanently pin up to two
+        // multi-MiB buffers per screen. Keep reusing the usual small ones.
+        // Process the full metadata even when we will discard the storage.
+        struct Trim {
+            std::vector<DXGI_OUTDUPL_MOVE_RECT>& m;
+            std::vector<RECT>& d;
+            ~Trim(){
+                if(m.capacity()*sizeof(m[0])>65536)std::vector<DXGI_OUTDUPL_MOVE_RECT>{}.swap(m);
+                if(d.capacity()*sizeof(d[0])>65536)std::vector<RECT>{}.swap(d);
+            }
+        } trim{moves,dirty};
         moves.resize((size+sizeof(moves[0])-1)/sizeof(moves[0]));
         UINT m=0,n=0;
         HRESULT hr=api.GetFrameMoveRects(size,moves.data(),&m);

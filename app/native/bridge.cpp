@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <psapi.h>
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <shellapi.h>
@@ -21,8 +22,11 @@ extern "C" int protect_blob(int encrypt, const BYTE* p, unsigned len, BYTE** q) 
 }
 extern "C" void release_blob(BYTE* p){ LocalFree(p); }
 
-// Only an occasional OCR sample is copied to a staging texture.
-extern "C" int read_bgra(ID3D11Texture2D* tex, BYTE* out,int w,int h) {
+// The worker owns just an RGB24 snapshot. The staging resource is unmapped
+// immediately and never shared with the OCR thread. No resampling, YUV
+// conversion or alpha blending: these are the original BGR channels.
+static int read_pixels(ID3D11Texture2D* tex, BYTE* out,int w,int h,bool rgb) {
+    if(!tex||!out||w<=0||h<=0)return 0;
     D3D11_TEXTURE2D_DESC desc{};
     tex->GetDesc(&desc);
     if(desc.Width!=UINT(w)||desc.Height!=UINT(h)||desc.Format!=DXGI_FORMAT_B8G8R8A8_UNORM)return 0;
@@ -36,8 +40,34 @@ extern "C" int read_bgra(ID3D11Texture2D* tex, BYTE* out,int w,int h) {
     ctx->CopyResource(staging.Get(),tex);
     D3D11_MAPPED_SUBRESOURCE pixels{};
     if(FAILED(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&pixels)))return 0;
-    for(int y=0;y<h;++y) memcpy(out+size_t(y)*w*4,(BYTE*)pixels.pData+size_t(y)*pixels.RowPitch,w*4);
+    if(!pixels.pData||size_t(pixels.RowPitch)<size_t(w)*4){
+        ctx->Unmap(staging.Get(),0);
+        return 0;
+    }
+    for(int y=0;y<h;++y) {
+        const auto* src=static_cast<const BYTE*>(pixels.pData)+size_t(y)*pixels.RowPitch;
+        if(rgb){
+            auto* dst=out+size_t(y)*w*3;
+            for(int x=0;x<w;++x,src+=4,dst+=3){
+                dst[0]=src[2];dst[1]=src[1];dst[2]=src[0];
+            }
+        }else memcpy(out+size_t(y)*w*4,src,size_t(w)*4);
+    }
     ctx->Unmap(staging.Get(),0);
+    return 1;
+}
+extern "C" int read_bgra(ID3D11Texture2D* tex, BYTE* out,int w,int h) {
+    return read_pixels(tex,out,w,h,false);
+}
+extern "C" int read_rgb(ID3D11Texture2D* tex, BYTE* out,int w,int h) {
+    return read_pixels(tex,out,w,h,true);
+}
+extern "C" int resident_memory(double* mib){
+    PROCESS_MEMORY_COUNTERS_EX mem{};
+    mem.cb=sizeof(mem);
+    if(!mib||!GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem),sizeof(mem)))return 0;
+    mib[0]=double(mem.WorkingSetSize)/1048576.;
+    mib[1]=double(mem.PrivateUsage)/1048576.;
     return 1;
 }
 

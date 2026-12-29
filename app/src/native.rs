@@ -53,11 +53,14 @@ extern "C" {
     fn enc_frame(h: P, t: P, data: *mut *const u8, len: *mut i32, err: *mut u8, cap: i32) -> i32;
     fn enc_flush(h: P, data: *mut *const u8, len: *mut i32, err: *mut u8, cap: i32) -> i32;
     fn enc_close(h: P);
+    fn enc_release_packet(h: P);
     fn enc_poll(h: P, data: *mut *const u8, len: *mut i32, err: *mut u8, cap: i32) -> i32;
     fn dec_open(dev: P, w: i32, h: i32, hevc: i32, info: *mut u8, cap: i32) -> P;
     fn dec_frame(h: P, data: *const u8, n: i32, out: *mut u8, err: *mut u8, cap: i32) -> i32;
     fn dec_close(h: P);
     fn monitors() -> i32;
+    fn read_rgb(tex: P, out: *mut u8, w: i32, h: i32) -> i32;
+    #[cfg(test)]
     fn read_bgra(tex: P, out: *mut u8, w: i32, h: i32) -> i32;
     fn app_label(screen: i32, label: *mut u8, file: *mut u16);
     fn app_icon(file: *const u16, out: *mut u8) -> i32;
@@ -278,10 +281,37 @@ impl Desktop {
         Ok(c[0] > 0 || c[4] > 0)
     }
 }
+// One progressive BGRA -> NV12 blit target per device and size. The engine
+// thread serializes convert/submit and makeInput copies before returning.
+// Neither the capture texture nor the asynchronous MFT input is shared.
+struct Conversion {
+    device: P,
+    size: Size,
+    handle: Handle,
+}
 pub struct Codec {
     enc: Handle,
-    conv: Handle,
+    conv: Rc<Conversion>,
     pub info: String,
+}
+// Keep the exclusive borrow until SQLite has consumed the encrypted sample.
+// This prevents a second encoder call from replacing the packet mid-read.
+pub struct Packet<'a> {
+    codec: &'a mut Codec,
+    data: *const u8,
+    len: usize,
+}
+impl Packet<'_> {
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: next() returns the encoder-owned vector and its exact
+        // length on success. Its lifetime ends in Drop below.
+        unsafe { std::slice::from_raw_parts(self.data, self.len) }
+    }
+}
+impl Drop for Packet<'_> {
+    fn drop(&mut self) {
+        unsafe { enc_release_packet(self.codec.enc.0) }
+    }
 }
 impl Codec {
     pub fn force_key(&mut self) {
@@ -290,13 +320,22 @@ impl Codec {
         }
         unsafe { enc_force(self.enc.0) }
     }
-    pub fn open(d: &Device, (w, h): Size, hevc: bool) -> Res<Self> {
+    pub fn open(d: &Device, (w, h): Size, hevc: bool, peer: Option<&Self>) -> Res<Self> {
         let mut e = [0; 1024];
-        let conv = own(
-            unsafe { convert_new(d.dev, w, h, e.as_mut_ptr(), 1024) },
-            convert_free,
-            &e,
-        )?;
+        let conv =
+            if let Some(other) = peer.filter(|c| c.conv.device == d.dev && c.conv.size == (w, h)) {
+                other.conv.clone()
+            } else {
+                Rc::new(Conversion {
+                    device: d.dev,
+                    size: (w, h),
+                    handle: own(
+                        unsafe { convert_new(d.dev, w, h, e.as_mut_ptr(), 1024) },
+                        convert_free,
+                        &e,
+                    )?,
+                })
+            };
         let enc = own(
             unsafe { enc_open(d.dev, w, h, hevc as _, 82, e.as_mut_ptr(), 1024) },
             enc_close,
@@ -308,18 +347,31 @@ impl Codec {
         }
         Ok(Self { enc, conv, info })
     }
-    pub fn submit(&mut self, src: &Texture) -> Res<Option<Vec<u8>>> {
+    pub fn shared(&self) -> bool {
+        Rc::strong_count(&self.conv) > 1
+    }
+    pub fn restart(&mut self, d: &Device, hevc: bool) -> Res<()> {
+        // Release the drained MFT before opening another hardware session.
+        // enc_close(nullptr) is safe and enc_flush rejects a null handle.
+        drop(std::mem::replace(
+            &mut self.enc,
+            Handle(null_mut(), enc_close),
+        ));
+        *self = Self::open(d, self.conv.size, hevc, Some(self))?;
+        Ok(())
+    }
+    pub fn submit(&mut self, src: &Texture) -> Res<Option<Packet<'_>>> {
         let mut e = [0; 1024];
-        let t = unsafe { convert_frame(self.conv.0, src.ptr(), e.as_mut_ptr(), 1024) };
+        let t = unsafe { convert_frame(self.conv.handle.0, src.ptr(), e.as_mut_ptr(), 1024) };
         if t.is_null() {
             return Err(msg(&e));
         }
         self.packet(Some(t), false)
     }
-    pub fn poll(&mut self, drain: bool) -> Res<Option<Vec<u8>>> {
+    pub fn poll(&mut self, drain: bool) -> Res<Option<Packet<'_>>> {
         self.packet(None, drain)
     }
-    fn packet(&mut self, src: Option<P>, drain: bool) -> Res<Option<Vec<u8>>> {
+    fn packet(&mut self, src: Option<P>, drain: bool) -> Res<Option<Packet<'_>>> {
         let (mut data, mut len, mut e) = (null(), 0, [0; 1024]);
         let r = unsafe {
             match src {
@@ -334,12 +386,31 @@ impl Codec {
         if r != 1 || data.is_null() || len < 4 {
             return Err(format!("硬编输出失败 · {}", msg(&e)));
         }
-        Ok(Some(
-            unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec(),
-        ))
+        Ok(Some(Packet {
+            codec: self,
+            data,
+            len: len as usize,
+        }))
     }
 }
 impl Texture {
+    pub fn rgb(&self, (w, h): Size) -> Res<Vec<u8>> {
+        if !(2..=8192).contains(&w) || !(2..=8192).contains(&h) {
+            return Err("OCR 画面大小无效".into());
+        }
+        let n = w as usize * h as usize * 3;
+        let mut pixels = Vec::<u8>::new();
+        pixels
+            .try_reserve_exact(n)
+            .map_err(|_| "OCR 画面内存不足")?;
+        if unsafe { read_rgb(self.ptr(), pixels.as_mut_ptr(), w, h) } != 1 {
+            return Err("无法取出 OCR 画面".into());
+        }
+        // SAFETY: success initializes exactly w*h RGB triples with no padding.
+        unsafe { pixels.set_len(n) };
+        Ok(pixels)
+    }
+    #[cfg(test)]
     pub fn pixels(&self, (w, h): Size) -> Res<Vec<u8>> {
         let mut pixels = vec![0; w as usize * h as usize * 4];
         if unsafe { read_bgra(self.ptr(), pixels.as_mut_ptr(), w, h) } == 1 {
@@ -348,6 +419,27 @@ impl Texture {
             Err("无法取出 OCR 画面".into())
         }
     }
+}
+#[test]
+fn ocr_readback_preserves_every_channel_and_skips_row_padding() {
+    extern "C" {
+        fn texture_upload(p: P, t: P, pixels: *const u8, w: i32);
+    }
+    let dev = Device::open(true).unwrap();
+    let size = (18, 7);
+    let tex = dev.alloc(size).unwrap();
+    let mut bgra = Vec::new();
+    let mut rgb = Vec::new();
+    for i in 0..126u8 {
+        let (r, g, b) = (i, 255 - i, i ^ 0x5a);
+        bgra.extend([b, g, r, if i % 2 == 0 { 0 } else { 255 }]);
+        rgb.extend([r, g, b]);
+    }
+    unsafe { texture_upload(dev.p.0, tex.ptr(), bgra.as_ptr(), size.0) };
+    assert_eq!(tex.pixels(size).unwrap(), bgra);
+    assert_eq!(tex.rgb(size).unwrap(), rgb);
+    assert!(tex.rgb((16, 7)).is_err());
+    assert!(tex.rgb((-1, 7)).is_err());
 }
 pub struct Decoder {
     handle: Handle,

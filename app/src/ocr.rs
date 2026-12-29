@@ -2,6 +2,7 @@
 //! All coordinates are half-open in original screen pixels.
 use crate::inference::Session;
 use lifeos::Res;
+#[cfg(test)]
 use qppocr::{Engine, ModelSource, Tier};
 use std::time::Instant;
 
@@ -86,7 +87,16 @@ fn weights(input: &[u8], len: usize, size: usize) -> Res<Vec<u8>> {
     }
     Err("内置识别模型长度不符".into())
 }
-pub(crate) fn load() -> Res<Engine> {
+pub(crate) fn models() -> Res<(Vec<u8>, Vec<u8>, String)> {
+    Ok((
+        weights(DET, 2712312, 9880512)?,
+        weights(REC, 1254199, 4462639)?,
+        DICT.to_owned(),
+    ))
+}
+// The unmodified 0.5.1 builder is retained only as a QA reference.
+#[cfg(test)]
+fn reference() -> Res<Engine> {
     Engine::builder()
         .tier(Tier::Tiny)
         .threads(1)
@@ -179,7 +189,7 @@ impl Rect {
         common > 0 && common * 2 >= self.area().max(x.area())
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Line {
     rect: Rect,
     text: String,
@@ -188,38 +198,78 @@ struct Line {
     signature: u64,
 }
 
+enum Pixels<'a> {
+    Bgra(&'a [u8]),
+    Rgb(qppocr::Image),
+}
 struct Frame<'a> {
     all: Rect,
-    pixels: &'a [u8],
+    pixels: Pixels<'a>,
 }
 impl<'a> Frame<'a> {
-    fn new((w, h): (i32, i32), pixels: &'a [u8]) -> Res<Self> {
+    fn bounds((w, h): (i32, i32), bytes: usize, channels: i32) -> Res<Rect> {
         if !(8..=16384).contains(&w)
             || !(8..=16384).contains(&h)
             || w * h > 36_000_000
-            || pixels.len() != (w * h * 4) as usize
+            || bytes != (w * h * channels) as usize
         {
             return Err("OCR 画面尺寸无效".into());
         }
-        Ok(Self {
-            all: Rect {
-                l: 0,
-                t: 0,
-                r: w as usize,
-                b: h as usize,
-            },
-            pixels,
+        Ok(Rect {
+            l: 0,
+            t: 0,
+            r: w as usize,
+            b: h as usize,
         })
     }
+    fn new(size: (i32, i32), pixels: &'a [u8]) -> Res<Self> {
+        Ok(Self {
+            all: Self::bounds(size, pixels.len(), 4)?,
+            pixels: Pixels::Bgra(pixels),
+        })
+    }
+    fn rgb(size: (i32, i32), pixels: Vec<u8>) -> Res<Self> {
+        let all = Self::bounds(size, pixels.len(), 3)?;
+        let image = qppocr::rgb_from_bytes(all.r as u32, all.b as u32, pixels)
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            all,
+            pixels: Pixels::Rgb(image),
+        })
+    }
+    fn channels(&self) -> usize {
+        match self.pixels {
+            Pixels::Bgra(_) => 4,
+            Pixels::Rgb(_) => 3,
+        }
+    }
     fn rows(&self, rect: Rect) -> impl Iterator<Item = &[u8]> {
-        let stride = self.all.r * 4;
-        self.pixels[rect.t * stride..rect.b * stride]
+        let channels = self.channels();
+        let stride = self.all.r * channels;
+        let pixels = match &self.pixels {
+            Pixels::Bgra(p) => *p,
+            Pixels::Rgb(image) => &image.data,
+        };
+        pixels[rect.t * stride..rect.b * stride]
             .chunks_exact(stride)
-            .map(move |s| &s[rect.l * 4..rect.r * 4])
+            .map(move |s| &s[rect.l * channels..rect.r * channels])
     }
     fn signature(&self, tile: Rect) -> u64 {
         let mut sig = 0x9e3779b97f4a7c15u64;
         for row in self.rows(tile) {
+            // The same fingerprint as the original BGRA path, including
+            // the final unpaired pixel in odd-width tiles and text boxes.
+            if self.channels() == 3 {
+                let mut pairs = row.chunks_exact(6);
+                for p in &mut pairs {
+                    let pair = u64::from_le_bytes([p[2], p[1], p[0], 0, p[5], p[4], p[3], 0]);
+                    sig = (sig.rotate_left(17) ^ pair).wrapping_mul(0x9e3779b185ebca87);
+                }
+                if let &[r, g, b] = pairs.remainder() {
+                    sig = sig.rotate_left(17) ^ u64::from(u32::from_le_bytes([b, g, r, 0]));
+                }
+                continue;
+            }
             // Two BGR pixels at once. Some desktops vary only the alpha byte.
             let mut pairs = row.chunks_exact(8);
             for p in &mut pairs {
@@ -291,7 +341,7 @@ impl<'a> Frame<'a> {
         }
         let mut columns = vec![(255u8, 0u8); w];
         for row in self.rows(r) {
-            for ((lo, hi), px) in columns.iter_mut().zip(row.chunks_exact(4)) {
+            for ((lo, hi), px) in columns.iter_mut().zip(row.chunks_exact(self.channels())) {
                 let v = ((u16::from(px[0]) + 2 * u16::from(px[1]) + u16::from(px[2])) / 4) as u8;
                 *lo = (*lo).min(v);
                 *hi = (*hi).max(v);
@@ -346,13 +396,27 @@ impl<'a> Frame<'a> {
         }
     }
     fn read(&self, engine: &mut Session, roi: Rect) -> Res<Vec<Line>> {
-        let mut data = Vec::with_capacity(roi.area() * 3);
-        for row in self.rows(roi) {
-            for p in row.chunks_exact(4) {
-                data.extend_from_slice(&[p[2], p[1], p[0]])
+        // Full automatic scans borrow the owned RGB readback in place.
+        // Only incremental crops and the BGRA manual path need a copy.
+        let result = match &self.pixels {
+            Pixels::Rgb(image) if self.all == roi => engine.read(image)?,
+            _ => {
+                let mut data = Vec::with_capacity(roi.area() * 3);
+                for row in self.rows(roi) {
+                    if self.channels() == 3 {
+                        data.extend_from_slice(row);
+                    } else {
+                        for p in row.chunks_exact(4) {
+                            data.extend_from_slice(&[p[2], p[1], p[0]]);
+                        }
+                    }
+                }
+                let crop =
+                    qppocr::rgb_from_bytes((roi.r - roi.l) as u32, (roi.b - roi.t) as u32, data)
+                        .map_err(|e| e.to_string())?;
+                engine.read(&crop)?
             }
-        }
-        let result = engine.run((roi.r - roi.l) as u32, (roi.b - roi.t) as u32, data)?;
+        };
         Ok(result
             .into_iter()
             .filter_map(|line| {
@@ -501,8 +565,13 @@ impl Scanner {
         pixels: &[u8],
         manual: bool,
     ) -> Res<Output> {
+        self.scan_frame(lane, Frame::new(size, pixels)?, manual)
+    }
+    pub fn scan_rgb(&mut self, lane: usize, size: (i32, i32), pixels: Vec<u8>) -> Res<Output> {
+        self.scan_frame(lane, Frame::rgb(size, pixels)?, false)
+    }
+    fn scan_frame(&mut self, lane: usize, frame: Frame<'_>, manual: bool) -> Res<Output> {
         let start = Instant::now();
-        let frame = Frame::new(size, pixels)?;
         let mut scratch = Cache::default();
         let cache = if manual {
             &mut scratch
@@ -620,6 +689,101 @@ pub fn verify(gray: &[u8], expected: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_rgb_covers_the_same_pixels_and_uses_its_input_buffer() {
+        let rgb = (0..97 * 83 * 3)
+            .map(|i| (i * 137) as u8)
+            .collect::<Vec<_>>();
+        let mut bgra = Vec::new();
+        for p in rgb.chunks_exact(3) {
+            bgra.extend_from_slice(&[p[2], p[1], p[0], p[1]]);
+        }
+        let base = Frame::new((97, 83), &bgra).unwrap();
+        let ptr = rgb.as_ptr();
+        let packed = Frame::rgb((97, 83), rgb).unwrap();
+        assert_eq!(packed.rows(packed.all).next().unwrap().as_ptr(), ptr);
+        assert_eq!(base.tiles(&[]), packed.tiles(&[]));
+        let line = Rect {
+            l: 7,
+            t: 3,
+            r: 84,
+            b: 27,
+        };
+        assert_eq!(base.signature(line), packed.signature(line));
+        assert!(Frame::rgb((97, 83), vec![0; 97 * 83 * 3 - 1]).is_err());
+        assert!(Frame::rgb((i32::MAX, 83), vec![]).is_err());
+    }
+
+    #[test]
+    #[ignore = "compare embedded models in optimized builds"]
+    fn paced_model_parity() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let mut reference = Scanner {
+            engine: Some(Session::Reference(reference().unwrap())),
+            ..Default::default()
+        };
+        let mut paced = Scanner::default();
+        let mut rgb = Vec::new();
+        for &c in include_bytes!("../qa/samples/desk.gray") {
+            rgb.extend_from_slice(&[c, c, c]);
+        }
+        // Invalidating a job must not publish a partial hash or poison
+        // the next model invocation, even if the image is identical.
+        let (cancelled, _) =
+            crate::budget::paced(16, |_| false, || paced.scan_rgb(0, (512, 384), rgb.clone()));
+        assert!(cancelled.is_err());
+        assert!(paced.screens[0].hashes.is_empty() && paced.screens[0].lines.is_empty());
+        for kind in ["全屏", "复用", "增量"] {
+            if kind == "增量" {
+                for row in rgb.chunks_exact_mut(512 * 3).skip(80).take(48) {
+                    row[100 * 3..].fill(255);
+                }
+            }
+            let mut bgra = Vec::new();
+            for p in rgb.chunks_exact(3) {
+                bgra.extend_from_slice(&[p[2], p[1], p[0], 255]);
+            }
+            let prev = reference.scan(0, (512, 384), &bgra, false).unwrap();
+            let checkpoints = Arc::new(AtomicUsize::new(0));
+            let count = checkpoints.clone();
+            let (v, wait) = crate::budget::paced(
+                16,
+                move |d| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(d);
+                    true
+                },
+                || paced.scan_rgb(0, (512, 384), rgb.clone()),
+            );
+            let v = v.unwrap();
+            let points = checkpoints.load(Ordering::Relaxed);
+            println!(
+                "{kind} reference {}ms / paced {}ms ({wait}ms yielded, {points} checkpoints), {} lines, {} chars",
+                prev.ms, v.ms, v.boxes.len(), v.chars.iter().map(Vec::len).sum::<usize>()
+            );
+            assert_eq!(v.kind, kind);
+            assert_eq!(v.kind, prev.kind);
+            assert_eq!(v.text, prev.text);
+            assert_eq!(v.boxes, prev.boxes);
+            assert_eq!(v.chars, prev.chars);
+            assert_eq!((v.retried, v.improved), (prev.retried, prev.improved));
+            // Includes raw pixel bounds, exact confidence scores and
+            // per-line signatures, before position encoding in SQLite.
+            assert_eq!(paced.screens[0].lines, reference.screens[0].lines);
+            assert_eq!(paced.screens[0].hashes, reference.screens[0].hashes);
+            assert_eq!(v.text.contains("验收报告"), kind != "增量");
+            assert!(v.text.contains("卫通链路"));
+            if kind == "全屏" {
+                assert!(points >= 16 + v.boxes.len() && wait > 0);
+            } else if kind == "复用" {
+                assert_eq!(wait, 0);
+            }
+        }
+    }
+
     #[test]
     fn align_only_when_pixels_confirm_character_boundaries() {
         let mut pixels = vec![255; 32 * 16 * 4];

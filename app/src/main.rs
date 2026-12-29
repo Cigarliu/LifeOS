@@ -8,6 +8,8 @@ mod border;
 mod budget;
 #[cfg(windows)]
 mod capture;
+#[cfg(all(windows, feature = "acceptance"))]
+mod coverage;
 #[cfg(any(windows, test))]
 mod db;
 #[cfg(any(windows, test))]
@@ -56,6 +58,8 @@ fn main() {
         std::process::exit(unsafe { benchmark_background_test() });
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--stress")) {
         std::process::exit(resident::measure(true));
+    } else if mode.as_deref() == Some(std::ffi::OsStr::new("--coverage")) {
+        std::process::exit(coverage::run());
     } else {
         std::process::exit(2);
     }

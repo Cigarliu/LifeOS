@@ -34,6 +34,17 @@ extern "C" int test_dda_policy(){
     if(run().missing!=1)return 5;
     source.code=DXGI_ERROR_ACCESS_LOST;
     try{run();return 6;}catch(const winrt::hresult_error& e){if(e.code()!=DXGI_ERROR_ACCESS_LOST)return 7;}
+    source.code=S_OK;
+    source.rect=8192*sizeof(RECT);
+    info.TotalMetadataBufferSize=source.move+source.rect;
+    auto big=run();
+    if(big.moves!=1||big.rects!=8192||big.missing||move.capacity()||dirty.capacity())return 8;
+    source.code=DXGI_ERROR_MORE_DATA;
+    if(run().missing!=1||move.capacity()||dirty.capacity())return 9;
+    source.code=S_OK;
+    source.rect=sizeof(RECT);
+    info.TotalMetadataBufferSize=source.move+source.rect;
+    if(run().rects!=1||!move.capacity()||!dirty.capacity())return 10;
     return 0;
 }
 

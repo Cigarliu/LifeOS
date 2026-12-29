@@ -41,6 +41,7 @@ fn main() {
     println!("cargo:rerun-if-changed=qa");
     if std::env::var_os("CARGO_FEATURE_ACCEPTANCE").is_some() {
         b.define("LIFEOS_ACCEPTANCE", None);
+        b.file("qa/coverage.cpp");
     }
     b.cpp(true)
         .flag("/std:c++20")

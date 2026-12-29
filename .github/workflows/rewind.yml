@@ -1,13 +1,17 @@
-name: LifeOS 0.5.2 decoder verification
+name: LifeOS Native 0.5.2
 on:
   push:
     branches: [feature/native-052]
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  decode:
+  windows:
     runs-on: windows-2025
-    timeout-minutes: 10
+    timeout-minutes: 24
     defaults:
       run:
         working-directory: app
@@ -23,5 +27,96 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "app"
-      - name: Verify AVC output against independent decoded frames
-        run: cargo test --locked --bin lifeos native_surface_seek_cache_cancel_and_pinned_pair -- --nocapture
+          cache-on-failure: true
+      - name: Audit native dependencies and OCR assets
+        run: |
+          ./qa/check-model.ps1
+          if (Test-Path ui/index.html) {throw 'Legacy UI present'}
+          $matchesFound=Get-ChildItem native,src,build.rs,Cargo.toml -Recurse -File | Select-String 'WebView2|window.chrome.webview|WebView2Loader'
+          if ($matchesFound) { $matchesFound; throw 'Unexpected browser dependency' }
+          cargo fmt --check
+          if ($LASTEXITCODE) {exit 1}
+      - name: Build portable x64 and verify binary budget
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE) {exit 1}
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item target/release/lifeos.exe release/LifeOS.exe
+          $bytes=[IO.File]::ReadAllBytes((Resolve-Path release/LifeOS.exe))
+          $exe=[Text.Encoding]::UTF8.GetString($bytes)
+          $wide=[Text.Encoding]::Unicode.GetString($bytes)
+          if ($exe -match 'WebView2|window.chrome.webview|window.sampleFrames|mock_desktop|LIFEOS_TEST_WELCOME' -or $wide -match 'WebView2') {throw 'Unexpected browser or test components'}
+          if (!$exe.Contains('DCompositionCreateDevice') -or !$exe.Contains('DWriteCreateFactory')) {throw 'Missing native imports'}
+          $n=$bytes.Length
+          Write-Host "Native LifeOS binary bytes = $n"
+          "Portable x64 $n bytes. 0.4.5 budget 5532160 bytes" >> $env:GITHUB_STEP_SUMMARY
+          Copy-Item README.md,GATES.md,model/NOTICE.txt,model/LICENSE.txt release/
+          "$env:GITHUB_SHA" | Set-Content -Encoding ascii release/COMMIT
+          ./qa/check-package.ps1
+      - name: Windows Rust, SQLite, DPAPI, GPU decode and native hotkey tests
+        run: |
+          cargo test --locked --release -- --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          cargo test --locked --release --bin lifeos real_dual_index -- --ignored --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          cargo test --locked --release --bin lifeos paced_model_parity -- --ignored --nocapture
+          if ($LASTEXITCODE) {exit 1}
+      - name: Native acceptance and isolated consent cases
+        run: |
+          python -m pip install --disable-pip-version-check imageio-ffmpeg pillow numpy
+          if ($LASTEXITCODE) {exit 1}
+          python qa/prepare-scenes.py
+          if ($LASTEXITCODE) {exit 1}
+          $env:CARGO_TARGET_DIR=(Join-Path $pwd 'target/acceptance')
+          cargo test --release --locked --features acceptance --bin lifeos coverage_reference -- --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          foreach ($mode in @('cancel','close','escape','dda','wgc')) {
+            $env:LIFEOS_TEST_WELCOME=$mode
+            cargo test --release --locked --features acceptance --bin lifeos native_welcome -- --ignored --nocapture
+            if ($LASTEXITCODE) {exit 1}
+          }
+          cargo test --release --locked --features acceptance --bin lifeos native_ui_roundtrip -- --ignored --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          cargo test --release --locked --features acceptance --bin lifeos native_open_timeout -- --ignored --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          cargo build --release --locked --features acceptance
+          if ($LASTEXITCODE) {exit 1}
+      - name: Check visual evidence
+        run: |
+          python -X utf8 qa/compare-parity.py --check-scenes target/parity
+          if ($LASTEXITCODE) {exit 1}
+          python -X utf8 qa/validate-visual.py target/evidence
+          if ($LASTEXITCODE) {exit 1}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Native-UI-evidence
+          path: |
+            app/target/evidence/*
+            app/target/tray.png
+            app/target/parity/*.png
+          if-no-files-found: warn
+      - name: Gate production size and assemble hardware acceptance kit
+        run: |
+          if ((Get-Item release/LifeOS.exe).Length -gt 5532160) {throw '0.4.5 size ceiling exceeded'}
+          New-Item -ItemType Directory -Force target/hardware | Out-Null
+          Copy-Item release/LifeOS.exe,release/COMMIT,qa/RUN.cmd,qa/STRESS.cmd,qa/BACKGROUND.cmd,qa/COVERAGE.cmd,model/NOTICE.txt,model/LICENSE.txt target/hardware/
+          Copy-Item target/acceptance/release/lifeos.exe target/hardware/LifeOS-QA.exe
+          Get-ChildItem target/hardware -File | ForEach-Object { "$((Get-FileHash $_).Hash.ToLowerInvariant())  $($_.Name)" } | Set-Content -Encoding ascii target/hardware/SHA256SUMS.txt
+      - name: Verify read-only measurement on an isolated dual-track archive
+        run: ./qa/check-measure.ps1
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('app/target/ci-measurement.html') != ''
+        with:
+          name: Synthetic-playback-smoke
+          path: app/target/ci-*.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LifeOS-0.5.2-Windows-x64
+          path: app/release/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LifeOS-0.5.2-Hardware-QA
+          path: app/target/hardware/*
+          if-no-files-found: error

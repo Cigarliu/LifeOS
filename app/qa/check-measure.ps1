@@ -5,7 +5,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $fixture = Join-Path $root 'target/fixture'
 $history = Join-Path $fixture 'LifeOS/Rewind/history.db'
 $binary = (Resolve-Path (Join-Path $root 'target/hardware/LifeOS-QA.exe')).Path
-$output = Join-Path $fixture 'LifeOS-051-results.html'
+$output = Join-Path $fixture 'LifeOS-052-results.html'
 $destination = Join-Path $root 'target/ci-measurement.html'
 if (Test-Path -LiteralPath $fixture) {throw 'Refusing to reuse an existing test profile'}
 $previousTarget = $env:CARGO_TARGET_DIR
@@ -64,9 +64,9 @@ try {
     }
     Move-Item -LiteralPath $output -Destination $destination -Force
     Invoke-LifeOSTest '--stress'
-    $stress = Join-Path $fixture 'LifeOS-051-stress.html'
+    $stress = Join-Path $fixture 'LifeOS-052-stress.html'
     $report = [IO.File]::ReadAllText($stress, [Text.UTF8Encoding]::new($false,$true))
-    foreach ($expected in @('已完成双屏实测','最长双屏重叠 1860.0 s','就绪 · 100 个样本','时间轴就绪 · 100 个样本','双屏拖动 · 40 个样本','隔离压力测试','DPAPI 解密均值')) {
+    foreach ($expected in @('已完成双屏实测','最长双屏重叠 1860.0 s','就绪 · 100 个样本','时间轴就绪 · 100 个样本','双屏拖动 · 40 个样本','隔离压力测试','DPAPI 解密均值','双屏拖动私有提交峰值','持续回放私有提交峰值','解码回退重试','顺序续解','相对逐帧重解少送')) {
         if (!$report.Contains($expected)) {throw "Missing stress evidence for $expected"}
     }
     if ((Get-FileHash -LiteralPath $history -Algorithm SHA256).Hash -ne $hash) {throw 'Isolation violated'}

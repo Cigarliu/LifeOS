@@ -16,54 +16,121 @@ extern "C" {
     #[link_name = "monitors"]
     fn monitor_count() -> i32;
     fn battery_watts() -> f64;
+    fn resident_memory(mib: *mut f64) -> i32;
 }
 pub use crate::indexing::Indexer;
+fn footprint() -> Option<[f64; 2]> {
+    let mut mib = [0.; 2];
+    (unsafe { resident_memory(mib.as_mut_ptr()) } == 1).then_some(mib)
+}
 struct Stream {
     codec: Codec,
     tex: Rc<Texture>,
     size: Size,
     hevc: bool,
+    idr_request: i64,
+    stored: Stored,
+}
+// The FIFO stays separate from the MFT so that we can borrow an encoded
+// packet without cloning it or holding onto its allocation between ticks.
+#[derive(Default)]
+struct Stored {
     pending: VecDeque<Sample>,
     previous: Option<i64>,
     key: Option<i64>,
-    idr_request: i64,
     video_bytes: u64,
     committed: u64,
 }
-impl Stream {
-    fn new(device: &Device, size: Size, hevc: bool) -> Res<Self> {
-        // A machine must have a Windows decoder for the codec it will record.
-        drop(Decoder::open(device, size, hevc)?);
-        Ok(Self {
-            codec: Codec::open(device, size, hevc)?,
-            tex: device.alloc(size)?,
-            size,
-            hevc,
-            pending: VecDeque::new(),
-            previous: None,
-            key: None,
-            idr_request: 0,
-            video_bytes: 0,
-            committed: 0,
-        })
-    }
-    fn packet(&mut self, db: &Archive, pkt: Vec<u8>) -> Res<()> {
+impl Stored {
+    fn packet(&mut self, db: &Archive, pkt: &[u8]) -> Res<()> {
         let s = self.pending.pop_front().ok_or("硬编输出与采样数不一致")?;
-        if is_idr(&pkt, self.hevc) {
+        if is_idr(pkt, s.hevc) {
             self.key = Some(s.t)
         }
         let key = self.key.ok_or("首包没有可独立解码的 IDR")?;
-        db.store(&s, key, self.previous, &pkt)?;
+        db.store(&s, key, self.previous, pkt)?;
         self.committed += 1;
         self.video_bytes += pkt.len() as u64;
         self.previous = Some(s.t);
         Ok(())
     }
+}
+#[test]
+fn independent_pending_frames_roundtrip_after_input_release() {
+    let db = Archive::open(std::path::Path::new(":memory:")).unwrap();
+    let source = [
+        crate::resident::stress_packets(0).unwrap(),
+        crate::resident::stress_packets(1).unwrap(),
+    ];
+    let mut queues = [Stored::default(), Stored::default()];
+    // Queue both streams before the first callback. Interleave output in
+    // reverse monitor order and destroy each borrowed buffer immediately.
+    for (lane, samples) in source.iter().enumerate() {
+        for n in 0..samples.len() as i64 {
+            let t = 1000 + 2000 * n;
+            queues[lane].pending.push_back(Sample {
+                m: lane as i64,
+                t,
+                until: t + 2000,
+                app: 1,
+                size: (128, 96),
+                hevc: false,
+            });
+        }
+    }
+    for index in 0..source[0].len().max(source[1].len()) {
+        for lane in [1, 0] {
+            if let Some(bytes) = source[lane].get(index) {
+                let mut packet = bytes.to_vec();
+                queues[lane].packet(&db, &packet).unwrap();
+                packet.fill(0);
+            }
+        }
+    }
+    for (m, stored) in queues.iter_mut().enumerate() {
+        let expected = &source[m];
+        assert_eq!(stored.committed, expected.len() as u64);
+        assert_eq!(
+            stored.video_bytes,
+            expected.iter().map(|p| p.len() as u64).sum::<u64>()
+        );
+        assert!(stored.pending.is_empty());
+        assert!(stored.packet(&db, expected[0]).is_err());
+        let lane = m as i64;
+        let end = 1000 + 2000 * expected.len() as i64;
+        let clip = db.clip(lane, end - 1).unwrap();
+        assert_eq!(clip.key, 1000);
+        assert_eq!(clip.t, end - 2000);
+        assert!(db.clip(lane, end).is_err());
+        let mut i = 0;
+        db.packets(lane, &clip, |data, last| {
+            assert!(data == expected[i]);
+            i += 1;
+            assert_eq!(last, i == expected.len());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(i, expected.len());
+    }
+}
+impl Stream {
+    fn new(device: &Device, size: Size, hevc: bool, peer: Option<&Self>) -> Res<Self> {
+        // A machine must have a Windows decoder for the codec it will record.
+        drop(Decoder::open(device, size, hevc)?);
+        Ok(Self {
+            codec: Codec::open(device, size, hevc, peer.map(|s| &s.codec))?,
+            tex: device.alloc(size)?,
+            size,
+            hevc,
+            idr_request: 0,
+            stored: Stored::default(),
+        })
+    }
     fn pump(&mut self, db: &Archive, drain: bool) -> Res<()> {
         while let Some(packet) = self.codec.poll(drain)? {
-            self.packet(db, packet)?
+            self.stored.packet(db, packet.bytes())?
         }
-        if drain && !self.pending.is_empty() {
+        if drain && !self.stored.pending.is_empty() {
             return Err("编码器排空后缺包".into());
         }
         Ok(())
@@ -78,24 +145,25 @@ impl Stream {
     ) -> Res<bool> {
         let active = desktop.take(i, self.tex.clone())?;
         if !active && self.idr_request != 0 {
-            if let Some(s) = self.pending.back_mut() {
+            if let Some(s) = self.stored.pending.back_mut() {
                 s.until = t + 2000
-            } else if let Some(p) = self.previous {
+            } else if let Some(p) = self.stored.previous {
                 db.extend(i as _, p, t + 2000)?;
             }
             return Ok(false);
         }
         // If a driver ignores the key request, begin a new encoder stream rather than allow an unbounded chain.
         if self
+            .stored
             .key
             .is_some_and(|key| self.idr_request > key && t - self.idr_request >= 4000)
         {
             self.pump(db, true)?;
-            if self.key.is_some_and(|key| self.idr_request > key) {
-                self.codec = Codec::open(device, self.size, self.hevc)?;
-                self.key = None;
-                self.idr_request = t;
-            }
+            // Drain is terminal, even if the requested IDR arrived during
+            // the drain. Never try to submit to a drained hardware MFT.
+            self.codec.restart(device, self.hevc)?;
+            self.stored.key = None;
+            self.idr_request = t;
         }
         if self.idr_request != 0 && t - self.idr_request >= 60000 {
             self.codec.force_key();
@@ -104,11 +172,11 @@ impl Stream {
         if self.idr_request == 0 {
             self.idr_request = t
         }
-        if self.pending.len() > 32 {
+        if self.stored.pending.len() > 32 {
             return Err("硬件编码队列未返回数据".into());
         }
         let app = native::app(db, i)?;
-        self.pending.push_back(Sample {
+        self.stored.pending.push_back(Sample {
             m: i as _,
             t,
             until: t + 2000,
@@ -117,7 +185,7 @@ impl Stream {
             hevc: self.hevc,
         });
         if let Some(pkt) = self.codec.submit(&self.tex)? {
-            self.packet(db, pkt)?
+            self.stored.packet(db, pkt.bytes())?
         }
         Ok(true)
     }
@@ -130,6 +198,7 @@ pub struct Recorder {
     next: Instant,
     last_poll: Instant,
     start: Instant,
+    memory: [Option<[f64; 2]>; 2],
     cpu: f64,
     budget: crate::budget::Budget,
     cpu_at: Instant,
@@ -160,6 +229,7 @@ fn pct(v: &VecDeque<f64>) -> f64 {
 }
 impl Recorder {
     pub fn open(diag: &mut Value, border: &mut Border, path: i32) -> Res<Self> {
+        let baseline = footprint();
         let device = if path == 3 {
             Device::for_display(0)?
         } else {
@@ -177,6 +247,9 @@ impl Recorder {
             "编码引擎采样峰值",
             "屏幕 2",
             "本段视频净量",
+            "采集内存",
+            "采集核对",
+            "资源复用",
             "采集统计 1",
             "采集统计 2",
             "采样提交 P95",
@@ -213,12 +286,12 @@ impl Recorder {
             }
         };
         let build = |hv| {
-            desktop
-                .sizes
-                .iter()
-                .enumerate()
-                .map(|(i, s)| Stream::new(pick(i), *s, hv))
-                .collect::<Res<Vec<_>>>()
+            let mut streams = Vec::with_capacity(desktop.sizes.len());
+            for (i, &size) in desktop.sizes.iter().enumerate() {
+                let next = Stream::new(pick(i), size, hv, streams.first())?;
+                streams.push(next);
+            }
+            Ok::<_, String>(streams)
         };
         let streams = match build(true) {
             Ok(s) => {
@@ -247,6 +320,11 @@ impl Recorder {
             diag[format!("屏幕 {}", i + 1)] =
                 json!(format!("{} × {} · {}", s.size.0, s.size.1, s.codec.info))
         }
+        diag["资源复用"] = json!(if streams[0].codec.shared() {
+            "双屏共用 NV12 转换目标 · 每屏独立硬编 · OCR 直读 RGB24"
+        } else {
+            "各屏独立转换与硬编 · OCR 直读 RGB24"
+        });
         let start = Instant::now();
         Ok(Self {
             streams,
@@ -262,6 +340,7 @@ impl Recorder {
             battery: (0., 0),
             next: start,
             start,
+            memory: [baseline, footprint()],
             cpu: native::cpu(),
             cpu_mark: native::cpu(),
             cpu_at: start,
@@ -290,7 +369,7 @@ impl Recorder {
             .next
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(1).saturating_sub(self.cpu_at.elapsed()));
-        if self.streams.iter().any(|s| !s.pending.is_empty()) {
+        if self.streams.iter().any(|s| !s.stored.pending.is_empty()) {
             d.min(Duration::from_millis(60))
         } else {
             d
@@ -332,13 +411,13 @@ impl Recorder {
         if self.last_poll.elapsed() >= Duration::from_millis(60) {
             self.last_poll = Instant::now();
             for s in &mut self.streams {
-                if !s.pending.is_empty() {
+                if !s.stored.pending.is_empty() {
                     s.pump(db, false)?
                 }
             }
             idx.collect_committed(
                 db,
-                std::array::from_fn(|m| self.streams.get(m).and_then(|s| s.previous)),
+                std::array::from_fn(|m| self.streams.get(m).and_then(|s| s.stored.previous)),
             )?;
         }
         if !self.due() || (lab && self.samples >= 30) {
@@ -388,7 +467,7 @@ impl Recorder {
         let cpu1 = crate::budget::thread_ms();
         if let Some(i) = idx.choose(t, changed, self.streams.len(), &mut self.budget) {
             let s = &self.streams[i];
-            idx.offer(i, t, changed[i], s.size, || s.tex.pixels(s.size));
+            idx.offer_rgb(i, t, changed[i], s.size, || s.tex.rgb(s.size));
         }
         let cpu2 = crate::budget::thread_ms();
         // Keep full lab resolution. Ordinary diagnostics don't need a PDH
@@ -429,13 +508,41 @@ impl Recorder {
         }
         Ok(())
     }
+    fn counts(&self) -> (u64, usize) {
+        self.streams.iter().fold((0, 0), |(committed, pending), s| {
+            (
+                committed + s.stored.committed,
+                pending + s.stored.pending.len(),
+            )
+        })
+    }
     fn measure(&self, diag: &mut Value) {
+        let report = |m: Option<[f64; 2]>| {
+            m.map(|[ws, private]| format!("{ws:.1}/{private:.1}"))
+                .unwrap_or_else(|| "未采样".into())
+        };
+        diag["采集内存"] = json!(format!(
+            "进程工作集/私有提交 MiB · 采集前 {} · 初始化后 {} · 末次采样 {}",
+            report(self.memory[0]),
+            report(self.memory[1]),
+            report(footprint())
+        ));
+        let (stored, pending) = self.counts();
+        diag["采集核对"] = json!(format!(
+            "{} 轮 × {} 屏 · 提交 {} · 入库 {stored} · 待写 {pending} · 复用 {} · 最大晚到 {:.0} ms",
+            self.samples, self.displays(), self.submitted, self.reused, self.lag
+        ));
         let secs = self.start.elapsed().as_secs_f64();
         let cpu = (native::cpu() - self.cpu)
             / secs.max(0.01)
             / 10.
             / std::thread::available_parallelism().map_or(1, usize::from) as f64;
-        let mb = self.streams.iter().map(|s| s.video_bytes).sum::<u64>() as f64 / 1048576.;
+        let mb = self
+            .streams
+            .iter()
+            .map(|s| s.stored.video_bytes)
+            .sum::<u64>() as f64
+            / 1048576.;
         diag["本段视频净量"] = json!(if secs >= 60.0 {
             format!("{mb:.2} MiB · 折算 {:.1} MiB/h", mb * 3600. / secs)
         } else {
@@ -488,7 +595,11 @@ impl Recorder {
         let lanes = (0..self.streams.len())
             .map(|i| self.desktop.stats(i))
             .collect::<Vec<_>>();
-        let bytes = self.streams.iter().map(|s| s.video_bytes).sum::<u64>();
+        let bytes = self
+            .streams
+            .iter()
+            .map(|s| s.stored.video_bytes)
+            .sum::<u64>();
         let (watts, n) = self.battery;
         let [signals, timers] = self.desktop.waits();
         let paths = self
@@ -508,18 +619,28 @@ impl Recorder {
         let mut result = Ok(());
         for (m, s) in self.streams.iter_mut().enumerate() {
             if let Err(e) = s.pump(db, true) {
-                result = Err(e)
+                result = result.and(Err(e));
             }
-            if let Some(p) = s.previous {
-                db.extend(m as _, p, end.min(self.previous + 2000).max(p + 1))?
+            if let Some(p) = s.stored.previous {
+                // Attempt both drains even if closing the first interval
+                // fails. Keep the first error for the tray diagnosis.
+                result = result.and(db.extend(m as _, p, end.min(self.previous + 2000).max(p + 1)));
             }
         }
         self.measure(diag);
+        let (stored, pending) = self.counts();
+        if result.is_ok()
+            && (stored != self.submitted
+                || pending != 0
+                || self.submitted + self.reused != u64::from(self.samples) * self.displays() as u64)
+        {
+            result = Err("采集核对不一致，请检查采集统计".into());
+        }
         for i in 0..self.streams.len() {
             let a = self.desktop.stats(i);
             diag[format!("采集统计 {}", i + 1)] = json!(format!(
                 "取帧 {} · 拷贝 {} · 入库 {} · 脏区 {} · 移动 {} · 指针 {} · 超时 {} · 受保护 {}",
-                a[0], a[1], self.streams[i].committed, a[2], a[3], a[5], a[7], a[11]
+                a[0], a[1], self.streams[i].stored.committed, a[2], a[3], a[5], a[7], a[11]
             ));
         }
         result

@@ -1,6 +1,10 @@
 //! Background accounting only. All percentages use the whole machine.
 //! Never wait on the capture owner or slow down video to meet an OCR budget.
-use std::collections::VecDeque;
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 // Single OCR worker, whole-machine target 12/1000. Bound postponement
 // on low-core machines and after an unusually expensive first scan.
@@ -81,6 +85,79 @@ impl Budget {
     }
 }
 
+// The admission gate averages 1.2% across scans. Within a scan, aim for
+// 1.4% of the machine, with one small burst allowance. Both clocks start
+// at dispatch so that yielding, preemption and actual work pay down the
+// same deadline. Never sleep after the final result is already available.
+fn pause_ms(cpu: u64, elapsed: u64, processors: usize) -> u64 {
+    cpu.saturating_sub(12)
+        .saturating_mul(1000)
+        .div_ceil(14u64.saturating_mul(processors.max(1) as u64))
+        .min(OCR_MAX_WAIT_MS as u64)
+        .saturating_sub(elapsed)
+}
+
+// Inference is synchronous with one CPU worker and one recognition shard.
+// Scope the controller to that thread so a manual scan, test or capture
+// cannot inherit an automatic job's throttling or cancellation state.
+struct Pacer {
+    start: Instant,
+    cpu: Option<u64>,
+    processors: usize,
+    slept: Duration,
+    wait: Box<dyn Fn(Duration) -> bool>,
+}
+thread_local! {
+    static PACER: RefCell<Option<Pacer>> = const { RefCell::new(None) };
+}
+
+pub fn paced<T>(
+    processors: usize,
+    wait: impl Fn(Duration) -> bool + 'static,
+    work: impl FnOnce() -> T,
+) -> (T, u64) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PACER.with(|p| p.take());
+        }
+    }
+    PACER.with(|p| {
+        *p.borrow_mut() = Some(Pacer {
+            start: Instant::now(),
+            cpu: thread_ms(),
+            processors,
+            slept: Duration::ZERO,
+            wait: Box::new(wait),
+        })
+    });
+    let _reset = Reset;
+    let result = work();
+    let slept = PACER.with(|p| p.borrow().as_ref().unwrap().slept);
+    (result, slept.as_millis() as u64)
+}
+
+pub fn checkpoint() -> bool {
+    PACER.with(|p| {
+        let mut state = p.borrow_mut();
+        let Some(active) = state.as_mut() else {
+            return true;
+        };
+        let elapsed = active.start.elapsed();
+        let cpu = active.cpu.zip(thread_ms()).map_or_else(
+            || elapsed.saturating_sub(active.slept).as_millis() as u64,
+            |(a, b)| b.saturating_sub(a),
+        );
+        let delay = pause_ms(cpu, elapsed.as_millis() as u64, active.processors);
+        let before = Instant::now();
+        let keep = (active.wait)(Duration::from_millis(delay));
+        if delay != 0 {
+            active.slept += before.elapsed();
+        }
+        keep
+    })
+}
+
 #[cfg(windows)]
 pub fn thread_ms() -> Option<u64> {
     extern "system" {
@@ -105,6 +182,22 @@ pub fn thread_ms() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn within_scan_pacing_shares_elapsed_time_and_bounds_delay() {
+        assert_eq!(pause_ms(12, 0, 16), 0);
+        assert_eq!(pause_ms(236, 300, 16), 700);
+        assert_eq!(pause_ms(236, 1000, 16), 0);
+        assert_eq!(pause_ms(236, 1000, 8), 1000);
+        assert_eq!(pause_ms(u64::MAX, 700, 1), 11_300);
+        assert_eq!(pause_ms(u64::MAX, 12_000, 1), 0);
+    }
+    #[test]
+    fn cancellation_and_unwind_never_leak_into_manual_scan() {
+        assert!(!paced(8, |_| false, checkpoint).0);
+        assert!(checkpoint());
+        let _ = std::panic::catch_unwind(|| paced(8, |_| false, || panic!("test")));
+        assert!(checkpoint());
+    }
     #[test]
     fn spikes_weighted_and_expire() {
         let mut b = Budget::default();

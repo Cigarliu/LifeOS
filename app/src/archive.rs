@@ -1,3 +1,4 @@
+mod evidence;
 use crate::db::Db;
 #[cfg(windows)]
 use lifeos::crypt;
@@ -345,10 +346,14 @@ impl Archive {
         Ok(id)
     }
     pub fn store(&self, s: &Sample, key: i64, previous: Option<i64>, packet: &[u8]) -> Res<()> {
-        let blob = crypt(packet, true)?;
         if !(0..=1).contains(&s.m) || key > s.t || s.until <= s.t {
             return Err("异常时间索引".into());
         }
+        // Db::put finalizes its SQLITE_STATIC statement inside this scope.
+        #[cfg(windows)]
+        let blob = lifeos::encrypted_packet(packet)?;
+        #[cfg(not(windows))]
+        let blob = crypt(packet, true)?;
         self.db.transaction(|| {
             if let Some(p) = previous {
                 self.extend(s.m, p, s.t)?
@@ -665,6 +670,14 @@ impl Archive {
                     break;
                 }
             }
+        } else if !candidates.values().any(|&named| named) {
+            let scope = evidence::Scope::recent(filter.parse::<i64>().unwrap_or(-1));
+            let (hits, _) = self.evidence(scope, q, &candidates, 60, &cancel)?;
+            for hit in hits {
+                let m = hit.key.lane;
+                debug_assert!(hit.stop > hit.key.at);
+                rows.push((m, hit.key.at, hit.hit.0, m, hit.hit.1));
+            }
         } else {
             let lane = filter.parse::<i64>().unwrap_or(-1);
             let mut last = [i64::MAX; 2];
@@ -692,7 +705,8 @@ impl Archive {
                     screen = m;
                     if !(0..=1).contains(&m)
                         || rows.len() >= 60
-                        || last[m as usize].saturating_sub(t) < 10000
+                        || (candidates.get(&r.n(2)) == Some(&true)
+                            && last[m as usize].saturating_sub(t) < 10000)
                         || cancel()
                     {
                         return Ok(());
@@ -1215,6 +1229,124 @@ mod tests {
         assert_eq!(by("other", "star", "wechat"), json!([]));
         assert_eq!(by("", "all", "absent"), json!([]));
         assert_eq!(by("", "all", "").as_array().unwrap().len(), 60)
+    }
+    #[test]
+    fn exact_evidence_keeps_short_events_and_does_not_mix_screens() {
+        let mut a = db();
+        for (i, line) in ["RTK 正常", "RTK 链路中断 TX-27", "RTK 恢复"]
+            .iter()
+            .enumerate()
+        {
+            let t = 1 + 2000 * i as i64;
+            frame(&mut a, 0, t, t, None);
+            a.annotate(0, t, line).unwrap();
+        }
+        frame(&mut a, 1, 2001, 2001, None);
+        a.annotate(1, 2001, "RTK 链路中断 TX-28").unwrap();
+        let hits = a.search("RTK", "0", &Value::Null).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 3);
+        assert_eq!(hits[1][2], "RTK 链路中断 TX-27");
+        let apps = a.apps.keys().map(|k| (*k, false)).collect();
+        let mut scope = evidence::Scope::recent(-1);
+        scope.from = 1000;
+        scope.until = 4001;
+        let (page, next) = a.evidence(scope, "rtk", &apps, 1, || false).unwrap();
+        assert_eq!((page[0].key.at, page[0].key.lane), (2001, 1));
+        scope.before = next;
+        let (page, _) = a.evidence(scope, "rtk", &apps, 1, || false).unwrap();
+        assert_eq!((page[0].key.at, page[0].key.lane), (2001, 0));
+        a.erase(0).unwrap();
+        assert!(a
+            .evidence(scope, "rtk", &apps, 1, || false)
+            .unwrap()
+            .0
+            .is_empty());
+    }
+    #[test]
+    fn evidence_groups_per_screen_and_stops_at_gaps() {
+        let mut a = db();
+        for n in 0..90 {
+            let t = 1 + n * 2000;
+            for m in 0..2 {
+                frame(&mut a, m, t, t, None);
+                a.annotate(m, t, if n == 0 { "RTK 1" } else { "RTK 2" })
+                    .unwrap();
+            }
+        }
+        let search = || {
+            a.search("RTK", "all", &Value::Null)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(search(), 4);
+        a.db.exec("INSERT INTO breaks VALUES(4001,4100,1)", &[])
+            .unwrap();
+        assert_eq!(search(), 8);
+        a.db.exec("DELETE FROM words WHERE m=0 AND t=12001", &[])
+            .unwrap();
+        assert_eq!(search(), 9);
+        assert_eq!(a.db.one("SELECT COUNT(*) FROM frames", &[]).unwrap(), 180);
+    }
+    #[test]
+    fn groups_before_limit_and_preserves_originals() {
+        let mut a = db();
+        for i in 0..=90 {
+            let t = 1 + i * 2000;
+            frame(&mut a, 0, t, t, None);
+            a.annotate(0, t, if i == 0 { "RTK 中断" } else { "RTK 正常" })
+                .unwrap()
+        }
+        let hits = a.search("RTK", "all", &Value::Null).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 2);
+        assert_eq!(hits[1][2], "RTK 中断");
+        assert_eq!(a.db.one("SELECT COUNT(*) FROM frames", &[]).unwrap(), 91);
+        let apps = a.apps.keys().map(|k| (*k, false)).collect();
+        let scope = evidence::Scope::recent(-1);
+        let (g, c) = a.evidence(scope, "rtk", &apps, 1, || false).unwrap();
+        assert_eq!((g[0].count, g[0].oldest), (90, 2001));
+        let (g, c) = a
+            .evidence(
+                evidence::Scope { before: c, ..scope },
+                "rtk",
+                &apps,
+                1,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(g[0].key.at, 1);
+        assert_eq!(c, None);
+        for i in 0..=90 {
+            a.annotate(0, 1 + i * 2000, &format!("RTK {} {i}", "x".repeat(200)))
+                .unwrap()
+        }
+        let (g, c) = a.evidence(scope, "rtk", &apps, 60, || false).unwrap();
+        assert_eq!(g.len(), 60);
+        let (g, c) = a
+            .evidence(
+                evidence::Scope { before: c, ..scope },
+                "rtk",
+                &apps,
+                60,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(g.len(), 31);
+        assert_eq!(c, None);
+        assert_eq!(g.last().unwrap().key.at, 1);
+        for word in [
+            "C#",
+            "4G",
+            "E6",
+            "返航",
+            "链路",
+            "--max-model-len",
+            "0x80004005",
+        ] {
+            a.annotate(0, 1, word).unwrap();
+            assert_eq!(a.search(word, "0", &Value::Null).unwrap()[0][1], 1);
+        }
     }
     #[test]
     fn dependency_missing_never_decodes_stale_frame() {

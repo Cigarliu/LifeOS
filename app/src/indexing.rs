@@ -17,6 +17,7 @@ struct Job {
     m: usize,
     t: i64,
     size: Size,
+    // Automatic scans own packed RGB. Manual requests carry BGRA.
     pixels: Vec<u8>,
     manual: Option<i64>,
 }
@@ -26,6 +27,7 @@ struct Done {
     t: i64,
     manual: Option<i64>,
     cpu_ms: Option<u64>,
+    waited_ms: u64,
     out: Res<Output>,
 }
 #[derive(Default)]
@@ -61,6 +63,21 @@ fn guarded_scan<T>(scanner: &mut Scanner, job: impl FnOnce(&mut Scanner) -> Res<
         }
     }
 }
+// An invalidated generation stops at the next inference boundary. A
+// manual request wakes the worker immediately and skips further sleeps,
+// finishing the active automatic frame without losing its searchable text.
+fn wait_for_budget(q: &Queue, generation: u64, delay: Duration) -> bool {
+    let mut pending = q.0.lock().unwrap();
+    if !delay.is_zero() {
+        pending =
+            q.1.wait_timeout_while(pending, delay, |p| {
+                !p.closed && p.generation == generation && p.slots[2].is_none()
+            })
+            .unwrap()
+            .0;
+    }
+    !pending.closed && pending.generation == generation
+}
 fn worker(q: Queue, done: mpsc::Sender<Done>, notify: fn()) {
     #[cfg(windows)]
     unsafe {
@@ -71,6 +88,7 @@ fn worker(q: Queue, done: mpsc::Sender<Done>, notify: fn()) {
         // Only lower the indexer. Never change priority of the host/UI.
         SetThreadPriority(GetCurrentThread(), -1);
     }
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
     let mut scanner = Scanner::default();
     let mut generation = 0;
     let mut deadline: Option<std::time::Instant> = None;
@@ -112,11 +130,22 @@ fn worker(q: Queue, done: mpsc::Sender<Done>, notify: fn()) {
             manual,
         } = job;
         let before = crate::budget::thread_ms();
-        let out = guarded_scan(&mut scanner, |s| s.scan(m, size, &pixels, manual.is_some()));
+        let (out, waited_ms) = if manual.is_some() {
+            (
+                guarded_scan(&mut scanner, |s| s.scan(m, size, &pixels, true)),
+                0,
+            )
+        } else {
+            let queue = q.clone();
+            crate::budget::paced(
+                processors,
+                move |delay| wait_for_budget(&queue, generation, delay),
+                || guarded_scan(&mut scanner, |s| s.scan_rgb(m, size, pixels)),
+            )
+        };
         let cpu_ms = before
             .zip(crate::budget::thread_ms())
             .map(|(a, b)| b.saturating_sub(a));
-        drop(pixels);
         match &out {
             Err(_) => {
                 scanner.idle();
@@ -135,6 +164,7 @@ fn worker(q: Queue, done: mpsc::Sender<Done>, notify: fn()) {
                     t,
                     manual,
                     cpu_ms,
+                    waited_ms,
                     out,
                 })
                 .is_err()
@@ -150,18 +180,35 @@ struct Lane {
     wanted: Option<i64>,
     busy: bool,
     next: i64,
+    quiet: bool,
+    resumed: bool,
+    earliest: Option<i64>,
     started: Option<i64>,
     charge: Option<(i64, u64)>,
 }
 impl Lane {
     fn due(&mut self, t: i64, changed: bool) -> Option<i64> {
         if changed {
-            self.wanted = Some(t)
+            // A fresh change following a quiet video tick can be brief.
+            // Keep its latest timestamp even if the CPU gate or the other
+            // screen wins this tick.
+            self.resumed |= self.quiet;
+            self.wanted = Some(t);
         }
-        // Keep the latest wanted timestamp through quiet ticks. Going
-        // static cannot bypass the last scan's cooldown. Treat a large
-        // backwards clock jump as an expired deadline.
-        if self.busy || (1..=10_000).contains(&self.next.saturating_sub(t)) {
+        // If the screen changed immediately after a scan (for example
+        // an app finished loading), two consecutive quiet ticks confirm
+        // that there is now a stable, unindexed frame. Never rescan a
+        // static screen with no pending change.
+        let settled = !changed
+            && self.quiet
+            && self
+                .wanted
+                .is_some_and(|since| t.saturating_sub(since) >= 3_500);
+        self.quiet = !changed;
+        // Continuous activity and failures keep the old deadlines.
+        // Neither early path can bypass CPU pressure or a running scan.
+        let early = (self.resumed || settled) && self.earliest.is_some_and(|at| t >= at);
+        if self.busy || (!early && (1..=10_000).contains(&self.next.saturating_sub(t))) {
             None
         } else {
             self.wanted
@@ -169,6 +216,9 @@ impl Lane {
     }
     fn sent(&mut self, t: i64) {
         self.wanted = None;
+        self.resumed = false;
+        // Preserve a quiet tick when dispatching deferred work.
+        self.earliest = None;
         self.busy = true;
         self.started = Some(t);
     }
@@ -189,8 +239,14 @@ impl Lane {
             ),
             Err(_) => (10_000, 0),
         };
+        self.earliest = result.out.is_ok().then(|| start.saturating_add(4_000));
         self.next = start.saturating_add(delay);
-        self.charge = Some((start, result.cpu_ms.unwrap_or(elapsed)));
+        self.charge = Some((
+            start,
+            result
+                .cpu_ms
+                .unwrap_or_else(|| elapsed.saturating_sub(result.waited_ms)),
+        ));
     }
 }
 pub struct Indexer {
@@ -304,7 +360,7 @@ impl Indexer {
         self.turn = 1 - m;
         Some(m)
     }
-    pub fn offer(
+    pub fn offer_rgb(
         &mut self,
         m: usize,
         now: i64,
@@ -359,6 +415,7 @@ impl Indexer {
                 manual,
                 out,
                 cpu_ms,
+                waited_ms,
                 ..
             } = result;
             if let Some(id) = manual {
@@ -400,7 +457,7 @@ impl Indexer {
             self.counts[4] += v.improved;
             let [full, part, reused, tries, better] = self.counts;
             let cpu = cpu_ms.map_or_else(|| "缺测".to_owned(), |v| format!("{v} ms"));
-            self.status=format!("屏 {} · {} {} ms · 线程 CPU {cpu} · 全屏 {full} / 增量 {part} / 复用 {reused} · 重试 {tries} / 采纳 {better}",m+1,v.kind,v.ms);
+            self.status=format!("屏 {} · {} {} ms · 线程 CPU {cpu} · 限速等待 {waited_ms} ms · 全屏 {full} / 增量 {part} / 复用 {reused} · 重试 {tries} / 采纳 {better}",m+1,v.kind,v.ms);
             db.annotate_ocr(m as i64, t, &v, false)?;
         }
         Ok(())
@@ -431,6 +488,7 @@ mod tests {
             t,
             manual: None,
             cpu_ms,
+            waited_ms: 0,
             out: Ok(Output {
                 kind,
                 boxes: vec![],
@@ -441,6 +499,115 @@ mod tests {
                 ms: 799,
             }),
         }
+    }
+    #[test]
+    fn interruption_and_manual_priority_are_generation_scoped() {
+        let queue = Queue::default();
+        assert!(wait_for_budget(&queue, 0, Duration::ZERO));
+        assert!(!wait_for_budget(&queue, 1, Duration::from_millis(10)));
+        queue.0.lock().unwrap().slots[2] = Some(Job {
+            m: 0,
+            t: 1000,
+            size: (8, 8),
+            pixels: vec![],
+            manual: Some(2),
+        });
+        // The queue predicate is already false. An automatic scan may
+        // finish, but must not wait while manual work is pending.
+        assert!(wait_for_budget(&queue, 0, Duration::from_millis(50)));
+        queue.0.lock().unwrap().closed = true;
+        assert!(!wait_for_budget(&queue, 0, Duration::ZERO));
+    }
+    #[test]
+    fn fresh_change_after_quiet_only_advances_successful_scan() {
+        let lane = |failed| {
+            let mut l = Lane::default();
+            l.sent(0);
+            let mut done = completed(0, None, "全屏");
+            done.waited_ms = 600;
+            if failed {
+                done.out = Err("failed".into());
+            }
+            l.measured(&done);
+            l.busy = false;
+            l
+        };
+        let mut active = lane(false);
+        assert_eq!(active.charge, Some((0, 199)));
+        for t in [2000, 4000, 6000, 8000] {
+            assert_eq!(active.due(t, true), None);
+        }
+        assert_eq!(active.due(10000, false), Some(8000));
+        for failed in [true, false] {
+            let mut l = lane(failed);
+            for t in [2000, 4000, 6000] {
+                assert_eq!(l.due(t, false), None);
+            }
+            assert_eq!(l.due(8000, true), (!failed).then_some(8000));
+            assert_eq!(l.due(10000, false), Some(8000));
+            l.sent(10000);
+            assert!(!l.resumed && l.wanted.is_none());
+        }
+    }
+    // Model two independent event streams. Advance the *real* admission
+    // logic on each video tick. Feed it delayed scan completions and the
+    // CPU charge only once work is done. A second screen may be offered on
+    // a quiet tick and must keep the original event's timestamp.
+    fn event_streams(period: i64, skew: i64, full_cpu: u64, incremental_cpu: u64, warmup: bool) {
+        let mut idx = Indexer::new(true);
+        let mut budget = crate::budget::Budget::default();
+        let mut pending: Option<(i64, usize, Done)> = None;
+        let mut observed = [Vec::new(), Vec::new()];
+        let mut expected = observed.clone();
+        let events = 50;
+        let first = if warmup { 2_000 } else { 0 };
+        for t in (0..first + events * period + skew + 12_000).step_by(2_000) {
+            if pending.as_ref().is_some_and(|(end, _, _)| *end <= t) {
+                let (_, m, done) = pending.take().unwrap();
+                idx.lanes[m].measured(&done);
+                idx.lanes[m].busy = false;
+                if done.t >= first {
+                    observed[m].push(done.t);
+                }
+            }
+            // 1.6% total CPU including background capture, below the
+            // pressure threshold. The separate measured gate still runs.
+            budget.sample(2_000., 512., 16);
+            let changed = std::array::from_fn(|m| {
+                let age = t - first - m as i64 * skew;
+                let due = (0..events * period).contains(&age) && age % period == 0;
+                if due {
+                    expected[m].push(t);
+                }
+                due || (warmup && t == 0)
+            });
+            if let Some(m) = idx.choose(t, changed, 2, &mut budget) {
+                assert!(pending.is_none());
+                let origin = idx.lanes[m].wanted.unwrap();
+                idx.lanes[m].sent(t);
+                let full = observed[m].len() % 13 == 0;
+                let cpu = if full { full_cpu } else { incremental_cpu };
+                let end = t + (cpu * 1000).div_ceil(14 * 16) as i64;
+                let done = completed(origin, Some(cpu), if full { "全屏" } else { "增量" });
+                pending = Some((end, m, done));
+            }
+        }
+        assert_eq!(observed, expected, "period {period}, skew {skew}");
+    }
+    #[test]
+    fn simultaneous_and_staggered_short_events_fit_available_cpu() {
+        for skew in [0, 2_000] {
+            // A 4s event on each screen uses every readback opportunity.
+            event_streams(4_000, skew, 350, 210, false);
+            // A 730ms full scan spans two video ticks with pacing.
+            event_streams(8_000, skew, 730, 210, false);
+        }
+    }
+    #[test]
+    fn settled_first_event_after_warmup_reaches_both_screens() {
+        // A startup screen fills tick zero. Both displays change before
+        // the next tick, while the first full scan is still in flight.
+        event_streams(8_000, 0, 730, 210, true);
     }
     #[test]
     fn current_scan_controls_cooldown_even_on_quiet_ticks() {
@@ -513,9 +680,9 @@ mod tests {
     #[test]
     fn disabled_and_static_do_not_read_back() {
         let mut idx = Indexer::new(false);
-        idx.offer(0, 10, true, (128, 128), || panic!());
+        idx.offer_rgb(0, 10, true, (128, 128), || panic!());
         idx.enabled = true;
-        idx.offer(0, 3000, false, (128, 128), || panic!());
+        idx.offer_rgb(0, 3000, false, (128, 128), || panic!());
     }
     #[test]
     fn manual_first_and_both_lanes_served() {
@@ -547,6 +714,7 @@ mod tests {
             t: 1,
             manual: None,
             cpu_ms: None,
+            waited_ms: 0,
             out: Err("stale".to_owned()),
         })
         .unwrap();
@@ -567,6 +735,7 @@ mod tests {
                 manual: None,
                 generation: 0,
                 cpu_ms: None,
+                waited_ms: 0,
                 out: Ok(Output {
                     chars: vec![],
                     boxes: vec![],
@@ -604,17 +773,17 @@ mod tests {
                 hevc: false,
             };
             db.store(&sample, 1000, None, &[1, 2, 3]).unwrap();
-            idx.offer(m as usize, 1000, true, sample.size, || {
-                let mut bgra = Vec::new();
+            idx.offer_rgb(m as usize, 1000, true, sample.size, || {
+                let mut rgb = Vec::new();
                 for &v in include_bytes!("../qa/samples/desk.gray") {
-                    let c = if m == 1 && (80..128).contains(&(bgra.len() / 4 / 512)) {
+                    let c = if m == 1 && (80..128).contains(&(rgb.len() / 3 / 512)) {
                         255
                     } else {
                         v
                     };
-                    bgra.extend_from_slice(&[c, c, c, 255]);
+                    rgb.extend_from_slice(&[c, c, c]);
                 }
-                Ok(bgra)
+                Ok(rgb)
             });
         }
         let start = std::time::Instant::now();

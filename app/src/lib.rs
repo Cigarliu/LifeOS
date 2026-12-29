@@ -12,26 +12,68 @@ pub fn is_idr(data: &[u8], hevc: bool) -> bool {
 }
 
 #[cfg(windows)]
-pub fn crypt(src: &[u8], seal: bool) -> Res<Vec<u8>> {
+struct LocalBlob {
+    data: *mut u8,
+    len: usize,
+}
+#[cfg(windows)]
+impl std::ops::Deref for LocalBlob {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: DPAPI returned this many bytes owned by this guard.
+        // The pointer is never exposed mutably and LocalFree runs in Drop.
+        unsafe { std::slice::from_raw_parts(self.data, self.len) }
+    }
+}
+#[cfg(windows)]
+impl Drop for LocalBlob {
+    fn drop(&mut self) {
+        extern "C" {
+            fn release_blob(dst: *mut u8);
+        }
+        if !self.data.is_null() {
+            unsafe { release_blob(self.data) };
+            #[cfg(test)]
+            RELEASES.with(|n| n.set(n.get() + 1));
+        }
+    }
+}
+#[cfg(all(windows, test))]
+thread_local! {
+    static RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(windows)]
+fn local_blob(src: &[u8], seal: bool) -> Res<LocalBlob> {
     extern "C" {
         fn protect_blob(seal: i32, src: *const u8, n: u32, dst: *mut *mut u8) -> i32;
-        fn release_blob(dst: *mut u8);
     }
-    let mut ptr = std::ptr::null_mut();
+    let mut blob = LocalBlob {
+        data: std::ptr::null_mut(),
+        len: 0,
+    };
     let n = unsafe {
         protect_blob(
             seal as _,
             src.as_ptr(),
             src.len().try_into().map_err(|_| "数据过大")?,
-            &mut ptr,
+            &mut blob.data,
         )
     };
-    if n < 0 || ptr.is_null() {
+    if n < 0 || blob.data.is_null() {
         return Err("当前用户的 DPAPI 加解密失败".into());
     }
-    let v = unsafe { std::slice::from_raw_parts(ptr, n as usize).to_vec() };
-    unsafe { release_blob(ptr) };
-    Ok(v)
+    blob.len = n as usize;
+    Ok(blob)
+}
+// The synchronous archive write can borrow the sealed packet directly.
+// Decrypted playback packets retain their normal Vec ownership.
+#[cfg(windows)]
+pub fn encrypted_packet(src: &[u8]) -> Res<impl std::ops::Deref<Target = [u8]>> {
+    local_blob(src, true)
+}
+#[cfg(windows)]
+pub fn crypt(src: &[u8], seal: bool) -> Res<Vec<u8>> {
+    Ok(local_blob(src, seal)?.to_vec())
 }
 #[cfg(test)]
 mod tests {
@@ -51,6 +93,23 @@ mod tests {
         assert_eq!(crypt(&blob, false).unwrap(), b"lifeos-private");
         *blob.last_mut().unwrap() ^= 1;
         assert!(crypt(&blob, false).is_err());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_packet_guard_releases_on_success_and_error() {
+        fn store(fail: bool) -> Res<()> {
+            let blob = encrypted_packet(b"sample")?;
+            if fail {
+                return Err("simulated write failure".into());
+            }
+            assert_eq!(crypt(&blob, false)?, b"sample");
+            Ok(())
+        }
+        let initial = RELEASES.with(|n| n.get());
+        store(false).unwrap();
+        assert_eq!(RELEASES.with(|n| n.get()), initial + 2);
+        assert!(store(true).is_err());
+        assert_eq!(RELEASES.with(|n| n.get()), initial + 3);
     }
 }
 #[cfg(all(test, windows))]

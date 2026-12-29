@@ -23,13 +23,41 @@ def launch(folder, page, status, message):
     print(f"BACKGROUND.cmd CP{page} exit {status}: {message}", flush=True)
 
 
+def validate_html(html):
+    summary, _, detail = html.partition("<details>")
+    rows = re.findall(r"<tr( class=over)?>" + r"<td>([0-9.]+)" * 6, detail)
+    values = [list(map(float, row[1:])) for row in rows]
+    over = [bool(row[0]) for row in rows]
+    if len(values) != 120 or values[-1][0] < 120:
+        raise RuntimeError("Missing or incomplete 120-second sample window")
+    if any(not 500 <= r[1] <= 1500 or (r[3] != 2 and mark != (r[3] > 2))
+           for mark, r in zip(over, values)):
+        raise RuntimeError("Invalid background intervals or spike flags")
+    minute = re.search(r"最差连续 60 秒 ([0-9.]+)%", summary)
+    share = re.search(r"CPU 时间的 ([0-9.]+)%.*?消耗了 ([0-9.]+)%", summary)
+    if not minute or not share or any(float(v) > 100 for v in share.groups()):
+        raise RuntimeError("Missing or invalid peak CPU measurements")
+    duration = sum(r[1] for r in values)
+    cpu = sum(r[3] * r[1] for r in values) / duration
+    p95 = sorted(r[3] for r in values)[113]
+    ws = sum(r[4] * r[1] for r in values) / duration
+    for label, value, limit in (("CPU ", max(cpu, p95, float(minute[1])), 2), ("工作集", ws, 120)):
+        passed = label + "达标" in summary
+        failed = label + "未达标" in summary
+        # The report rounds raw counters to three decimal places for display.
+        if passed == failed or (abs(value - limit) > .001 and passed != (value <= limit)):
+            raise RuntimeError(f"Inconsistent {label}status in background report")
+    if f"单次超过 2% 的样本 {sum(over)} / 120" not in summary:
+        raise RuntimeError("Wrong number of high CPU samples")
+
+
 def check(folder):
     for file in KIT.glob("*.cmd"):
         data = file.read_bytes()
         if not data.isascii() or b"\n" in data.replace(b"\r\n", b"") or b"chcp" in data.lower():
             raise RuntimeError(f"Expected code-page independent ASCII/CRLF: {file.name}")
     shutil.copy2(KIT / "BACKGROUND.cmd", folder)
-    report = folder / "LifeOS-051-background.html"
+    report = folder / "LifeOS-052-background.html"
     launch(folder, 936, 2, "Extract the full")
     shutil.copy2(KIT / "LifeOS-QA.exe", folder)
     report.write_bytes(b"prior report")
@@ -47,13 +75,13 @@ def check(folder):
     subprocess.run(["rustc", "idle.rs", "-o", "LifeOS.exe"], cwd=folder, check=True)
     with subprocess.Popen([str(folder / "LifeOS.exe")], cwd=folder) as idle:
         try:
-            launch(folder, 936, 0, "Saved LifeOS-051-background.html")
+            launch(folder, 936, 0, "Saved LifeOS-052-background.html")
         finally:
             idle.terminate()
     html = report.read_text(encoding="utf-8")
-    rows = re.findall(r'<tr(?: class=over)?><td>[0-9.]+<td>', html.split("<details>")[-1])
-    if len(rows) != 120 or "最差连续 60 秒" not in html or str(folder) in html:
-        raise RuntimeError("Incomplete or unexpected background report")
+    validate_html(html)
+    if str(folder) in html:
+        raise RuntimeError("Unexpected path in background report")
     print("Background CLI verified with 120 real samples in a Unicode path.", flush=True)
 
 

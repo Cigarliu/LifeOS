@@ -20,7 +20,7 @@ void panelShell(Rect r,const wstring& title,const wstring& hint){
 void diagnosticPanel(){
     constexpr float x=893,y=70,w=478,h=740;
     constexpr float px=x+14,pw=w-28;
-    panelShell(rect(x,y,w,h),L"硬件诊断",L"LifeOS  0.5.1");
+    panelShell(rect(x,y,w,h),L"硬件诊断",L"LifeOS  0.5.2");
     float at=y+56;
     panelAction(px,at,pw,"lab",L"双屏采集对比",L"A / B / C",0x155ecbff);
     at+=40;
@@ -41,7 +41,7 @@ void diagnosticPanel(){
         if(value.empty())return;
         auto has=[&](const wchar_t* v){return key.find(v)!=wstring::npos;};
         int i=key==L"异常"?0:has(L"CPU")||has(L"工作集")||has(L"本地识别")?1:
-              has(L"屏幕")||has(L"采集")||has(L"授权")||has(L"图形")||has(L"采样")||has(L"显卡")?2:
+              has(L"资源复用")||has(L"屏幕")||has(L"采集")||has(L"授权")||has(L"图形")||has(L"采样")||has(L"显卡")?2:
               has(L"历史")||has(L"数据")||has(L"视频净量")||has(L"时长")?4:
               has(L"版本")||has(L"系统")||has(L"身份")?5:3;
         if(key==L"解码 / 视频处理 / 3D / 拷贝 (%)")key=L"解码 / 处理 / 3D / 拷贝";

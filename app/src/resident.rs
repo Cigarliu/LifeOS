@@ -213,7 +213,14 @@ impl State {
         let at = now();
         if let Some(mut session) = self.record.take() {
             if let Err(e) = session.finish(&self.db, &mut self.diag) {
-                self.error = e;
+                // A partial round also fails the final count check. Preserve
+                // the device or storage failure that interrupted that round.
+                if reason == 4 && !self.error.is_empty() {
+                    self.error.push_str(" · ");
+                    self.error.push_str(&e);
+                } else {
+                    self.error = e;
+                }
             }
         }
         if self.started {
@@ -258,6 +265,11 @@ impl State {
             "采集",
             "采集统计 1",
             "采集统计 2",
+            "采集内存",
+            "采集核对",
+            "资源复用",
+            "后台 CPU",
+            "采集线程累计 CPU",
             "屏幕 1",
             "屏幕 2",
             "编码格式",
@@ -1104,7 +1116,7 @@ fn stress_archive_roundtrip_and_cleanup() {
     assert!(!root.exists());
 }
 
-// A distinct measurement executable never starts State::new, recorder,
+// The read-only and stress modes never start State::new, recorder,
 // retention, OCR, registration, tray or autostart. No screenshot API here.
 #[cfg(feature = "acceptance")]
 pub fn measure(stress: bool) -> i32 {

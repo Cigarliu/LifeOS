@@ -461,3 +461,9 @@ extern "C" int enc_flush(void* h,const unsigned char** data,int* len,char* err,i
     return next(h,nullptr,true,data,len,err,cap);
 }
 extern "C" void enc_close(void* h) { delete static_cast<Encoder*>(h); }
+// The recorder borrows a packet only until DPAPI and SQLite finish. Release
+// the backing storage at that point, even if the desktop is static for hours.
+// Queued packets and the VPS/SPS/PPS needed for later IDRs stay untouched.
+extern "C" void enc_release_packet(void* h) noexcept {
+    if(h) Bytes{}.swap(static_cast<Encoder*>(h)->packet);
+}
