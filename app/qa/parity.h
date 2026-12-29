@@ -90,11 +90,14 @@ static void parity(){
         auto t=v.turn();
         t->answer=L"你看过两组**航拍资料**。\n\n- **《山脊之上》**拍摄于多洛米蒂山脉。"
                   L"\n- 林川在群里发了**川西素材预览**。\n\n> 仅凭预览，无法确定原片保存在哪里。";
-        t->anchors={{t->answer.find(L"山脉。")+3,0},{t->answer.find(L"**。")+3,1}};
+        t->anchors={{t->answer.find(L"山脉。")+3,0},{t->answer.find(L"素材预览**。")+7,1}};
         snap("ask-rich");
-        ensure(std::any_of(surface.hits.begin(),surface.hits.end(),[](auto& h){
-            return h.id=="ask/ref0"&&h.r.right-h.r.left<110;
-        }),"inline source resolved");
+        auto sourceRow=[](const string& id){
+            for(const auto& h:surface.hits)if(h.id==id&&h.r.right-h.r.left<110)return h.r.top;
+            return -1.f;
+        };
+        ensure(sourceRow("ask/ref0")>0&&sourceRow("ask/ref1")>sourceRow("ask/ref0"),"both inline sources resolved on distinct lines");
+        displays[0].frontAt=center;
         t->q=L"把刚才浏览器的画面调出来";t->reveal=0;
         t->answer=L"已提交《**山脊之上**》的定位请求。";t->anchors.clear();
         snap("ask-reveal");t->reveal=-1;

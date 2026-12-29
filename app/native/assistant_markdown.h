@@ -27,7 +27,10 @@ struct AskMarkdown {
     // These non-characters are reserved only in the private parsing copy.
     static constexpr wchar_t firstRef=0xfdd0;
     static bool marker(wchar_t c){return c>=firstRef&&c<firstRef+8;}
-    static wstring anchored(wstring input,const Anchors& anchors){
+    static wstring anchored(wstring input,Anchors anchors){
+        // Transport order is not part of the ID. Preserve grouped inline
+        // citations at a shared offset, even if separate offsets arrive late.
+        std::stable_sort(anchors.begin(),anchors.end(),[](const auto& a,const auto& b){return a.first<b.first;});
         for(auto& c:input)if(marker(c))c=0xfffd;
         size_t last=input.size();
         for(auto it=anchors.rbegin();it!=anchors.rend();++it){

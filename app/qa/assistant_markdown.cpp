@@ -28,6 +28,9 @@ int main(){
     assert(list[6].cells[0].value==L"a|b"&&list[6].cells[1].value==L"|");
     assert(list[7].kind==M::Code&&list[7].label==L"rust"&&list[7].key==L"let n = arr[1];\n    **literal**");
     auto source=M::anchored(L"**查找** [1] \ufdd0",{{6,0},{6,2},{22,1}});
+    auto swapped=M::parse(M::anchored(L"- 第一处。\n- 第二处。",{{13,1},{6,0}}));
+    assert(swapped.size()==2&&swapped.front().cells.front().spans.at(0).ref==0&&
+           swapped.back().cells.front().spans.at(0).ref==1);
     auto response=M::parse(source);
     auto& c=response.at(0).cells.at(0);
     assert(c.value==L"查找\ufffc\ufffc [1] \ufffd");
