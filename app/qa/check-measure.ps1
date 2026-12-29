@@ -32,6 +32,9 @@ function Assert-LifeOSPlayback([string]$document) {
     if (!$document.Contains('LifeOS 0.6.0') -or !$document.Contains('回放循环 0 次')) {
         throw 'Unexpected version or fixture wrap'
     }
+    if (!$document.Contains('≤ 10,485,760') -or $document.Contains('≤ 5,532,160')) {
+        throw '0.6 measurement budget must match the 10 MiB packaging gate'
+    }
     # Both CI sources are regular two-second, synchronized tracks. Verify
     # presented pairs, not just UI submits or prefetch completions. Absolute
     # performance limits still belong to hardware runs, not WARP.

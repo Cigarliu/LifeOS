@@ -295,7 +295,7 @@ struct Session {
         row("共享显存峰值",gpuPeak.shared,"MiB","须有效",completed&&haveTelemetry,true);
         info("Video Decode 峰值",gpuPeak.decode,"%");info("Video Processing 峰值",gpuPeak.processing,"%");
         info("3D 峰值",gpuPeak.gpu3d,"%");info("Copy 峰值",gpuPeak.copy,"%");
-        row("便携正式版体积",size,"B","≤ 5,532,160",size>0,size<=5532160,0);
+        row("便携正式版体积",size,"B","≤ 10,485,760",size>0,size<=10*1024*1024,0);
         std::ofstream file(stress?"LifeOS-060-stress.html":"LifeOS-060-results.html",std::ios::trunc|std::ios::binary);
         file<<R"HTML(<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LifeOS 0.6.0 · 双屏回放</title><style>
