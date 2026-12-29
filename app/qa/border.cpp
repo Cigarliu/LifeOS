@@ -59,3 +59,41 @@ extern "C" int test_startup_entry(){
     RegDeleteKeyW(HKEY_CURRENT_USER,key.c_str());return ok?0:3;
 }
 #endif
+
+#ifdef _WIN32
+#include "../../tools/bench/native/duplication_policy.h"
+extern "C" int test_dda_policy(){
+    static_assert(lifeos::frame_action(false,false)==2);
+    static_assert(lifeos::frame_action(true,false)==0);
+    static_assert(lifeos::frame_action(false,true)==1);
+    static_assert(lifeos::frame_action(true,true)==1);
+    struct Counter{unsigned moves=0,rects=0,missing=0;};
+    struct Source{
+        UINT move=0,rect=0,capacity=0;
+        HRESULT code=S_OK;
+        HRESULT GetFrameMoveRects(UINT,DXGI_OUTDUPL_MOVE_RECT*,UINT* used){*used=move;return S_OK;}
+        HRESULT GetFrameDirtyRects(UINT n,RECT*,UINT* used){capacity=n;*used=rect;return code;}
+    } source;
+    std::vector<DXGI_OUTDUPL_MOVE_RECT> move;
+    std::vector<RECT> dirty;
+    DXGI_OUTDUPL_FRAME_INFO info{};
+    auto run=[&](){
+        Counter result;
+        lifeos::regions(source,info,result,move,dirty);
+        return result;
+    };
+    if(run().missing!=1)return 1;
+    info.TotalMetadataBufferSize=source.rect=3*sizeof(RECT);
+    if(run().rects!=3)return 2;
+    info.TotalMetadataBufferSize+=source.move=sizeof(DXGI_OUTDUPL_MOVE_RECT);
+    auto both=run();
+    if(both.moves!=1||both.rects!=3||source.capacity!=source.rect)return 3;
+    source.rect++;
+    if(run().missing!=1)return 4;
+    source.code=DXGI_ERROR_MORE_DATA;
+    if(run().missing!=1)return 5;
+    source.code=DXGI_ERROR_ACCESS_LOST;
+    try{run();return 6;}catch(const winrt::hresult_error& e){if(e.code()!=DXGI_ERROR_ACCESS_LOST)return 7;}
+    return 0;
+}
+#endif

@@ -529,6 +529,13 @@ pub(crate) mod integration {
         );
     }
     #[test]
+    fn dda_seed_move_dirty_and_access_loss() {
+        extern "C" {
+            fn test_dda_policy() -> i32;
+        }
+        assert_eq!(unsafe { test_dda_policy() }, 0)
+    }
+    #[test]
     fn wgc_first_frame_then_reuse_on_ephemeral_runner() {
         if std::env::var_os("GITHUB_ACTIONS").is_none() {
             return;
@@ -543,6 +550,28 @@ pub(crate) mod integration {
         let texture = d.alloc(desktop.sizes[0]).unwrap();
         assert!(desktop.take(0, texture.clone()).unwrap());
         assert!(!desktop.take(0, texture).unwrap());
-        println!("WGC first frame + reuse OK. No desktop readback or persistence.");
+        assert_eq!(desktop.stats(0)[1], 2);
+        drop(desktop);
+        let paced = Desktop::open(&d, None, 2, false, &mut states).unwrap();
+        let texture = d.alloc(paced.sizes[0]).unwrap();
+        assert!(paced.stats(0)[10] > 0);
+        assert!(paced.take(0, texture.clone()).unwrap());
+        assert!(!paced.take(0, texture).unwrap());
+        assert_eq!(paced.stats(0)[1], 1);
+        println!(
+            "A/B WGC first frame + reuse OK. B interval {} us. No desktop readback or persistence.",
+            paced.stats(0)[10]
+        );
+        drop(paced);
+        drop(d);
+        let Ok(hw) = Device::for_display(0) else {
+            println!("DDA live check skipped: no hardware adapter on runner.");
+            return;
+        };
+        let dda = Desktop::open(&hw, None, 3, false, &mut states).unwrap();
+        let texture = hw.alloc(dda.sizes[0]).unwrap();
+        assert!(dda.take(0, texture).unwrap());
+        assert_eq!(dda.stats(0)[1], 1);
+        println!("DDA live first surface available.");
     }
 }

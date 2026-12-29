@@ -2,7 +2,7 @@ use crate::{
     archive::Archive,
     border::{Border, ALLOWED, KEEP},
     capture::{Indexer, Recorder, Replay},
-    native,
+    lab, native,
     storage::{self, Retention},
 };
 use lifeos::Res;
@@ -88,7 +88,8 @@ extern "C" fn message(ptr: *const i8) {
             v["revision"] = json!(n);
         }
         if matches!(v["cmd"].as_str(), Some("show" | "lock" | "pause" | "exit")) {
-            INTERRUPT.store(true, Ordering::Release)
+            INTERRUPT.store(true, Ordering::Release);
+            lab::wake();
         }
         if let Some(tx) = TX.get() {
             let _ = tx.send(v);
@@ -111,6 +112,8 @@ struct State {
     started: bool,
     backend: i32,
     picking: bool,
+    armed: bool,
+    report: Option<PathBuf>,
     diag: Value,
     error: String,
     retry: Instant,
@@ -154,6 +157,8 @@ impl State {
                 _ => 0,
             },
             picking: false,
+            armed: false,
+            report: None,
             diag,
             error: String::new(),
             retry: Instant::now(),
@@ -267,6 +272,7 @@ impl State {
             "folder":self.path.parent().map(|p|p.to_string_lossy())});
         self.border.report(&mut self.diag);
         v["backend"] = json!(self.backend);
+        v["report"] = json!(self.report.is_some());
         if self.backend == 3 {
             self.diag["无边框授权"] = json!("DDA · 不使用 WGC 会话")
         }
@@ -277,6 +283,21 @@ impl State {
         v["error"] = json!(self.error);
         post(v);
         Ok(())
+    }
+    fn laboratory(&mut self) {
+        self.interrupt(6);
+        let result = lab::run(&self.root);
+        if cancelled() {
+            self.diag["采集对比"] = json!("已中止");
+            lab::complete(-1)
+        } else if let Ok(ref file) = result {
+            self.report = Some(file.clone());
+            self.diag["采集对比"] = json!(file.file_name().unwrap_or_default().to_string_lossy());
+            lab::complete(if lab::view(file).is_ok() { 0 } else { -2 })
+        } else if let Err(e) = result {
+            self.diag["采集对比"] = json!(e);
+            lab::complete(-2)
+        }
     }
     fn control(&mut self, v: &Value) -> Res<()> {
         let cmd = v["cmd"].as_str().unwrap_or_default();
@@ -333,6 +354,7 @@ impl State {
                 }
             }
             "lock" => {
+                self.armed = false;
                 self.locked = true;
                 self.interrupt(3);
                 self.replay = None
@@ -344,9 +366,18 @@ impl State {
             "hide" => {
                 self.shown = false;
                 self.replay = None;
+                if std::mem::take(&mut self.armed)
+                    && self.started
+                    && !self.paused
+                    && !self.locked
+                    && !cancelled()
+                {
+                    self.laboratory();
+                }
                 self.retry = Instant::now()
             }
             "pause" => {
+                self.armed = false;
                 self.paused = !self.paused;
                 if self.paused {
                     self.interrupt(2)
@@ -366,6 +397,25 @@ impl State {
             }
             _ if !self.shown || self.locked => {}
             "ready" => self.timeline()?,
+            "labRun" => {
+                if !self.started
+                    || self.paused
+                    || self.backend == 0
+                    || self.picking
+                    || self.border.awaiting()
+                {
+                    return Err("请先确认记录方式并恢复记录".into());
+                }
+                INTERRUPT.store(false, Ordering::Release);
+                self.armed = true;
+                post(json!({"type":"beginLab"}));
+            }
+            "labOpen" => {
+                if let Some(path) = &self.report {
+                    lab::view(path)?;
+                    post(json!({"type":"beginLab"}))
+                }
+            }
             "startup" => {
                 let op = match v.get("enable") {
                     Some(Value::Bool(on)) => i32::from(*on),
@@ -609,6 +659,7 @@ pub fn run() -> i32 {
         )
     };
     INTERRUPT.store(true, Ordering::Release);
+    lab::wake();
     SEARCH.fetch_add(1, Ordering::AcqRel);
     let _ = tx.send(json!({"cmd":"exit"}));
     if worker.join().is_err() {

@@ -5,6 +5,7 @@
 #endif
 #include "lab.h"
 #include "border.h"
+#include "duplication_policy.h"
 #include <windows.h>
 #include <dwmapi.h>
 #include <d3d11_4.h>

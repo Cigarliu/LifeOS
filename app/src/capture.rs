@@ -311,6 +311,12 @@ impl Recorder {
             peak: [-1.; 6],
         })
     }
+    pub fn displays(&self) -> usize {
+        self.streams.len()
+    }
+    pub fn due(&self) -> bool {
+        Instant::now() >= self.next
+    }
     pub fn wait(&self) -> Duration {
         if self.desktop.path != 3 {
             return Duration::ZERO;
@@ -352,7 +358,7 @@ impl Recorder {
                 idx.collect(db)?;
             }
         }
-        if Instant::now() < self.next {
+        if !self.due() || (lab && self.samples >= 30) {
             return Ok(());
         }
         let t = now();

@@ -36,26 +36,6 @@ struct Duplicate {
             return;
         }
     }
-    void metadata(const DXGI_OUTDUPL_FRAME_INFO& info,Metrics& stats){
-        // The surface is complete. Incomplete metadata can never justify
-        // skipping a desktop update. No block diff or CPU image readback.
-        UINT size=info.TotalMetadataBufferSize;
-        if(!size||size>4*1024*1024){++stats.missing;return;}
-        moves.resize((size+sizeof(moves[0])-1)/sizeof(moves[0]));
-        UINT m=0,n=0;
-        HRESULT hr=api->GetFrameMoveRects(size,moves.data(),&m);
-        if(hr==DXGI_ERROR_ACCESS_LOST)check_hresult(hr);
-        if(FAILED(hr)||m>size||m%sizeof(moves[0])){++stats.missing;return;}
-        stats.moves+=m/sizeof(moves[0]);
-        if(size>m){
-            dirty.resize((size-m+sizeof(RECT)-1)/sizeof(RECT));
-            hr=api->GetFrameDirtyRects(size-m,dirty.data(),&n);
-            if(hr==DXGI_ERROR_ACCESS_LOST)check_hresult(hr);
-            if(FAILED(hr)||n>size-m||n%sizeof(RECT)){++stats.missing;return;}
-            stats.rects+=n/sizeof(RECT);
-        }
-        if(!m&&!n)++stats.missing;
-    }
     int take(ID3D11Texture2D* target,Metrics& stats){
         // Keep ownership between samples per IDXGIOutputDuplication::ReleaseFrame.
         // There is no remaining texture reference past the release.
@@ -69,15 +49,15 @@ struct Duplicate {
         com_ptr<IDXGIResource> raw;
         HRESULT hr=api->AcquireNextFrame(seeded?0:32,&info,raw.put());
         stats.age=0;
-        if(hr==DXGI_ERROR_WAIT_TIMEOUT){++stats.timeouts;return seeded?0:2;}
+        if(hr==DXGI_ERROR_WAIT_TIMEOUT){++stats.timeouts;return lifeos::frame_action(seeded,false);}
         check_hresult(hr);held=true;
         ++stats.frames;
-        if(!info.LastPresentTime.QuadPart){++stats.pointer;return seeded?0:2;}
+        if(!info.LastPresentTime.QuadPart){++stats.pointer;return lifeos::frame_action(seeded,false);}
         stats.accumulated+=info.AccumulatedFrames;
         stats.coalesced+=!!info.RectsCoalesced;
         stats.masked+=!!info.ProtectedContentMaskedOut;
         step="DDA / update metadata";
-        metadata(info,stats);
+        lifeos::regions(*api.get(),info,stats,moves,dirty);
         require(raw && target,"Missing DDA texture");
         auto frame=raw.as<ID3D11Texture2D>();
         D3D11_TEXTURE2D_DESC desc{};
@@ -88,6 +68,6 @@ struct Duplicate {
         stats.timestamp(info.LastPresentTime.QuadPart*1.0/hz.QuadPart);
         context->CopyResource(target,frame.get());++stats.copies;
         seeded=true;
-        return 1;
+        return lifeos::frame_action(seeded,true);
     }
 };

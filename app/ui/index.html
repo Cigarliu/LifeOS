@@ -664,7 +664,7 @@ function diagnostics(){
  const b=state.border;
  const action=state.backend===3?row('display','更改采集方式','prefs','DDA'):b?.pending?'<div class="noteLine">正在等待 Windows 授权</div>':b?.allowed?row('display','恢复系统黄边','keepBorder'):b?row('lock','申请无黄边采集','requestBorder'):'';
  const note=state.backend===3?'':b?.partial?'部分屏幕未确认无黄边，请查看逐屏回读。':b?.hint?'便携版未获得权限。若系统要求包身份，可用同版 MSIX 测试。':b?.allowed?'回读显示本应用的请求。其他采集工具仍可能要求黄边。':'';
- showMenu('diag',$('more'),head('硬件诊断','LifeOS 0.4.2')+action+(note?'<div class="noteLine">'+note+'</div>':'')+(state.error?'<div class="noteLine danger">'+esc(state.error)+'</div>':'')+
+ showMenu('diag',$('more'),head('硬件诊断','LifeOS 0.4.2')+row('chip','双屏采集对比','lab','A / B / C')+(state.report?row('arrow','打开上次对比报告','labOpen'):'')+action+(note?'<div class="noteLine">'+note+'</div>':'')+(state.error?'<div class="noteLine danger">'+esc(state.error)+'</div>':'')+
  machine+'<hr>'+row('clock','随机定位自测','measure','20 次')+row('copy','复制诊断信息','copy'),'',436)
 }
 function action(c){
@@ -674,6 +674,12 @@ function action(c){
  if(c==='search')startSearch();
  if(['pause','ocr','requestBorder','keepBorder'].includes(c))send(c);
  if(c==='diag')diagnostics();
+ if(c==='lab')showMenu('lab',$('more'),head('双屏采集对比','约 3 分半')+
+ '<div class="noteLine">请先关闭敏感内容。返回桌面后，LifeOS 会暂停个人历史，依次测试两块扩展屏幕。每组 60 秒，尽量重复相同的滚动、打字和静置操作。</div>'+
+ '<div class="machine"><span>A　WGC</span><b>原始频率 · 系统黄边</b></div><div class="machine"><span>B　WGC</span><b>限制更新 · 系统黄边</b></div><div class="machine"><span>C　DDA</span><b>桌面复制 · 每 2 秒采样</b></div>'+
+ '<div class="noteLine">测试使用临时加密库，关闭后自动清理。完成后打开本地 HTML 报告并恢复原采集方式。报告含设备和统计信息，不含画面或应用名。按 Ctrl + Alt + Space 可中止。</div>'+
+ (state.paused||!state.backend||state.border?.pending?'<div class="noteLine danger">请先确认记录方式并恢复记录</div>':row('check','同意并开始对比','labRun'))+row('back','返回硬件诊断','diag'),'',408);
+ if(c==='labRun'||c==='labOpen')send(c);
  if(c==='prefs')preferences();
  if(c==='measure')measure();
  if(c==='copy')send('clip',{text:JSON.stringify({...state.diag,error:state.error},null,2)});
@@ -868,6 +874,7 @@ bridge.addEventListener('message',({data:d})=>{
  if(d.type==='settings'){if(searching)clearSearch();preferences()}
  if(d.type==='startup')updateLogin(d.code);
  if(d.type==='move'){moving=d.busy;moveNote=d.message||'';if(inSettings())preferences(false)}
+ if(d.type==='beginLab')bridge.postMessage('close');
  if(d.type==='timeline')load(d);
  if(d.type==='frame'){if(d.id<0)measured(d);else display(d)}
  if(d.type==='hits')hits(d);

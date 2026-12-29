@@ -30,7 +30,7 @@ Picked selected{};
 bool wantSettings=false,dialogOpen=false,entered=false;
 constexpr UINT PICK=WM_APP+9, WATCHDOG=83;
 bool open=false,paused=false,locked=false,failed=false,authorizing=false;
-int generation=0;
+int generation=0,lab=0;
 UINT taskbar=0;
 std::wstring wide(const char* s){
     int n=MultiByteToWideChar(CP_UTF8,0,s,-1,nullptr,0);
@@ -62,7 +62,7 @@ void tray(bool add=false,const wchar_t* balloon=nullptr){
     icon.hWnd=host; icon.uID=1;icon.uCallbackMessage=TRAY;
     icon.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;
     icon.hIcon=glyph(paused||failed||open||locked||authorizing);
-    wcscpy_s(icon.szTip,authorizing?L"LifeOS · 等待记录方式确认，采集暂停":failed?L"LifeOS · 采集异常，请打开硬件诊断":
+    wcscpy_s(icon.szTip,lab?L"LifeOS · 双屏对比中 · Ctrl+Alt+Space 中止":authorizing?L"LifeOS · 等待记录方式确认，采集暂停":failed?L"LifeOS · 采集异常，请打开硬件诊断":
         paused?L"LifeOS · 已暂停":open||locked?L"LifeOS · 暂停采集":L"LifeOS · 自动记录中 · Ctrl+Alt+Space");
     if(balloon){
         icon.uFlags|=NIF_INFO;
@@ -97,7 +97,7 @@ void snapshot(const std::wstring& name){
         else PostQuitMessage(0);
         return;
     }
-    if(name!=L"single"&&name!=L"dual"&&name!=L"search"&&name!=L"settings"){fwprintf(stderr,L"UI test: %.140ls\n",name.c_str());PostQuitMessage(3);return;}
+    if(name!=L"single"&&name!=L"dual"&&name!=L"search"&&name!=L"settings"&&name!=L"gap"&&name!=L"compare"){fwprintf(stderr,L"UI test: %.140ls\n",name.c_str());PostQuitMessage(3);return;}
     BOOL vis=FALSE;controller->get_IsVisible(&vis);
     fwprintf(stderr,L"QA capture %.10ls, controller visible %d\n",name.c_str(),vis);
     ComPtr<IStream> out;
@@ -184,7 +184,7 @@ void attach(ICoreWebView2Controller* c){
                        if(PostMessageW(host,WM_APP+6,0,(LPARAM)item.get()))item.release();
                     }
                 }
-                else if(!wcscmp(p,L"close"))PostMessageW(host,TOGGLE,0,0);
+                else if(!wcscmp(p,L"close"))PostMessageW(host,WM_CLOSE,0,0);
                 else invoke(p);
             }
             CoTaskMemFree(p);return S_OK;}).Get(),&token);
@@ -285,6 +285,16 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
         dialogOpen=false;
         return 0;
     }
+    case WM_APP+10:{
+        const int code=static_cast<int>(a);
+        lab=code>0?code:0;
+        tray(false,code==4?L"双屏对比即将开始，个人历史已暂停。按 Ctrl+Alt+Space 可中止。":
+            code==1?L"A · WGC 基线，约 60 秒。请正常使用两块屏幕。":
+            code==2?L"B · WGC 限频，约 60 秒。请重复相同操作。":
+            code==3?L"C · DXGI 桌面复制，约 60 秒。请重复相同操作。":
+            code==-1?L"已中止双屏采集对比。":code==-2?L"请在硬件诊断中查看对比结果或错误。":L"对比结束，已生成本地 HTML 报告。");
+        return 0;
+    }
     case WM_APP+8:{
         authorizing=false;
         tray(false,a==1?L"Windows 已允许。新建采集会话时将为每屏请求无黄边。":
@@ -327,6 +337,13 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
 }
 extern "C" int request_border(unsigned serial,int ask){
     return consent&&testDir.empty()&&PostMessageW(host,WM_APP+7,serial,ask);
+}
+extern "C" void lab_stage(int code){
+    if(testDir.empty())PostMessageW(host,WM_APP+10,code,0);
+}
+extern "C" int view_report(const wchar_t* path){
+    if(!testDir.empty()||!path||PathIsRelativeW(path)||_wcsicmp(PathFindExtensionW(path),L".html"))return 0;
+    return INT_PTR(ShellExecuteW(nullptr,L"open",path,nullptr,nullptr,SW_SHOWNORMAL))>32;
 }
 extern "C" void border_notice(int code){
     if(testDir.empty())PostMessageW(host,WM_APP+8,code,0);

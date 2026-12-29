@@ -1,0 +1,64 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline'">
+<title>LifeOS · 双屏采集对比</title>
+<style>
+:root{color-scheme:dark;--edge:#2b3848;--mint:#72edd3;--dim:#a1b1c7}
+*{box-sizing:border-box}body{background:radial-gradient(ellipse at 80% 0,#142d3a,transparent 43%),#0c121d;color:#eef4fe;margin:0;font:14px/1.58 "Segoe UI","Microsoft YaHei UI",sans-serif;font-variant-numeric:tabular-nums}
+main{margin:44px auto 80px;max-width:1120px;padding:0 28px}header{display:flex;justify-content:space-between;align-items:center;gap:25px;flex-wrap:wrap}header span{font-weight:650;color:var(--mint);letter-spacing:2px}h1{font-size:32px;letter-spacing:.4px;margin:12px 0 0}h2{font-size:17px;margin:32px 0 10px}p,small{color:var(--dim);margin:8px 0}button{border:1px solid #456578;background:#162936;color:#d8f3fc;padding:9px 22px;border-radius:99px;cursor:pointer}button:hover{background:#22404d}
+#note{margin:24px 0;padding:13px 16px;border:1px solid #35595c;border-radius:12px;color:var(--mint);background:#11282d}.warn{color:#ffcb98!important}#heads{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}article,.wrap{background:#121c29;border:1px solid var(--edge);border-radius:14px;overflow:auto}article{padding:16px 18px;overflow-wrap:anywhere}article b{font-size:16px}article strong{font-size:25px;font-weight:600;display:block;letter-spacing:-.5px;margin-top:14px}article em{color:var(--mint);font-style:normal;padding-right:8px}article small{display:block;line-height:1.5}
+table{width:100%;border-collapse:collapse;min-width:640px;font-size:14px;table-layout:fixed}th,td{padding:9px 16px;border-bottom:1px solid var(--edge);text-align:right}th{font-weight:500;color:#bdcce1;background:#192637}td:first-child,th:first-child{text-align:left;width:34%;color:#bed0e4}tr:last-child td{border:0}tr:hover{background:#172534}td:last-child{color:#98edda}footer{border-top:1px solid var(--edge);margin-top:28px;padding-top:12px}a{color:var(--mint)}
+@media(max-width:800px){main{padding:0 14px}#heads{grid-template-columns:1fr}}@media print{button{display:none}*{color:#101620!important;background:white!important}main{margin:0}tr,article{break-inside:avoid}}
+</style>
+<main><header><div><span>LifeOS　/　CAPTURE LAB</span><h1>双屏采集对比</h1><p id="meta"></p></div><button onclick="window.print()">打印报告</button></header>
+<div id="note"></div><div id="heads"></div><section id="tables"></section>
+<footer>
+<p>每组两屏同时工作，目标间隔 2 秒。复用会延续画面的覆盖时间，净视频量仅含编码载荷。测试期间关闭 OCR，使用相同的本地加密和临时数据库。顺序采集的三段桌面内容可能不同，比较存储量时请结合提交帧数。</p>
+<p>采集循环次数只统计 LifeOS 工作循环进入次数，包含等待超时和编码器轮询。GPU 引擎为进程的 Windows 性能计数器采样峰值。Copy 不涵盖所有 GPU 拷贝路径。缺测以 — 表示。放电功率限使用电池的整机。</p>
+<p>帧龄从系统提供的画面时间戳算到采样拷贝，排除无新帧的间隔。提交耗时含双屏取样和提交，编码器可异步返回。重建时间覆盖主动重新打开至双屏首对画面排空入库。锁屏、热插拔、访问丢失需要另行验证。</p>
+<p>仅限本机 · 报告无截图、窗口标题、应用清单或文字索引。可离线查看。</p></footer></main>
+<script>
+const data=__DATA__;
+const el=id=>document.getElementById(id), mk=(parent,tag,text,cls='')=>{const n=document.createElement(tag);n.textContent=text;n.className=cls;parent.append(n);return n};
+const rows=data.rows, names=['WGC 基线','WGC 限频','DXGI 桌面复制'];
+const fmt=(n,d=1,u='')=>Number.isFinite(n)&&n>=0?n.toFixed(d)+u:'—',ms=n=>fmt(n,2,' ms'),per=n=>fmt(n,2,'%'),mib=n=>fmt(n,2,' MiB');
+const good=rows.every(r=>!r.error&&r.samples===30&&r.rows===r.sent&&r.sent+r.reuse===60&&!r.rebuildError&&r.rebuild>0);
+const match=good&&rows.every(r=>['size','gpu','hevc'].every(k=>JSON.stringify(r[k])===JSON.stringify(rows[0][k])));
+el('meta').textContent='LifeOS '+data.version+'　/　Windows '+data.os+'　/　'+new Date(data.when).toLocaleString('zh-CN');
+const note=el('note');
+if(!match){note.className='warn';note.textContent=good?'三组配置有差异，请检查分辨率、适配器和编码器。':'部分采集或重建未通过，请查看分组详情。缺测项不参与比较。'}
+else{
+ const a=rows[0],c=rows[2],rate=r=>r.loops/r.ms;
+ note.textContent='三组双屏写入与重建通过。C 相比 A，每秒采集循环'+(rate(c)<=rate(a)?'减少 ':'增加 ')+per(Math.abs(rate(c)/rate(a)-1)*100)+'，进程平均 CPU '+(c.cpu<=a.cpu?'降低 ':'增加 ')+fmt(Math.abs(c.cpu-a.cpu),3,' 个百分点')+'。';
+}
+for(const [i,r] of rows.entries()){
+ let card=mk(el('heads'),'article','');mk(card,'em','ABC'[i]);mk(card,'b',names[i]);
+ if(r.error){mk(card,'p',r.error,'warn');continue}
+ mk(card,'strong',fmt(r.cpu,3,'%'));mk(card,'small','进程 CPU 均值　·　'+r.rows+' 帧入库');
+ mk(card,'p',r.size.map(s=>s.join(' × ')).join('　/　'));mk(card,'small',(r.hevc?'HEVC':'H.264')+'　CQ 82　·　'+r.gpu.filter(Boolean).join('　/　'));
+ if(r.rebuildError)mk(card,'p','重建失败　'+r.rebuildError,'warn');
+}
+function table(title,items){
+ mk(el('tables'),'h2',title);
+ const tab=mk(mk(el('tables'),'div','','wrap'),'table','');
+ const tr=mk(tab,'tr','');['测量项','A · WGC','B · WGC 限频','C · DDA'].forEach(s=>mk(tr,'th',s));
+ for(const [key,f] of items){
+  const line=mk(tab,'tr','');mk(line,'td',key);for(const r of rows)mk(line,'td',r.error?'—':f(r))
+ }
+}
+table('资源与写入',[
+ ['实际时长',r=>fmt(r.ms/1000,2,' s')],['采集循环 / 秒',r=>fmt(r.loops*1000/r.ms,2)],['进程 CPU 均值',r=>fmt(r.cpu,3,'%')],
+ ['工作集采样峰值',r=>mib(r.peaks[0])],['本地显存采样峰值',r=>mib(r.peaks[1])],['GPU Copy 峰值',r=>per(r.copy)],['视频编码引擎峰值',r=>per(r.peaks[4])],['整机平均放电功率',r=>fmt(r.watts,1,' W')],
+ ['双屏采样轮数',r=>r.samples],['提交 / 复用',r=>r.sent+' / '+r.reuse],['净视频量',r=>mib(r.bytes/1048576)],['平均每个提交帧',r=>fmt(r.bytes/1024/r.sent,1,' KiB')]
+]);
+table('时序与恢复',[
+ ['初始化',r=>ms(r.init)],['双屏采样提交 P95',r=>ms(r.p95)],['新帧帧龄 P95',r=>ms(r.age)],['调度迟到最大值',r=>ms(r.lag)],['两屏取样起点差最大值',r=>ms(r.skew)],['主动重建至首对入库',r=>ms(r.rebuild)]
+]);
+for(let m=0;m<2;m++){
+ const a=(r,n)=>r.lanes[m][n],dda=(r,n)=>r.path===3?a(r,n):'—';
+ table(m?'副屏':'主屏',[
+  ['取帧 / 采样拷贝',r=>a(r,0)+' / '+a(r,1)],['脏矩形总数',r=>a(r,2)],['WGC 最小间隔回读',r=>r.path===2?ms(a(r,10)/1000):'—'],
+  ['DDA 累计桌面帧',r=>dda(r,8)],['移动矩形',r=>dda(r,3)],['合并区域帧',r=>dda(r,4)],['仅指针帧',r=>dda(r,5)],['元数据缺失或异常',r=>dda(r,6)],['等帧超时',r=>dda(r,7)],['保护内容被遮罩',r=>dda(r,11)],['系统内存桌面',r=>r.path!==3?'—':a(r,12)?'是':'否']
+ ]);
+}
+</script></html>

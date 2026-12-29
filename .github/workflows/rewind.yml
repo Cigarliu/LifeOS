@@ -46,7 +46,7 @@ jobs:
           $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--disable-features=CalculateNativeWinOcclusion --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-gpu'
           cargo test --locked --lib webview_snapshots -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
-          if ((Get-ChildItem target/evidence/*.png).Count -ne 4) {throw 'Missing screenshots'}
+          if ((Get-ChildItem target/evidence/*.png).Count -ne 6) {throw 'Missing screenshots'}
           cargo test --locked --bin lifeos native_ui_roundtrip -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
           Add-Type -AssemblyName System.Drawing

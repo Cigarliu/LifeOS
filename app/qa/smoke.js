@@ -57,11 +57,18 @@
  load({...state,backend:3,runs:[row(cut-3000,cut,0),row(cut+2000,cut+5000,0),row(cut-3000,cut+5000,1)],times:[[cut-3000,cut+2000],[cut-3000]],gaps:[[cut,cut+2000,1]]});
  setScreen(2);go(cut/1000);
  check(await ready('second')&&$('first').querySelector('.gap')?.textContent.includes('回溯'),'only missing lane has gap');
+ await shot('gap');
  $('first').querySelectorAll('.gap button')[0].click();
  check(instant(pos)===cut-1&&await ready('first'),'one ms before cut');
  go(cut/1000);$('first').querySelectorAll('.gap button')[1].click();
  check(instant(pos)===cut+2000&&await ready('first'),'exact resume time');
  preferences();check($('backend').value==='3'&&$('borderRow').hidden,'DDA preference');
  $('help').hidden=true;
+ state.border={};state.paused=false;diagnostics();document.querySelector('[data-act=lab]').click();
+ check(popup.textContent.includes('系统黄边')&&document.querySelector('[data-act=labRun]'),'visible consent for benchmark');
+ await shot('compare');hideMenu();
+ state.paused=true;action('lab');check(!document.querySelector('[data-act=labRun]'),'no test on pause');hideMenu();
+ initial=true;load({...state,runs:[row(cut,cut+1,0)],times:[[cut],[]],gaps:[]});
+ check(instant(pos)===cut&&hit(0,pos).k!=='idle'&&await ready('first'),'single millisecond recording');
  original.postMessage('done');
 })().catch(e=>original.postMessage('QA: '+e.message));

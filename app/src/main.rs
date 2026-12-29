@@ -9,6 +9,8 @@ mod capture;
 #[cfg(any(windows, test))]
 mod db;
 #[cfg(windows)]
+mod lab;
+#[cfg(windows)]
 mod native;
 #[cfg(windows)]
 #[path = "../../src/ocr.rs"]
