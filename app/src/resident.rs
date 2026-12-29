@@ -339,7 +339,11 @@ impl State {
             "本地 DPAPI · {} 天 / {} GiB",
             self.retention.days, self.retention.gib
         ));
-        v["prefs"] = json!({"days":self.retention.days,"gib":self.retention.gib,
+        let transparency = self.db.db.one(
+            "SELECT COALESCE((SELECT v FROM options WHERE id=8),14)",
+            &[],
+        )?;
+        v["prefs"] = json!({"transparency":transparency.clamp(0,35),"days":self.retention.days,"gib":self.retention.gib,
             "folder":self.path.parent().map(|p|p.to_string_lossy())});
         self.border.report(&mut self.diag);
         v["backend"] = json!(self.backend);
@@ -374,6 +378,11 @@ impl State {
         let m = v["m"].as_i64().unwrap_or(-1);
         let t = v["t"].as_i64().unwrap_or_default();
         let id = v["id"].as_i64().unwrap_or_default();
+        if matches!(cmd, "erase" | "moveApproved") {
+            if let Some(page) = v["page"].as_u64().filter(|p| *p > 0) {
+                PAGE.store(page, Ordering::Release);
+            }
+        }
         match cmd {
             "_ocrReady" if self.record.is_none() => self.idx.collect(&self.db)?,
             "start" => {
@@ -518,6 +527,16 @@ impl State {
                     unsafe { startup_setting(op) }
                 };
                 post(json!({"type":"startup","code":code}))
+            }
+            "transparency" if self.shown && !self.locked => {
+                let level = v["value"]
+                    .as_i64()
+                    .filter(|v| (0..=35).contains(v))
+                    .ok_or("无效的桌面透出比例")?;
+                self.db
+                    .db
+                    .exec("INSERT OR REPLACE INTO options VALUES(8,?)", &[level])?;
+                post(json!({"type":"transparency","value":level}));
             }
             "retention" => {
                 let r = Retention::new(
@@ -808,6 +827,22 @@ fn native_ui_roundtrip() {
             s.db.store(&row, key, None, &code).unwrap();
         }
         s.db.annotate(0, a + 2000, "needle").unwrap();
+        let mut pixels = Vec::with_capacity(512 * 384 * 4);
+        for &v in include_bytes!("../qa/samples/desk.gray") {
+            pixels.extend_from_slice(&[v, v, v, 255]);
+        }
+        let output = crate::ocr::Scanner::default()
+            .scan(0, (512, 384), &pixels, false)
+            .unwrap();
+        s.db.annotate_ocr(0, a, &output, false).unwrap();
+        assert_eq!(s.read_timeline().unwrap()["prefs"]["transparency"], 14);
+        assert!(s
+            .control(&json!({"cmd":"transparency","value":36}))
+            .is_err());
+        s.db.db
+            .exec("INSERT OR REPLACE INTO options VALUES(8,0)", &[])
+            .unwrap();
+        assert_eq!(s.read_timeline().unwrap()["prefs"]["transparency"], 0);
         s.serve(rx);
         assert!(!s.started && s.record.is_none());
         assert_eq!(
@@ -945,21 +980,159 @@ fn native_open_timeout() {
     );
 }
 
+// The synthetic streams are linked only into tests and the QA binary. Each
+// file contains exactly one closed AVC GOP with AUD boundaries.
+#[cfg(any(test, feature = "acceptance"))]
+pub(crate) fn stress_packets(lane: usize) -> Res<Vec<&'static [u8]>> {
+    let (bytes, count): (&[u8], usize) = match lane {
+        0 => (include_bytes!("../qa/samples/left.avc"), 13),
+        1 => (include_bytes!("../qa/samples/right.avc"), 11),
+        _ => return Err("无效测试屏幕".into()),
+    };
+    let mut offsets = bytes
+        .windows(5)
+        .enumerate()
+        .filter_map(|(i, n)| (n == [0, 0, 0, 1, 9]).then_some(i))
+        .collect::<Vec<_>>();
+    if offsets.len() != count || offsets[0] != 0 {
+        return Err("测试视频分帧失败".into());
+    }
+    offsets.push(bytes.len());
+    let packets: Vec<_> = offsets.windows(2).map(|p| &bytes[p[0]..p[1]]).collect();
+    if packets
+        .iter()
+        .enumerate()
+        .any(|(i, p)| lifeos::is_idr(p, false) != (i == 0))
+    {
+        return Err("测试视频关键帧位置错误".into());
+    }
+    Ok(packets)
+}
+
+#[cfg(feature = "acceptance")]
+struct StressHistory(PathBuf);
+
+#[cfg(feature = "acceptance")]
+impl StressHistory {
+    fn create() -> Res<Self> {
+        let dir = std::env::temp_dir().join(format!(
+            "LifeOS-stress-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        // Fail closed on a collision. Only the directory we just created is
+        // eligible for cleanup, including any SQLite sidecars on early errors.
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        let owned = Self(dir);
+        owned.populate()?;
+        Ok(owned)
+    }
+    fn populate(&self) -> Res<()> {
+        let mut archive = Archive::open(&self.0.join("history.db"))?;
+        for m in 0..2 {
+            let packets = stress_packets(m as usize)?;
+            let app = archive.label(format!("Synthetic {m}"), String::new)?;
+            let mut key = 0;
+            for n in 0..930 {
+                let t = 1_710_000_000_000 + n as i64 * 2000;
+                let index = n % packets.len();
+                if index == 0 {
+                    key = t;
+                }
+                archive.store(
+                    &crate::archive::Sample {
+                        m,
+                        t,
+                        until: t + 2000,
+                        app,
+                        size: (1920, 1080),
+                        hevc: false,
+                    },
+                    key,
+                    (n > 0).then_some(t - 2000),
+                    packets[index],
+                )?;
+            }
+        }
+        archive.db.exec("PRAGMA wal_checkpoint(TRUNCATE)", &[])
+    }
+}
+#[cfg(feature = "acceptance")]
+impl Drop for StressHistory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(all(test, feature = "acceptance"))]
+#[test]
+fn stress_archive_roundtrip_and_cleanup() {
+    let temp = StressHistory::create().unwrap();
+    let root = temp.0.clone();
+    let db = Archive::reader(&root.join("history.db")).unwrap();
+    for lane in 0..2 {
+        let packets = stress_packets(lane as usize).unwrap();
+        assert_eq!(
+            db.db
+                .one("SELECT count(*) FROM frames WHERE m=?", &[lane])
+                .unwrap(),
+            930
+        );
+        for n in [0, packets.len() - 1, packets.len(), 929] {
+            let t = 1_710_000_000_000 + n as i64 * 2000;
+            let clip = db.clip(lane, t + 1999).unwrap();
+            let offset = n % packets.len();
+            assert_eq!(
+                (clip.t, clip.key, clip.size, clip.hevc),
+                (t, t - 2000 * offset as i64, (1920, 1080), false)
+            );
+            let mut i = 0;
+            db.packets(lane, &clip, |data, last| {
+                assert!(data == packets[i] && last == (i == offset));
+                i += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(i, offset + 1);
+        }
+    }
+    drop(db);
+    drop(temp);
+    assert!(!root.exists());
+}
+
 // A distinct measurement executable never starts State::new, recorder,
 // retention, OCR, registration, tray or autostart. No screenshot API here.
 #[cfg(feature = "acceptance")]
-pub fn measure() -> i32 {
+pub fn measure(stress: bool) -> i32 {
     // Refuse concurrent recording so the benchmark cannot be archived.
     extern "C" {
         fn measurement_guard() -> i32;
+        fn benchmark_stress();
     }
     if unsafe { measurement_guard() } != 1 {
         return 4;
     }
-    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
-        return 1;
+    let history = if stress {
+        let Ok(tmp) = StressHistory::create() else {
+            return 5;
+        };
+        unsafe { benchmark_stress() };
+        Some(tmp)
+    } else {
+        None
     };
-    let root = PathBuf::from(local).join("LifeOS").join("Rewind");
+    let root = if let Some(tmp) = history.as_ref() {
+        tmp.0.clone()
+    } else {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            return 1;
+        };
+        PathBuf::from(local).join("LifeOS").join("Rewind")
+    };
     let (tx, rx) = mpsc::channel();
     if TX.set(tx.clone()).is_err() {
         return 2;
@@ -976,13 +1149,19 @@ pub fn measure() -> i32 {
                 }
                 Some("ready") => {
                     let res = (|| -> Res<Value> {
-                        let db = Archive::reader(&storage::locate_readonly(&root)?)?;
+                        let path = if stress {
+                            root.join("history.db")
+                        } else {
+                            storage::locate_readonly(&root)?
+                        };
+                        let db = Archive::reader(&path)?;
                         let timeline = db.timeline()?;
                         archive = Some(db);
                         Ok(timeline)
                     })();
                     match res {
                         Ok(v) => post(v),
+                        Err(_) if stress => fatal("无法打开双屏合成测试库。"),
                         Err(_) => fatal("无法只读打开历史库，请先运行便携版并记录双屏。"),
                     }
                 }

@@ -34,6 +34,16 @@ static void exerciseControls(){
     receiveTest(timeline);
     test(x.timelineReady&&x.pos==a+1199999,"last visible millisecond");
     test(x.runs[0].size()==3&&x.runs[1].size()==1,"two timelines");
+    test(!x.enabled("next")&&x.enabled("previous"),"latest disables next");
+    {
+        auto one=x;one.runs[1].clear();one.times[1].clear();
+        one.act("play");one.act("screens");
+        test(!one.playing&&one.enabled("@0")&&!one.enabled("@1")&&!one.enabled("@2"),"single screen options");
+        one.act("esc");one.act("play");one.act("status");
+        test(!one.playing&&one.statusLeft&&one.sheet=="main","status menu anchor and pause");
+        one.act("esc");one.act("more");
+        test(!one.statusLeft&&one.sheet=="main","right menu anchor");
+    }
     test(x.frameAt(0,a-1)<0&&x.frameAt(0,a)==a,"lower bound");
     test(x.frameAt(0,a+99999)==a+50000&&x.frameAt(0,a+100000)==a+100000,"adjacent application boundary");
     test(x.frameAt(0,a+249999)==a+100000&&x.frameAt(0,a+250000)<0,"half-open gap");
@@ -44,6 +54,7 @@ static void exerciseControls(){
     test(x.apps.size()==4&&x.icons.at("notepad")=="test","application registry");
     test(x.title("WeChat")==L"微信"&&x.title("CODE")==L"VS Code","application aliases");
     act("oldest");test(x.pos==a,"oldest");
+    test(!x.enabled("previous")&&x.enabled("next"),"oldest disables previous");
     act("next");test(x.pos==a+100000,"next application");
     act("next");test(x.pos==a+300000,"skip gap");
     act("previous");test(x.pos==a+100000,"previous application");
@@ -68,6 +79,7 @@ static void exerciseControls(){
     act("speed");test(x.rate==30,"speed wrap");
     act("in");test(x.zoom==0&&x.span()==600000,"zoom in");
     act("in");test(x.zoom==0,"zoom limit");
+    test(!x.enabled("in")&&x.enabled("out"),"zoom button limit");
     act("out");test(x.zoom==1&&x.span()==1800000,"zoom out");
     act("wheel",1);test(x.zoom==2&&x.span()==3600000,"wheel");
     act("scale");test(x.zoom==3&&x.span()>=x.last-x.first,"fit history");
@@ -86,8 +98,18 @@ static void exerciseControls(){
     act("screens");test(x.sheet=="screens","display selector");
     act("@2");test(x.lane==2&&x.sheet=="-","select dual");
     act("when");test(x.sheet=="time"&&x.year==2024&&x.month==2&&x.day==29,"leap day");
-    act("monthNext");test(x.month==3&&x.day==29,"calendar next");
-    act("monthPrev");test(x.month==2&&x.day==29,"calendar previous");
+    test(!x.enabled("monthPrev")&&!x.enabled("monthNext"),"one month archive");
+    act("monthNext");test(x.month==2&&x.day==29,"reject out of range month");
+    {
+        auto next=x;next.last=asLocal(2024,3,31,1,0,0);
+        next.act("monthNext");test(next.month==3&&next.day==29,"calendar next");
+        next.act("monthPrev");test(next.month==2&&next.day==29,"calendar previous");
+        next.act("t0");next.entered[0]=23;next.adjustTime(1);
+        test(next.entered[0]==0,"hour wrap");
+        next.act("t2");next.entered[2]=0;next.adjustTime(-1);
+        test(next.entered[2]==59,"second wrap");
+        next.entered[0]=1;next.jump();test(next.sheet=="time","keep out-of-range request editable");
+    }
     act("t1");x.digit(0);x.digit(8);test(x.field==2&&x.entered[1]==8,"calendar auto advance");
     x.digit(2);x.digit(4);act("jumpGo");test(x.sheet=="-"&&x.pos==a+504000,"calendar jump");
     act("more");test(x.sheet=="main","menu");
@@ -129,6 +151,8 @@ static void exerciseControls(){
     };
     sendHit(x.findId-1);test(x.results.empty(),"ignore stale response");
     sendHit(x.findId);test(x.results.size()==1&&x.results[0].text==L"文档","Chinese result");
+    act("status");test(x.sheet=="main"&&x.onSearch()&&!x.editingSearch(),"status above search");
+    act("esc");test(x.editingSearch()&&x.results.size()==1,"restore results");
     act("appSelect");test(x.appsOpen&&x.appMatches.size()==x.apps.size(),"expand apps");
     x.appTerm=L"微信";x.matchApps();test(x.appMatches.size()==1&&x.apps[x.appMatches[0]]=="wechat","filter localized app aliases");
     x.appTerm=L"CoDe";x.matchApps();test(x.appMatches.size()==1&&x.apps[x.appMatches[0]]=="code","case-insensitive app match");
@@ -147,6 +171,15 @@ static void exerciseControls(){
     act("search");x.query=L"记事本";x.find();test(x.findDue>0,"query debounce");
     act("searchEnd");test(!x.onSearch()&&!x.findDue,"cancel pending query");
     act("search");sendHit(x.findId);act("hit0");test(x.lane==0&&x.pos==a+100000,"navigate hit");
+    test(x.pinned.empty(),"legacy hit never guesses an area");
+    act("search");
+    receiveTest("{\"type\":\"hits\",\"id\":"+to_string(x.findId)+",\"rows\":[[0,"+s(100000)+",\"文档\",0,[[0,100,200,300,400],[1,10,20,30,40],[0,-5,0,90,800]]]]}");
+    test(x.results.size()==1&&x.results[0].marks.size()==1,"reject wrong screen and invalid bounds");
+    x.results.resize(60,x.results[0]);
+    x.scrollTo(99999,false);test(x.resultOffset>=48&&x.visibleResults<=12,"last virtual row");
+    x.scrollBy(-111,false);test(x.scrollY<x.maxScroll()&&x.scrollY>0,"reverse partial wheel");
+    x.scrollTo(0,false);
+    act("hit0");test(x.pinned.size()==1&&x.pinned[0].at==a+100000,"pin by frame");
     act("ocrtext");test(x.sheet=="text"&&x.textId>0,"request OCR");
     receiveTest("{\"type\":\"text\",\"id\":"+to_string(x.textId)+",\"text\":\"回溯\"}");
     test(x.ocrText==L"回溯","local recognition");

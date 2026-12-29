@@ -28,13 +28,53 @@ static string dateLabel(int64_t t){
 
 struct Segment { int64_t a,b; string app; };
 struct Gap { int64_t a,b; int reason; };
-struct Result { int lane; int64_t t; wstring text; int thumbLane; };
+struct Mark { int lane; int64_t at; float x,y,right,bottom; };
+struct Result { int lane; int64_t t; wstring text; int thumbLane; vector<Mark> marks{}; };
 struct Model {
     int lane=0,zoom=1,rate=30,days=7,hot=0;
     int64_t pos=0,first=0,last=0;
     int keys[2]={0x320,0x350},gib=2,backend=3,option=0;
     bool large=false,login=false,ocr=true,watch=false,wgc=false,playing=false;
     bool paused=false,report=false,failed[2]{},busy=false,appsOpen=false,timelineReady=false;
+    int transparency=0;
+    vector<Mark> pinned;
+    static constexpr float rowPitch=270.13f, firstRow=211.14f, clipTop=197.f;
+    float clipBottom=882.f,scrollY=0,scrollTarget=0,scrollOrigin=0;
+    double scrollStarted=0;
+    bool slidingBar=false;
+    float grabY=0;
+    float contentHeight() const {return float((results.size()+2)/3)*rowPitch+6;}
+    float maxScroll() const {return std::max(0.f,contentHeight()-(clipBottom-clipTop));}
+    float barSize() const {float h=clipBottom-clipTop;return std::max(36.f,h*h/std::max(h,contentHeight()));}
+    float barRange() const {return std::max(1.f,clipBottom-clipTop-barSize());}
+    float barY() const {return clipTop+barRange()*scrollY/std::max(1.f,maxScroll());}
+    bool scrolling() const {return editingSearch()&&scrollTarget!=scrollY;}
+    void advanceScroll(){
+        if(!onSearch())return;
+        scrollTarget=std::clamp(scrollTarget,0.f,maxScroll());
+        if(scrolling()){
+            float k=std::clamp(float((ms()-scrollStarted)/155.),0.f,1.f);
+            scrollY=k>=1?scrollTarget:scrollTarget+(scrollOrigin-scrollTarget)*(1-k)*(1-k)*(1-k);
+        }
+        scrollY=std::clamp(scrollY,0.f,maxScroll());
+        int row=std::max(0,int((scrollY+clipTop-firstRow+21.f)/rowPitch));
+        resultOffset=row*3;
+        int rows=int(std::ceil((clipBottom+scrollY-firstRow)/rowPitch))-row;
+        visibleResults=std::clamp(rows*3,3,12);
+    }
+    void scrollTo(float y,bool animated){
+        scrollTarget=std::clamp(y,0.f,maxScroll());
+        scrollOrigin=scrollY;
+        scrollStarted=ms();
+        if(!animated)scrollY=scrollTarget;
+        advanceScroll();
+    }
+    void scrollBy(float dy,bool animated){
+        focus.clear();
+        scrollTo(scrollTarget+dy,animated);
+        int row=std::max(0,int(std::ceil((scrollTarget+clipTop-firstRow)/rowPitch)));
+        selected=std::min(row*3,std::max(0,int(results.size())-1));
+    }
     int resultOffset=0,appOffset=0,selected=0;
     int visibleResults=6,visibleApps=8,cols=3,scroll=0,scrollMax=0,startup=0;
     bool selecting=false,searching=false;
@@ -86,7 +126,33 @@ struct Model {
     string border;
     int originalDays=7,originalGib=2;
     string panel() const{return watch?"hot":picker!="-"?picker:sheet;}
-    bool onSearch() const{return sheet=="search"||sheet=="filter";}
+    bool statusLeft=false;
+    string menuReturn="-";
+    bool editingSearch() const{return sheet=="search"||sheet=="filter";}
+    bool onSearch() const{return editingSearch()||(sheet=="main"&&menuReturn!="-");}
+    bool monthAllowed(int step) const{
+        auto t=clockParts(step<0?first:last);
+        int edge=(t.tm_year+1900)*12+t.tm_mon;
+        int next=year*12+month-1+step;
+        return step<0?next>=edge:next<=edge;
+    }
+    bool enabled(const string& id) const{
+        if(id=="previous")return pos>first;
+        if(id=="next")return pos<last;
+        if(id=="in")return zoom>0;
+        if(id=="out")return zoom<3;
+        if(id=="monthPrev"||id=="earlier")return monthAllowed(-1);
+        if(id=="monthNext"||id=="later")return monthAllowed(1);
+        if(id=="@1"||id=="@2")return !runs[1].empty();
+        if(id=="play"||id=="star"||id=="fit"||id=="when")return haveFrames();
+        return true;
+    }
+    void adjustTime(int delta){
+        if(field<0||field>2)return;
+        int count=field?60:24;
+        entered[field]=(entered[field]+delta+count)%count;
+        digits=0;
+    }
     bool modal() const{return sheet=="settings"||sheet=="help"||sheet=="text"||sheet=="confirm"||sheet=="diag";}
     bool moving() const{return measuring||gliding||playing||findDue!=0||!toast.empty();}
     bool starred() const;
@@ -219,13 +285,14 @@ wstring Model::gap(int m,int64_t t) const{
     return L"此时段没有保留画面";
 }
 void Model::glide(int64_t target,bool animated){
+    pinned.clear();
     auto bounded=std::clamp(target,first,last);
     if(!animated||bounded==pos||std::abs(bounded-pos)>span()*3/4){move(bounded);return;}
     playing=false;hoverTime=-1;
     gliding=true;glideOrigin=pos;glideTarget=bounded;glideAt=ms();
 }
 void Model::move(int64_t t){
-    gliding=false;playing=false;
+    pinned.clear();gliding=false;playing=false;
     pos=std::clamp(t,first,last);
     hoverTime=-1;
 }
@@ -248,6 +315,7 @@ void Model::readTimeline(const Json& j){
     backend=int(j["backend"].num(3));
     border=j["border"]["pending"].boolean()?"pending":j["border"]["allowed"].boolean()?"allowed":"";
     folder=wide(j["prefs"]["folder"].str());
+    transparency=int(std::clamp<int64_t>(j["prefs"]["transparency"].num(),0,35));
     originalDays=days=int(j["prefs"]["days"].num(7));
     originalGib=gib=int(j["prefs"]["gib"].num(2));
     error=wide(j["error"].str());
@@ -320,8 +388,17 @@ void Model::update(const Json& j){
         for(const auto& v:j["rows"].list()){
             int m=int(v[0].num(-1)),thumb=int(v[3].num(m==2?0:m));
             int64_t t=v[1].num(-1);
-            if(thumb>=0&&thumb<2&&m>=0&&m<=2&&t>=first&&t<=last)
-                results.push_back({m,t,wide(v[2].str()),thumb});
+            if(thumb<0||thumb>1||m<0||m>2||t<first||t>last)continue;
+            Result item{m,t,wide(v[2].str()),thumb};
+            for(auto u:v[4].list()){
+                if(u.size()!=5||item.marks.size()>=32)break;
+                auto k=u[0].num(-1),x=u[1].num(-1),y=u[2].num(-1),r=u[3].num(-1),b=u[4].num(-1);
+                if(k<0||k>1||(m!=2&&k!=m)||x<0||y<0||r>10000||b>10000||r<=x||b<=y)continue;
+                auto time=frameAt(int(k),t);
+                if(time<0)continue;
+                item.marks.push_back({int(k),time,float(x)/10000,float(y)/10000,float(r)/10000,float(b)/10000});
+            }
+            results.push_back(std::move(item));
         }
     }else if(kind=="text"){
         if(sheet=="text"&&textId==j["id"].num()){
@@ -372,19 +449,21 @@ void Model::matchApps(){
     if(!appMatches.empty())focus="app/"+std::to_string(appMatches.front());
 }
 void Model::clearSearch(){
+    menuReturn="-";
     ++findId;findDue=0;searching=false;
     query.clear();composition.clear();pendingHigh=0;caret=0;selecting=false;filter.clear();app.clear();
     appMatches.clear();appTerm.clear();appSelected=false;
-    results.clear();appsOpen=false;resultOffset=appOffset=selected=0;
+    scrollY=scrollTarget=0;slidingBar=false;results.clear();appsOpen=false;resultOffset=appOffset=selected=0;
     send(modelCommand("cancelFind"));
 }
 void Model::selectResult(int i){
     if(i<0||i>=int(results.size()))return;
     selected=i;focus="results";
-    if(i<resultOffset)resultOffset=i-i%cols;
-    if(i>=resultOffset+visibleResults)resultOffset=(i/cols+1)*cols-visibleResults;
+    float y=firstRow+(i/cols)*rowPitch;
+    scrollTo(std::clamp(scrollTarget,y+260-clipBottom,y-clipTop-10),intro::motion);
 }
 void Model::find(bool immediate){
+    pinned.clear();scrollY=scrollTarget=0;slidingBar=false;
     ++findId;results.clear();resultOffset=selected=0;searching=true;focus.clear();
     send(modelCommand("cancelFind"));
     findDue=ms()+130;
@@ -525,6 +604,7 @@ void Model::choose(int i){
     else if(id=="backend")send(modelCommand("backend","\"path\":"+std::to_string(3-std::clamp(i,0,2))));
 }
 void Model::changeMonth(int n){
+    if(!monthAllowed(n))return;
     int target=(year*12+month-1)+n;
     if(target<1970*12||target>=3000*12)return;
     year=target/12;month=target%12+1;
@@ -534,12 +614,13 @@ void Model::digit(int d){
     if(field<0||field>2||d<0||d>9)return;
     const int v=digits?entered[field]*10+d:d;
     entered[field]=std::min(field==0?23:59,v);
-    if(++digits==2){field=(field+1)%3;digits=0;}
+    if(++digits==2){field=std::min(field+1,2);digits=0;}
+    focus="t"+std::to_string(field);
 }
 void Model::jump(){
     const auto t=asLocal(year,month,day,entered[0],entered[1],entered[2]);
     if(t<0){tell(L"此时间不存在，请检查日期和时区");return;}
-    if(t<first-999||t>last)tell(L"已跳到最近的历史边界");
+    if(t<first-999||t>last){tell(L"超出记录范围");return;}
     move(t);sheet="-";field=-1;
 }
 void Model::ask(wstring body,string action){
@@ -551,6 +632,11 @@ void Model::act(string op,int64_t n){
     using std::to_string;
     hoverTime=-1;focus.clear();gliding=false;
     if(op=="cancel"||op=="searchEnd")op="esc";
+    if(sheet=="main"){
+        sheet=std::exchange(menuReturn,string{"-"});
+        statusLeft=false;
+        if(op=="esc"||op=="status"||op=="more")return;
+    }
     if(measuring&&op!="measure"&&op!="diagCopy"&&op!="copy")stopProbe(L"已停止自测");
     if(sheet=="welcome"){
         if(op=="mode2"||op=="wgc")wgc=true;
@@ -592,7 +678,7 @@ void Model::act(string op,int64_t n){
     if(op=="closeView")send("close");
     else if(op=="tab"||op=="backtab"){
         if(!runs[1].empty())lane=(lane+(op=="tab"?1:2))%3;
-    }else if(op=="screens")sheet=sheet=="screens"?"-":"screens";
+    }else if(op=="screens"){playing=false;sheet=sheet=="screens"?"-":"screens";}
     else if(op=="view"||op.starts_with("@")){
         int value=op=="view"?int(n):itemIndex(op,1);
         if(value==0||((value==1||value==2)&&!runs[1].empty()))lane=value;
@@ -627,7 +713,7 @@ void Model::act(string op,int64_t n){
     else if(op=="play"||op=="space"){
         if(!haveFrames())return;
         playing=!playing;
-        if(playing){if(pos>=last-1)pos=first;lastTick=ms();remainder=0;}
+        if(playing){pinned.clear();if(pos>=last-1)pos=first;lastTick=ms();remainder=0;}
     }else if(op=="in"||op=="out"||op=="wheel")zoom=std::clamp(zoom+(op=="in"?-1:op=="out"?1:int(n)),0,3);
     else if(op=="scale")zoom=(zoom+1)%4;
     else if(op=="dbl"&&lane==2)lane=n?1:0;
@@ -637,20 +723,26 @@ void Model::act(string op,int64_t n){
         sheet=sheet=="time"?"-":"time";auto p=clockParts(pos);
         year=p.tm_year+1900;month=p.tm_mon+1;day=p.tm_mday;
         entered[0]=p.tm_hour;entered[1]=p.tm_min;entered[2]=p.tm_sec;field=-1;digits=0;
-    }else if(op=="t0"||op=="t1"||op=="t2"){field=op[1]-'0';digits=0;}
+    }else if(op=="t0"||op=="t1"||op=="t2"){field=op[1]-'0';digits=0;focus=op;}
     else if(op=="jumpGo")jump();
     else if(op=="monthPrev"||op=="earlier")changeMonth(-1);
     else if(op=="monthNext"||op=="later")changeMonth(1);
     else if(op.starts_with("date"))day=std::clamp(itemIndex(op,4),1,monthLength(year,month));
-    else if(op=="more"||op=="status")sheet=sheet=="main"?"-":"main";
+    else if(op=="more"||op=="status"){
+        playing=false;statusLeft=op=="status";
+        menuReturn=editingSearch()?sheet:"-";sheet="main";
+    }
     else if(op=="keys"||op=="diag"||op=="privacy"||op=="prefs"){
         if(onSearch())clearSearch();
         large=playing=false;scroll=0;
         sheet=op=="keys"?"help":op=="prefs"?"settings":op;
         if(op=="prefs"){days=originalDays;gib=originalGib;send(modelCommand("startup"));}
     }else if(op=="pause"||op=="ocr"||op=="indexing"){
-        if(op!="indexing")sheet="-";
+        if(op!="indexing"&&!editingSearch())sheet="-";
         send(modelCommand(op=="pause"?"pause":"ocr"));
+    }else if((op=="glassLess"||op=="glassMore")&&sheet=="settings"){
+        int val=std::clamp(transparency+(op=="glassLess"?-7:7),0,35);
+        if(val!=transparency)send(modelCommand("transparency","\"value\":"+to_string(val)));
     }else if(op=="login"){
         if(startup!=0&&startup!=1&&startup!=4){tell(L"请在 Windows 启动应用中检查");return;}
         send(modelCommand("startup",login?"\"enable\":false":"\"enable\":true"));
@@ -702,12 +794,11 @@ void Model::act(string op,int64_t n){
         filter=i==1?"0":i==2?"1":i==3?"star":"";
         find(true);
     }else if(op=="nextPage"||op=="prevPage"){
-        int end=std::max(0,((int(results.size())-1)/visibleResults)*visibleResults);
-        resultOffset=std::clamp(resultOffset+(op=="nextPage"?1:-1)*visibleResults,0,end);selected=resultOffset;
+        scrollBy((op=="nextPage"?1.f:-1.f)*rowPitch*2,intro::motion);
     }else if(op=="result"||op.starts_with("hit")){
         int i=op=="result"?int(n):itemIndex(op,3);
         if(i<0||i>=int(results.size()))return;
-        lane=results[i].lane;move(results[i].t);clearSearch();sheet="-";
+        lane=results[i].lane;move(results[i].t);pinned=results[i].marks;clearSearch();sheet="-";
     }else if(op=="ocrtext"){
         int m=lane==2?int(n):lane;
         const auto t=frameAt(m,pos);if(t<0){tell(L"此刻没有可识别的画面");return;}

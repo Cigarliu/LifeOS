@@ -8,6 +8,10 @@
 #include <mfidl.h>
 #include <mftransform.h>
 #include <mferror.h>
+#ifdef LIFEOS_PLAYBACK
+#include <icodecapi.h>
+#include <codecapi.h>
+#endif
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
@@ -43,6 +47,9 @@ struct Decoder {
 #ifdef LIFEOS_PLAYBACK
     void* surface = nullptr;
     int (*publish)(void*, void*, unsigned) = nullptr;
+    bool ordered = false;
+    UINT wanted = 0;
+    UINT64 inputs = 0;
 #endif
 
     Decoder(void* dev, UINT w, UINT h) : device(static_cast<ID3D11Device*>(dev)), width(w), height(h) {}
@@ -181,6 +188,23 @@ struct Decoder {
             if ((out.dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) == MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE)
                 continue;
             if (!s || ++received > submitted) { stage = "unexpected output count"; return E_FAIL; }
+#ifdef LIFEOS_PLAYBACK
+            if (ordered) {
+                // These are our own input times, not wall-clock archive timestamps.
+                // A missing/reordered sample, driver concealment, or unexpected
+                // discontinuity makes retention unsafe, even on nominal success.
+                LONGLONG time = -1;
+                if (FAILED(s->GetSampleTime(&time)) || time != (received-1)*10000000LL/30 ||
+                    MFGetAttributeUINT32(s.Get(), MFSampleExtension_FrameCorruption, 0) ||
+                    (received > 1 && MFGetAttributeUINT32(s.Get(), MFSampleExtension_Discontinuity, 0)))
+                    return E_FAIL;
+                if (wanted == received) {
+                    last = s;
+                    return S_OK; // Leave any following samples in the MFT.
+                }
+                continue;
+            }
+#endif
             if (keep) last = s;
         }
         stage = "decoder failed to drain";
@@ -213,6 +237,7 @@ struct Decoder {
             output = "DXGI NV12 to D3D11";
             return S_OK;
         }
+        if (!dst) return E_NOINTERFACE;
 #endif
         ComPtr<ID3D11Device> owner;
         tex->GetDevice(&owner);
@@ -241,6 +266,7 @@ struct Decoder {
         TRY_MF(s->GetBufferByIndex(0, &buffer));
         ComPtr<IMFDXGIBuffer> dxgi;
         if (SUCCEEDED(buffer.As(&dxgi))) return texture(dxgi.Get(), dst);
+        if (!dst) return E_NOINTERFACE;
         buffer.Reset();
         TRY_MF(s->ConvertToContiguousBuffer(&buffer));
         BYTE* bytes = nullptr;
@@ -259,9 +285,9 @@ struct Decoder {
         return S_OK;
     }
 
-    HRESULT frame(const BYTE* data, int size, BYTE* target) {
+    HRESULT feed(const BYTE* data, int size, Sample& last, bool keep) {
         if (!data || size <= 0) { stage = "invalid access unit"; return E_INVALIDARG; }
-        Sample in, last;
+        Sample in;
         HRESULT hr = sample(static_cast<DWORD>(size), 0, in, data);
         if (FAILED(hr)) return hr;
         if (!submitted) {
@@ -274,12 +300,23 @@ struct Decoder {
         hr = mft->ProcessInput(0, in.Get(), 0);
         if (hr == MF_E_NOTACCEPTING) {
             hr = pump(last, false);
-            if (FAILED(hr)) return hr;
+            if (FAILED(hr) || last) return hr;
             hr = mft->ProcessInput(0, in.Get(), 0);
         }
         if (FAILED(hr)) { stage = "ProcessInput"; return hr; }
         ++submitted;
-        hr = pump(last, target != nullptr);
+#ifdef LIFEOS_PLAYBACK
+        ++inputs;
+#endif
+        return pump(last, keep);
+    }
+
+    HRESULT frame(const BYTE* data, int size, BYTE* target) {
+#ifdef LIFEOS_PLAYBACK
+        if (ordered) return E_UNEXPECTED;
+#endif
+        Sample last;
+        HRESULT hr = feed(data, size, last, target != nullptr);
         if (FAILED(hr) || !target) return hr;
         TRY_MF(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0));
         TRY_MF(mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0));
@@ -293,6 +330,52 @@ struct Decoder {
         submitted = received = 0;
         return S_OK;
     }
+#ifdef LIFEOS_PLAYBACK
+    HRESULT reset() {
+        TRY_MF(mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0));
+        submitted = received = wanted = 0;
+        ordered = false;
+        return S_OK;
+    }
+
+    // Consume a one-based input ordinal. A bounded number of later inputs
+    // can release the requested output. Ordinal zero drains at the GOP tail.
+    // S_FALSE means more input, never publish a different buffered picture.
+    HRESULT step(const BYTE* data, int size, UINT ordinal, UINT target, BYTE* testPixels) {
+        if (!ordered) {
+            if (submitted || received || ordinal != 1 || (!manager && !testPixels))
+                return E_UNEXPECTED;
+            ordered = true;
+            ComPtr<ICodecAPI> codec;
+            if (SUCCEEDED(mft.As(&codec))) {
+                VARIANT v{};
+                v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
+                // Optional hint. Never rely on this being honored.
+                codec->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+            }
+        }
+        if (ordinal > submitted+1 || ordinal > 36 || (target && target <= received))
+            return E_UNEXPECTED;
+        wanted = target;
+        Sample out;
+        if (!ordinal) {
+            if (!target || target > submitted) return E_UNEXPECTED;
+            TRY_MF(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0));
+            TRY_MF(mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0));
+            TRY_MF(pump(out, false));
+        } else if (ordinal > submitted) {
+            TRY_MF(feed(data, size, out, false));
+        } else if (target) {
+            // Already submitted as lookahead on the previous request.
+            TRY_MF(pump(out, false));
+        }
+        if (!out) return ordinal ? S_FALSE : E_FAIL;
+        if (!target || received != target) return E_UNEXPECTED;
+        TRY_MF(read(out.Get(), testPixels));
+        out.Reset();
+        return ordinal ? S_OK : reset();
+    }
+#endif
 };
 #undef TRY_MF
 } // namespace
@@ -350,8 +433,20 @@ extern "C" int dec_surface(void* handle, const unsigned char* data, int size,
 
 extern "C" int dec_cancel(void* handle) {
     auto* d = static_cast<Decoder*>(handle);
-    if (!d || FAILED(d->mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0))) return 0;
-    d->submitted = d->received = 0;
-    return 1;
+    return d && SUCCEEDED(d->reset());
+}
+
+extern "C" UINT64 dec_inputs(void* handle) {
+    return static_cast<Decoder*>(handle)->inputs;
+}
+extern "C" int dec_step(void* handle, const BYTE* data, int size, UINT ordinal, UINT target,
+                         BYTE* testPixels, void* sink, int (*publish)(void*,void*,unsigned)) {
+    auto* d = static_cast<Decoder*>(handle);
+    d->surface = sink;
+    d->publish = publish;
+    HRESULT hr = d->step(data, size, ordinal, target, testPixels);
+    d->surface = nullptr;
+    d->publish = nullptr;
+    return FAILED(hr) ? 0 : hr == S_FALSE ? 1 : 2;
 }
 #endif

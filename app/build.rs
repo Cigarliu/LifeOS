@@ -8,7 +8,7 @@ fn main() {
             .collect::<String>()
     );
     println!("cargo:rerun-if-changed=native");
-    println!("cargo:rerun-if-changed=qa/border.cpp");
+    println!("cargo:rerun-if-changed=qa");
     println!("cargo:rerun-if-changed=qa/dda.cpp");
     println!("cargo:rerun-if-changed=qa/tray.cpp");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");

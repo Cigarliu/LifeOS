@@ -11,7 +11,7 @@ from PIL import Image, ImageChops
 
 SCENES = """single secondary dual star zoom drag enlarged calendar menu keys
 settings picker hotkey days warning search filter result text screens jump code gib
-conflict typed welcome compatible diag privacy gap wide portrait""".split()
+conflict typed welcome compatible diag privacy gap wide portrait hover highlight highlight-open scroll diag-bottom""".split()
 
 # Region in the reference canvas, minimum pixels of high contrast foreground.
 # Labels, keycaps and dividers can shift a few pixels depending on installed fonts.
@@ -24,8 +24,8 @@ INK = {
     "gib": (850, 391, 929, 641, 110),
     "text": (513, 243, 798, 290, 120),
     "screens": (1090, 80, 1297, 230, 180),
-    "diag": (413, 118, 820, 171, 100),
-    "privacy": (505, 320, 808, 367, 90),
+    "diag": (905, 79, 1289, 130, 100),
+    "privacy": (1002, 79, 1350, 129, 90),
     "gap": (367, 354, 1073, 445, 100),
 }
 for name in "settings hotkey warning conflict".split():
@@ -83,6 +83,22 @@ def main(root):
             lo, hi = image.convert("L").getextrema()
             if name != "enlarged" and hi-lo < 80:
                 local.append("flat or blank image")
+            if name == "hover":
+                with Image.open(root / "single.png") as base:
+                    diff = ImageChops.difference(image, base.convert("RGB"))
+                    if diff.crop((1314, 24, 1317, 27)).getbbox():
+                        local.append("hover escapes circular control")
+                    if not diff.crop((1323, 30, 1340, 40)).getbbox():
+                        local.append("missing hover feedback")
+            if name == "highlight" and min(image.getpixel((871, 44))) < 250:
+                local.append("query hover changed the white field")
+            if name in ("highlight", "highlight-open", "scroll"):
+                box = {"highlight": (321, 252, 371, 278), "highlight-open": (635, 220, 787, 300),
+                       "scroll": (321, 409, 371, 444)}[name]
+                count = sum(1 for r,g,b in image.crop(box).getdata() if r>180 and r>b+45 and g>b+20)
+                entry["keywordPixels"]=count
+                if count < (130 if name=="highlight-open" else 16):
+                    local.append(f"missing OCR highlight in {box}")
             if name == "settings":
                 gray = image.convert("L")
                 for x, y, w, h, low in ((489, 177, 44, 29, 15), (490, 251, 150, 22, 10)):
@@ -127,6 +143,7 @@ def main(root):
     changes = {}
     for a, b, rect, minimum in (
         ("welcome", "compatible", (510, 436, 930, 595), 2000),
+        ("diag", "diag-bottom", (908, 222, 1355, 702), 3000),
         ("settings", "picker", (662, 389, 950, 569), 1000),
         ("settings", "hotkey", (770, 436, 922, 496), 110),
         ("settings", "days", (745, 456, 853, 650), 500),
@@ -143,12 +160,12 @@ def main(root):
                 problems.append(f"{b}: no meaningful control change from {a}, {changed} pixels")
     data = {"screens": evidence, "changed_pixels": changes, "failures": problems}
     (root/"visual-checks.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
-    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.5.0 · Native QA</title>
+    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.5.1 · Native QA</title>
     <style>body{font:15px 'Segoe UI',sans-serif;margin:4%;color:#182744;background:#f5f8ff}
     main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:24px}
     a{color:inherit;text-decoration:none}img{display:block;width:100%;border-radius:12px;margin-bottom:8px}
     pre{color:#923d25;white-space:pre-wrap}</style>
-    <h1>LifeOS 0.5.0 · 原生回溯</h1>
+    <h1>LifeOS 0.5.1 · 原生回溯</h1>
     <p>使用两路 128 × 96 合成 AVC 录像，检查画面比例、双屏区分、文字对比度及控件状态变化。点击图片查看原图。</p>
     <p>这项检查不计算 SSIM。界面一致性、动态过渡与真实历史性能仍需单独验收。</p>"""
     html += "<pre>" + escape("\n".join(problems)) + "</pre><main>" + "".join(cards) + "</main>"

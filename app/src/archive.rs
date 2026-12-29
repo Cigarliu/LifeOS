@@ -9,6 +9,204 @@ fn crypt(data: &[u8], _: bool) -> Res<Vec<u8>> {
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::Path};
 
+// words.body is one DPAPI payload. Preserve the original UTF-8 text first.
+// 0xff cannot occur in a valid legacy row. Parse the position stream only
+// after a text match. All coordinates are little-endian, in 1/10000 units.
+const LINES: &[u8] = b"\xffLO1";
+type Mark = [i64; 5];
+type Hit = (String, Vec<Mark>);
+
+fn valid_box([x, y, r, b]: [u16; 4]) -> bool {
+    x < r && y < b && r <= 10000 && b <= 10000
+}
+
+// The two high bits of the first coordinate encode the line layout.
+// 0: detector only. 1: contiguous x boundaries. 2: separate x intervals.
+// 3: full rectangles for tilted or vertical text. Never infer missing spans.
+fn pack_line(dst: &mut Vec<u8>, mut row: [u16; 4], line: &str, chars: &[[u16; 4]]) {
+    let mode = if chars.is_empty()
+        || chars.len() != line.chars().count()
+        || !chars.iter().copied().all(valid_box)
+    {
+        0
+    } else if chars.iter().any(|b| b[1] != row[1] || b[3] != row[3]) {
+        3
+    } else if chars.windows(2).all(|pair| pair[0][2] == pair[1][0]) {
+        1
+    } else {
+        2
+    };
+    row[0] |= mode << 14;
+    let mut write = |v: u16| dst.extend_from_slice(&v.to_le_bytes());
+    row.into_iter().for_each(&mut write);
+    match mode {
+        1 => {
+            write(chars[0][0]);
+            for b in chars {
+                write(b[2]);
+            }
+        }
+        2 => {
+            for b in chars {
+                write(b[0]);
+                write(b[2]);
+            }
+        }
+        3 => chars.iter().flatten().copied().for_each(write),
+        _ => {}
+    }
+}
+
+fn folded_bytes(ch: char, fold: bool) -> usize {
+    if !fold || ch.is_ascii() {
+        ch.len_utf8()
+    } else {
+        ch.to_lowercase().map(char::len_utf8).sum()
+    }
+}
+
+// A search may hit multiple words on one line or both screens of a star.
+// Advance through original Unicode scalars, tracking byte positions in the
+// folded text. A lowercase mapping may expand a scalar (e.g. capital İ).
+fn positions(
+    mut raw: &[u8],
+    text: &str,
+    hay: &str,
+    q: &str,
+    lane: i64,
+    fold: bool,
+) -> Option<Vec<Mark>> {
+    let mut marks = Vec::new();
+    let mut hits = hay.match_indices(q).map(|(i, _)| i);
+    let mut hit = hits.next().unwrap_or(hay.len());
+    let mut offset = 0;
+    for line in text.split('\n') {
+        let head = raw.get(..8)?;
+        let mut row: [u16; 4] =
+            std::array::from_fn(|n| u16::from_le_bytes([head[2 * n], head[2 * n + 1]]));
+        let mode = row[0] >> 14;
+        row[0] &= 0x3fff;
+        if !valid_box(row) {
+            return None;
+        }
+        let n = line.chars().count();
+        let bytes = match mode {
+            0 => 0,
+            1 => 2 * (n + 1),
+            2 => 4 * n,
+            _ => 8 * n,
+        };
+        let spans = raw.get(8..8 + bytes)?;
+        raw = &raw[8 + bytes..];
+        let word = |i: usize| u16::from_le_bytes([spans[2 * i], spans[2 * i + 1]]);
+        let mut bounds: Option<[u16; 4]> = None;
+        for (i, ch) in line.chars().enumerate() {
+            let end = offset + folded_bytes(ch, fold);
+            if hit < end && hit + q.len() > offset {
+                let b = match mode {
+                    0 => row,
+                    1 => [word(i), row[1], word(i + 1), row[3]],
+                    2 => [word(2 * i), row[1], word(2 * i + 1), row[3]],
+                    _ => std::array::from_fn(|j| word(4 * i + j)),
+                };
+                if !valid_box(b) {
+                    return None;
+                }
+                bounds = Some(match bounds {
+                    Some([l, t, r, d]) => [l.min(b[0]), t.min(b[1]), r.max(b[2]), d.max(b[3])],
+                    None => b,
+                });
+            }
+            offset = end;
+            if hit + q.len() <= offset || i + 1 == n {
+                if let Some([l, t, r, b]) = bounds.take() {
+                    let mark = [lane, l.into(), t.into(), r.into(), b.into()];
+                    if marks.last() != Some(&mark) && marks.len() < 16 {
+                        marks.push(mark);
+                    }
+                }
+                if hit + q.len() <= offset {
+                    hit = hits.next().unwrap_or(hay.len());
+                }
+            }
+        }
+        offset += 1; // newline between detector results
+        if hit + q.len() <= offset {
+            hit = hits.next().unwrap_or(hay.len());
+        }
+    }
+    raw.is_empty().then_some(marks)
+}
+
+fn locate(plain: &[u8], lane: i64, q: &str, fold: bool) -> Option<Hit> {
+    let (old, extra) = plain.split_at(plain.iter().position(|&b| b == 0xff).unwrap_or(plain.len()));
+    let text = std::str::from_utf8(old).ok()?;
+    // Ordinary CJK queries need no case-conversion allocation.
+    let lowered = fold.then(|| text.to_lowercase());
+    let hay = lowered.as_deref().unwrap_or(text);
+    let at = hay.find(q)?;
+    let pos = if fold && !text.is_ascii() {
+        let mut bytes = 0;
+        text.char_indices()
+            .find(|(_, ch)| {
+                bytes += folded_bytes(*ch, true);
+                bytes > at
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    } else {
+        at
+    };
+    let count = q.chars().count();
+    let limit = count.clamp(96, 256);
+    let lead = 8.min(limit.saturating_sub(count));
+    let begin = text[..pos]
+        .char_indices()
+        .rev()
+        .take(lead)
+        .take_while(|(_, c)| *c != '\n')
+        .last()
+        .map_or(pos, |(i, _)| i);
+    let snippet = text[begin..]
+        .chars()
+        .take(limit)
+        .take_while(|&c| c != '\n' || q.contains('\n'))
+        .collect();
+    let marks = extra
+        .strip_prefix(LINES)
+        .and_then(|raw| positions(raw, text, hay, q, lane, fold))
+        .unwrap_or_default();
+    Some((snippet, marks))
+}
+
+// Only the opt-in QA process records per-request timing. The archive and
+// codec callbacks run serially on its history thread. Timers are exclusive.
+#[cfg(all(windows, feature = "acceptance"))]
+pub mod timing {
+    use std::{cell::Cell, time::Instant};
+    thread_local! {static METRICS:Cell<[f64;2]>=const{Cell::new([0.;2])};}
+    pub fn reset() {
+        METRICS.set([0.; 2]);
+    }
+    pub fn record(slot: usize, start: Instant) {
+        let mut m = METRICS.get();
+        m[slot] += start.elapsed().as_secs_f64() * 1000.;
+        METRICS.set(m);
+    }
+    pub fn finish(start: Instant) {
+        extern "C" {
+            fn benchmark_frame(sql: f64, decrypt: f64, rest: f64);
+        }
+        let [sql, decrypt] = METRICS.get();
+        unsafe {
+            benchmark_frame(
+                sql,
+                decrypt,
+                (start.elapsed().as_secs_f64() * 1000. - sql - decrypt).max(0.),
+            );
+        }
+    }
+}
 pub type Size = (i32, i32);
 #[derive(Clone, Debug)]
 pub struct Sample {
@@ -205,20 +403,53 @@ impl Archive {
             )
         })
     }
+    #[cfg(any(test, feature = "acceptance"))]
     pub fn annotate(&self, m: i64, t: i64, text: &str) -> Res<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        self.db.put("INSERT OR REPLACE INTO words SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM frames WHERE m=?1 AND t=?2)",&[m,t],&crypt(text.as_bytes(),true)?)
+        self.write_words(m, t, text.as_bytes(), true)
     }
+    #[cfg(test)]
     pub fn annotate_background(&self, m: i64, t: i64, text: &str) -> Res<()> {
-        if text.is_empty() {
+        self.write_words(m, t, text.as_bytes(), false)
+    }
+    pub fn annotate_ocr(&self, m: i64, t: i64, out: &crate::ocr::Output, manual: bool) -> Res<()> {
+        let text = &out.text;
+        let boxes = &out.boxes;
+        if text.is_empty()
+            || boxes.len() != text.split('\n').count()
+            || !boxes.iter().copied().all(valid_box)
+        {
+            return self.write_words(m, t, text.as_bytes(), manual);
+        }
+        let glyphs = out.chars.iter().map(Vec::len).sum::<usize>();
+        let mut packed =
+            Vec::with_capacity(text.len() + LINES.len() + 10 * boxes.len() + 2 * glyphs);
+        packed.extend_from_slice(text.as_bytes());
+        packed.extend_from_slice(LINES);
+        for (i, (&row, line)) in boxes.iter().zip(text.split('\n')).enumerate() {
+            pack_line(
+                &mut packed,
+                row,
+                line,
+                out.chars.get(i).map_or(&[], Vec::as_slice),
+            );
+        }
+        self.write_words(m, t, &packed, manual)
+    }
+    fn write_words(&self, m: i64, t: i64, plain: &[u8], manual: bool) -> Res<()> {
+        if plain.is_empty() {
             return Ok(());
         }
         // A late queued result cannot replace a manual extraction or restore erased history.
-        self.db.put("INSERT OR IGNORE INTO words SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM frames WHERE m=?1 AND t=?2)",&[m,t],&crypt(text.as_bytes(),true)?)
+        let sql = if manual {
+            "INSERT OR REPLACE INTO words SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM frames WHERE m=?1 AND t=?2)"
+        } else {
+            "INSERT OR IGNORE INTO words SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM frames WHERE m=?1 AND t=?2)"
+        };
+        self.db.put(sql, &[m, t], &crypt(plain, true)?)
     }
     pub fn clip(&self, m: i64, t: i64) -> Res<Clip> {
+        #[cfg(all(windows, feature = "acceptance"))]
+        let timer = std::time::Instant::now();
         let mut clip = None;
         self.db.query(
             "SELECT g,t,w,h,hv,stop FROM frames WHERE m=? AND t<=? ORDER BY t DESC LIMIT 1",
@@ -235,6 +466,8 @@ impl Archive {
                 Ok(())
             },
         )?;
+        #[cfg(all(windows, feature = "acceptance"))]
+        timing::record(0, timer);
         clip.ok_or_else(|| "该屏幕此时没有有效画面".into())
     }
     pub fn packets(&self, m: i64, c: &Clip, mut f: impl FnMut(&[u8], bool) -> Res<()>) -> Res<()> {
@@ -247,21 +480,36 @@ impl Archive {
         start: i64,
         mut f: impl FnMut(i64, Vec<u8>, bool) -> Res<()>,
     ) -> Res<()> {
+        #[cfg(all(windows, feature = "acceptance"))]
+        let mut timer = std::time::Instant::now();
         let mut first = start == c.key;
         let mut found = false;
         self.db.query(
             "SELECT t,payload FROM frames WHERE m=? AND t BETWEEN ? AND ? AND g=? ORDER BY t",
             &[m, start, c.t, c.key],
             |r| {
+                #[cfg(all(windows, feature = "acceptance"))]
+                timing::record(0, timer);
+                #[cfg(all(windows, feature = "acceptance"))]
+                let before = std::time::Instant::now();
                 let pkt = crypt(r.bytes(1), false)?;
+                #[cfg(all(windows, feature = "acceptance"))]
+                timing::record(1, before);
                 if first && (r.n(0) != c.key || !lifeos::is_idr(&pkt, c.hevc)) {
                     return Err("视频段缺少关键帧".into());
                 }
                 first = false;
                 found = r.n(0) == c.t;
-                f(r.n(0), pkt, found)
+                let answer = f(r.n(0), pkt, found);
+                #[cfg(all(windows, feature = "acceptance"))]
+                {
+                    timer = std::time::Instant::now();
+                }
+                answer
             },
         )?;
+        #[cfg(all(windows, feature = "acceptance"))]
+        timing::record(0, timer);
         if found {
             Ok(())
         } else {
@@ -335,6 +583,9 @@ impl Archive {
         cancel: impl Fn() -> bool,
     ) -> Res<Value> {
         let mut rows = vec![];
+        let query = q.to_lowercase();
+        let q = query.as_str();
+        let fold = q.chars().any(char::is_lowercase);
         // Filter the real process identity before OCR or the 60-result limit.
         // Precompute case folding only once per app, never per captured frame.
         let candidates: HashMap<_, _> = self
@@ -356,42 +607,59 @@ impl Archive {
         if candidates.is_empty() {
             return Ok(json!([]));
         }
-        let excerpt = |r: &crate::db::Row, col| -> Res<Option<String>> {
+        // The common "browse recent frames" and application-only paths
+        // should not page in any encrypted text or position data.
+        let app_only = candidates.values().all(|&named| named);
+        let excerpt = |r: &crate::db::Row, col, lane| -> Res<Option<Hit>> {
             match candidates.get(&r.n(col)) {
                 None => Ok(None),
-                Some(true) => Ok(Some(String::new())),
+                Some(true) => Ok(Some((String::new(), Vec::new()))),
                 Some(false) => {
                     let bytes = r.bytes(col + 1);
                     if bytes.is_empty() {
                         return Ok(None);
                     }
                     let decoded = crypt(bytes, false)?;
-                    let text = String::from_utf8_lossy(&decoded);
-                    Ok(text
-                        .to_lowercase()
-                        .contains(q)
-                        .then(|| text.chars().take(96).collect()))
+                    Ok(locate(&decoded, lane, q, fold))
                 }
             }
         };
         if filter == "star" {
+            let sql = if app_only {
+                "SELECT app FROM frames WHERE m=? AND t=?"
+            } else {
+                "SELECT f.app,w.body FROM frames f LEFT JOIN words w ON f.m=w.m AND f.t=w.t WHERE f.m=? AND f.t=?"
+            };
             for (m, t) in self.stars()? {
                 if cancel() {
                     return Ok(json!([]));
                 }
-                // A dual bookmark matches either monitor. Keep the bookmark dual,
-                // but show the actual matching monitor in the thumbnail.
+                // A dual bookmark matches either monitor. Keep all actual line
+                // hits, preferring a located result for the preview and text.
+                let mut best = None;
+                let mut marks = vec![];
                 for lane in 0..2 {
                     if m != 2 && m != lane {
                         continue;
                     }
                     let Ok(c) = self.clip(lane, t) else { continue };
                     let mut matched = None;
-                    self.db.query("SELECT f.app,w.body FROM frames f LEFT JOIN words w ON f.m=w.m AND f.t=w.t WHERE f.m=? AND f.t=?",&[lane,c.t],|r|{matched=excerpt(r,0)?;Ok(())})?;
-                    if let Some(text) = matched {
-                        rows.push((m, t, text, lane));
-                        break;
+                    self.db.query(sql, &[lane, c.t], |r| {
+                        matched = excerpt(r, 0, lane)?;
+                        Ok(())
+                    })?;
+                    if let Some((text, found)) = matched {
+                        if best.is_none() || (marks.is_empty() && !found.is_empty()) {
+                            best = Some((text, lane));
+                        }
+                        marks.extend(found);
+                        if app_only {
+                            break;
+                        }
                     }
+                }
+                if let Some((text, lane)) = best {
+                    rows.push((m, t, text, lane, marks));
                 }
                 if rows.len() == 60 {
                     break;
@@ -401,10 +669,16 @@ impl Archive {
             let lane = filter.parse::<i64>().unwrap_or(-1);
             let mut last = [i64::MAX; 2];
             // Bounded result count. Decrypt only sampled OCR when a term is supplied.
-            let sql = "SELECT f.m,f.t,f.app,w.body FROM frames f INDEXED BY recent_idx
+            let sql = if app_only {
+                "SELECT m,t,app FROM frames INDEXED BY recent_idx
+                 WHERE (t,m)<(?2,?3) AND (?1=-1 OR m=?1)
+                 ORDER BY t DESC,m DESC LIMIT 128"
+            } else {
+                "SELECT f.m,f.t,f.app,w.body FROM frames f INDEXED BY recent_idx
                 LEFT JOIN words w ON f.m=w.m AND f.t=w.t
                 WHERE (f.t,f.m)<(?2,?3) AND (?1=-1 OR f.m=?1)
-                ORDER BY f.t DESC, f.m DESC LIMIT 128";
+                ORDER BY f.t DESC, f.m DESC LIMIT 128"
+            };
             let (mut cursor, mut screen) = (i64::MAX, 2);
             while rows.len() < 60 {
                 let mut count = 0;
@@ -419,12 +693,13 @@ impl Archive {
                     if !(0..=1).contains(&m)
                         || rows.len() >= 60
                         || last[m as usize].saturating_sub(t) < 10000
+                        || cancel()
                     {
                         return Ok(());
                     }
-                    if let Some(text) = excerpt(r, 2)? {
+                    if let Some((text, marks)) = excerpt(r, 2, m)? {
                         last[m as usize] = t;
-                        rows.push((m, t, text, m));
+                        rows.push((m, t, text, m, marks));
                     }
                     Ok(())
                 })?;
@@ -432,6 +707,9 @@ impl Archive {
                     break;
                 }
             }
+        }
+        if cancel() {
+            return Ok(json!([]));
         }
         Ok(json!(rows))
     }
@@ -533,6 +811,234 @@ mod tests {
             &[0, 0, 1, if t == key { 101 } else { 65 }, 1],
         )
         .unwrap()
+    }
+    fn recognized(text: &str, boxes: Vec<[u16; 4]>) -> crate::ocr::Output {
+        crate::ocr::Output {
+            chars: vec![],
+            text: text.into(),
+            boxes,
+            kind: "全屏",
+            retried: 0,
+            improved: 0,
+            ms: 0,
+        }
+    }
+    #[test]
+    fn mixed_unicode_and_nonuniform_glyphs_survive_all_position_encodings() {
+        let mut db = db();
+        frame(&mut db, 1, 1000, 1000, None);
+        let mut output = recognized(
+            "首İIDid文\n甲乙\n文甲\n文乙",
+            vec![
+                [0, 100, 500, 240],
+                [200, 300, 550, 500],
+                [300, 500, 800, 800],
+                [500, 950, 750, 1300],
+            ],
+        );
+        output.chars = vec![
+            [0, 100, 120, 150, 270, 300, 380, 500]
+                .windows(2)
+                .map(|w| [w[0], 100, w[1], 240])
+                .collect(),
+            vec![[200, 300, 290, 500], [320, 300, 550, 500]],
+            vec![[300, 500, 500, 750], [530, 550, 800, 800]],
+            vec![], // detector only
+        ];
+        db.annotate_ocr(1, 1000, &output, false).unwrap();
+        let marks = |q| db.search(q, "all", &Value::Null).unwrap()[0][4].clone();
+        assert_eq!(
+            marks("id"),
+            json!([[1, 120, 100, 270, 240], [1, 270, 100, 380, 240]])
+        );
+        assert_eq!(
+            marks("甲"),
+            json!([[1, 200, 300, 290, 500], [1, 530, 550, 800, 800]])
+        );
+        assert_eq!(marks("文甲"), json!([[1, 300, 500, 800, 800]]));
+        assert_eq!(
+            marks("乙"),
+            json!([[1, 320, 300, 550, 500], [1, 500, 950, 750, 1300]])
+        );
+        db.db
+            .query("SELECT body FROM words", &[], |r| {
+                let plain = crypt(r.bytes(0), false)?;
+                assert_eq!(
+                    plain.len(),
+                    output.text.len() + 4 + 4 * 8 + 8 * 2 + 2 * 4 + 2 * 8
+                );
+                for n in output.text.len()..plain.len() {
+                    assert!(locate(&plain[..n], 1, "甲", false).unwrap().1.is_empty());
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    #[test]
+    fn late_keyword_stays_intact_and_many_hits_remain_bounded() {
+        let word = "验收Report".repeat(16);
+        let source = format!("{}{}", "其他".repeat(200), word);
+        let (snippet, marks) = locate(source.as_bytes(), 0, &word.to_lowercase(), true).unwrap();
+        assert_eq!(snippet, word);
+        assert!(marks.is_empty());
+        let text = "A".repeat(100);
+        let mut packed = text.as_bytes().to_owned();
+        packed.extend_from_slice(LINES);
+        let chars = (0..100).map(|i| [i, 0, i + 1, 10]).collect::<Vec<_>>();
+        pack_line(&mut packed, [0, 0, 100, 10], &text, &chars);
+        let (_, marks) = locate(&packed, 0, "a", true).unwrap();
+        assert_eq!(marks.len(), 16);
+        assert_eq!(marks[15], [0, 15, 0, 16, 10]);
+    }
+    #[test]
+    fn archive_line_search_preserves_source_ranges_and_real_geometry() {
+        let mut db = db();
+        frame(&mut db, 0, 100, 100, None);
+        let source = format!(
+            "unrelated\n{}İ验收RepoRT Report\nREPORT\nend",
+            "前".repeat(200)
+        );
+        let coords = vec![
+            [0, 0, 200, 200],
+            [120, 500, 7000, 1800],
+            [900, 3000, 9200, 3500],
+            [0, 4700, 10000, 10000],
+        ];
+        let result = recognized(&source, coords.clone());
+        db.annotate_ocr(0, 100, &result, false).unwrap();
+        let hits = db.search("Report", "all", &Value::Null).unwrap();
+        assert_eq!(
+            hits[0][4],
+            json!([[0, 120, 500, 7000, 1800], [0, 900, 3000, 9200, 3500]])
+        );
+        let excerpt = hits[0][2].as_str().unwrap();
+        assert!(
+            source.contains(excerpt)
+                && excerpt.contains("RepoRT")
+                && !excerpt.contains("unrelated")
+        );
+        assert_eq!(
+            db.search("验收", "all", &Value::Null).unwrap()[0][4],
+            json!([[0, 120, 500, 7000, 1800]])
+        );
+        assert_eq!(
+            db.search("report\nreport", "all", &Value::Null).unwrap()[0][4],
+            hits[0][4]
+        );
+        assert_eq!(
+            db.search("code", "all", &Value::Null).unwrap()[0][4],
+            json!([])
+        );
+        assert_eq!(db.search("lo1", "all", &Value::Null).unwrap(), json!([]));
+        let mut plain = vec![];
+        db.db
+            .query("SELECT body FROM words", &[], |r| {
+                let blob = r.bytes(0);
+                #[cfg(windows)]
+                {
+                    assert!(!blob.windows(6).any(|s| s == b"RepoRT"));
+                    let mut altered = blob.to_vec();
+                    *altered.last_mut().unwrap() ^= 1;
+                    assert!(crypt(&altered, false).is_err());
+                }
+                plain = crypt(blob, false)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(plain.len(), source.len() + 4 + 8 * coords.len());
+        assert!(plain.starts_with(source.as_bytes()));
+        plain.pop();
+        assert!(locate(&plain, 0, "验收", false).unwrap().1.is_empty());
+        assert_eq!(
+            locate(b"abc\xffLO1invalid!", 1, "abc", true),
+            Some(("abc".into(), vec![]))
+        );
+        // A late sample cannot overwrite the result of a manual extraction.
+        db.annotate_ocr(0, 100, &recognized("manual", vec![[1, 2, 3, 4]]), true)
+            .unwrap();
+        db.annotate_ocr(0, 100, &result, false).unwrap();
+        assert_eq!(db.search("report", "all", &Value::Null).unwrap(), json!([]));
+        assert_eq!(
+            db.search("manual", "all", &Value::Null).unwrap()[0][4],
+            json!([[0, 1, 2, 3, 4]])
+        );
+        db.erase(0).unwrap();
+        db.annotate_ocr(0, 100, &result, false).unwrap();
+        assert_eq!(db.db.one("SELECT COUNT(*) FROM words", &[]).unwrap(), 0);
+    }
+    #[test]
+    fn dual_star_locates_each_screen_or_prefers_its_single_positioned_hit() {
+        let mut db = db();
+        frame(&mut db, 0, 200, 200, None);
+        frame(&mut db, 1, 400, 400, None);
+        db.star(2, 510, true).unwrap();
+        db.annotate(0, 200, "验收，旧版").unwrap();
+        db.annotate_ocr(
+            1,
+            400,
+            &recognized("验收，副屏", vec![[50, 60, 70, 80]]),
+            false,
+        )
+        .unwrap();
+        let search = |db: &Archive| db.search("验收", "star", &Value::Null).unwrap();
+        assert_eq!(
+            search(&db),
+            json!([[2, 510, "验收，副屏", 1, [[1, 50, 60, 70, 80]]]])
+        );
+        db.annotate_ocr(
+            0,
+            200,
+            &recognized("验收，主屏", vec![[10, 20, 30, 40]]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            search(&db),
+            json!([[
+                2,
+                510,
+                "验收，主屏",
+                0,
+                [[0, 10, 20, 30, 40], [1, 50, 60, 70, 80]]
+            ]])
+        );
+        db.prune(10 * 86400000, 7, 2).unwrap();
+        assert_eq!(search(&db)[0][4].as_array().unwrap().len(), 2);
+        db.star(2, 510, false).unwrap();
+        db.prune(10 * 86400000, 7, 2).unwrap();
+        assert_eq!(db.db.one("SELECT COUNT(*) FROM words", &[]).unwrap(), 0);
+    }
+    #[test]
+    fn moving_archive_keeps_legacy_text_and_positioned_lines_together() {
+        let root = std::env::temp_dir().join(format!("lifeos-lines-{}", std::process::id()));
+        let target = root.join("new");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let mut path = crate::storage::resolve(&root).unwrap();
+        let mut db = Archive::open(&path).unwrap();
+        frame(&mut db, 0, 1000, 1000, None);
+        frame(&mut db, 1, 1000, 1000, None);
+        db.annotate(0, 1000, "legacy").unwrap();
+        db.annotate_ocr(
+            1,
+            1000,
+            &recognized("检索", vec![[5, 6, 9999, 10000]]),
+            false,
+        )
+        .unwrap();
+        assert!(crate::storage::relocate(&root, &mut path, &mut db, &target).unwrap());
+        drop(db);
+        let db = Archive::reader(&crate::storage::resolve(&root).unwrap()).unwrap();
+        assert_eq!(
+            db.search("legacy", "all", &Value::Null).unwrap(),
+            json!([[0, 1000, "legacy", 0, []]])
+        );
+        assert_eq!(
+            db.search("检索", "all", &Value::Null).unwrap(),
+            json!([[1, 1000, "检索", 1, [[1, 5, 6, 9999, 10000]]]])
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn packet_window_replays_idr_and_handles_cancellation_boundaries() {
@@ -696,12 +1202,15 @@ mod tests {
             frame(&mut a, 0, i * 15000, i * 15000, None)
         }
         let by = |q, filter, app| a.find(q, filter, &Value::Null, app, || false).unwrap();
-        assert_eq!(by("", "all", "wechat"), json!([[1, 100, "", 1]]));
+        assert_eq!(by("", "all", "wechat"), json!([[1, 100, "", 1, []]]));
         assert_eq!(by("needle", "0", "wechat"), json!([]));
-        assert_eq!(by("needle", "1", "wechat"), json!([[1, 100, "needle", 1]]));
+        assert_eq!(
+            by("needle", "1", "wechat"),
+            json!([[1, 100, "needle", 1, []]])
+        );
         assert_eq!(
             by("needle", "star", "wechat"),
-            json!([[2, 150, "needle", 1]])
+            json!([[2, 150, "needle", 1, []]])
         );
         assert_eq!(by("other", "star", "wechat"), json!([]));
         assert_eq!(by("", "all", "absent"), json!([]));

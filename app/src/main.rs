@@ -4,6 +4,8 @@
 mod archive;
 #[cfg(any(windows, test))]
 mod border;
+#[cfg(any(windows, test))]
+mod budget;
 #[cfg(windows)]
 mod capture;
 #[cfg(any(windows, test))]
@@ -41,7 +43,19 @@ fn main() {
     }
     #[cfg(all(windows, feature = "acceptance"))]
     if mode.as_deref() == Some(std::ffi::OsStr::new("--measure")) {
-        std::process::exit(resident::measure());
+        std::process::exit(resident::measure(false));
+    } else if mode.as_deref() == Some(std::ffi::OsStr::new("--background")) {
+        extern "C" {
+            fn benchmark_background() -> i32;
+        }
+        std::process::exit(unsafe { benchmark_background() });
+    } else if mode.as_deref() == Some(std::ffi::OsStr::new("--background-test")) {
+        extern "C" {
+            fn benchmark_background_test() -> i32;
+        }
+        std::process::exit(unsafe { benchmark_background_test() });
+    } else if mode.as_deref() == Some(std::ffi::OsStr::new("--stress")) {
+        std::process::exit(resident::measure(true));
     } else {
         std::process::exit(2);
     }

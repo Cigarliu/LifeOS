@@ -131,6 +131,11 @@ pub struct Recorder {
     last_poll: Instant,
     start: Instant,
     cpu: f64,
+    budget: crate::budget::Budget,
+    cpu_at: Instant,
+    cpu_mark: f64,
+    stages: [u64; 3],
+    processors: usize,
     previous: i64,
     reused: u64,
     submitted: u64,
@@ -167,6 +172,8 @@ impl Recorder {
         };
         for old in [
             "本段平均 CPU",
+            "后台 CPU",
+            "采集线程累计 CPU",
             "编码引擎采样峰值",
             "屏幕 2",
             "本段视频净量",
@@ -256,6 +263,11 @@ impl Recorder {
             next: start,
             start,
             cpu: native::cpu(),
+            cpu_mark: native::cpu(),
+            cpu_at: start,
+            stages: [0; 3],
+            budget: Default::default(),
+            processors: std::thread::available_parallelism().map_or(1, usize::from),
             last_poll: start,
             previous: 0,
             reused: 0,
@@ -274,7 +286,10 @@ impl Recorder {
         if self.desktop.path != 3 {
             return Duration::ZERO;
         }
-        let d = self.next.saturating_duration_since(Instant::now());
+        let d = self
+            .next
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(1).saturating_sub(self.cpu_at.elapsed()));
         if self.streams.iter().any(|s| !s.pending.is_empty()) {
             d.min(Duration::from_millis(60))
         } else {
@@ -289,6 +304,19 @@ impl Recorder {
         lab: bool,
     ) -> Res<()> {
         self.cycles += 1;
+        if self.cpu_at.elapsed() >= Duration::from_secs(1) {
+            let at = Instant::now();
+            let cpu = native::cpu();
+            if self.cpu_mark >= 0. {
+                self.budget.sample(
+                    (at - self.cpu_at).as_secs_f64() * 1000.,
+                    cpu - self.cpu_mark,
+                    self.processors,
+                );
+            }
+            self.cpu_mark = cpu;
+            self.cpu_at = at;
+        }
         if self.desktop.path != 3 {
             self.desktop.pump(
                 self.next
@@ -326,6 +354,7 @@ impl Recorder {
             .lag
             .max(before.saturating_duration_since(self.next).as_secs_f64() * 1000.);
         self.next = before + Duration::from_secs(2);
+        let cpu0 = crate::budget::thread_ms();
         let mut changed = [false; 2];
         for (i, s) in self.streams.iter_mut().enumerate() {
             let device = if i == 1 {
@@ -356,16 +385,36 @@ impl Recorder {
         if self.latencies.len() > 900 {
             self.latencies.pop_front();
         }
-        for (i, s) in self.streams.iter().enumerate() {
+        let cpu1 = crate::budget::thread_ms();
+        if let Some(i) = idx.choose(t, changed, self.streams.len(), &mut self.budget) {
+            let s = &self.streams[i];
             idx.offer(i, t, changed[i], s.size, || s.tex.pixels(s.size));
         }
-        let mut live = self.device.counters();
-        if let Some(other) = &self.second {
-            let more = other.counters();
-            if more[1] >= 0. && live[1] >= 0. {
-                live[1] += more[1]
-            } else {
-                live[1] = -1.
+        let cpu2 = crate::budget::thread_ms();
+        // Keep full lab resolution. Ordinary diagnostics don't need a PDH
+        // collection on every desktop sample.
+        if lab || self.samples % 5 == 1 {
+            let mut live = self.device.counters();
+            if let Some(other) = &self.second {
+                let more = other.counters();
+                if more[1] >= 0. && live[1] >= 0. {
+                    live[1] += more[1]
+                } else {
+                    live[1] = -1.
+                }
+            }
+            for (p, v) in self.peak.iter_mut().zip(live) {
+                *p = p.max(v)
+            }
+        }
+        let cpu3 = crate::budget::thread_ms();
+        for (stage, (a, b)) in
+            self.stages
+                .iter_mut()
+                .zip([(cpu0, cpu1), (cpu1, cpu2), (cpu2, cpu3)])
+        {
+            if let Some((start, stop)) = a.zip(b) {
+                *stage += stop.saturating_sub(start);
             }
         }
         if lab {
@@ -374,9 +423,6 @@ impl Recorder {
                 self.battery.0 += watts;
                 self.battery.1 += 1;
             }
-        }
-        for (p, v) in self.peak.iter_mut().zip(live) {
-            *p = p.max(v)
         }
         if !lab && self.samples % 5 == 1 {
             self.measure(diag);
@@ -396,7 +442,20 @@ impl Recorder {
             format!("{mb:.2} MiB")
         });
         diag["本段时长"] = json!(format!("{secs:.0} s"));
-        if secs >= 2. {
+        if let (Some(short), Some(long), Some(p95)) = (
+            self.budget.mean(10),
+            self.budget.mean(60),
+            self.budget.p95(),
+        ) {
+            let peak = self.budget.peak;
+            let deferred = self.budget.deferred;
+            diag["后台 CPU"]=json!(format!("近 10 / 60 秒 {short:.2}% / {long:.2}% · 秒样本 P95 {p95:.2}% · 本段峰值 {peak:.2}% · OCR 延后 {deferred} 次"));
+            let [tick, read, diag_ms] = self.stages;
+            diag["采集线程累计 CPU"] = json!(format!(
+                "取帧与提交 {tick} ms · 文字回读 {read} ms · 诊断 {diag_ms} ms"
+            ));
+        }
+        if secs >= 2. && self.cpu >= 0. && cpu >= 0. {
             diag["本段平均 CPU"] = json!(format!("{cpu:.3}%"))
         }
         let mib = |value: f64| {
@@ -495,9 +554,13 @@ impl Replay {
         idx.manual(m as usize, c.t, c.size, pixels, id)
     }
     pub fn frame(&mut self, db: &Archive, m: i64, t: i64, thumb: bool, id: i64) -> Res<Value> {
+        #[cfg(feature = "acceptance")]
+        crate::archive::timing::reset();
         let start = Instant::now();
         let c = db.clip(m, t)?;
         let label = self.worker()?.frame(db, m, &c, thumb, id, start)?;
+        #[cfg(feature = "acceptance")]
+        crate::archive::timing::finish(start);
         if let Some(path) = label {
             self.info = path;
         }
@@ -508,13 +571,14 @@ impl Replay {
         }
         let stats = native::replay_stats();
         let info = format!(
-            "{} · 取帧 P95 {:.1} ms · 直通 {} / 回读 {} / 命中 {} · 纹理 {:.1} MiB",
+            "{} · 取帧 P95 {:.1} ms · 直通 {} / 回读 {} / 命中 {} · 纹理 {:.1} / {:.1} MiB · 顺序续解 {} / 回退 {} · 省送 {} 包",
             self.info,
             pct(&self.durations),
             stats.direct,
             stats.staged,
             stats.hits,
-            stats.bytes as f64 / 1048576.
+            stats.bytes as f64 / 1048576.,
+            stats.budget as f64 / 1048576.,stats.sequential,stats.retries,stats.avoided
         );
         Ok(
             json!({"type":"frame","id":id,"m":m,"at":c.t,"thumb":thumb,"decoder":info,

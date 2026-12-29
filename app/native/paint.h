@@ -16,10 +16,19 @@ struct Shape {
 };
 struct Hit {Rect r;string id;};
 struct Surface {
+ // Only factories and a disconnected HWND binding may outlive the page.
+ // No swap chain, context, texture, text layout or app data belongs here.
+ struct Binding {
+   ComPtr<IDCompositionDevice> comp;
+   ComPtr<IDCompositionTarget> target;
+   ComPtr<ID2D1Factory1> factory;
+   ComPtr<IDWriteFactory> write;
+ };
  ComPtr<IDCompositionDevice> comp;
  ComPtr<IDCompositionTarget> target;
  ComPtr<IDCompositionVisual> root;
  ComPtr<IDXGISwapChain1> chain;
+ bool alpha=false;
  HANDLE pace=nullptr;
  ComPtr<ID2D1Device> d2;
  ComPtr<ID2D1DeviceContext> dc;
@@ -37,7 +46,7 @@ struct Surface {
  ComPtr<ID2D1Bitmap1> bitmap(ID3D11Texture2D* t,bool dst=false){
    ComPtr<IDXGISurface> s;OK(t->QueryInterface(IID_PPV_ARGS(&s)));
    auto p=D2D1::BitmapProperties1(dst?D2D1_BITMAP_OPTIONS_TARGET:D2D1_BITMAP_OPTIONS_NONE,
-     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_IGNORE));
+     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,dst&&alpha?D2D1_ALPHA_MODE_PREMULTIPLIED:D2D1_ALPHA_MODE_IGNORE));
    ComPtr<ID2D1Bitmap1> v;OK(dc->CreateBitmapFromDxgiSurface(s.Get(),&p,&v));return v;
  }
  int width=0,height=0;
@@ -53,12 +62,16 @@ struct Surface {
  D2D1_POINT_2F point(int px,int py) const{
    return {left+px/scale,top+py/scale};
  }
- void close(){
+ void close(Binding* keep=nullptr){
    if(windowOwner)KillTimer(windowOwner,141);
    if(pace)CloseHandle(pace);
    if(dc)dc->SetTarget(nullptr);
-   if(target)target->SetRoot(nullptr);
-   if(comp)comp->Commit();
+   bool unbound=root&&SUCCEEDED(root->SetContent(nullptr));
+   if(target)unbound=SUCCEEDED(target->SetRoot(nullptr))&&unbound;
+   if(comp)unbound=SUCCEEDED(comp->Commit())&&unbound;
+   if(keep&&unbound&&comp&&target&&factory&&write&&SUCCEEDED(factory.As(&keep->factory))){
+     keep->comp=std::move(comp);keep->target=std::move(target);keep->write=std::move(write);
+   }
    *this=Surface{};
  }
  ComPtr<ID3D11Texture2D> texture(UINT w,UINT h,bool staging=false){
@@ -69,7 +82,7 @@ struct Surface {
    else d.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
    ComPtr<ID3D11Texture2D> t;OK(gpu->CreateTexture2D(&d,nullptr,&t));return t;
  }
- void open(HWND window,ID3D11Device* device){
+ void open(HWND window,ID3D11Device* device,Binding binding={}){
    const bool reuse=windowOwner==window&&device==gpu.Get()&&chain&&dc;
    if(comp&&!reuse)close();
    windowOwner=window;
@@ -93,33 +106,40 @@ struct Surface {
    gpu=device;gpu->GetImmediateContext(&ctx);
    ComPtr<IDXGIAdapter> adapter;
    ComPtr<IDXGIDevice> dx;OK(gpu.As(&dx));OK(dx->GetAdapter(&adapter));
-   OK(DCompositionCreateDevice(dx.Get(),IID_PPV_ARGS(&comp)));
-   OK(comp->CreateTargetForHwnd(window,FALSE,&target));OK(comp->CreateVisual(&root));
+   comp=std::move(binding.comp);target=std::move(binding.target);
+   if(!comp)OK(DCompositionCreateDevice(dx.Get(),IID_PPV_ARGS(&comp)));
+   if(!target)OK(comp->CreateTargetForHwnd(window,FALSE,&target));
+   OK(comp->CreateVisual(&root));
    ComPtr<IDXGIFactory2> f;OK(adapter->GetParent(IID_PPV_ARGS(&f)));
    DXGI_SWAP_CHAIN_DESC1 desc{};
    desc.Width=width;desc.Height=height;desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;desc.SampleDesc.Count=1;
    desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;desc.BufferCount=2;
    desc.Scaling=DXGI_SCALING_STRETCH;desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-   desc.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
+   desc.AlphaMode=DXGI_ALPHA_MODE_PREMULTIPLIED;
    desc.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
    if(FAILED(f->CreateSwapChainForComposition(gpu.Get(),&desc,nullptr,&chain))){
      desc.Flags=0;
-     OK(f->CreateSwapChainForComposition(gpu.Get(),&desc,nullptr,&chain));
+     if(FAILED(f->CreateSwapChainForComposition(gpu.Get(),&desc,nullptr,&chain))){
+       desc.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
+       OK(f->CreateSwapChainForComposition(gpu.Get(),&desc,nullptr,&chain));
+     }
    }else{
      ComPtr<IDXGISwapChain2> sync;
      if(SUCCEEDED(chain.As(&sync))&&SUCCEEDED(sync->SetMaximumFrameLatency(1)))
        pace=sync->GetFrameLatencyWaitableObject();
    }
+   alpha=desc.AlphaMode==DXGI_ALPHA_MODE_PREMULTIPLIED;
    OK(root->SetContent(chain.Get()));OK(target->SetRoot(root.Get()));OK(comp->Commit());
-   ComPtr<ID2D1Factory1> f2;
-   OK(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,__uuidof(ID2D1Factory1),nullptr,reinterpret_cast<void**>(f2.GetAddressOf())));
+   auto f2=std::move(binding.factory);
+   if(!f2)OK(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,__uuidof(ID2D1Factory1),nullptr,reinterpret_cast<void**>(f2.GetAddressOf())));
    OK(f2->CreateDevice(dx.Get(),&d2));
    OK(d2->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,&dc));
    dc->GetFactory(&factory);dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
    OK(dc->CreateSolidColorBrush(D2D1::ColorF(0),&pen));
-   OK(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),reinterpret_cast<IUnknown**>(write.GetAddressOf())));
+   write=std::move(binding.write);
+   if(!write)OK(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),reinterpret_cast<IUnknown**>(write.GetAddressOf())));
    frame=texture(width,height);buffer=bitmap(frame.Get(),true);dc->SetTarget(buffer.Get());
-   wash=gradient(false);warm=gradient(true);
+   wash=gradient(false);
    readStyles();
  }
  ComPtr<ID2D1Bitmap1> gradient(bool welcome){
@@ -252,7 +272,18 @@ struct Surface {
  }
  void hit(Rect r,const string& id,bool feedback=true){
    hits.push_back({{r.left,r.top+offsetY,r.right,r.bottom+offsetY},id});
-   if(hover==id&&feedback)round(r,10,0x3377ff25);
+   if(hover!=id||!feedback||id=="query"||id=="appFilter"||id=="status")return;
+   const auto h=r.bottom-r.top;
+   const bool topButton=id=="screens"||id=="more"||id=="closeView";
+   const bool capsule=topButton||id=="when"||id=="speed"||id=="scale"||
+       id=="indexing"||id=="login"||id.starts_with("filter")||std::abs(r.right-r.left-h)<1;
+   float corner=capsule?h*.5f:(id=="all"||id.starts_with("app/")?13.f:10.f);
+   if(topButton||model.sheet=="-"){
+      round(r,corner,model.pressed==id?0xffffff90:0xffffffc4);
+   }else if(id.starts_with("filter")||id.starts_with("app/")||id=="all"||id=="appSelect"){
+      round(r,corner,0xffffffef,1.5f);
+   }else if(id=="login"||id=="indexing")round(r,corner,0xffffffaf,1.4f);
+   else round(r,corner,model.pressed==id?0x2573db20:0x4286db12);
  }
  void button(Rect r,const string& id,const wstring& title,bool primary=false){
    round(r,11,primary?0x236ef6ff:0xffffffaf);
@@ -302,7 +333,38 @@ struct Surface {
    }
  }
  // Fit, don't distort mixed-DPI, rotated or uneven monitor images.
- Rect video(Rect area,int lane,int64_t moment,float radius,bool thumb=false){
+ void highlight(Rect r,int lane,int64_t at,const vector<Mark>& marks,bool thumb){
+   for(const auto& m:marks){
+     if(m.lane!=lane||m.at!=at)continue;
+     float w=r.right-r.left,h=r.bottom-r.top,pad=thumb?1.35f:2.2f;
+     Rect ink={std::max(r.left,r.left+m.x*w-pad),std::max(r.top,r.top+m.y*h-pad),
+               std::min(r.right,r.left+m.right*w+pad),std::min(r.bottom,r.top+m.bottom*h+pad)};
+     float curve=std::min(thumb?2.f:4.f,(ink.bottom-ink.top)/3);
+     round(ink,curve,thumb?0xffcd2795:0xffdc485e);
+     round(ink,curve,0xee9905f0,thumb?1.35f:1.65f);
+   }
+ }
+ // DirectWrite resolves ligatures and bidirectional text in the actual
+ // snippet. It is never used to infer positions in an archived bitmap.
+ void snippet(Rect r,const wstring& prefix,const wstring& value){
+   auto label=prefix+value;
+   auto begin=model.query.find_first_not_of(L" \r\n\t");
+   if(begin==wstring::npos){text(r,label,12,400,0x42516eff);return;}
+   auto q=model.query.substr(begin,model.query.find_last_not_of(L" \r\n\t")-begin+1);
+   auto l=layout(label,12,400,r.right-r.left+10,r.bottom-r.top);
+   dc->PushAxisAlignedClip(r,D2D1_ANTIALIAS_MODE_ALIASED);
+   for(size_t i=prefix.size();i+q.size()<=label.size();){
+     if(CompareStringOrdinal(label.data()+i,int(q.size()),q.data(),int(q.size()),TRUE)!=CSTR_EQUAL){++i;continue;}
+     DWRITE_HIT_TEST_METRICS parts[16]{};UINT32 n=0;
+     if(SUCCEEDED(l->HitTestTextRange(UINT32(i),UINT32(q.size()),r.left,r.top,parts,16,&n))){
+       for(UINT32 j=0;j<n;j++)round(rect(parts[j].left-1,r.top,parts[j].width+2,16),3,0xffdb65af);
+     }
+     i+=q.size();
+   }
+   dc->DrawTextLayout({r.left,r.top},l.Get(),brush(0x293c58ff),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+   dc->PopAxisAlignedClip();
+ }
+ Rect video(Rect area,int lane,int64_t moment,float radius,bool thumb=false,const Result* item=nullptr){
    auto at=model.frameAt(lane,moment);
    auto tex=at>=0?picture(lane,at,thumb):ComPtr<ID3D11Texture2D>{};
    auto r=area;
@@ -336,6 +398,9 @@ struct Surface {
        dc->PushLayer(&props,nullptr);
      }
      dc->DrawBitmap(pic.Get(),&r,1,D2D1_INTERPOLATION_MODE_LINEAR);
+     if(item)highlight(r,lane,at,item->marks,true);
+     else if(!thumb&&displays[lane].frontAt==at&&!model.pinned.empty())
+         highlight(r,lane,at,model.pinned,false);
      if(radius>0)dc->PopLayer();
    }else{
      round(r,radius,0xf5f8ffdd);
@@ -488,15 +553,22 @@ struct Surface {
  void widget(const string& name){
    auto it=style.find(name);ensure(it!=style.end(),"unknown widget "+name);
    const bool picker=name=="picker"||name=="days"||name=="gib";
+   const bool primaryOnly=name=="screens0"&&model.runs[1].empty();
+   bool disabled=false;
    int option=-1;
    for(auto& a:it->second){
      auto r=a.r;auto id=a.id;
+     if(primaryOnly){
+       if(id=="@1")break;
+       if(a.kind=='S'||a.kind=='R')r.bottom-=78;
+     }
      if(name=="search"&&r.top>=87)break;
      if(name=="calendar"&&r.top>435&&r.top<607)continue;
      if(a.kind=='P'){
        if(picker&&a.edge==0x165fdaff)continue;
-       if(a.fill&255)dc->FillGeometry(a.path.Get(),brush(a.fill));
-       if(a.edge&255)dc->DrawGeometry(a.path.Get(),brush(a.edge),a.stroke);
+       auto tint=[&](UINT v){return disabled?(v&0xffffff00u)|((v&255)*38/100):v;};
+       if(a.fill&255)dc->FillGeometry(a.path.Get(),brush(tint(a.fill)));
+       if(a.edge&255)dc->DrawGeometry(a.path.Get(),brush(tint(a.edge)),a.stroke);
      }else if(a.kind=='R'){
        auto fill=a.fill;
        if(fill==0x12a777ff)fill=!model.error.empty()?0xe67355ff:model.paused?0x8392aeff:fill;
@@ -516,6 +588,8 @@ struct Surface {
        if(id=="earlier")id="monthPrev";
        if(id=="later")id="monthNext";
        if(id=="copyText")id="textCopy";
+       disabled=!model.enabled(id);
+       if(disabled)continue;
        if(picker&&id.starts_with("opt")){
          option=id.back()-'0';
          if(option==model.option){
@@ -551,13 +625,23 @@ struct Surface {
    bool changed=model.days!=model.originalDays||model.gib!=model.originalGib;
    bool reduced=model.days<model.originalDays||model.gib<model.originalGib;
    widget(model.watch?(model.hot?"hotkey1":"hotkey"):!changed?"settings":reduced?"warning":"expanded");
-   float y=345;
+   float y=345,header=176.22f;
    for(auto& h:hits){
      if(h.id=="login"||h.id=="indexing"){
        bool v=h.id=="login"?model.login:model.ocr;
        round(h.r,12,v?0x2176f7ff:0xaebbd0ff);round(rect(h.r.left+(v?19:3),h.r.top+3,18,18),9,0xffffffff);
      }
      if(h.id=="backend")y=h.r.top;
+     if(h.id=="esc")header=h.r.top;
+   }
+   text(rect(705,header,83,30),L"桌面透出",12,450,0x536784ff,2);
+   round(rect(799,header,106,30),15,0xffffffb0);
+   text(rect(826,header,52,30),std::to_wstring(model.transparency)+L"%",13,500,0x243752ff,1);
+   for(int k=0;k<2;k++){
+     Rect r=rect(799+76.f*k,header,30,30);
+     bool enabled=k?model.transparency<35:model.transparency>0;
+     if(enabled)hit(r,k?"glassMore":"glassLess");
+     text(r,k?L"+":L"−",16,450,enabled?0x235bb5ff:0x74819a72,1);
    }
    if(model.backend!=3)button(rect(678,y,116,31),"access",model.border=="allowed"?L"恢复黄边":model.border=="pending"?L"正在申请":L"申请无黄边");
    if(model.busy){text(rect(550,201,338,35),L"正在迁移本地历史…",13,500,0x1767e7ff,1);}
@@ -657,30 +741,35 @@ struct Surface {
    round(more,13,0xffffff7d);round(more,13,0xffffff90,1);
    text(more,L"更多应用 · "+std::to_wstring(model.apps.size())+L"  ⌄",13,500,0x263958ff,1);
    hit(more,"appSelect");
-   model.visibleResults=6;model.cols=3;model.visibleApps=8;
+   model.cols=3;model.visibleApps=8;
+   float listTop=model.clipTop,listBottom=model.clipBottom;
+   dc->PushAxisAlignedClip({127,listTop,1313,listBottom},D2D1_ANTIALIAS_MODE_ALIASED);
    if(count==0&&!model.searching)text(rect(250,390,940,40),L"没有找到匹配的时刻",17,500,0x40567bff,1);
    for(int j=0;j<model.visibleResults&&model.resultOffset+j<count;++j){
      int i=model.resultOffset+j;
      auto& item=model.results[i];int lane=item.thumbLane;
      auto seg=model.segment(lane,item.t);
      string app=seg?seg->app:"";
-     float xx=170+373.f*(j%3),y=211.14f+270.13f*(j/3);
+     float xx=170+373.f*(j%3),y=model.firstRow+model.rowPitch*(i/3)-model.scrollY;
      Rect r=rect(xx,y,354,249);
      string id="hit"+std::to_string(i);
+     r.top=std::max(r.top,listTop);r.bottom=std::min(r.bottom,listBottom);
+     if(r.bottom<=r.top)continue;
      hit(r,id,false);
-     auto view=video(rect(xx,y,354,199.125f),lane,item.t,12,true);
-     if(hover==id||model.selected==i&&model.focus=="results")round(view,12,0x2779f6cf,2.5f);
+     auto view=video(rect(xx,y,354,199.125f),lane,item.t,12,true,&item);
+     if(hover==id)round(view,12,0xffffffef,3);
+     else if(model.selected==i&&model.focus=="results")round(view,12,0x2779f6cf,2.5f);
      icon(rect(xx+1,y+209,18,18),app);
      text(rect(xx+27,y+210.13f,192,17),model.title(app),13,550);
      text(rect(xx+219,y+210.63f,134,16),dayLabel(item.t)+L" "+wide(clockLabel(item.t)),12,500,0x3b4c67ff,2);
-     text(rect(xx+27,y+232.13f,314,16),wstring(item.lane==0?L"主屏 · ":item.lane==1?L"副屏 · ":L"双屏 · ")+
-          (item.text.empty()?wide(app):item.text.substr(0,120)),12,400,0x42516eff);
+     snippet(rect(xx+27,y+232.13f,314,16),item.lane==0?L"主屏 · ":item.lane==1?L"副屏 · ":L"双屏 · ",
+          item.text.empty()?wide(app):item.text.substr(0,120));
    }
-   if(count>model.visibleResults){
-      if(model.resultOffset>0)button(rect(546,799,90,34),"prevPage",L"上一页");
-      text(rect(640,799,160,34),std::to_wstring(model.resultOffset+1)+L" – "+std::to_wstring(std::min(count,model.resultOffset+6))+
-          L"  /  "+std::to_wstring(count),13,500,0x263958ff,1);
-      if(model.resultOffset+6<count)button(rect(804,799,90,34),"nextPage",L"下一页");
+   dc->PopAxisAlignedClip();
+   if(model.maxScroll()>0){
+     bool active=hover=="resultBar"||model.slidingBar;
+     round(rect(active?1284.f:1286.f,model.barY(),active?6.f:4.f,model.barSize()),3,active?0x24385765:0x24385732);
+     hit({1278,listTop,1298,listBottom},"resultBar",false);
    }
    if(model.appsOpen){
       hits.clear();
@@ -745,23 +834,12 @@ struct Surface {
      round(close,15,0x2539640c);hit(close,"esc");text(close,L"×",17,400,0x41557aff,1);
    }
  }
+ #include "diagnosis.h"
  void dialog(){
    if(model.sheet=="diag"){
-     card(rect(394,103,652,694),L"硬件诊断");
-     paragraph(rect(421,180,598,480),model.diagnostics,14);
-     button(rect(421,676,124,36),"measure",model.measuring?L"停止自测":L"随机定位自测");
-     text(rect(561,676,458,36),model.probeNote,13,500,0x3155a2ff);
-     button(rect(421,732,110,36),"diagCopy",L"复制诊断",true);
-     if(model.backend!=3)button(rect(546,732,120,36),"access",model.border=="allowed"?L"恢复黄边":L"申请无黄边");
-     if(model.report)button(rect(778,732,111,36),"labOpen",L"上次报告");
-     button(rect(900,732,119,36),"lab",L"采集对比");
+     diagnosticPanel();
    }else if(model.sheet=="privacy"){
-     card(rect(495,310,450,280),L"本地历史");
-     text(rect(523,380,390,22),model.history,15,500);
-     text(rect(523,410,390,24),L"使用 Windows DPAPI 在本机加密保存",13,400,0x45587aff);
-     button(rect(523,460,190,40),"eraseRecent",L"删除最近 15 分钟");
-     button(rect(723,460,193,40),"eraseAll",L"删除全部历史");
-     text(rect(523,523,390,24),L"手动删除也会清理对应的收藏，操作无法撤销。",13,400,0x984e20ff);
+     privacyPanel();
    }else if(model.sheet=="confirm"){
      card(rect(460,307,520,286),L"请确认");
      paragraph(rect(487,380,466,120),model.confirmation,14);
@@ -830,22 +908,36 @@ struct Surface {
    Rect r=rect(720-w/2,711,w,39);
    shadow(r,18);round(r,18,0x23304af1);text(r,t,13,450,0xffffffff,1);
  }
+ float washOpacity()const{
+   // Only the main backdrop may reveal the live desktop. The swap chain
+   // never contains the desktop itself. Video inputs ignore source alpha.
+   if(!alpha||model.sheet!="-"||model.large||welcoming||locked||dialogOpen||
+      !model.timelineReady||!model.error.empty())return 1.f;
+#ifdef LIFEOS_ACCEPTANCE
+   if(!testDir.empty()&&!checkTransparency)return 1.f;
+#endif
+   for(int m=0;m<2;m++)if((model.lane==2||model.lane==m)&&!displays[m].front)return 1.f;
+   return 1.f-std::clamp(model.transparency,0,35)*.01f;
+ }
  void native(float show=1){
-   hits.clear();dc->BeginDraw();dc->SetTransform(base);dc->Clear(D2D1::ColorF(0x101421));
+   const float opacity=washOpacity();
+   hits.clear();dc->BeginDraw();dc->SetTransform(base);
+   dc->Clear(opacity<1.f?D2D1::ColorF(0.f,0.f,0.f,0.f):D2D1::ColorF(0x101421));
    const auto& s=model.sheet;
    if(!model.large||s!="-"){
      auto dest=viewport();
-     dc->DrawBitmap(s=="welcome"?warm.Get():wash.Get(),&dest,1,D2D1_INTERPOLATION_MODE_LINEAR);
+     if(s=="welcome"&&!warm)warm=gradient(true);
+     dc->DrawBitmap(s=="welcome"?warm.Get():wash.Get(),&dest,opacity,D2D1_INTERPOLATION_MODE_LINEAR);
    }
    if(s=="welcome"){
      widget(model.wgc?"compatible":"welcome");
      hit(rect(511,607,166,44),"cancel");
      hit(rect(687,607,242,44),"start");
-   }else if(model.onSearch())search();
-   else{
+   }else{
      auto lane=std::to_string(model.lane);
-     monitors();
-     if(!model.large){
+     if(model.onSearch())search();
+     else monitors();
+     if(!model.onSearch()&&!model.large){
        offsetY=top;
        dc->SetTransform(Mat::Translation(0,offsetY)*base);
        widget("head"+lane);
@@ -854,19 +946,31 @@ struct Surface {
        widget("controls");widget(model.starred()?"marked":"star");widget(model.playing?"pause":"play");
        offsetY=0;dc->SetTransform(base);rail();
      }
-     if(s!="-"){
-       if(model.modal()||s=="privacy")blur();
+     if(s!="-"&&!model.editingSearch()){
+       if(model.modal()&&s!="diag")blur();
        hits.clear();
-       offsetY=(s=="main"||s=="screens")?top:s=="time"?-top:0;
+       const float dy=(s=="main"||s=="screens")?(model.onSearch()?0:top):s=="time"?-top:0;
+       const float dx=s=="main"&&model.statusLeft?43.19f-1078.81f:0.f;
+       D2D1_POINT_2F anchor{720,450};
+       if(s=="main")anchor={model.statusLeft?1078.81f:1350.81f,70.56f};
+       else if(s=="diag"||s=="privacy")anchor={1350.81f,70.56f};
+       else if(s=="screens")anchor={1304.81f,70.56f};
+       else if(s=="time")anchor={720,764};
        const float z=.98f+.02f*std::clamp(show,0.f,1.f);
-       dc->SetTransform(Mat::Scale(z,z,{720,450})*Mat::Translation(0,offsetY)*base);
+       dc->SetTransform(Mat::Scale(z,z,anchor)*Mat::Translation(dx,dy)*base);
        if(s=="main")widget("menu");
        else if(s=="screens")widget("screens"+lane);
        else if(s=="help")widget("keys");
        else if(s=="time")calendar();
        else if(s=="settings")settings();
        else dialog();
-       offsetY=0;dc->SetTransform(base);
+       // Align pointer and keyboard targets even while the sheet opens.
+       for(auto& h:hits){
+          auto r=h.r;
+          const float x=dx+anchor.x*(1-z),y=dy+anchor.y*(1-z);
+          h.r={r.left*z+x,r.top*z+y,r.right*z+x,r.bottom*z+y};
+       }
+       dc->SetTransform(base);
      }
    }
    if(!model.focus.empty()){
@@ -877,9 +981,10 @@ struct Surface {
    OK(chain->GetBuffer(0,IID_PPV_ARGS(&dst)));
    ctx->CopyResource(dst.Get(),frame.Get());
    OK(chain->Present(1,0));
+   ++presentCount;
  }
  // Explicit evidence capture only, never called by the playback loop.
- vector<BYTE> read(){
+ vector<BYTE> read(bool flatten=true){
    auto t=texture(width,height,true);
    ctx->CopyResource(t.Get(),frame.Get());
    vector<BYTE> b(size_t(width)*height*4);
@@ -887,7 +992,7 @@ struct Surface {
    OK(ctx->Map(t.Get(),0,D3D11_MAP_READ,0,&v));
    for(int i=0;i<height;i++)memcpy(b.data()+size_t(i)*width*4,(BYTE*)v.pData+size_t(i)*v.RowPitch,width*4);
    ctx->Unmap(t.Get(),0);
-   for(size_t i=3;i<b.size();i+=4)b[i]=255;
+   if(flatten)for(size_t i=3;i<b.size();i+=4)b[i]=255;
    return b;
  }
 };

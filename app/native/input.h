@@ -53,7 +53,7 @@ static void pasteQuery(HWND w){
     if(!t.empty())replaceQuery(std::move(t));
 }
 static void imePosition(HWND w){
-    if(!model.onSearch()||!surface.dc)return;
+    if(!model.editingSearch()||!surface.dc)return;
     for(const auto& h:surface.hits)if(h.id==(model.appsOpen?"appFilter":"query")){
         const auto text=model.appsOpen?model.appTerm:model.query.substr(0,model.caret);
         const float x=std::min(h.r.right-15,h.r.left+surface.measure(text,14));
@@ -95,6 +95,11 @@ static void keyFocus(bool reverse){
     auto i=std::find(options.begin(),options.end(),model.focus);
     if(i==options.end())model.focus=reverse?options.back():options.front();
     else model.focus=options[(size_t(i-options.begin())+(reverse?options.size()-1:1))%options.size()];
+    if(model.sheet=="time"){
+        const auto& f=model.focus;
+        model.field=(f=="t0"||f=="t1"||f=="t2")?f[1]-'0':-1;
+        model.digits=0;
+    }
 }
 // Keep drag updates and long jumps immediate. Mouse-wheel and segment
 // navigation can animate short distances without blocking decode or input.
@@ -120,6 +125,12 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         return true;
     }
     if(msg==WM_SYSKEYDOWN||win||alt)return false;
+    if(!model.composition.empty()&&wp==VK_ESCAPE){
+        if(auto im=ImmGetContext(w)){
+            ImmNotifyIME(im,NI_COMPOSITIONSTR,CPS_CANCEL,0);ImmReleaseContext(w,im);
+        }
+        model.composition.clear();return true;
+    }
     if(wp==VK_PROCESSKEY||!model.composition.empty())return false;
     if(wp==VK_ESCAPE){if(!repeat)model.act("esc");return true;}
     if(model.picker!="-"){
@@ -130,7 +141,7 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         else if(wp==VK_TAB)model.act("esc");
         return true;
     }
-    if(model.onSearch()&&model.appsOpen){
+    if(model.editingSearch()&&model.appsOpen){
         auto& t=model.appTerm;
         if(ctrl&&wp=='A')model.appSelected=true;
         else if(ctrl&&wp=='V')pasteQuery(w);
@@ -153,9 +164,9 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         }
         imePosition(w);return true;
     }
-    if(model.onSearch()){
+    if(model.editingSearch()){
         auto& s=model.query;auto& at=model.caret;at=std::min(at,s.size());
-        if(ctrl&&(wp=='K'||wp=='A')){model.selecting=true;at=s.size();}
+        if(ctrl&&(wp=='K'||wp=='F'||wp=='A')){model.selecting=true;at=s.size();}
         else if(ctrl&&wp=='V')pasteQuery(w);
         else if(ctrl&&(wp=='C'||wp=='X')&&model.selecting){
             model.copy(s);if(wp=='X')replaceQuery({});
@@ -175,7 +186,7 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         else if(wp==VK_RETURN&&!repeat){
             model.act("result",model.selected);
         }
-        if(model.onSearch())imePosition(w);
+        if(model.editingSearch())imePosition(w);
         return true;
     }
     if(model.sheet!="-"){
@@ -184,7 +195,11 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             int digit=wp>=VK_NUMPAD0&&wp<=VK_NUMPAD9?int(wp-VK_NUMPAD0):wp>='0'&&wp<='9'?int(wp-'0'):-1;
             if(digit>=0){if(model.field<0)model.field=0;model.digit(digit);return true;}
             if(wp==VK_RETURN&&model.field>=0){model.jump();return true;}
-            if(wp==VK_LEFT||wp==VK_RIGHT){model.field=(model.field+(wp==VK_RIGHT?1:2))%3;model.digits=0;return true;}
+            if((wp==VK_UP||wp==VK_DOWN)&&model.field>=0){model.adjustTime(wp==VK_UP?1:-1);return true;}
+            if(wp==VK_LEFT||wp==VK_RIGHT){
+                int i=model.field<0?(wp==VK_RIGHT?0:2):(model.field+(wp==VK_RIGHT?1:2))%3;
+                model.act("t"+std::to_string(i));return true;
+            }
             if(wp==VK_PRIOR||wp==VK_NEXT){model.changeMonth(wp==VK_PRIOR?-1:1);return true;}
         }
         if(model.sheet=="welcome"&&(wp==VK_LEFT||wp==VK_RIGHT||wp==VK_UP||wp==VK_DOWN)){
@@ -235,14 +250,14 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         }
         return false;
     }
-    if(model.onSearch()&&(msg==WM_IME_COMPOSITION||msg==WM_IME_STARTCOMPOSITION||msg==WM_IME_ENDCOMPOSITION))
+    if(model.editingSearch()&&(msg==WM_IME_COMPOSITION||msg==WM_IME_STARTCOMPOSITION||msg==WM_IME_ENDCOMPOSITION))
         return queryIME(w,msg,lp);
     if(msg==WM_KEYDOWN||msg==WM_SYSKEYDOWN){
         if(!inputKeys(w,msg,wp,lp))return false;
         repaint();return true;
     }
     if(msg==WM_CHAR||msg==WM_SYSCHAR){
-        if(model.onSearch()&&msg==WM_CHAR&&wp>=32&&wp!=127){
+        if(model.editingSearch()&&msg==WM_CHAR&&wp>=32&&wp!=127){
             auto c=wchar_t(wp);
             if(highUnit(c)){model.pendingHigh=c;return true;}
             const auto pending=std::exchange(model.pendingHigh,wchar_t{});
@@ -254,10 +269,10 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         return true;
     }
     if(msg==WM_CAPTURECHANGED||msg==WM_CANCELMODE||msg==WM_KILLFOCUS){
-        model.dragging=false;model.pressed.clear();
+        model.slidingBar=false;model.dragging=false;model.pressed.clear();
         if(msg==WM_KILLFOCUS){
             model.hoverTime=-1;model.composition.clear();model.pendingHigh=0;
-            if(model.watch||model.picker!="-")model.act("esc");
+            if(model.watch||model.picker!="-"||model.appsOpen)model.act("esc");
             repaint();
         }
         return false;
@@ -271,12 +286,16 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         if(model.picker!="-"){
             int count=model.picker=="backend"?3:model.picker=="days"?5:7;
             model.option=std::clamp(model.option+direction,0,count-1);
-        }else if(model.onSearch()){
+        }else if(model.editingSearch()){
             if(model.appsOpen){
                 model.appOffset=std::clamp(model.appOffset+direction,0,std::max(0,int(model.appMatches.size())-model.visibleApps));
                 if(!model.appMatches.empty())model.focus="app/"+std::to_string(model.appMatches[model.appOffset]);
             }
-            else model.act(direction>0?"nextPage":"prevPage");
+            else{
+                surface.hover.clear();
+                float units=std::abs(int(GET_WHEEL_DELTA_WPARAM(wp)))/float(WHEEL_DELTA);
+                model.scrollBy(direction*units*111.f,intro::motion&&units>=.5f);
+            }
         }else if(model.sheet=="text"||model.sheet=="diag")
             model.scroll=std::clamp(model.scroll+direction*3,0,model.scrollMax);
         else if(model.sheet=="-"&&!model.dragging){
@@ -293,6 +312,11 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     if(msg!=WM_MOUSEMOVE&&msg!=WM_LBUTTONDOWN&&msg!=WM_LBUTTONUP&&msg!=WM_RBUTTONUP&&msg!=WM_LBUTTONDBLCLK)return false;
     const auto p=surface.point(GET_X_LPARAM(lp),GET_Y_LPARAM(lp));
     const float x=p.x,y=p.y,rail=820-surface.top;
+    if(model.slidingBar&&(msg==WM_MOUSEMOVE||msg==WM_LBUTTONUP)){
+        if(model.editingSearch())model.scrollTo((y-model.grabY-model.clipTop)*model.maxScroll()/model.barRange(),false);
+        if(msg==WM_LBUTTONUP){model.slidingBar=false;ReleaseCapture();}
+        repaint();return true;
+    }
     const bool inRail=model.sheet=="-"&&!model.large&&model.haveFrames()&&y>=rail;
     const auto id=controlAt(x,y);
     const double step=double(model.span())/(W-2*surface.left);
@@ -323,6 +347,16 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     }
     if(msg==WM_LBUTTONDOWN){
         model.focus.clear();model.pressed=id;
+        if(model.editingSearch()){
+            model.scrollTo(model.scrollY,false);
+            if(id=="resultBar"){
+                auto y0=model.barY();
+                model.grabY=y>=y0&&y<=y0+model.barSize()?y-y0:model.barSize()/2;
+                model.slidingBar=true;SetCapture(w);
+                model.scrollTo((y-model.grabY-model.clipTop)*model.maxScroll()/model.barRange(),false);
+                repaint();return true;
+            }
+        }
         if(model.watch){model.act("esc");if(id=="hot"+std::to_string(model.hot))model.pressed.clear();}
         if(inRail){
             model.gliding=false;model.dragging=true;model.dragMoved=false;
@@ -340,9 +374,10 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         if(id.empty()){
             if(model.picker!="-"||model.appsOpen||model.sheet=="main"||model.sheet=="time"||model.sheet=="screens")model.act("esc");
         }else{
-            model.act(id);
+            if(model.sheet=="-"&&(id=="previous"||id=="next"))keyStep(false,id=="next");
+            else model.act(id);
             if(model.appsOpen)imePosition(w);
-            if(model.onSearch()&&id=="query"){
+            if(model.editingSearch()&&id=="query"){
                 if(!model.query.empty()&&surface.dc){
                     size_t offset=0;
                     for(auto& h:surface.hits)if(h.id=="query"){

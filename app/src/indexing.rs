@@ -25,6 +25,7 @@ struct Done {
     m: usize,
     t: i64,
     manual: Option<i64>,
+    cpu_ms: Option<u64>,
     out: Res<Output>,
 }
 #[derive(Default)]
@@ -110,7 +111,11 @@ fn worker(q: Queue, done: mpsc::Sender<Done>, notify: fn()) {
             pixels,
             manual,
         } = job;
+        let before = crate::budget::thread_ms();
         let out = guarded_scan(&mut scanner, |s| s.scan(m, size, &pixels, manual.is_some()));
+        let cpu_ms = before
+            .zip(crate::budget::thread_ms())
+            .map(|(a, b)| b.saturating_sub(a));
         drop(pixels);
         match &out {
             Err(_) => {
@@ -129,6 +134,7 @@ fn worker(q: Queue, done: mpsc::Sender<Done>, notify: fn()) {
                     m,
                     t,
                     manual,
+                    cpu_ms,
                     out,
                 })
                 .is_err()
@@ -144,16 +150,18 @@ struct Lane {
     wanted: Option<i64>,
     busy: bool,
     next: i64,
-    delay: i64,
+    started: Option<i64>,
+    charge: Option<(i64, u64)>,
 }
 impl Lane {
     fn due(&mut self, t: i64, changed: bool) -> Option<i64> {
         if changed {
             self.wanted = Some(t)
         }
-        // A short-lived change followed by a static screen still has its
-        // original texture and frame timestamp. Flush on the first quiet tick.
-        if self.busy || (changed && t < self.next) {
+        // Keep the latest wanted timestamp through quiet ticks. Going
+        // static cannot bypass the last scan's cooldown. Treat a large
+        // backwards clock jump as an expired deadline.
+        if self.busy || (1..=10_000).contains(&self.next.saturating_sub(t)) {
             None
         } else {
             self.wanted
@@ -162,7 +170,27 @@ impl Lane {
     fn sent(&mut self, t: i64) {
         self.wanted = None;
         self.busy = true;
-        self.next = t + self.delay.max(4000);
+        self.started = Some(t);
+    }
+    fn measured(&mut self, result: &Done) {
+        // A result may be deferred across many ticks until its encoder
+        // commits. Take the dispatch timestamp only on first receipt.
+        let Some(start) = self.started.take() else {
+            return;
+        };
+        let (delay, elapsed) = match &result.out {
+            Ok(v) => (
+                match v.kind {
+                    "全屏" => 10_000,
+                    "增量" => 4_000,
+                    _ => 6_000,
+                },
+                v.ms.min(u64::MAX as u128) as u64,
+            ),
+            Err(_) => (10_000, 0),
+        };
+        self.next = start.saturating_add(delay);
+        self.charge = Some((start, result.cpu_ms.unwrap_or(elapsed)));
     }
 }
 pub struct Indexer {
@@ -175,6 +203,7 @@ pub struct Indexer {
     last_manual: Option<i64>,
     deferred: [Option<Done>; 2],
     counts: [usize; 5],
+    turn: usize,
 }
 impl Indexer {
     pub fn new(enabled: bool) -> Self {
@@ -207,10 +236,12 @@ impl Indexer {
             last_manual: None,
             deferred: Default::default(),
             counts: [0; 5],
+            turn: 0,
         }
     }
     pub fn reset(&mut self) {
         self.generation += 1;
+        self.turn = 0;
         self.lanes = Default::default();
         self.last_manual = None;
         self.deferred = Default::default();
@@ -243,6 +274,35 @@ impl Indexer {
         )?;
         self.last_manual = Some(id);
         Ok(())
+    }
+    // Remember both changes even when only one texture can be read back.
+    // A deferred lane always uses its latest texture and original time.
+    pub fn choose(
+        &mut self,
+        now: i64,
+        changed: [bool; 2],
+        n: usize,
+        budget: &mut crate::budget::Budget,
+    ) -> Option<usize> {
+        if !self.enabled || n == 0 {
+            return None;
+        }
+        for lane in &mut self.lanes {
+            if let Some((start, cost)) = lane.charge.take() {
+                budget.charge_ocr(start, cost);
+            }
+        }
+        let due: [bool; 2] =
+            std::array::from_fn(|m| m < n && self.lanes[m].due(now, changed[m]).is_some());
+        let m = [self.turn, 1 - self.turn].into_iter().find(|&m| due[m])?;
+        // Do not queue a second full pixel buffer while a scan is still
+        // running. A measured result awaiting a video commit is not running.
+        let running = self.lanes.iter().any(|l| l.started.is_some());
+        if !budget.admit(now, running) {
+            return None;
+        }
+        self.turn = 1 - m;
+        Some(m)
     }
     pub fn offer(
         &mut self,
@@ -287,22 +347,36 @@ impl Indexer {
                 continue;
             }
             let m = result.m;
+            if result.manual.is_none() {
+                self.lanes[m].measured(&result);
+            }
             if result.manual.is_none() && !through[m].is_some_and(|t| t >= result.t) {
                 self.deferred[m] = Some(result);
                 continue;
             }
-            let Done { t, manual, out, .. } = result;
+            let Done {
+                t,
+                manual,
+                out,
+                cpu_ms,
+                ..
+            } = result;
             if let Some(id) = manual {
                 if self.last_manual != Some(id) {
                     continue;
                 }
                 self.last_manual = None;
-                let valid = out.is_ok();
-                let text = out.map(|v| v.text).unwrap_or_else(|e| e);
                 #[cfg(windows)]
-                crate::resident::ocr_reply(id, &text);
-                if self.enabled && valid {
-                    db.annotate(m as i64, t, &text)?;
+                crate::resident::ocr_reply(
+                    id,
+                    out.as_ref()
+                        .map(|v| v.text.as_str())
+                        .unwrap_or_else(|e| e.as_str()),
+                );
+                if self.enabled {
+                    if let Ok(v) = out {
+                        db.annotate_ocr(m as i64, t, &v, true)?;
+                    }
                 }
                 continue;
             }
@@ -317,11 +391,6 @@ impl Indexer {
                     continue;
                 }
             };
-            self.lanes[m].delay = match v.kind {
-                "全屏" => 10000,
-                "增量" => 4000,
-                _ => 6000,
-            };
             self.counts[match v.kind {
                 "全屏" => 0,
                 "增量" => 1,
@@ -330,8 +399,9 @@ impl Indexer {
             self.counts[3] += v.retried;
             self.counts[4] += v.improved;
             let [full, part, reused, tries, better] = self.counts;
-            self.status=format!("屏 {} · {} {} ms · 全屏 {full} / 增量 {part} / 复用 {reused} · 重试 {tries} / 采纳 {better}",m+1,v.kind,v.ms);
-            db.annotate_background(m as i64, t, &v.text)?;
+            let cpu = cpu_ms.map_or_else(|| "缺测".to_owned(), |v| format!("{v} ms"));
+            self.status=format!("屏 {} · {} {} ms · 线程 CPU {cpu} · 全屏 {full} / 增量 {part} / 复用 {reused} · 重试 {tries} / 采纳 {better}",m+1,v.kind,v.ms);
+            db.annotate_ocr(m as i64, t, &v, false)?;
         }
         Ok(())
     }
@@ -354,6 +424,63 @@ mod tests {
         assert!(guarded_scan::<()>(&mut scanner, |_| panic!("injected OCR failure")).is_err());
         assert_eq!(guarded_scan(&mut scanner, |_| Ok(3)), Ok(3));
     }
+    fn completed(t: i64, cpu_ms: Option<u64>, kind: &'static str) -> Done {
+        Done {
+            generation: 0,
+            m: 0,
+            t,
+            manual: None,
+            cpu_ms,
+            out: Ok(Output {
+                kind,
+                boxes: vec![],
+                chars: vec![],
+                text: String::new(),
+                retried: 0,
+                improved: 0,
+                ms: 799,
+            }),
+        }
+    }
+    #[test]
+    fn current_scan_controls_cooldown_even_on_quiet_ticks() {
+        let mut l = Lane::default();
+        l.sent(1000);
+        l.measured(&completed(1000, None, "全屏"));
+        l.busy = false;
+        assert_eq!(l.charge.take(), Some((1000, 799)));
+        assert_eq!(l.due(3000, true), None);
+        assert_eq!(l.due(5000, false), None);
+        assert_eq!(l.due(11000, false), Some(3000));
+        l.sent(11000);
+        l.measured(&completed(3000, Some(73), "增量"));
+        l.busy = false;
+        assert_eq!(l.charge.take(), Some((11000, 73)));
+        assert_eq!(l.due(15000, true), Some(15000));
+    }
+    #[test]
+    fn deferred_encoder_charged_once_and_other_screen_can_progress() {
+        let mut idx = Indexer::new(true);
+        let mut budget = crate::budget::Budget::default();
+        budget.sample(1000., 0., 8);
+        let db = Archive::open(std::path::Path::new(":memory:")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        idx.rx = rx;
+        assert_eq!(idx.choose(1000, [true, true], 2, &mut budget), Some(0));
+        idx.lanes[0].sent(1000);
+        assert_eq!(idx.choose(3000, [true, false], 2, &mut budget), None);
+        tx.send(completed(1000, Some(799), "全屏")).unwrap();
+        for t in [5000, 7000, 9000] {
+            idx.collect_committed(&db, [None, None]).unwrap();
+            assert_eq!(idx.choose(t, [false, false], 2, &mut budget), None);
+            assert!(idx.lanes[0].charge.is_none());
+        }
+        idx.collect_committed(&db, [None, None]).unwrap();
+        assert!(idx.lanes[0].charge.is_none());
+        assert_eq!(idx.choose(11000, [false, false], 2, &mut budget), Some(1));
+        assert_eq!(idx.lanes[1].wanted, Some(1000));
+        assert_eq!(budget.deferred, 4);
+    }
     #[test]
     fn quiet_tick_indexes_the_last_skipped_frame() {
         let mut l = Lane::default();
@@ -365,6 +492,23 @@ mod tests {
         l.sent(5000);
         l.busy = false;
         assert_eq!(l.due(7000, false), None);
+    }
+    #[test]
+    fn alternate_and_flush_quiet_lane_under_pressure() {
+        let mut idx = Indexer::new(true);
+        let mut budget = crate::budget::Budget::default();
+        assert_eq!(idx.choose(1000, [true, true], 2, &mut budget), Some(0));
+        idx.lanes[0].sent(1000);
+        idx.lanes[0].measured(&completed(1000, Some(10), "增量"));
+        budget.sample(1000., 500., 8);
+        for t in [3000, 5000, 7000] {
+            assert_eq!(idx.choose(t, [true, false], 2, &mut budget), None);
+        }
+        assert_eq!(idx.choose(9000, [true, false], 2, &mut budget), Some(1));
+        assert_eq!(idx.lanes[1].wanted, Some(1000));
+        assert_eq!(idx.lanes[0].wanted, Some(9000));
+        idx.reset();
+        assert_eq!(idx.choose(11000, [false, false], 2, &mut budget), None);
     }
     #[test]
     fn disabled_and_static_do_not_read_back() {
@@ -402,6 +546,7 @@ mod tests {
             m: 0,
             t: 1,
             manual: None,
+            cpu_ms: None,
             out: Err("stale".to_owned()),
         })
         .unwrap();
@@ -421,7 +566,10 @@ mod tests {
                 t: 1000,
                 manual: None,
                 generation: 0,
+                cpu_ms: None,
                 out: Ok(Output {
+                    chars: vec![],
+                    boxes: vec![],
                     kind: "全屏",
                     text: "check".into(),
                     retried: 0,
@@ -484,6 +632,32 @@ mod tests {
         };
         assert_eq!(find("验收报告"), 1);
         assert_eq!(find("卫通链路"), 2);
+        // The fixture places the four characters around (223, 92) to
+        // (283, 112) on a 512 x 384 desktop. The second display omits them.
+        let hits = |q| {
+            db.find(q, "", &serde_json::Value::Null, "", || false)
+                .unwrap()
+        };
+        let rows = hits("验收报告");
+        let marks: Vec<[i64; 5]> = serde_json::from_value(rows[0][4].clone()).unwrap();
+        assert_eq!(marks.len(), 1);
+        let [lane, x, y, r, b] = marks[0];
+        assert_eq!(lane, 0);
+        assert!((3700..5000).contains(&x) && (5000..6200).contains(&r));
+        assert!((2000..2700).contains(&y) && (2700..3350).contains(&b));
+        assert!((700..1800).contains(&(r - x)));
+        let suffix = hits("报告");
+        let short: Vec<[i64; 5]> = serde_json::from_value(suffix[0][4].clone()).unwrap();
+        assert!(short[0][1] > x && short[0][3] == r);
+        db.star(2, 1500, true).unwrap();
+        let stars = db
+            .find("卫通链路", "star", &serde_json::Value::Null, "", || {
+                false
+            })
+            .unwrap();
+        assert_eq!(stars[0][0], 2);
+        assert_eq!(stars[0][4][0][0], 0);
+        assert_eq!(stars[0][4][1][0], 1);
         db.annotate(0, 1000, "人工提取").unwrap();
         db.annotate_background(0, 1000, "迟到的样本").unwrap();
         assert_eq!(find("人工提取"), 1);

@@ -5,7 +5,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $fixture = Join-Path $root 'target/fixture'
 $history = Join-Path $fixture 'LifeOS/Rewind/history.db'
 $binary = (Resolve-Path (Join-Path $root 'target/hardware/LifeOS-QA.exe')).Path
-$output = Join-Path $fixture 'LifeOS-050-results.html'
+$output = Join-Path $fixture 'LifeOS-051-results.html'
 $destination = Join-Path $root 'target/ci-measurement.html'
 if (Test-Path -LiteralPath $fixture) {throw 'Refusing to reuse an existing test profile'}
 $previousTarget = $env:CARGO_TARGET_DIR
@@ -19,17 +19,22 @@ try {
     $options.FileName = $binary
     $options.WorkingDirectory = $fixture
     $options.UseShellExecute = $false
-    $options.ArgumentList.Add('--measure')
     $options.Environment['LOCALAPPDATA'] = $fixture
-    $process = [System.Diagnostics.Process]::Start($options)
-    try {
-        if (!$process.WaitForExit(195000)) {
-            $process.Kill($true)
-            [void]$process.WaitForExit(10000)
-            throw 'Native benchmark timed out'
-        }
-        if ($process.ExitCode -ne 0) {throw "Native benchmark exited with code $($process.ExitCode)"}
-    } finally { $process.Dispose() }
+    function Invoke-LifeOSTest([string]$argument) {
+        $options.ArgumentList.Clear()
+        $options.ArgumentList.Add($argument)
+        $process = [System.Diagnostics.Process]::Start($options)
+        try {
+            if (!$process.WaitForExit(206000)) {
+                $process.Kill($true)
+                [void]$process.WaitForExit(10000)
+                throw "Timed out $argument"
+            }
+            if ($process.ExitCode -ne 0) {throw "$argument exited with code $($process.ExitCode)"}
+        } finally { $process.Dispose() }
+    }
+    Invoke-LifeOSTest '--background-test'
+    Invoke-LifeOSTest '--measure'
     if ((Get-FileHash -LiteralPath $history -Algorithm SHA256).Hash -ne $hash) {
         throw 'Read-only benchmark modified history.db'
     }
@@ -55,6 +60,14 @@ try {
         throw 'The report leaked source content or included non-numeric media'
     }
     Move-Item -LiteralPath $output -Destination $destination -Force
+    Invoke-LifeOSTest '--stress'
+    $stress = Join-Path $fixture 'LifeOS-051-stress.html'
+    $report = [IO.File]::ReadAllText($stress, [Text.UTF8Encoding]::new($false,$true))
+    foreach ($expected in @('已完成双屏实测','最长双屏重叠 1860.0 s','就绪 · 100 个样本','时间轴就绪 · 100 个样本','双屏拖动 · 40 个样本','隔离压力测试','DPAPI 解密均值')) {
+        if (!$report.Contains($expected)) {throw "Missing stress evidence for $expected"}
+    }
+    if ((Get-FileHash -LiteralPath $history -Algorithm SHA256).Hash -ne $hash) {throw 'Isolation violated'}
+    Move-Item -LiteralPath $stress -Destination (Join-Path $root 'target/ci-stress.html') -Force
     Write-Host 'Synthetic dual AVC benchmark completed. History hash unchanged. Hardware gates remain device-specific.'
 } finally {
     $env:CARGO_TARGET_DIR = $previousTarget

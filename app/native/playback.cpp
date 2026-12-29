@@ -1,5 +1,6 @@
 #include "playback.h"
 #include <d3d10.h>
+#include <dxgi1_4.h>
 #include <mfapi.h>
 #include <roapi.h>
 #include <array>
@@ -12,6 +13,7 @@
 using Microsoft::WRL::ComPtr;
 extern "C" int dec_surface(void*, const unsigned char*, int, unsigned char*, char*, int,
                            void*, int (*)(void*,void*,unsigned));
+extern "C" int dec_step(void*,const BYTE*,int,UINT,UINT,BYTE*,void*,int (*)(void*,void*,unsigned));
 namespace {
 using Image = ComPtr<ID3D11Texture2D>;
 using Device = ComPtr<ID3D11Device>;
@@ -23,15 +25,25 @@ struct Entry {
     uint64_t bytes = 0, used = 0;
 };
 using Cache = std::array<Entry,32>;
-constexpr uint64_t budget = 96ull << 20;
+constexpr uint64_t maxBudget = 96ull << 20;
 std::mutex guard;
 Device active;
 Cache cache;
 uint64_t clockTick = 0;
+uint64_t fromKey = 0;
 playback::Stats counters{};
-static_assert(sizeof(playback::Stats)==64);
+static_assert(sizeof(playback::Stats)==112);
 std::atomic_uint64_t revision{0};
 std::atomic_int64_t latest[2]{};
+using Thumb = std::pair<int,int64_t>;
+std::array<Thumb,12> visible{};
+size_t visibleCount=0;
+bool filtered=false;
+Thumb pending{};
+std::atomic_bool discarded{false};
+bool onScreen(Thumb key) {
+    return !filtered || std::find(visible.begin(),visible.begin()+visibleCount,key)!=visible.begin()+visibleCount;
+}
 
 Entry* lookup(int lane, int64_t at, bool thumb) {
     for (auto& e : cache) {
@@ -48,12 +60,17 @@ void invalidate(bool replace, Device device = {}, bool software = false) {
     std::lock_guard lock(guard);
     revision.fetch_add(1);
     for (auto& id : latest) id.store(0);
+    visibleCount=0;
+    filtered=false;
+    discarded.store(true);
     retired.swap(cache);
     counters.bytes = 0;
     if (replace) {
         active.Swap(device);
         counters = {};
         counters.warps = software;
+        counters.budget = maxBudget;
+        fromKey = 0;
     }
 }
 
@@ -62,6 +79,9 @@ void invalidate(bool replace, Device device = {}, bool software = false) {
 // MFT-owned subresource or client memory escapes the callback.
 struct Worker {
     Device device;
+    ComPtr<IDXGIAdapter3> adapter;
+    uint64_t full[2]{}, lastQuery=0, headroom=0, cacheLimit=maxBudget;
+    bool budgetKnown=false, dual=false;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11VideoDevice> video;
     ComPtr<ID3D11VideoContext> vctx;
@@ -76,12 +96,33 @@ struct Worker {
     HRESULT conversion=S_OK;
     ~Worker() {
         output.Reset();processor.Reset();enumeration.Reset();vctx.Reset();video.Reset();
-        context.Reset();device.Reset();
+        context.Reset();device.Reset();adapter.Reset();
         if (mf) MFShutdown();
         if (com) RoUninitialize();
     }
     bool valid() const {
-        return epoch==revision.load() && (thumb || latest[lane].load()==id);
+        return epoch==revision.load() && (thumb ? !discarded.load() : latest[lane].load()==id);
+    }
+    void limits(uint64_t cost) {
+        // Query DXGI only on the worker and outside the presentation lock.
+        const auto now=GetTickCount64();
+        if (adapter && (!lastQuery || now-lastQuery>=1000)) {
+            lastQuery=now;
+            DXGI_QUERY_VIDEO_MEMORY_INFO mem{};
+            budgetKnown=SUCCEEDED(adapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&mem))
+                        && mem.Budget;
+            headroom=mem.Budget>mem.CurrentUsage ? mem.Budget-mem.CurrentUsage : 0;
+        }
+        if (!thumb) full[lane]=cost;
+        // Normally hold three pairs. Under pressure keep sufficient room to
+        // assemble a pair, but stop opening a second hardware decoder pool.
+        uint64_t pair=full[0]+full[1];
+        auto limit=std::min<uint64_t>(maxBudget,std::max<uint64_t>(24ull<<20,pair*3));
+        if (budgetKnown) limit=std::min(limit,std::max<uint64_t>(pair,headroom/8));
+        std::lock_guard lock(guard);
+        if (active.Get()!=device.Get()) return;
+        cacheLimit=std::max(cost,limit);
+        dual=budgetKnown && headroom>=(128ull<<20) && !counters.warps;
     }
     HRESULT blit(ID3D11Texture2D* in, UINT index) {
         D3D11_TEXTURE2D_DESC d{};
@@ -162,6 +203,21 @@ void clear() { invalidate(false); }
 void expect(int lane,int64_t id) {
     if (lane>=0 && lane<2) latest[lane].store(id);
 }
+void pruneThumbnails(const Thumb* keys, size_t n) {
+    Cache retired;
+    size_t freed=0;
+    std::lock_guard lock(guard);
+    filtered=true;
+    visibleCount=keys ? std::min(n,visible.size()) : 0;
+    if (visibleCount) std::copy_n(keys,visibleCount,visible.begin());
+    if (!onScreen(pending)) discarded.store(true);
+    for (auto& e:cache) {
+        if (!e.texture || !e.thumb || onScreen({e.lane,e.at})) continue;
+        counters.bytes-=e.bytes;
+        retired[freed++]=std::move(e);
+        e={};
+    }
+}
 Image get(int lane,int64_t at,bool thumb) {
     std::lock_guard lock(guard);
     auto* e=lookup(lane,at,thumb);
@@ -186,6 +242,9 @@ extern "C" void* pb_open(void** d) {
     }
     if (!w->mf) {delete w; return nullptr;}
     w->device->GetImmediateContext(&w->context);
+    ComPtr<IDXGIDevice> dx;
+    ComPtr<IDXGIAdapter> adapter;
+    if (SUCCEEDED(w->device.As(&dx)) && SUCCEEDED(dx->GetAdapter(&adapter))) adapter.As(&w->adapter);
     w->device.As(&w->video);
     w->context.As(&w->vctx);
     *d=w->device.Get();
@@ -197,6 +256,29 @@ extern "C" int pb_bound(Worker* w) {
     return active.Get()==w->device.Get();
 }
 extern "C" int pb_valid(Worker* w) { return w->valid(); }
+extern "C" uint64_t pb_epoch(Worker* w) { return w->epoch; }
+extern "C" int pb_dual(Worker* w) { return w->dual; }
+extern "C" void pb_archive_changed(Worker* w) {
+    Cache retired;
+    std::lock_guard lock(guard);
+    if (w->device.Get()!=active.Get()) return;
+    revision.fetch_add(1);
+    retired.swap(cache);
+    counters.bytes=0;
+}
+extern "C" void pb_opened(Worker* w,double elapsed) {
+    std::lock_guard lock(guard);
+    if (active.Get()==w->device.Get() && !counters.firstDecoderMs) counters.firstDecoderMs=elapsed;
+}
+extern "C" void pb_account(Worker* w,uint64_t inputs,uint64_t baseline,int resumed,int retried) {
+    std::lock_guard lock(guard);
+    if (active.Get()!=w->device.Get()) return;
+    counters.submitted+=inputs;
+    counters.sequential+=resumed;
+    counters.retries+=retried;
+    fromKey+=baseline;
+    counters.avoided=fromKey>counters.submitted ? fromKey-counters.submitted : 0;
+}
 extern "C" void pb_cancel(Worker* w) {
     w->output.Reset();
     std::lock_guard lock(guard);
@@ -207,12 +289,16 @@ extern "C" int pb_begin(Worker* w,int lane,int64_t at,int64_t id,int thumb,
                         UINT width,UINT height,UINT outW,UINT outH) {
     if (lane<0 || lane>1 || !width || !height || !outW || !outH ||
         width>8192 || height>8192 || outW>width || outH>height ||
-        uint64_t(outW)*outH*4>budget) return 0;
+        uint64_t(outW)*outH*4>maxBudget) return 0;
     w->output.Reset();
     w->lane=lane;w->id=id;w->thumb=thumb!=0;w->at=at;
     {
         std::lock_guard lock(guard);
         w->epoch=revision.load();
+        if (w->thumb) {
+            pending={lane,at};
+            discarded.store(!onScreen(pending));
+        }
         if (w->device.Get()!=active.Get() || !w->valid()) return -1;
         if (lookup(lane,at,w->thumb)) {++counters.hits;return 2;}
     }
@@ -220,6 +306,7 @@ extern "C" int pb_begin(Worker* w,int lane,int64_t at,int64_t id,int thumb,
         w->processor.Reset();
     w->width=width;w->height=height;w->outW=outW;w->outH=outH;
     w->direct=false;w->conversion=S_OK;
+    w->limits(uint64_t(outW)*outH*4);
     D3D11_TEXTURE2D_DESC d{};
     d.Width=outW;d.Height=outH;
     d.ArraySize=d.MipLevels=d.SampleDesc.Count=1;
@@ -229,8 +316,16 @@ extern "C" int pb_begin(Worker* w,int lane,int64_t at,int64_t id,int thumb,
 }
 extern "C" int pb_target(Worker* w,void* decoder,const BYTE* data,int size,BYTE* fallback,
                          char* error,int cap) {
+    w->direct=false;
     if (!dec_surface(decoder,data,size,fallback,error,cap,w,convert)) return 0;
     return w->direct ? 2 : 1;
+}
+extern "C" int pb_step(Worker* w,void* decoder,const BYTE* data,int size,UINT ordinal,
+                       UINT target,BYTE* testPixels) {
+    if (!w->valid()) return 0;
+    w->direct=false;
+    int status=dec_step(decoder,data,size,ordinal,target,testPixels,w,convert);
+    return status==2 && !w->direct ? (testPixels ? 3 : 0) : status;
 }
 extern "C" int pb_commit(Worker* w,const BYTE* bgra,double ms) {
     if (!w->output || (!w->direct && !bgra)) return 0;
@@ -242,12 +337,13 @@ extern "C" int pb_commit(Worker* w,const BYTE* bgra,double ms) {
     uint64_t cost=uint64_t(w->outW)*w->outH*4;
     std::lock_guard lock(guard);
     if (!w->valid()) return -1;
+    counters.budget=w->cacheLimit;
     // Fixed slot count AND byte limit. The UI's pinned references survive eviction.
     for (;;) {
         auto it=std::min_element(cache.begin(),cache.end(),[](const Entry& a,const Entry& b) {
             return a.used<b.used;
         });
-        if (!it->texture && counters.bytes+cost<=budget) {
+        if (!it->texture && counters.bytes+cost<=counters.budget) {
             *it={w->lane,w->at,w->thumb,std::move(w->output),cost,++clockTick};
             break;
         }
@@ -279,6 +375,7 @@ extern "C" ID3D11Texture2D* pb_test_pin(int lane,int64_t at,int thumb) {
     return playback::get(lane,at,thumb!=0).Detach();
 }
 extern "C" void pb_test_clear() {playback::clear();}
+extern "C" void pb_test_prune() {playback::pruneThumbnails(nullptr,0);}
 
 // Keep existing archive icon blobs readable by 0.4.5 and avoid bundling
 // another JPEG encoder. Never called for replay frames. Only on first seeing

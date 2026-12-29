@@ -20,6 +20,7 @@ inline double elapsed(){
     return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-triggered).count();
 }
 inline bool motion=false,painted=false;
+inline const wchar_t* progress=nullptr;
 inline void opacity(int alpha){
     SetLayeredWindowAttributes(cover,0,BYTE(alpha),LWA_ALPHA);
 }
@@ -37,6 +38,9 @@ inline LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
         bi.bmiHeader.biWidth=width;bi.bmiHeader.biHeight=-height;
         bi.bmiHeader.biBitCount=32;bi.bmiHeader.biPlanes=1;
+        // The animated band is already rasterized in physical pixels.
+        if(dst.right-dst.left==width&&dst.bottom-dst.top==height)
+            return SetDIBitsToDevice(dc,dst.left,dst.top,width,height,0,0,0,height,p,&bi,DIB_RGB_COLORS)>0;
         return StretchDIBits(dc,dst.left,dst.top,dst.right-dst.left,dst.bottom-dst.top,
                  0,0,width,height,p,&bi,DIB_RGB_COLORS,SRCCOPY)>0;
     };
@@ -51,14 +55,14 @@ inline LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b) {
     if(draw(strip,art->w,art->h,art->line.data())&&background&&!painted){
         painted=true;feedbackMs=elapsed();feedback=unsigned(feedbackMs+.5);
     }
-    if(age>=1000&&!reveal){
+    if((age>=1000||progress)&&!reveal){
         RECT hint=strip;
         hint.top=strip.top+(strip.bottom-strip.top)*3/4;
         SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(46,77,125));
         HFONT ft=CreateFontW(-MulDiv(14,GetDpiForWindow(w),96),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,
             DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
         auto old=ft?SelectObject(dc,ft):nullptr;
-        DrawTextW(dc,L"正在打开回溯…   Esc 取消",-1,&hint,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
+        DrawTextW(dc,progress?progress:L"正在打开回溯…   Esc 取消",-1,&hint,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
         if(ft){SelectObject(dc,old);DeleteObject(ft);}
     }
     EndPaint(w,&ps);return 0;
@@ -66,9 +70,10 @@ inline LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b) {
 inline void finish(){
     KillTimer(owner,tick);
     if(cover)DestroyWindow(cover);
-    cover=nullptr;art.reset();
+    cover=nullptr;art.reset();progress=nullptr;
 }
-inline void begin(HWND host,RECT r,ULONGLONG at) {
+inline void begin(HWND host,RECT r,ULONGLONG at,const wchar_t* hint=nullptr) {
+    progress=hint;
     owner=host;started=at;reveal=0;painted=false;feedback=ready=0;feedbackMs=readyMs=0;
     BOOL animate=TRUE;
     motion=SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animate,0)&&animate;
@@ -86,13 +91,15 @@ inline void begin(HWND host,RECT r,ULONGLONG at) {
     if(!cover){art.reset();return;}
     BOOL disable=TRUE;
     DwmSetWindowAttribute(cover,DWMWA_TRANSITIONS_FORCEDISABLED,&disable,sizeof(disable));
-    opacity(motion?58:255);
-    ShowWindow(cover,SW_SHOW);SetForegroundWindow(cover);UpdateWindow(cover);
+    // The archive preference isn't available yet. Keep the cover opaque
+    // until the first committed scene supplies its own backdrop opacity.
+    opacity(255);
+    // Let DWM see the actual first artwork without first waiting for focus
+    // to move away from a potentially busy foreground application.
+    ShowWindow(cover,SW_SHOWNOACTIVATE);UpdateWindow(cover);SetForegroundWindow(cover);
     if(!SetTimer(host,tick,motion?16:1050,nullptr))finish();
 }
 inline void behind(){
-    // Keep the underlying surface eligible for painting while the cover is up.
-    if(cover)opacity(254);
     SetWindowPos(owner,cover?cover:HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }
 inline void enter(){
@@ -109,7 +116,6 @@ inline void update(){
         if(a>=1){finish();return;}
         opacity(int(255*(1-a*a*(3-2*a))));
     }else{
-        if(motion&&age<200&&!IsWindowVisible(owner))opacity(255-int(197*sq(1-ramp(float(age)/145))));
         InvalidateRect(cover,&strip,FALSE);
         if(age>=1200||!motion)KillTimer(owner,tick);
     }

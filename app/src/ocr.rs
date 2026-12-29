@@ -89,7 +89,7 @@ fn weights(input: &[u8], len: usize, size: usize) -> Res<Vec<u8>> {
 pub(crate) fn load() -> Res<Engine> {
     Engine::builder()
         .tier(Tier::Tiny)
-        .threads(2)
+        .threads(1)
         .detect_orientation(false)
         .advanced(|a| {
             a.det_max_side = 960;
@@ -114,6 +114,35 @@ struct Rect {
     b: usize,
 }
 impl Rect {
+    fn project(self, points: [[f32; 2]; 4]) -> Option<Self> {
+        let mut r = Self {
+            l: self.r,
+            t: self.b,
+            ..Default::default()
+        };
+        for [x, y] in points {
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            let x = x.clamp(0., (self.r - self.l) as f32);
+            let y = y.clamp(0., (self.b - self.t) as f32);
+            r.l = r.l.min(self.l + x as usize);
+            r.r = r.r.max(self.l + x.ceil() as usize);
+            r.t = r.t.min(self.t + y as usize);
+            r.b = r.b.max(self.t + y.ceil() as usize);
+        }
+        (r.area() > 0).then_some(r)
+    }
+    // Quantize outwards so even a one-pixel line on an ultrawide display
+    // keeps its full extent. These are detector bounds, not character boxes.
+    fn normalized(self, all: Rect) -> [u16; 4] {
+        [
+            (self.l * 10000 / all.r) as u16,
+            (self.t * 10000 / all.b) as u16,
+            (self.r * 10000).div_ceil(all.r) as u16,
+            (self.b * 10000).div_ceil(all.b) as u16,
+        ]
+    }
     fn area(self) -> usize {
         self.r.saturating_sub(self.l) * self.b.saturating_sub(self.t)
     }
@@ -154,6 +183,7 @@ impl Rect {
 struct Line {
     rect: Rect,
     text: String,
+    chars: Vec<[u16; 4]>,
     score: f32,
     signature: u64,
 }
@@ -233,25 +263,45 @@ impl<'a> Frame<'a> {
         let result = engine.run((roi.r - roi.l) as u32, (roi.b - roi.t) as u32, data)?;
         Ok(result
             .into_iter()
-            .filter_map(|(pts, text, score)| {
-                let mut r = Rect {
-                    l: roi.r,
-                    t: roi.b,
-                    ..Default::default()
-                };
-                for [x, y] in pts {
-                    let x = x.clamp(0., (roi.r - roi.l) as f32);
-                    let y = y.clamp(0., (roi.b - roi.t) as f32);
-                    r.l = r.l.min(roi.l + x as usize);
-                    r.r = r.r.max(roi.l + x.ceil() as usize);
-                    r.t = r.t.min(roi.t + y as usize);
-                    r.b = r.b.max(roi.t + y.ceil() as usize);
+            .filter_map(|line| {
+                let r = roi.project(line.pts)?;
+                let text = line.text;
+                let mut chars = Vec::with_capacity(line.chars.len());
+                for (c, span) in text.chars().zip(&line.chars) {
+                    if !span.text.starts_with(c) || span.text.len() != c.len_utf8() {
+                        break;
+                    }
+                    let Some(rect) = roi.project(span.pts) else {
+                        break;
+                    };
+                    let mut bounds = rect.normalized(self.all);
+                    // Shared CTC boundaries must quantize identically, not
+                    // overlap by a pixel through separate floor and ceil.
+                    let xs = span.pts.map(|[x, _]| {
+                        let absolute = roi.l as f32 + x.clamp(0., (roi.r - roi.l) as f32);
+                        (absolute * 10000. / self.all.r as f32).round() as u16
+                    });
+                    let (a, b) = (*xs.iter().min().unwrap(), *xs.iter().max().unwrap());
+                    if a < b {
+                        bounds[0] = a;
+                        bounds[2] = b;
+                    }
+                    chars.push(bounds);
                 }
-                (r.area() > 0).then(|| Line {
+                if chars.len() != line.chars.len() || chars.len() != text.chars().count() {
+                    chars.clear();
+                }
+                Some(Line {
                     rect: r,
+                    chars,
                     signature: self.signature(r),
-                    text,
-                    score,
+                    // A record separator means a distinct detected region.
+                    text: if text.contains(['\n', '\r']) {
+                        text.replace(['\n', '\r'], " ")
+                    } else {
+                        text
+                    },
+                    score: line.confidence,
                 })
             })
             .collect())
@@ -296,12 +346,17 @@ impl Cache {
         self.lines.extend(found);
         self.lines.sort_by_key(|l| (l.rect.t, l.rect.l));
     }
-    fn text(&self) -> String {
-        self.lines
-            .iter()
-            .map(|l| l.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
+    fn contents(&self) -> (String, Vec<[u16; 4]>) {
+        let mut text = String::with_capacity(self.lines.iter().map(|l| l.text.len() + 1).sum());
+        let mut boxes = Vec::with_capacity(self.lines.len());
+        for line in &self.lines {
+            if !boxes.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&line.text);
+            boxes.push(line.rect.normalized(self.all));
+        }
+        (text, boxes)
     }
 }
 #[derive(Default)]
@@ -312,6 +367,11 @@ pub struct Scanner {
 #[derive(Debug)]
 pub struct Output {
     pub text: String,
+    /// One original-screen box per detected line in text order, in 1/10000.
+    pub boxes: Vec<[u16; 4]>,
+    /// Model-aligned character bounds per line. Empty means only a line
+    /// box is available. No equal-width interpolation is performed here.
+    pub chars: Vec<Vec<[u16; 4]>>,
     pub kind: &'static str,
     pub retried: usize,
     pub improved: usize,
@@ -330,6 +390,9 @@ fn improve(line: &mut Line, options: Vec<Line>) -> bool {
     {
         line.score = best.score;
         line.text = best.text;
+        line.chars = best.chars;
+        line.rect = best.rect;
+        line.signature = best.signature;
         return true;
     }
     false
@@ -360,6 +423,8 @@ impl Scanner {
         };
         let mut result = Output {
             text: String::new(),
+            boxes: Vec::new(),
+            chars: Vec::new(),
             kind: "复用",
             retried: 0,
             improved: 0,
@@ -399,7 +464,8 @@ impl Scanner {
             cache.hashes = hashes;
             cache.all = frame.all;
         }
-        result.text = cache.text();
+        (result.text, result.boxes) = cache.contents();
+        result.chars = cache.lines.iter().map(|l| l.chars.clone()).collect();
         result.ms = start.elapsed().as_millis();
         Ok(result)
     }
@@ -421,7 +487,7 @@ pub fn verify(gray: &[u8], expected: &str) -> Res<()> {
         return Err("未命中检查文字".into());
     }
     let b = s.scan(0, (512, 384), &px, false)?;
-    if b.kind != "复用" || b.text != a.text {
+    if b.kind != "复用" || b.text != a.text || b.boxes != a.boxes || b.chars != a.chars {
         return Err("复用校验失败".into());
     }
     for row in px.chunks_exact_mut(512 * 4).skip(80).take(48) {
@@ -430,7 +496,20 @@ pub fn verify(gray: &[u8], expected: &str) -> Res<()> {
     s.idle(); // rehydrate the engine without losing lightweight screen state
     let c = s.scan(0, (512, 384), &px, false)?;
     #[cfg(test)]
-    eprintln!("{a:?} {c:?}");
+    for (index, text) in a.text.lines().enumerate() {
+        // Undamaged lines outside the changed band retain their original
+        // character positions, including after reloading the model.
+        if a.boxes[index][1] < 5000 {
+            continue;
+        }
+        let next = c
+            .text
+            .lines()
+            .position(|s| s == text)
+            .ok_or("增量识别行丢失")?;
+        assert_eq!(a.chars[index], c.chars[next]);
+        assert_eq!(a.chars[index].len(), text.chars().count());
+    }
     if !a
         .text
         .lines()
@@ -462,6 +541,7 @@ mod tests {
     fn line(x: usize, s: &str, score: f32) -> Line {
         Line {
             signature: 0,
+            chars: Vec::new(),
             rect: Rect {
                 l: x,
                 t: 20,
@@ -492,6 +572,11 @@ mod tests {
     #[test]
     fn old_line_invalidation_and_context_dedup() {
         let mut c = Cache {
+            all: Rect {
+                r: 400,
+                b: 200,
+                ..Default::default()
+            },
             lines: vec![line(0, "left", 1.), line(200, "right", 1.)],
             ..Default::default()
         };
@@ -505,7 +590,13 @@ mod tests {
             vec![line(0, "added", 1.), line(201, "noise", 0.61)],
             |_| false,
         );
-        assert_eq!(c.text(), "added\nright");
+        assert_eq!(
+            c.contents(),
+            (
+                "added\nright".into(),
+                vec![[0, 1000, 2500, 2000], [5000, 1000, 7500, 2000]]
+            )
+        );
         c.merge(
             Rect {
                 l: 60,
@@ -516,11 +607,19 @@ mod tests {
             vec![],
             |_| false,
         );
-        assert_eq!(c.text(), "right");
+        assert_eq!(
+            c.contents(),
+            ("right".into(), vec![[5000, 1000, 7500, 2000]])
+        );
     }
     #[test]
     fn margin_cannot_delete_an_unchanged_neighbor() {
         let mut c = Cache {
+            all: Rect {
+                r: 400,
+                b: 200,
+                ..Default::default()
+            },
             lines: vec![line(0, "title", 1.), line(120, "erased", 1.)],
             ..Default::default()
         };
@@ -534,7 +633,7 @@ mod tests {
             vec![],
             |l| l.text == "title",
         );
-        assert_eq!(c.text(), "title");
+        assert_eq!(c.contents(), ("title".into(), vec![[0, 1000, 2500, 2000]]));
     }
     #[test]
     fn full_geometry_resets_even_if_hash_count_matches() {

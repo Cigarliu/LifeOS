@@ -55,7 +55,9 @@ static void qaStep(){
         exerciseControls();
         parity();
         ensure(displays[0].front&&model.lane==0,"first AVC decode: "+utf(model.frameError[0]));
-        snap("single");act("tab");break;
+        snap("single");
+        surface.hover="more";snap("hover");surface.hover.clear();
+        act("tab");break;
     case 1:
         ensure(displays[1].front&&model.lane==1,"second AVC track");
         snap("secondary");act("tab");break;
@@ -76,7 +78,14 @@ static void qaStep(){
         act("when");snap("calendar");act("t1");snap("jump");act("esc");
         act("more");snap("menu");act("keys");snap("keys");act("esc");
         act("screens");snap("screens");act("esc");
-        act("diag");snap("diag");act("esc");act("privacy");snap("privacy");act("esc");
+        act("diag");
+        {
+            auto base=model.diagnostics;
+            model.diagnostics+=L"本段平均 CPU    4.013%\n后台 CPU    近 10 / 60 秒 1.25% / 2.03% · 秒样本 P95 4.80% · 本段峰值 8.10% · OCR 延后 3 次\n本地识别    屏 2 · 全屏 799 ms · 全屏 142 / 增量 201 / 复用 21\n采集    C · DXGI Desktop Duplication · 2 屏 · 2 秒\n屏幕 1    1920 × 1080 · HW MFT / HEVC Encoder / D3D11 NV12 / Q82 / GOP30\n屏幕 2    1920 × 1080 · HW MFT / HEVC Encoder / D3D11 NV12 / Q82 / GOP30\n";
+            snap("diag");ensure(model.scrollMax>0,"scrollable diagnostics");
+            model.scroll=model.scrollMax;snap("diag-bottom");model.diagnostics=base;
+        }
+        act("esc");act("privacy");snap("privacy");act("esc");
         act("prefs");snap("settings");act("backend");snap("picker");act("select",0);
         break;
     case 5:
@@ -105,12 +114,41 @@ static void qaStep(){
         auto original=model;model.sheet="text";model.ocrText=L"needle";snap("text");
         model.sheet="welcome";snap("welcome");model.act("mode2");snap("compatible");
         model=original;model.pos=model.last+5000;snap("gap");model=std::move(original);
-        act("pause");break;}
-    case 10:
+        act("search");model.query=L"验收报告";model.caret=4;model.find(true);repaint();break;}
+    case 10:{
+        if(model.searching)return;
+        ensure(model.results.size()==1&&!model.results[0].marks.empty(),"model character coordinates");
+        auto m=model.results[0].marks[0];
+        ensure(m.lane==0&&m.x>.39f&&m.x<.49f&&m.right>.50f&&m.right<.62f,"keyword within recognized line");
+        // Feed the exact same grayscale fixture used by the real OCR test to
+        // D2D. The synthetic AVC seek is independently asserted in step 9.
+        Bytes px(512*384*4,255),gray(512*384);
+        std::ifstream file("qa/samples/desk.gray",std::ios::binary);
+        ensure(bool(file.read(reinterpret_cast<char*>(gray.data()),gray.size())),"fixture pixels");
+        for(size_t k=0;k<gray.size();++k)px[4*k]=px[4*k+1]=px[4*k+2]=gray[k];
+        auto fixture=surface.texture(512,384);
+        surface.ctx->UpdateSubresource(fixture.Get(),0,nullptr,px.data(),512*4,0);
+        auto saved=model;auto original=displays[0];
+        parityRendering=true;displays[0].next=fixture;
+        surface.hover="query";snap("highlight");surface.hover.clear();
+        auto item=model.results.front();
+        model.results.assign(60,item);
+        model.scrollBy(111,false);
+        ensure(model.scrollY>0&&model.scrollY<model.rowPitch,"continuous scroll");
+        snap("scroll");
+        for(auto& h:surface.hits)if(h.id.starts_with("hit"))
+            ensure(h.r.top>=model.clipTop&&h.r.bottom<=model.clipBottom,"clip scrolling hits");
+        model=saved;
+        model.act("hit0");displays[0].frontAt=model.first;displays[0].front=fixture;
+        ensure(!model.pinned.empty(),"highlight pin");snap("highlight-open");
+        model.act("next2");ensure(model.pinned.empty(),"no stale highlight");
+        parityRendering=false;displays[0]=original;model=std::move(saved);
+        model.act("esc");act("pause");break;}
+    case 11:
         if(!model.paused)return;
         act("privacy");act("eraseAll");ensure(model.sheet=="confirm","erase confirmation");
         act("confirm");break;
-    case 11:
+    case 12:
         if(!model.timelineReady||model.haveFrames())return;
         ensure(!displays[0].front&&!displays[1].front&&playback::stats().bytes==0,"cache after erase");
         PostQuitMessage(0);break;

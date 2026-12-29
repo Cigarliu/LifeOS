@@ -1,4 +1,4 @@
-// Single native shell; GPU resources are scoped to one foreground session.
+// Native overlay. All content is scoped to one foreground session.
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -7,6 +7,7 @@
 #include <roapi.h>
 #include <wrl.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_4.h>
 #include <dcomp.h>
 #include <initguid.h>
@@ -103,6 +104,7 @@ void (*receive)(const char*);
 Complete consent{};
 Picked selected{};
 bool welcoming=false,wantSettings=false,dialogOpen=false,entered=false;
+bool changingArchive=false;
 constexpr UINT PICK=WM_APP+9, FIRST=WM_APP+11, WATCHDOG=83;
 bool open=false,paused=false,locked=false,failed=false,authorizing=false;
 int generation=0,lab=0;
@@ -115,6 +117,17 @@ int rebuilds=0;
 string panel;
 double reveal=-1000;
 bool isolated=false;
+struct OpenTiming {
+    bool reused=false;
+    double graphics=-1,timeline=-1,requested=-1,decoded=-1,presented=-1;
+    double canvas=-1;
+};
+OpenTiming opening;
+uint64_t presentCount=0;
+double lastPairReady=-1,coalesceUntil=-1;
+#ifdef LIFEOS_ACCEPTANCE
+static bool checkTransparency=false;
+#endif
 #include "model.h"
 #include "presenter.h"
 #include "paint.h"
@@ -201,6 +214,9 @@ bool keyCommand(const wchar_t* p){
     }
     return false;
 }
+void releaseGraphics(bool keep=false);
+void beginDevice();
+void resetMonitor();
 void send(const string& cmd){
     if(isolated||!open||locked)return;
     if(welcoming){
@@ -216,37 +232,45 @@ void send(const string& cmd){
     }
     if(cmd.starts_with("key")){keyCommand(wide(cmd).c_str());return;}
     if(cmd.empty()||cmd[0]!='{')return;
-    if(cmd.starts_with("{\"cmd\":\"erase\"")||cmd.starts_with("{\"cmd\":\"retention\"")||cmd.starts_with("{\"cmd\":\"moveApproved\"")){
+    const bool moving=cmd.starts_with("{\"cmd\":\"moveApproved\"");
+    if(moving||cmd.starts_with("{\"cmd\":\"erase\"")){
+        // Don't leave the outgoing archive in a swap chain while migrating or
+        // deleting it. Cover the transition with artwork, never a screen grab.
+        changingArchive=true;
+        int page=generation;
+        RECT bounds{};GetWindowRect(host,&bounds);
+        intro::finish();intro::triggered=Clock::now();
+        intro::begin(host,bounds,GetTickCount64(),moving?L"正在迁移本地历史…":L"正在更新本地历史…");
+        if(!open||locked||generation!=page)return;
+        releaseGraphics();resetMonitor();
+        Model cleared;
+        cleared.startup=model.startup;cleared.login=model.login;
+        cleared.textId=model.textId+1;cleared.findId=model.findId+1;
+        cleared.sheet=moving?"settings":"privacy";
+        model=std::move(cleared);keyState();
+        // The serial history worker adopts this revision when it reaches
+        // the mutation. Queued replies for the outgoing library are stale.
+        auto revised=cmd.substr(0,cmd.size()-1)+",\"page\":"+std::to_string(++generation)+"}";
+        receive(revised.c_str());
+        beginDevice();return;
+    }
+    if(cmd.starts_with("{\"cmd\":\"retention\"")){
         forgetFrames();surface.layouts.clear();surface.badges.clear();model.timelineReady=false;
     }
     receive(cmd.c_str());
 }
-void releaseGraphics(){
-    telemetry::stop();
-    forgetFrames();playback::detach();
-    surface.close();gpu.Reset();
-}
-void openGraphics(){
-    auto make=[](D3D_DRIVER_TYPE type,UINT flags){
-        return D3D11CreateDevice(nullptr,type,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT|flags,
-            nullptr,0,D3D11_SDK_VERSION,&gpu,nullptr,nullptr);
-    };
-    if(FAILED(make(D3D_DRIVER_TYPE_HARDWARE,D3D11_CREATE_DEVICE_VIDEO_SUPPORT))&&
-       FAILED(make(D3D_DRIVER_TYPE_HARDWARE,0)))OK(make(D3D_DRIVER_TYPE_WARP,0));
-    ensure(playback::attach(gpu.Get()),"multithreaded graphics device");
-    surface.open(host,gpu.Get());
-}
-void resetMonitor();
-void dismiss(int choice=0){
-    if(!open)return;
+#include "graphics.h"
+void dismiss(int choice=0,bool reuse=true){
+    if(!open){if(!reuse)releaseGraphics();return;}
     const bool initial=welcoming;
-    welcoming=false;open=false;entered=false;++generation;
+    const bool retain=reuse&&entered&&!initial&&!locked&&!rebuilds&&model.timelineReady&&!changingArchive;
+    welcoming=false;open=false;entered=false;changingArchive=false;++generation;
     endListen();gate.settle(GetTickCount64());
     KillTimer(host,WATCHDOG);
     if(GetCapture()==host)ReleaseCapture();
     intro::finish();wantSettings=false;
     ShowWindow(host,SW_HIDE);
-    releaseGraphics();resetMonitor();model=Model{};dirty=false;panel.clear();
+    releaseGraphics(retain);resetMonitor();model=Model{};dirty=false;panel.clear();
     if(initial){
         if(consent)consent(0,locked?0:choice);
         if(testDir==L"welcome")PostQuitMessage(0);
@@ -255,7 +279,7 @@ void dismiss(int choice=0){
 }
 void fault(const char* error){
     fprintf(stderr,"LifeOS native error: %s\n",error);
-    dismiss();
+    dismiss(0,false);
     if(!testDir.empty())PostQuitMessage(2);
     else tray(false,L"回溯界面已安全收回。请再次呼出，或检查图形设备。");
 }
@@ -270,6 +294,7 @@ void present(){
 void launch(){
     if(locked||open||dialogOpen)return;
     intro::triggered=std::chrono::steady_clock::now();
+    opening=OpenTiming{};
     auto at=GetTickCount64();entered=false;
     open=true;gate.start();int gen=++generation;rebuilds=0;reveal=-1000;
     model=Model{};
@@ -277,16 +302,18 @@ void launch(){
         send("{\"cmd\":\"show\",\"page\":"+std::to_string(gen)+"}");
         send("{\"cmd\":\"ready\"}");
     }else model.sheet="welcome";
+    beginDevice();
     POINT pt{};GetCursorPos(&pt);
     MONITORINFO mi{sizeof(mi)};
     GetMonitorInfoW(MonitorFromPoint(pt,MONITOR_DEFAULTTOPRIMARY),&mi);
     RECT r=mi.rcMonitor;
     if(!testDir.empty()&&testDir!=L"measure")r={0,0,W,H};
-    SetWindowPos(host,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE);
     intro::begin(host,r,at);
+    if(!open||gen!=generation)return; // cancelled by a nested activation
+    SetWindowPos(host,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE);
     if(testDir.empty())tray();
     ensure(SetTimer(host,WATCHDOG,8000,nullptr)!=0,"open watchdog");
-    openGraphics();intro::behind();repaint();
+    repaint();
 }
 static bool instrument=false;
 static double lastStats=-10000;
@@ -314,30 +341,58 @@ static void diagnostics(){
     repaint();
 }
 double lastDraw=-1000;
-bool animate(){return open&&entered&&!dialogOpen&&model.timelineReady&&(model.playing||model.gliding||ms()-reveal<145);}
+bool animate(){return open&&entered&&!dialogOpen&&model.timelineReady&&(model.playing||model.gliding||model.scrolling()||ms()-reveal<145);}
+static void recoverDevice(const char* reason){
+    if(++rebuilds>1)throw std::runtime_error(reason);
+    fprintf(stderr,"Recreate composition device: %s\n",reason);
+    releaseGraphics();instrument=false;opening.reused=false;
+    beginDevice();repaint();
+}
 void render(){
     if(!open||!gpu||dialogOpen)return;
     if(!welcoming&&!model.timelineReady)return;
     diagnostics();
+    if(model.scrolling())repaint();
     if(model.moving()&&model.tick())repaint();
+    if(coalesceUntil>=0&&ms()>=coalesceUntil)repaint();
     if(!dirty&&ms()-reveal>=145)return;
     dirty=false;
-    scheduleFrames();
-    if(!entered&&!complete())return;
-    if(panel!=model.panel()){
-        panel=model.panel();surface.hover.clear();
-        reveal=entered&&intro::motion&&panel!="-"?ms():-1000;
+    if(model.onSearch()){
+        model.clipBottom=std::clamp(surface.viewport().bottom-18.f,model.clipTop+320.f,model.clipTop+model.rowPitch*3);
+        model.advanceScroll();
     }
-    float t=std::clamp(float((ms()-reveal)/145.),0.f,1.f);
+    scheduleFrames();
     try{
+        // Start the first decode as soon as both its timeline and device
+        // exist, overlapping MF startup with DComp, fonts and static paths.
+        if(!surface.chain){
+            surface.open(host,gpu.Get(),std::move(resuming));
+            if(!entered)opening.canvas=intro::elapsed();
+            if(!entered||changingArchive)intro::behind();
+        }
+        coalesceUntil=-1;
+        if(!complete()){
+            if(!entered||changingArchive)return;
+            // A fast seek can finish in the same refresh. Don't queue a
+            // redundant Present of the old picture ahead of the new pair.
+            // New mouse moves replace the target, never extend the budget.
+            if(model.sheet=="-"&&!model.playing&&!model.gliding&&pendingSince>=0&&ms()<pendingSince+7){
+                coalesceUntil=pendingSince+7;
+                return;
+            }
+        }
+        if(panel!=model.panel()){
+            panel=model.panel();surface.hover.clear();
+            reveal=entered&&intro::motion&&panel!="-"?ms():-1000;
+        }
+        float t=std::clamp(float((ms()-reveal)/145.),0.f,1.f);
         surface.native(1-(1-t)*(1-t)*(1-t));
     }catch(const std::exception& e){
-        if(++rebuilds>1)throw;
-        fprintf(stderr,"Recreate composition device: %s\n",e.what());
-        releaseGraphics();instrument=false;openGraphics();repaint();return;
+        recoverDevice(e.what());return;
     }
     lastDraw=ms();
-    if(!entered)present();
+    if(!entered){opening.presented=intro::elapsed();present();}
+    else if(changingArchive){changingArchive=false;intro::enter();SetFocus(host);}
 }
 void pause(){receive("{\"cmd\":\"pause\"}");}
 void menu(){
@@ -353,11 +408,11 @@ void menu(){
     if(choice==1)launch();if(choice==2)pause();if(choice==3)PostQuitMessage(0);
 }
 LRESULT handle(HWND w,UINT msg,WPARAM a,LPARAM b){
-    if(testDir!=L"measure"&&open&&entered&&!locked&&!dialogOpen&&input(w,msg,a,b))return 0;
+    if(testDir!=L"measure"&&open&&entered&&surface.chain&&!locked&&!dialogOpen&&!changingArchive&&input(w,msg,a,b))return 0;
     if(taskbar&&msg==taskbar){tray(true);return 0;}
     switch(msg){
     case WM_ERASEBKGND:return TRUE;
-    case WM_SIZE: if(open&&gpu&&a!=SIZE_MINIMIZED&&LOWORD(b)>0&&HIWORD(b)>0){
+    case WM_SIZE: if(open&&gpu&&surface.chain&&a!=SIZE_MINIMIZED&&LOWORD(b)>0&&HIWORD(b)>0){
         if(surface.width!=LOWORD(b)||surface.height!=HIWORD(b)){surface.open(host,gpu.Get());repaint();}
     }return 0;
     case WM_DPICHANGED: if(open&&entered){
@@ -429,8 +484,15 @@ LRESULT handle(HWND w,UINT msg,WPARAM a,LPARAM b){
         return 0;
     }
     case SHOW: launch();return 0;
-    case WM_DISPLAYCHANGE: if(open&&testDir.empty())dismiss();return 0;
-    case WM_ENDSESSION: if(a)PostQuitMessage(0);return 0;
+    case WM_DISPLAYCHANGE:
+        discardWarm();
+        if(open&&(testDir.empty()||testDir==L"measure"))dismiss(0,false);
+        return 0;
+    case WM_DEVICECHANGE: discardWarm();break;
+    case WM_POWERBROADCAST:
+        if(a==PBT_APMSUSPEND)dismiss(0,false);
+        return TRUE;
+    case WM_ENDSESSION: if(a){dismiss(0,false);PostQuitMessage(0);}return 0;
     case WM_WTSSESSION_CHANGE:{
         static bool disconnected=false,sessionLocked=false;
         if(a==WTS_SESSION_LOCK)sessionLocked=true;
@@ -439,7 +501,7 @@ LRESULT handle(HWND w,UINT msg,WPARAM a,LPARAM b){
         if(a==WTS_CONSOLE_CONNECT||a==WTS_REMOTE_CONNECT)disconnected=false;
         if(locked==(sessionLocked||disconnected))return 0;
         if(sessionLocked||disconnected){
-            locked=true;receive("{\"cmd\":\"lock\"}");dismiss();tray();
+            locked=true;receive("{\"cmd\":\"lock\"}");dismiss(0,false);tray();
         }else if(a==WTS_SESSION_UNLOCK||a==WTS_CONSOLE_CONNECT||a==WTS_REMOTE_CONNECT){
             locked=false;receive("{\"cmd\":\"unlock\"}");tray();
         }return 0;}
@@ -455,11 +517,13 @@ LRESULT handle(HWND w,UINT msg,WPARAM a,LPARAM b){
         else {
             if(j["type"].str()=="timeline"&&instrument){instrument=false;telemetry::stop();}
             model.update(j);
+            if(!entered&&opening.timeline<0&&model.timelineReady)opening.timeline=intro::elapsed();
             if(entered&&!model.timelineReady&&!j["message"].str().empty())send("{\"cmd\":\"ready\"}");
         }
         return 0;}
     case WM_TIMER:
         if(a==RETRY_SESSION&&testDir.empty())startSession();
+        else if(a==EXPIRE_DEVICE)expireWarm(GetTickCount64());
         else if(a==intro::tick)intro::update();
         else if(a==KEYWAIT){if(listening>=0){endListen();keyState(5);}}
         else if(a==WATCHDOG){
@@ -521,7 +585,7 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
     wc.lpszClassName=cls;wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
     wc.style=CS_DBLCLKS;
     RegisterClassW(&wc);
-    host=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,cls,L"LifeOS",WS_POPUP,
+    host=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOREDIRECTIONBITMAP,cls,L"LifeOS",WS_POPUP,
         0,0,10,10,nullptr,nullptr,wc.hInstance,nullptr);
     if(!host)return 1;
     AcquireSRWLockExclusive(&delivery);accepting=true;ReleaseSRWLockExclusive(&delivery);
@@ -542,6 +606,9 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
         if(!sessionReady)tray(false,L"正在等待 Windows 会话服务，未开始记录。");
     }else{
         if(testDir==L"bridge")bindings.init(host,nullptr);
+#ifdef LIFEOS_ACCEPTANCE
+        if(testDir==L"bridge")exerciseStandby();
+#endif
         if(testDir==L"measure"){
             if(!WTSRegisterSessionNotification(host,NOTIFY_FOR_THIS_SESSION))throw std::runtime_error("Session lock notification failed");
             if(auto active=FindWindowW(cls,nullptr);active&&active!=host)throw std::runtime_error("LifeOS is running");
@@ -560,21 +627,37 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
         }
         // Device recreation may fail during sleep, a driver reset, or hotplug.
         // Let the user reopen on a fresh device without killing the recorder.
-        try{render();}catch(const std::exception& e){fault(e.what());continue;}
+        expireWarm(GetTickCount64());
+        try{
+            if(removal.lost()){
+                if(open)recoverDevice("device removed");
+                else discardWarm();
+            }
+            finishDevice();render();
+        }catch(const std::exception& e){fault(e.what());continue;}
 #ifdef LIFEOS_ACCEPTANCE
-        if(testDir==L"measure")measureStep();else if(!testDir.empty())qaStep();
+        if(testDir==L"measure")measureStep();
+        else if(!testDir.empty()){exerciseTransparency();qaStep();}
 #endif
         if(open&&gpu&&!dialogOpen&&dirty&&(welcoming||model.timelineReady)&&(entered||complete()))continue;
         if(animate()&&surface.pace)continue;
         DWORD delay=animate()?DWORD(std::max(1.,16.-(ms()-lastDraw))):
                     open&&model.moving()?45:open&&instrument?1000:INFINITE;
+        if(open&&!dialogOpen&&coalesceUntil>=0)
+            delay=std::min(delay,DWORD(std::max(0.,std::ceil(coalesceUntil-ms()))));
+        if(standby.expiry){
+            auto now=GetTickCount64();
+            delay=std::min(delay,now<standby.expiry?DWORD(standby.expiry-now):0UL);
+        }
 #ifdef LIFEOS_ACCEPTANCE
         if(!testDir.empty())delay=std::min(delay,12UL);
 #endif
-        MsgWaitForMultipleObjectsEx(0,nullptr,delay,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        HANDLE wake=buildDevice.thread?buildDevice.thread:removal.event;
+        MsgWaitForMultipleObjectsEx(wake?1:0,&wake,delay,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
     }
     }catch(const std::exception& e){fault(e.what());msg.wParam=2;}
-    dismiss();if(testDir.empty()){Shell_NotifyIconW(NIM_DELETE,&icon);WTSUnRegisterSessionNotification(host);}
+    dismiss(0,false);finishDevice(true);
+    if(testDir.empty()){Shell_NotifyIconW(NIM_DELETE,&icon);WTSUnRegisterSessionNotification(host);}
     if(testDir==L"measure")WTSUnRegisterSessionNotification(host);
     bindings.stop();
     if(bindings.root)RegCloseKey(bindings.root);
@@ -596,4 +679,8 @@ extern "C" int measurement_guard(){
     HANDLE guard=CreateMutexW(nullptr,FALSE,L"Local\\LifeOS.Rewind.4");
     return guard&&GetLastError()!=ERROR_ALREADY_EXISTS;
 }
+#endif
+
+#ifdef LIFEOS_ACCEPTANCE
+#include "../qa/background.h"
 #endif

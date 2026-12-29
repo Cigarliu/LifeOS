@@ -415,6 +415,12 @@ pub struct ReplayStats {
     pub warps: u64,
     pub decode_ms: f64,
     pub failure: i32,
+    pub sequential: u64,
+    pub avoided: u64,
+    pub retries: u64,
+    pub submitted: u64,
+    pub budget: u64,
+    pub first_decoder_ms: f64,
 }
 
 extern "C" {
@@ -423,6 +429,11 @@ extern "C" {
     fn pb_bound(handle: P) -> i32;
     fn pb_valid(handle: P) -> i32;
     fn pb_cancel(handle: P);
+    fn pb_epoch(handle: P) -> u64;
+    fn pb_dual(handle: P) -> i32;
+    fn pb_archive_changed(handle: P);
+    fn pb_opened(handle: P, ms: f64);
+    fn pb_account(handle: P, inputs: u64, baseline: u64, resumed: i32, retried: i32);
     fn pb_begin(
         handle: P,
         lane: i32,
@@ -444,8 +455,18 @@ extern "C" {
         cap: i32,
     ) -> i32;
     fn pb_commit(handle: P, fallback: *const u8, ms: f64) -> i32;
+    fn pb_step(
+        handle: P,
+        decoder: P,
+        data: *const u8,
+        n: i32,
+        ordinal: u32,
+        target: u32,
+        test_pixels: *mut u8,
+    ) -> i32;
     fn pb_stats(stats: *mut ReplayStats);
     fn dec_cancel(handle: P) -> i32;
+    fn dec_inputs(handle: P) -> u64;
 }
 pub fn replay_stats() -> ReplayStats {
     let mut info = ReplayStats::default();
@@ -453,13 +474,67 @@ pub fn replay_stats() -> ReplayStats {
     info
 }
 
+// An ordinal is one-based inside a single IDR group. Zero means a completed
+// conventional seek, with no reference pictures retained in this MFT.
+#[derive(Clone, Copy)]
+struct Position {
+    key: i64,
+    at: i64,
+    size: Size,
+    hevc: bool,
+    ordinal: u32,
+}
+impl Position {
+    fn follows(&self, c: &Clip) -> bool {
+        self.key == c.key
+            && self.size == c.size
+            && self.hevc == c.hevc
+            && c.t > self.at
+            && c.t.saturating_sub(self.at) <= 8_000
+    }
+}
+
+#[derive(Default)]
+struct Track {
+    decoder: Option<Decoder>,
+    previous: Option<Position>,
+    blocked: Option<(Size, bool)>,
+}
+impl Track {
+    fn active(&self) -> bool {
+        self.previous.is_some_and(|p| p.ordinal > 0)
+    }
+    fn flush(&mut self) {
+        self.previous = None;
+        if self
+            .decoder
+            .as_ref()
+            .is_some_and(|d| unsafe { dec_cancel(d.handle.0) == 0 })
+        {
+            self.decoder = None;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Work {
+    inputs: u64,
+    baseline: u64,
+    resumed: bool,
+    retried: bool,
+}
+
 pub struct Playback {
     // Rust drops fields in declaration order. Stop the decoder before MFShutdown.
-    decoder: Option<Decoder>,
+    tracks: [Track; 2],
     sink: Handle,
     device: P,
     scratch: Vec<u8>,
     packets: [crate::archive::PacketWindow; 2],
+    epoch: u64,
+    archive: Option<*const Archive>,
+    #[cfg(test)]
+    exercise_ordered: bool,
 }
 impl Playback {
     pub fn new() -> Res<Self> {
@@ -469,33 +544,83 @@ impl Playback {
             return Err("回放设备尚未就绪或已关闭".into());
         }
         Ok(Self {
-            decoder: None,
+            tracks: Default::default(),
             sink: Handle(sink, pb_close),
             device,
             scratch: Vec::new(),
             packets: Default::default(),
+            epoch: 0,
+            archive: None,
+            #[cfg(test)]
+            exercise_ordered: false,
         })
     }
     pub fn is_bound(&self) -> bool {
         unsafe { pb_bound(self.sink.0) != 0 }
     }
-    fn ensure_decoder(&mut self, c: &Clip) -> Res<()> {
-        if !self
-            .decoder
-            .as_ref()
-            .is_some_and(|d| d.size == c.size && d.hevc == c.hevc)
-        {
-            // Release a no-longer-compatible decoder before allocating a new pool.
-            self.decoder = None;
-            self.decoder = Some(Decoder::on_device(self.device, c.size, c.hevc)?);
+    fn exercise(&self) -> bool {
+        #[cfg(test)]
+        return self.exercise_ordered;
+        #[cfg(not(test))]
+        false
+    }
+    fn ensure_decoder(&mut self, lane: usize, c: &Clip) -> Res<()> {
+        let other = lane ^ 1;
+        let compatible = |d: &Decoder| d.size == c.size && d.hevc == c.hevc;
+        // A single warmed decoder serves both screens for isolated seeks,
+        // large pictures, software output and low-memory devices.
+        let dual = self.tracks[lane].blocked != Some((c.size, c.hevc))
+            && (self.exercise()
+                || (unsafe { pb_dual(self.sink.0) } != 0
+                    && c.size.0 * c.size.1 <= 1920 * 1200
+                    && self.tracks[other]
+                        .decoder
+                        .as_ref()
+                        .is_some_and(|d| d.size.0 * d.size.1 <= 1920 * 1200)));
+        if !dual && self.tracks[other].active() {
+            self.tracks[other].flush();
+        }
+        if !self.tracks[lane].decoder.as_ref().is_some_and(compatible) {
+            self.tracks[lane].decoder = None;
+            if !self.tracks[other].active()
+                && self.tracks[other].decoder.as_ref().is_some_and(compatible)
+            {
+                self.tracks[lane].decoder = self.tracks[other].decoder.take();
+            }
+        }
+        if !dual {
+            self.tracks[other].decoder = None;
+        }
+        if self.tracks[lane].decoder.is_none() {
+            let start = Instant::now();
+            let opened = Decoder::on_device(self.device, c.size, c.hevc);
+            let d = match opened {
+                Ok(d) => d,
+                Err(_) if self.tracks[other].decoder.is_some() => {
+                    // Some system decoders cannot open a second pool.
+                    self.tracks[lane].blocked = Some((c.size, c.hevc));
+                    self.tracks[other].flush();
+                    return self.ensure_decoder(lane, c);
+                }
+                Err(e) => return Err(e),
+            };
+            unsafe { pb_opened(self.sink.0, start.elapsed().as_secs_f64() * 1000.) };
+            self.tracks[lane].decoder = Some(d);
         }
         Ok(())
     }
     pub fn read(&mut self, db: &Archive, lane: i64, c: &Clip) -> Res<Vec<u8>> {
-        self.ensure_decoder(c)?;
-        let result = self.decoder.as_mut().unwrap().read(db, lane, c);
+        let i = lane as usize;
+        if i > 1 {
+            return Err("无效屏幕".into());
+        }
+        if self.tracks[i].active() {
+            self.tracks[i].flush()
+        }
+        self.ensure_decoder(i, c)?;
+        let result = self.tracks[i].decoder.as_mut().unwrap().read(db, lane, c);
         if result.is_err() {
-            self.decoder = None;
+            self.tracks[i].decoder = None;
         }
         result
     }
@@ -528,7 +653,14 @@ impl Playback {
         if !(0..=1).contains(&lane) {
             return Err("无效屏幕".into());
         }
-        match unsafe {
+        if self
+            .archive
+            .replace(db)
+            .is_some_and(|last| !std::ptr::eq(last, db))
+        {
+            unsafe { pb_archive_changed(sink) };
+        }
+        let status = unsafe {
             pb_begin(
                 sink,
                 lane as i32,
@@ -540,7 +672,20 @@ impl Playback {
                 size.0,
                 size.1,
             )
-        } {
+        };
+        let epoch = unsafe { pb_epoch(sink) };
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            for track in &mut self.tracks {
+                if track.active() {
+                    track.flush()
+                }
+                track.previous = None;
+            }
+            self.tracks[1].decoder = None;
+            self.packets = Default::default();
+        }
+        match status {
             2 => return Ok(None),
             1 => {}
             -1 => {
@@ -549,18 +694,25 @@ impl Playback {
             }
             _ => return Err("无法创建回放纹理".into()),
         }
-        let result = self.submit(db, lane, c, size, start);
-        if result.is_err() {
-            // Cancelled GOPs must never be resumed as if they had drained.
-            // Flush is cheaper than reopening the MFT on every rapid seek.
-            let cancelled = unsafe { pb_valid(sink) == 0 };
-            if !cancelled
-                || self
-                    .decoder
-                    .as_ref()
-                    .is_some_and(|d| unsafe { dec_cancel(d.handle.0) == 0 })
-            {
-                self.decoder = None;
+        let i = lane as usize;
+        let mut work = Work::default();
+        let result = self.submit(db, i, c, (size, thumb), start, &mut work);
+        let success = result.is_ok();
+        unsafe {
+            pb_account(
+                sink,
+                work.inputs,
+                if success { work.baseline } else { 0 },
+                i32::from(success && work.resumed),
+                i32::from(work.retried),
+            )
+        };
+        if !success {
+            if unsafe { pb_valid(sink) } == 0 {
+                self.tracks[i].flush();
+            } else {
+                self.tracks[i].previous = None;
+                self.tracks[i].decoder = None;
             }
             unsafe { pb_cancel(sink) };
         }
@@ -569,17 +721,202 @@ impl Playback {
     fn submit(
         &mut self,
         db: &Archive,
-        lane: i64,
+        i: usize,
         c: &Clip,
-        size: Size,
+        (size, thumb): (Size, bool),
         start: Instant,
+        work: &mut Work,
     ) -> Res<String> {
-        self.ensure_decoder(c)?;
         let sink = self.sink.0;
-        let decoder = self.decoder.as_ref().unwrap().handle.0;
+        let previous = self.tracks[i].previous.filter(|prev| {
+            !thumb && prev.follows(c) && self.tracks[i].blocked != Some((c.size, c.hevc))
+        });
+        if previous.is_none() && self.tracks[i].active() {
+            self.tracks[i].flush();
+        }
+        self.ensure_decoder(i, c)?;
+        let previous = previous.filter(|_| self.tracks[i].blocked != Some((c.size, c.hevc)));
+        let mut ordinal = 0;
+        let mut ready = None;
+        if let Some(prev) = previous {
+            let d = self.tracks[i].decoder.as_ref().unwrap().handle.0;
+            let before = unsafe { dec_inputs(d) };
+            let trial = self.advance(db, i, c, d, prev.ordinal);
+            work.inputs += unsafe { dec_inputs(d) } - before;
+            if unsafe { pb_valid(sink) } == 0 {
+                return Err("回放请求已取消".into());
+            }
+            match trial {
+                Ok((target, live, direct)) => {
+                    work.baseline = u64::from(target);
+                    work.resumed = prev.ordinal > 0;
+                    if live {
+                        ordinal = target
+                    }
+                    ready = Some((
+                        if direct {
+                            "DXGI NV12 · D3D11 顺序解码"
+                        } else {
+                            "MF 顺序解码测试"
+                        }
+                        .into(),
+                        direct,
+                    ));
+                }
+                Err(_) => {
+                    // No pixels have been committed. Never continue a decoder
+                    // after unexpected timing, unbounded delay or read failure.
+                    work.retried = true;
+                    self.tracks[i].previous = None;
+                    self.tracks[i].decoder = None;
+                    self.tracks[i].blocked = Some((c.size, c.hevc));
+                    self.ensure_decoder(i, c)?;
+                }
+            }
+        }
+        let (info, direct) = if let Some(pair) = ready {
+            pair
+        } else {
+            let d = self.tracks[i].decoder.as_ref().unwrap().handle.0;
+            let before = unsafe { dec_inputs(d) };
+            let decoded = self.seek(db, i as i64, c, d);
+            work.baseline = unsafe { dec_inputs(d) } - before;
+            work.inputs += work.baseline;
+            decoded?
+        };
+        self.tracks[i].previous = (!thumb && (direct || self.exercise())).then_some(Position {
+            key: c.key,
+            at: c.t,
+            size: c.size,
+            hevc: c.hevc,
+            ordinal,
+        });
+        if unsafe { pb_valid(sink) } == 0 {
+            return Err("回放请求已取消".into());
+        }
+        let (w, h) = c.size;
+        let pixels = if direct {
+            None
+        } else {
+            // Only a confirmed readback initializes the full packed NV12 planes.
+            unsafe {
+                self.scratch.set_len(w as usize * h as usize * 3 / 2);
+            }
+            Some(resample(
+                &self.scratch,
+                w as _,
+                h as _,
+                size.0 as _,
+                size.1 as _,
+            ))
+        };
+        let data = pixels.as_ref().map_or(null(), |v| v.as_ptr());
+        match unsafe { pb_commit(sink, data, start.elapsed().as_secs_f64() * 1000.) } {
+            1 => Ok(info),
+            -1 => Err("回放请求已取消".into()),
+            _ => Err("回放设备已失效".into()),
+        }
+    }
+
+    // A retained lane consumes only new access units. For delayed decoders,
+    // read at most four following packets from this same archive GOP. Every
+    // output must match both ordinal and synthetic PTS before conversion.
+    fn advance(
+        &mut self,
+        db: &Archive,
+        i: usize,
+        c: &Clip,
+        d: P,
+        previous: u32,
+    ) -> Res<(u32, bool, bool)> {
+        let sink = self.sink.0;
+        let lane = i as i64;
+        let mut index = 0u32;
+        let mut status = 0;
+        let test_pixels = if self.exercise() {
+            self.scratch.clear();
+            self.scratch
+                .try_reserve_exact(c.size.0 as usize * c.size.1 as usize * 3 / 2)
+                .map_err(|_| "无法分配测试缓冲区")?;
+            self.scratch.as_mut_ptr()
+        } else {
+            null_mut()
+        };
+        let step = |data: &[u8], ordinal, target| -> Res<i32> {
+            let n = i32::try_from(data.len()).map_err(|_| "视频包过大")?;
+            let status =
+                unsafe { pb_step(sink, d, data.as_ptr(), n, ordinal, target, test_pixels) };
+            if status == 0 {
+                return Err("无法验证输出帧顺序".into());
+            }
+            Ok(status)
+        };
+        self.packets[i].stream(db, lane, c, |data, last| {
+            index += 1;
+            if index <= previous {
+                return Ok(());
+            }
+            status = step(data, index, if last { index } else { 0 })?;
+            Ok(())
+        })?;
+        if index <= previous || status == 0 {
+            return Err("视频段时间不连续".into());
+        }
+        if status == 1 {
+            let mut following = Vec::with_capacity(4);
+            let mut ended = false;
+            db.db.query(
+                "SELECT t,g,w,h,hv FROM frames WHERE m=? AND t>? ORDER BY t LIMIT 4",
+                &[lane, c.t],
+                |row| {
+                    ended |= row.n(1) != c.key;
+                    if !ended {
+                        if row.n(2) != i64::from(c.size.0)
+                            || row.n(3) != i64::from(c.size.1)
+                            || row.n(4) != i64::from(c.hevc)
+                        {
+                            return Err("预读画面参数不一致".into());
+                        }
+                        following.push(row.n(0));
+                    }
+                    Ok(())
+                },
+            )?;
+            for (n, at) in following.iter().enumerate() {
+                let next = Clip { t: *at, ..*c };
+                let mut seen = 0;
+                self.packets[i].stream(db, lane, &next, |data, last| {
+                    seen += 1;
+                    if last {
+                        if seen != index + n as u32 + 1 {
+                            return Err("预读帧序号不连续".into());
+                        }
+                        status = step(data, seen, index)?;
+                    }
+                    Ok(())
+                })?;
+                if status != 1 {
+                    break;
+                }
+            }
+            if status == 1 {
+                if following.len() == 4 {
+                    return Err("视频解码器延迟过大".into());
+                }
+                status = step(&[], 0, index)?;
+                if status == 1 {
+                    return Err("缺少目标画面".into());
+                }
+                return Ok((index, false, status == 2));
+            }
+        }
+        Ok((index, true, status == 2))
+    }
+    fn seek(&mut self, db: &Archive, lane: i64, c: &Clip, decoder: P) -> Res<(String, bool)> {
+        let sink = self.sink.0;
         let (w, h) = c.size;
         let mut info = [0; 1024];
-        let mut direct = false;
+        let mut direct = None;
         self.packets[lane as usize].stream(db, lane, c, |data, last| {
             if unsafe { pb_valid(sink) } == 0 {
                 return Err("回放请求已取消".into());
@@ -618,34 +955,12 @@ impl Playback {
             if status == 0 {
                 return Err(msg(&info));
             }
-            direct = status == 2;
+            if last {
+                direct = Some(status == 2);
+            }
             Ok(())
         })?;
-        if unsafe { pb_valid(sink) } == 0 {
-            return Err("回放请求已取消".into());
-        }
-        let pixels = if direct {
-            None
-        } else {
-            // pb_target returned 1. Decoder::planes initialized each byte of
-            // the packed Y and UV planes before releasing the MFT sample.
-            unsafe {
-                self.scratch.set_len(w as usize * h as usize * 3 / 2);
-            }
-            Some(resample(
-                &self.scratch,
-                w as _,
-                h as _,
-                size.0 as _,
-                size.1 as _,
-            ))
-        };
-        let data = pixels.as_ref().map_or(null(), |v| v.as_ptr());
-        match unsafe { pb_commit(sink, data, start.elapsed().as_secs_f64() * 1000.) } {
-            1 => Ok(msg(&info)),
-            -1 => Err("回放请求已取消".into()),
-            _ => Err("回放设备已失效".into()),
-        }
+        Ok((msg(&info), direct.ok_or("视频段没有目标帧")?))
     }
 }
 
@@ -777,7 +1092,7 @@ pub(crate) mod integration {
 
     #[test]
     fn replay_dimensions_and_software_thumbnail_are_bounded() {
-        assert_eq!(std::mem::size_of::<ReplayStats>(), 64);
+        assert_eq!(std::mem::size_of::<ReplayStats>(), 112);
         assert_eq!(
             Playback::output_size((1920, 1080), false).unwrap(),
             (1920, 1080)
@@ -810,6 +1125,7 @@ pub(crate) mod integration {
             fn pb_test_expect(lane: i32, id: i64);
             fn pb_test_pin(lane: i32, at: i64, thumb: i32) -> P;
             fn pb_test_clear();
+            fn pb_test_prune();
         }
         struct Detach;
         impl Drop for Detach {
@@ -839,7 +1155,7 @@ pub(crate) mod integration {
         }
         let left = a.clip(0, 2001).unwrap();
         let right = a.clip(1, 1).unwrap();
-        if let Err(err) = playback.ensure_decoder(&left) {
+        if let Err(err) = playback.ensure_decoder(0, &left) {
             if unsafe { IsOS(29) } != 0
                 && (err.contains("0xC00D5212") || err.contains("0x80040154"))
             {
@@ -863,7 +1179,7 @@ pub(crate) mod integration {
             unsafe { pb_begin(playback.sink.0, 0, 2001, 30, 0, 128, 96, 128, 96) },
             1
         );
-        let dec = playback.decoder.as_ref().unwrap().handle.0;
+        let dec = playback.tracks[0].decoder.as_ref().unwrap().handle.0;
         let mut error = [0; 1024];
         let packet = idr(36);
         assert_eq!(
@@ -906,6 +1222,14 @@ pub(crate) mod integration {
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.bytes, 3 * 128 * 96 * 4);
         assert_eq!(stats.cancelled, 2);
+        assert!(stats.first_decoder_ms > 0. && stats.submitted == 5);
+        unsafe {
+            pb_test_prune();
+        }
+        assert_eq!(replay_stats().bytes, 2 * 128 * 96 * 4);
+        assert!(playback
+            .frame(&a, 0, &left, true, 91, Instant::now())
+            .is_err());
         unsafe {
             pb_test_clear();
         }
@@ -915,6 +1239,101 @@ pub(crate) mod integration {
         let right = r.pixels((128, 96)).unwrap();
         assert!(left[0] > 180 && left[4 * 18] < 45);
         assert!((100..=150).contains(&right[0]));
+
+        // Compare every BGRA pixel of both interleaved streams against a
+        // conventional seek, on the same Windows MFT and output device.
+        let mut b = Archive::open(std::path::Path::new(":memory:")).unwrap();
+        let name = b.label("Synthetic 1080p".into(), String::new).unwrap();
+        let size = (1920, 1080);
+        for m in 0..2 {
+            for (n, data) in crate::resident::stress_packets(m)
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
+                let t = 1 + n as i64 * 2000;
+                b.store(
+                    &Sample {
+                        m: m as _,
+                        t,
+                        until: t + 2000,
+                        app: name,
+                        size,
+                        hevc: false,
+                    },
+                    1,
+                    None,
+                    data,
+                )
+                .unwrap();
+            }
+        }
+        let mut reference = Vec::new();
+        for ordered in [false, true] {
+            unsafe {
+                pb_test_clear();
+                pb_test_expect(0, 31);
+                pb_test_expect(1, 40);
+            }
+            for track in &mut playback.tracks {
+                track.blocked = (!ordered).then_some((size, false));
+            }
+            playback.exercise_ordered = ordered;
+            let before = replay_stats();
+            let mut count = 0;
+            for n in (0..11).chain([3, 1, 4, 9]) {
+                for (m, id) in [(0, 31), (1, 40)] {
+                    let t = 1 + n * 2000;
+                    let c = b.clip(m, t).unwrap();
+                    playback
+                        .frame(&b, m, &c, false, id, Instant::now())
+                        .unwrap();
+                    let pixels = pin(m as i32, t).pixels(size).unwrap();
+                    let fingerprint = pixels.chunks_exact(8).fold(0u64, |hash, word| {
+                        hash.rotate_left(13).wrapping_mul(0x1_0000_01b3)
+                            ^ u64::from_le_bytes(word.try_into().unwrap())
+                    });
+                    if ordered {
+                        assert_eq!(
+                            fingerprint, reference[count],
+                            "wrong frame on lane {m} at {t}"
+                        );
+                    } else {
+                        reference.push(fingerprint);
+                    }
+                    let s = replay_stats();
+                    assert!(s.bytes <= s.budget && s.budget <= 96 << 20);
+                    count += 1;
+                }
+            }
+            let after = replay_stats();
+            if ordered {
+                if after.sequential > before.sequential {
+                    assert!(after.avoided > before.avoided);
+                } else {
+                    assert!(
+                        after.retries > before.retries,
+                        "neither continuation nor safe fallback ran"
+                    );
+                }
+                eprintln!(
+                    "Interleaved AVC: {} continued, {} saved inputs, {} retries",
+                    after.sequential, after.avoided, after.retries
+                );
+            }
+        }
+        // The same timestamp in another archive cannot reuse this device's
+        // retained frame or the previous decrypted packet prefix.
+        playback.exercise_ordered = false;
+        show(&mut playback, 0, &a.clip(0, 1).unwrap(), false, 31);
+        assert_eq!(replay_stats().bytes, 128 * 96 * 4);
+        assert!(pin(0, 1).pixels((128, 96)).unwrap()[0] < 45);
+        b.db.exec("UPDATE frames SET payload=x'00' WHERE m=1 AND t=2001", &[])
+            .unwrap();
+        assert!(playback
+            .frame(&b, 1, &b.clip(1, 2001).unwrap(), false, 40, Instant::now())
+            .is_err());
+        assert!(unsafe { pb_test_pin(1, 2001, 0) }.is_null());
         unsafe {
             pb_test_attach(null_mut());
         }

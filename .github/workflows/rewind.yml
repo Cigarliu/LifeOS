@@ -1,7 +1,7 @@
-name: LifeOS Native 0.5.0
+name: LifeOS Native 0.5.1
 on:
   push:
-    branches: [feature/native-050]
+    branches: [feature/native-051]
   workflow_dispatch:
 permissions:
   contents: read
@@ -96,7 +96,7 @@ jobs:
         run: |
           if ((Get-Item release/LifeOS.exe).Length -gt 5532160) {throw '0.4.5 size ceiling exceeded'}
           New-Item -ItemType Directory -Force target/hardware | Out-Null
-          Copy-Item release/LifeOS.exe,release/COMMIT,qa/RUN.cmd,model/NOTICE.txt,model/LICENSE.txt target/hardware/
+          Copy-Item release/LifeOS.exe,release/COMMIT,qa/RUN.cmd,qa/STRESS.cmd,qa/BACKGROUND.cmd,model/NOTICE.txt,model/LICENSE.txt target/hardware/
           Copy-Item target/acceptance/release/lifeos.exe target/hardware/LifeOS-QA.exe
           Get-ChildItem target/hardware -File | ForEach-Object { "$((Get-FileHash $_).Hash.ToLowerInvariant())  $($_.Name)" } | Set-Content -Encoding ascii target/hardware/SHA256SUMS.txt
       - name: Verify read-only measurement on an isolated dual-track archive
@@ -105,14 +105,14 @@ jobs:
         if: always() && hashFiles('app/target/ci-measurement.html') != ''
         with:
           name: Synthetic-playback-smoke
-          path: app/target/ci-measurement.html
+          path: app/target/ci-*.html
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.5.0-Windows-x64
+          name: LifeOS-0.5.1-Windows-x64
           path: app/release/*
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.5.0-Hardware-QA
+          name: LifeOS-0.5.1-Hardware-QA
           path: app/target/hardware/*
           if-no-files-found: error
