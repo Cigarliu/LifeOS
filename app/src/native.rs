@@ -554,7 +554,7 @@ extern "C" {
         n: i32,
         ordinal: u32,
         target: u32,
-        test_pixels: *mut u8,
+        fallback: *mut u8,
     ) -> i32;
     fn pb_stats(stats: *mut ReplayStats);
     fn dec_cancel(handle: P) -> i32;
@@ -575,10 +575,10 @@ struct Position {
     size: Size,
     hevc: bool,
     ordinal: u32,
+    staged: bool,
 }
 impl Position {
-    // Only successful direct output creates a Position in production. A
-    // forward IDR starts a *new* ordered stream, never a cross-GOP reference.
+    // A forward IDR starts a new ordered stream, never a cross-GOP reference.
     fn ordered_from(&self, c: &Clip, fast: bool) -> Option<u32> {
         if self.size != c.size
             || self.hevc != c.hevc
@@ -674,6 +674,7 @@ pub struct Playback {
     sink: Handle,
     device: P,
     scratch: Vec<u8>,
+    cpu_bgra: Vec<u8>,
     packets: [crate::archive::PacketWindow; 2],
     epoch: u64,
     archive: Option<*const Archive>,
@@ -694,6 +695,7 @@ impl Playback {
             sink: Handle(sink, pb_close),
             device,
             scratch: Vec::new(),
+            cpu_bgra: Vec::new(),
             packets: Default::default(),
             epoch: 0,
             archive: None,
@@ -914,11 +916,19 @@ impl Playback {
                 .decoder
                 .as_ref()
                 .is_none_or(|d| d.size.0 * d.size.1 <= 1920 * 1200);
+        // Permit a CPU destination only after a successful staged seek on
+        // this lane. A single retained decoder also works on WARP. Never
+        // override the device's dual-pool decision or grow a 4K reference set.
+        let small_fast = kind == FrameKind::Fast && c.size.0 * c.size.1 <= 1920 * 1200;
+        let staged = small_fast
+            && self.tracks[i].previous.is_some_and(|p| p.staged)
+            && (fast || (self.tracks[i].decoder.is_some() && self.tracks[i ^ 1].decoder.is_none()));
+        let exercise = self.exercise();
         let lane = &mut self.tracks[i];
         let previous = lane
             .previous
-            .filter(|_| !thumb)
-            .and_then(|prev| prev.ordered_from(c, fast))
+            .filter(|prev| !thumb && (!prev.staged || staged || exercise))
+            .and_then(|prev| prev.ordered_from(c, fast || staged))
             .filter(|_| {
                 lane.pool_limited != Some((c.size, c.hevc, c.key)) && !lane.retry.suppress(c)
             });
@@ -938,7 +948,7 @@ impl Playback {
         if let Some(prev) = previous {
             let d = self.tracks[i].decoder.as_ref().unwrap().handle.0;
             let before = unsafe { dec_inputs(d) };
-            let trial = self.advance(db, i, c, d, prev);
+            let trial = self.advance(db, i, c, d, prev, staged || exercise);
             work.inputs += unsafe { dec_inputs(d) } - before;
             if unsafe { pb_valid(sink) } == 0 {
                 return Err("回放请求已取消".into());
@@ -953,7 +963,7 @@ impl Playback {
                         if direct {
                             "DXGI NV12 · D3D11 顺序解码"
                         } else {
-                            "MF 顺序解码测试"
+                            "MF NV12 · 顺序解码 · CPU 回退"
                         }
                         .into(),
                         direct,
@@ -1003,33 +1013,37 @@ impl Playback {
             work.inputs += work.baseline;
             decoded?
         };
-        self.tracks[i].previous = (!thumb && (direct || self.exercise())).then_some(Position {
-            key: c.key,
-            at: c.t,
-            size: c.size,
-            hevc: c.hevc,
-            ordinal,
-        });
+        self.tracks[i].previous =
+            (!thumb && (direct || exercise || small_fast)).then_some(Position {
+                key: c.key,
+                at: c.t,
+                size: c.size,
+                hevc: c.hevc,
+                ordinal,
+                staged: !direct,
+            });
         if unsafe { pb_valid(sink) } == 0 {
             return Err("回放请求已取消".into());
         }
         let (w, h) = c.size;
-        let pixels = if direct {
-            None
+        let scaled;
+        let data = if direct {
+            null()
         } else {
-            // Only a confirmed readback initializes the full packed NV12 planes.
+            // Only a confirmed readback initializes the packed NV12 planes.
             unsafe {
                 self.scratch.set_len(w as usize * h as usize * 3 / 2);
             }
-            Some(resample(
-                &self.scratch,
-                w as _,
-                h as _,
-                size.0 as _,
-                size.1 as _,
-            ))
+            if size == (w, h) && w * h <= 1920 * 1200 {
+                // One shared, lazily allocated destination for both tracks.
+                // UpdateSubresource has copied it when pb_commit returns.
+                convert_420(&self.scratch, &mut self.cpu_bgra, w, h)?;
+                self.cpu_bgra.as_ptr()
+            } else {
+                scaled = resample(&self.scratch, w as _, h as _, size.0 as _, size.1 as _);
+                scaled.as_ptr()
+            }
         };
-        let data = pixels.as_ref().map_or(null(), |v| v.as_ptr());
         match unsafe { pb_commit(sink, data, start.elapsed().as_secs_f64() * 1000.) } {
             1 => Ok(info),
             -1 => Err("回放请求已取消".into()),
@@ -1049,24 +1063,24 @@ impl Playback {
         c: &Clip,
         d: P,
         previous: u32,
+        allow_staging: bool,
     ) -> Res<(u32, bool)> {
         let sink = self.sink.0;
         let lane = i as i64;
         let mut index = 0u32;
         let mut status = 0;
-        let test_pixels = if self.exercise() {
+        let fallback = if allow_staging {
             self.scratch.clear();
             self.scratch
                 .try_reserve_exact(c.size.0 as usize * c.size.1 as usize * 3 / 2)
-                .map_err(|_| "无法分配测试缓冲区")?;
+                .map_err(|_| "无法分配兼容解码缓冲区")?;
             self.scratch.as_mut_ptr()
         } else {
             null_mut()
         };
         let step = |data: &[u8], ordinal, target| -> Res<i32> {
             let n = i32::try_from(data.len()).map_err(|_| "视频包过大")?;
-            let status =
-                unsafe { pb_step(sink, d, data.as_ptr(), n, ordinal, target, test_pixels) };
+            let status = unsafe { pb_step(sink, d, data.as_ptr(), n, ordinal, target, fallback) };
             if status == 0 {
                 return Err("无法验证输出帧顺序".into());
             }
@@ -1199,6 +1213,59 @@ fn encode_icon(pixels: &[u8; 4096]) -> String {
         .and_then(|s| std::str::from_utf8(s).ok())
         .unwrap_or_default()
         .into()
+}
+fn convert_420(src: &[u8], dst: &mut Vec<u8>, w: i32, h: i32) -> Res<()> {
+    extern "C" {
+        fn pb_bgra(src: *const u8, dst: *mut u8, w: i32, h: i32);
+    }
+    if !(2..=8192).contains(&w)
+        || !(2..=8192).contains(&h)
+        || (w | h) & 1 != 0
+        || w * h > 1920 * 1200
+        || src.len() != (w * h * 3 / 2) as usize
+    {
+        return Err("NV12 画面尺寸无效".into());
+    }
+    let len = (w * h * 4) as usize;
+    dst.clear();
+    dst.try_reserve_exact(len)
+        .map_err(|_| "无法分配兼容转换缓冲区")?;
+    // SAFETY: checked packed NV12 input and capacity for every BGRA byte.
+    unsafe {
+        pb_bgra(src.as_ptr(), dst.as_mut_ptr(), w, h);
+        dst.set_len(len);
+    }
+    Ok(())
+}
+#[test]
+fn fallback_bgra_is_exact_even_at_unaligned_widths() {
+    let mut seed = 734141u32;
+    let mut dst = Vec::new();
+    for (w, h) in [
+        (2, 2),
+        (6, 4),
+        (8, 8),
+        (14, 6),
+        (16, 10),
+        (18, 12),
+        (34, 32),
+        (1920, 1080),
+        (128, 96),
+    ] {
+        let input = (0..w * h * 3 / 2)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect::<Vec<_>>();
+        convert_420(&input, &mut dst, w, h).unwrap();
+        assert!(
+            dst == resample(&input, w as _, h as _, w as _, h as _),
+            "incorrect BGRA at {w}x{h}"
+        );
+    }
+    assert!(convert_420(&[0; 6], &mut dst, 3, 2).is_err());
+    assert!(convert_420(&[0; 5], &mut dst, 2, 2).is_err());
 }
 pub fn unpack(nv12: &[u8], w: usize, h: usize) -> Vec<u8> {
     assert!(w > 0 && h > 0 && (w | h) & 1 == 0);
@@ -1348,6 +1415,7 @@ pub(crate) mod integration {
                 size: (1920, 1080),
                 hevc,
                 ordinal: 3,
+                staged: false,
             };
             let mut c = Clip {
                 key: 1,
@@ -1791,9 +1859,46 @@ pub(crate) mod integration {
         assert_eq!(after.retries - before.retries, 1);
         assert_eq!(after.sequential - before.sequential, 5);
         eprintln!("Fast AVC: 15 matched pictures, 1 isolated retry, both lanes recovered");
+        // Force system-memory output without any test override for ordering,
+        // even on a host that normally returns DXGI surfaces. Compare each
+        // presented BGRA surface to an independent seek from the actual IDR.
+        unsafe {
+            pb_test_clear();
+            pb_test_expect(0, 31);
+        }
+        playback.exercise_ordered = false;
+        playback.tracks = Default::default();
+        playback.tracks[0].decoder = Some(Decoder::on_device(null_mut(), size, false).unwrap());
+        let mut control = Decoder::on_device(null_mut(), size, false).unwrap();
+        let before = replay_stats();
+        for n in 0..7 {
+            let t = 1 + 2000 * n;
+            let c = b.clip(0, t).unwrap();
+            if n == 6 {
+                playback
+                    .frame(&b, 0, &c, false, 31, Instant::now())
+                    .unwrap();
+                assert!(playback.tracks[0].previous.is_none());
+            } else {
+                playback.frame_fast(&b, 0, &c, 31, Instant::now()).unwrap();
+                let p = playback.tracks[0].previous.unwrap();
+                assert!(p.staged);
+                assert_eq!(p.ordinal, if n == 0 { 0 } else { n as u32 + 1 });
+            }
+            assert_eq!(
+                fingerprint(&pin(0, t).pixels(size).unwrap()),
+                fingerprint(&control.read(&b, 0, &c).unwrap()),
+                "software picture mismatch at {n}"
+            );
+        }
+        let after = replay_stats();
+        assert_eq!(after.staged - before.staged, 7);
+        assert_eq!(after.direct, before.direct);
+        assert_eq!(after.sequential - before.sequential, 4);
+        assert_eq!(after.retries, before.retries);
+        eprintln!("Fast CPU AVC: 7 matched pictures, 4 continuations, 0 direct, 0 retries");
         // The same timestamp in another archive cannot reuse this device's
         // retained frame or the previous decrypted packet prefix.
-        playback.exercise_ordered = false;
         show(&mut playback, 0, &a.clip(0, 1).unwrap(), false, 31);
         assert_eq!(replay_stats().bytes, 128 * 96 * 4);
         assert!(pin(0, 1).pixels((128, 96)).unwrap()[0] < 45);

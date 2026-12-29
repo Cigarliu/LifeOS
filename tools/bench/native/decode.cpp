@@ -364,9 +364,12 @@ struct Decoder {
     // Consume a one-based input ordinal. A bounded number of later inputs
     // can release the requested output. Ordinal zero drains at the GOP tail.
     // S_FALSE means more input, never publish a different buffered picture.
-    HRESULT step(const BYTE* data, int size, UINT ordinal, UINT target, BYTE* testPixels) {
+    HRESULT step(const BYTE* data, int size, UINT ordinal, UINT target, BYTE* fallback) {
+        // Staging is opt-in and uses the same PTS, discontinuity and corruption
+        // checks as direct output. Read back only the exact target picture.
+        if (fallback && UINT64(width)*height > 1920u*1200u) return E_INVALIDARG;
         if (!ordered) {
-            if (submitted || received || ordinal != 1 || (!manager && !testPixels))
+            if (submitted || received || ordinal != 1 || (!manager && !fallback))
                 return E_UNEXPECTED;
             ordered = true;
             ComPtr<ICodecAPI> codec;
@@ -398,7 +401,7 @@ struct Decoder {
         }
         if (!out) return !draining || !target ? S_FALSE : E_FAIL;
         if (!target || received != target) return E_UNEXPECTED;
-        TRY_MF(read(out.Get(), testPixels));
+        TRY_MF(read(out.Get(), fallback));
         out.Reset();
         // A drain may expose several remaining display samples. Keep them in
         // the MFT and validate each one only when requested. A seek, new IDR,
@@ -475,12 +478,12 @@ extern "C" void dec_issue(void* handle, char* out, int cap) {
         static_cast<ULONG>(d->orderedStatus), d->submitted, d->received, d->wanted, d->actualPts);
 }
 extern "C" int dec_step(void* handle, const BYTE* data, int size, UINT ordinal, UINT target,
-                         BYTE* testPixels, void* sink, int (*publish)(void*,void*,unsigned)) {
+                         BYTE* fallback, void* sink, int (*publish)(void*,void*,unsigned)) {
     auto* d = static_cast<Decoder*>(handle);
     d->surface = sink;
     d->publish = publish;
     d->stage = "ordinal";
-    HRESULT hr = d->step(data, size, ordinal, target, testPixels);
+    HRESULT hr = d->step(data, size, ordinal, target, fallback);
     d->orderedStatus = hr;
     d->surface = nullptr;
     d->publish = nullptr;

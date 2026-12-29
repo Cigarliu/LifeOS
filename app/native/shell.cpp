@@ -622,11 +622,12 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
             TranslateMessage(&msg);DispatchMessageW(&msg);
         }
         if(quit)break;
-        if(animate()&&surface.pace){
+        if(animate()&&surface.waitForPlay())continue;
+        if(animate()&&surface.pace&&!surface.clocked){
             auto wait=MsgWaitForMultipleObjectsEx(1,&surface.pace,90,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
             // Consume a just-arrived decoder completion before drawing. The
             // swap-chain event has priority if both handles are ready.
-            if(wait==WAIT_OBJECT_0+1&&ms()-lastDraw<(fastPlay()?32:14))continue;
+            if(wait==WAIT_OBJECT_0+1&&ms()-lastDraw<14)continue;
         }
         // Device recreation may fail during sleep, a driver reset, or hotplug.
         // Let the user reopen on a fresh device without killing the recorder.

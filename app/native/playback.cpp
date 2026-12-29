@@ -1,4 +1,5 @@
 #include "playback.h"
+#include "nv12.h"
 #include <d3d10.h>
 #include <dxgi1_4.h>
 #include <mfapi.h>
@@ -380,11 +381,11 @@ extern "C" int pb_target(Worker* w,void* decoder,const BYTE* data,int size,BYTE*
     return w->direct ? 2 : 1;
 }
 extern "C" int pb_step(Worker* w,void* decoder,const BYTE* data,int size,UINT ordinal,
-                       UINT target,BYTE* testPixels) {
+                       UINT target,BYTE* fallback) {
     if (!w->valid()) return 0;
     w->direct=false;
-    int status=dec_step(decoder,data,size,ordinal,target,testPixels,w,convert);
-    return status==2 && !w->direct ? (testPixels ? 3 : 0) : status;
+    int status=dec_step(decoder,data,size,ordinal,target,fallback,w,convert);
+    return status==2 && !w->direct ? (fallback ? 3 : 0) : status;
 }
 extern "C" int pb_commit(Worker* w,const BYTE* bgra,double ms) {
     if (!w->output || (!w->direct && !bgra)) return 0;

@@ -29,7 +29,42 @@ struct Surface {
  ComPtr<IDCompositionVisual> root;
  ComPtr<IDXGISwapChain1> chain;
  bool alpha=false;
- HANDLE pace=nullptr;
+ HANDLE pace=nullptr,playTimer=nullptr;
+ double nextPlay=0;
+ bool clocked=false;
+ // The latency handle is a queue-depth signal, not a refresh clock. It may
+ // already be signalled many times after manual seeks. Keep Present from
+ // blocking the protected D3D11 context or racing ahead of the next decode.
+ // No timer thread, busy wait, or system-wide change to timer resolution.
+ bool waitForPlay(){
+   clocked=false;
+   if(!model.playing||model.rate!=60||!pace){nextPlay=0;return false;}
+   if(!playTimer){
+     constexpr DWORD highResolution=0x2; // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+     playTimer=CreateWaitableTimerExW(nullptr,nullptr,highResolution,TIMER_MODIFY_STATE|SYNCHRONIZE);
+     if(!playTimer)return false;
+   }
+   constexpr double period=1000./60.;
+   const double now=ms();
+   if(!nextPlay||now-nextPlay>=period)nextPlay=now;
+   if(nextPlay>now){
+     LARGE_INTEGER due{};
+     due.QuadPart=-LONGLONG(std::ceil((nextPlay-now)*10000.));
+     if(!SetWaitableTimer(playTimer,&due,0,nullptr,nullptr,FALSE))return false;
+     auto result=MsgWaitForMultipleObjectsEx(1,&playTimer,40,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+     if(result==WAIT_OBJECT_0+1)return true;
+     if(result!=WAIT_OBJECT_0)return false;
+   }
+   // Decode completions may have arrived on the same tick. Service them
+   // before the draw so a finished pair does not wait an extra refresh.
+   MSG pending{};
+   if(PeekMessageW(&pending,nullptr,SEND,SEND,PM_NOREMOVE))return true;
+   nextPlay+=period;
+   if(nextPlay-ms()<period*.5)nextPlay=ms()+period;
+   clocked=true;
+   WaitForSingleObject(pace,0);
+   return false;
+ }
  ComPtr<ID2D1Device> d2;
  ComPtr<ID2D1DeviceContext> dc;
  ComPtr<ID2D1Factory> factory;
@@ -65,6 +100,7 @@ struct Surface {
  void close(Binding* keep=nullptr){
    if(windowOwner)KillTimer(windowOwner,141);
    if(pace)CloseHandle(pace);
+   if(playTimer)CloseHandle(playTimer);
    if(dc)dc->SetTarget(nullptr);
    bool unbound=root&&SUCCEEDED(root->SetContent(nullptr));
    if(target)unbound=SUCCEEDED(target->SetRoot(nullptr))&&unbound;
@@ -1004,7 +1040,7 @@ struct Surface {
    OK(dc->EndDraw());ComPtr<ID3D11Texture2D> dst;
    OK(chain->GetBuffer(0,IID_PPV_ARGS(&dst)));
    ctx->CopyResource(dst.Get(),frame.Get());
-   OK(chain->Present(1,0));
+   OK(chain->Present(clocked&&model.playing&&model.rate==60?0:1,0));
    ++presentCount;
  }
  // Explicit evidence capture only, never called by the playback loop.
