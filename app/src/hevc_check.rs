@@ -10,12 +10,14 @@ use std::{
 };
 
 const SIZE: Size = (1920, 1080);
-const REPORT: &str = "LifeOS-061-HEVC.json";
+const REPORT: &str = "LifeOS-062-HEVC.json";
 extern "C" {
     fn trace_init() -> i32;
     fn trace_mark(stage: *const std::ffi::c_char, lane: i32, frame: i32);
     fn enc_shutdown_stats(out: *mut u32);
     fn enc_take_quality_failure(out: *mut u32) -> *const std::ffi::c_char;
+    fn enc_probe_unknown_quality();
+    fn enc_probe_count() -> u32;
 }
 fn blocked_at(frame: i32, pending: usize) -> Value {
     let mut fields = [0u32; 4];
@@ -75,7 +77,7 @@ fn paint(frame: &mut [u8], lane: usize, n: i32) {
         }
     }
 }
-fn probe(frames: i32) -> Res<Value> {
+fn probe(frames: i32, blocked: &mut [Value; 2]) -> Res<Value> {
     mark(c"device", 0, 0);
     let device = Device::open(false)?;
     let mut db = Archive::open(Path::new(":memory:"))?;
@@ -86,7 +88,6 @@ fn probe(frames: i32) -> Res<Value> {
         streams.push(Stream::new(&device, SIZE, true, streams.first())?);
     }
     let mut pixels = vec![0u8; 1920 * 1080 * 4];
-    let mut blocked = [Value::Null, Value::Null];
     let mut pending_at_30 = [None; 2];
     for n in 0..frames {
         for (lane, s) in streams.iter_mut().enumerate() {
@@ -113,10 +114,11 @@ fn probe(frames: i32) -> Res<Value> {
             if n == 30 {
                 pending_at_30[lane] = Some(pending);
             }
-            s.prepare(&device, &db, Some(damage), time(n))?;
-            if s.adaptive.blocked && blocked[lane].is_null() {
+            let prepared = s.prepare(&device, &db, Some(damage), time(n));
+            if (s.adaptive.blocked || prepared.is_err()) && blocked[lane].is_null() {
                 blocked[lane] = blocked_at(n, pending);
             }
+            prepared?;
             if (lane == 1 || n < 30 || n == 60) && s.adaptive.quality != adaptive::NORMAL {
                 return Err("Unexpected quality outside sustained motion".into());
             }
@@ -199,7 +201,16 @@ pub fn hevc_child() -> i32 {
     if unsafe { trace_init() } != 1 {
         return 3;
     }
-    let result = probe(frames).unwrap_or_else(|e| json!({"ok":false,"error":e}));
+    if frames == 61
+        && std::env::var("LIFEOS_ADAPTIVE_HEVC").as_deref() == Ok("1")
+        && std::env::var("LIFEOS_QA_NOTIMPL").as_deref() == Ok("1")
+    {
+        unsafe { enc_probe_unknown_quality() };
+    }
+    let mut blocked = [Value::Null, Value::Null];
+    let mut result = probe(frames, &mut blocked)
+        .unwrap_or_else(|e| json!({"ok":false,"error":e,"firstBlock":blocked[0]}));
+    result["bypassCount"] = json!(unsafe { enc_probe_count() });
     if fs::File::create_new("result.json")
         .and_then(|mut file| std::io::Write::write_all(&mut file, result.to_string().as_bytes()))
         .is_err()
@@ -223,7 +234,7 @@ impl Drop for Scratch {
         let _ = fs::remove_dir(&self.0);
     }
 }
-fn attempt(index: usize, frames: i32, enabled: bool) -> std::io::Result<Value> {
+fn attempt(index: usize, frames: i32, enabled: bool, try_unknown: bool) -> std::io::Result<Value> {
     let dir = std::env::temp_dir().join(format!(
         "LifeOS-HEVC-{}-{}-{index}",
         std::process::id(),
@@ -236,6 +247,7 @@ fn attempt(index: usize, frames: i32, enabled: bool) -> std::io::Result<Value> {
         .arg("--hevc-child")
         .current_dir(&scratch.0)
         .env("LIFEOS_ADAPTIVE_HEVC", if enabled { "1" } else { "0" })
+        .env("LIFEOS_QA_NOTIMPL", if try_unknown { "1" } else { "0" })
         .env("LIFEOS_QA_FRAMES", frames.to_string())
         .spawn()?;
     let mut timeout = false;
@@ -305,8 +317,39 @@ fn comparison(fixed: &Value, adaptive: &Value) -> Value {
         .filter(|(b, _)| *b > 0)
         .map(|(b, a)| 100.0 * (b as f64 - a as f64) / b as f64);
     json!({"status":status,"switchPass":status=="switchedAndRestored",
-        "firstBlock":motion["firstBlock"],"fixedBytes":base,
+        "firstBlock":motion.get("firstBlock").unwrap_or(&adaptive["result"]["firstBlock"]),"fixedBytes":base,
         "adaptiveRunBytes":candidate,"observedSavingsPercent":savings})
+}
+fn needs_notimpl_probe(run: &Value) -> bool {
+    let lane = &run["result"]["lanes"][0];
+    let first = &lane["firstBlock"];
+    run["ok"] == true
+        && run["framesPerLane"] == 61
+        && run["adaptiveRequested"] == true
+        && lane["adaptive"] == true
+        && lane["blocked"] == true
+        && first["stage"] == "IsModifiable.quality"
+        && first["hresult"] == "0x80004001"
+}
+fn notimpl_summary(fixed: &Value, run: Value) -> Value {
+    let result = &run["result"];
+    let comparison = comparison(fixed, &run);
+    // Check the encoded stream itself at both actual transition points.
+    let idr_pass = [30, 60].into_iter().all(|frame| {
+        result["probes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|p| p["lane"] == 0 && p["frame"] == frame && p["idrDistance"] == 0)
+    });
+    let count = result["bypassCount"].as_u64().unwrap_or(0);
+    let pass = (1..=2).contains(&count)
+        && comparison["switchPass"] == true
+        && comparison["observedSavingsPercent"].is_number()
+        && idr_pass
+        && result["mftClosed"] == 2
+        && result["mftConfirmed"] == 2;
+    json!({"run":run,"comparison":comparison,"bypassCount":count,"idrPass":idr_pass,"pass":pass})
 }
 pub fn hevc_check() -> i32 {
     let mut runs = Vec::new();
@@ -314,17 +357,24 @@ pub fn hevc_check() -> i32 {
         .into_iter()
         .enumerate()
     {
-        let row = attempt(index, frames, enabled)
+        let row = attempt(index, frames, enabled, false)
             .unwrap_or_else(|e| json!({"ok":false,"io":e.raw_os_error()}));
         runs.push(row);
     }
-    let stable = runs.iter().all(|run| run["ok"] == true);
+    let mut stable = runs.iter().all(|run| run["ok"] == true);
+    let mut extra = Value::Null;
+    if stable && needs_notimpl_probe(&runs[2]) {
+        let run = attempt(4, 61, true, true)
+            .unwrap_or_else(|e| json!({"ok":false,"io":e.raw_os_error()}));
+        stable = run["ok"] == true;
+        extra = notimpl_summary(&runs[1], run);
+    }
     let comparison = comparison(&runs[1], &runs[2]);
     let report = json!({"build":env!("BUILD_ID"),"version":env!("CARGO_PKG_VERSION"),
         "test":"Synthetic dual 1080p / hardware MFT / in-memory archive / no desktop",
         "stabilityPass":stable,"adaptiveSwitchObserved":comparison["switchPass"],
-        "comparison61":comparison,
-        "note":"Exit code covers stability only. Savings compare dual-lane synthetic payloads. A blocked run cannot establish Q70 effectiveness. No OCR or real-world storage gate inferred.",
+        "comparison61":comparison,"notImplProbe61":extra,
+        "note":"Exit code covers stability of all attempted runs. comparison61 uses the standard policy. Optional notImplProbe61.pass checks the experimental control path, both IDRs and shutdown, not a savings threshold. Synthetic payloads cannot establish real desktop savings or OCR quality.",
         "runs":runs});
     if fs::write(REPORT, serde_json::to_vec_pretty(&report).unwrap()).is_err() {
         return 3;
@@ -362,5 +412,50 @@ mod tests {
         let changed = comparison(&fixed, &run);
         assert_eq!(changed["switchPass"], true);
         assert_eq!(changed["observedSavingsPercent"], 15.0);
+    }
+
+    #[test]
+    fn notimpl_probe_only_for_the_exact_query_failure() {
+        let run = json!({"ok":true,"adaptiveRequested":true,"framesPerLane":61,"result":{
+            "lanes":[{"adaptive":true,"blocked":true,"firstBlock":{
+                "stage":"IsModifiable.quality","hresult":"0x80004001"}}]}});
+        assert!(needs_notimpl_probe(&run));
+        for (key, value) in [
+            ("/ok", json!(false)),
+            ("/framesPerLane", json!(30)),
+            ("/adaptiveRequested", json!(false)),
+            (
+                "/result/lanes/0/firstBlock/stage",
+                json!("GetValue.initial.quality"),
+            ),
+            ("/result/lanes/0/firstBlock/hresult", json!("0x00000001")),
+            ("/result/lanes/0/firstBlock/hresult", json!("0x80004005")),
+        ] {
+            let mut other = run.clone();
+            *other.pointer_mut(key).unwrap() = value;
+            assert!(!needs_notimpl_probe(&other));
+        }
+    }
+
+    #[test]
+    fn notimpl_probe_checks_real_boundaries_and_confirmed_shutdown() {
+        let run = json!({"ok":true,"result":{"bypassCount":2,"mftClosed":2,"mftConfirmed":2,
+            "lanes":[{"frames":61,"bytes":90,"adaptive":true,"blocked":false,"switches":2,
+                       "q70Submitted":30,"finalQuality":82},{"frames":61,"bytes":10}],
+            "probes":[{"lane":0,"frame":30,"idrDistance":0},{"lane":0,"frame":60,"idrDistance":0}]}});
+        let good = notimpl_summary(&run, run.clone());
+        assert_eq!(good["pass"], true);
+        assert_eq!(good["comparison"]["observedSavingsPercent"], 0.0);
+        for key in [
+            "/ok",
+            "/result/bypassCount",
+            "/result/mftConfirmed",
+            "/result/probes/1/idrDistance",
+            "/result/lanes/0/finalQuality",
+        ] {
+            let mut other = run.clone();
+            *other.pointer_mut(key).unwrap() = Value::Null;
+            assert_eq!(notimpl_summary(&run, other)["pass"], false);
+        }
     }
 }

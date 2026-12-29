@@ -20,6 +20,7 @@ fn crypt(b: &[u8], _: bool) -> Res<Vec<u8>> {
     Ok(b.to_vec())
 }
 
+#[derive(PartialEq)]
 pub struct Config {
     pub base: String,
     pub model: String,
@@ -31,6 +32,7 @@ pub struct Config {
     pub context: u32,
     pub output: u32,
     pub enabled: bool,
+    pub confirm_text: bool,
 }
 
 impl Default for Config {
@@ -46,6 +48,7 @@ impl Default for Config {
             context: 32768,
             output: 2048,
             enabled: false,
+            confirm_text: true,
         }
     }
 }
@@ -87,7 +90,7 @@ impl Config {
     fn fields(&self) -> Value {
         json!({"base":self.base,"model":self.model,"tools":self.tools,"vision":self.vision,
             "thinking":self.thinking,"effort":self.effort,"context":self.context,
-            "output":self.output,"enabled":self.enabled})
+            "output":self.output,"enabled":self.enabled,"confirmText":self.confirm_text})
     }
     fn view(&self, kind: &str, env: bool) -> Value {
         let mut v = self.fields();
@@ -177,6 +180,7 @@ impl Config {
             model,
             key,
             enabled,
+            confirm_text: flag("confirmText", true)?,
             effort,
             context,
             output,
@@ -204,6 +208,51 @@ fn environment() -> Res<(Config, bool)> {
     Ok((Config::parse(&v, Config::default(), false, false)?, true))
 }
 
+// A text preference belongs to one configured service. An environment key
+// must never be copied into the persistent model profile by an Ask response.
+static PROFILE_WRITE: Mutex<()> = Mutex::new(());
+fn env_scope(c: &Config) -> Value {
+    json!({"v":1,"base":c.base,"model":c.model,"tools":c.tools})
+}
+fn env_direct(db: &Db, c: &Config) -> Res<bool> {
+    if !c.enabled
+        || db.one(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='env_text_grant'",
+            &[],
+        )? == 0
+    {
+        return Ok(false);
+    }
+    let mut matches = false;
+    db.query("SELECT body FROM env_text_grant WHERE id=1", &[], |row| {
+        let blob = row.bytes(0);
+        if !blob.is_empty() && blob.len() <= 16384 {
+            let data = crypt(blob, false)?;
+            matches = serde_json::from_slice::<Value>(&data).ok().as_ref() == Some(&env_scope(c));
+        }
+        Ok(())
+    })?;
+    Ok(matches)
+}
+fn save_env_direct(root: &Path, c: &Config) -> Res<()> {
+    let sealed = crypt(env_scope(c).to_string().as_bytes(), true)?;
+    let db = Db::open(&root.join("location.db"))?;
+    db.transaction(|| {
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS location(id INTEGER PRIMARY KEY, path BLOB NOT NULL)",
+            &[],
+        )?;
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS env_text_grant(id INTEGER PRIMARY KEY, body BLOB NOT NULL)",
+            &[],
+        )?;
+        db.put(
+            "INSERT OR REPLACE INTO env_text_grant VALUES(1,?)",
+            &[],
+            &sealed,
+        )
+    })
+}
 const PROFILE_ERROR: &str = "无法读取模型配置，请检查当前 Windows 用户和本地设置。";
 fn load(root: &Path) -> Res<(Config, bool)> {
     let file = root.join("location.db");
@@ -219,7 +268,9 @@ fn load(root: &Path) -> Res<(Config, bool)> {
         .map_err(|_| PROFILE_ERROR)?
         == 0
     {
-        return environment();
+        let (mut c, env) = environment()?;
+        c.confirm_text = !env_direct(&db, &c).unwrap_or(false);
+        return Ok((c, env));
     }
     let mut config = None;
     db.query("SELECT body FROM model_profile WHERE id=1", &[], |row| {
@@ -248,6 +299,22 @@ pub fn read(root: &Path) -> Res<Config> {
     load(root).map(|x| x.0)
 }
 
+// Only called after the one-shot grant and its payload have been checked.
+// Serialize read-modify-write with settings changes, including key rotation.
+pub fn remember_text(root: &Path, expected: &Config, current: impl Fn() -> bool) -> Res<()> {
+    let _lock = PROFILE_WRITE.lock().map_err(|_| PROFILE_ERROR)?;
+    let (mut c, env) = load(root)?;
+    if !current() || !c.enabled || !c.confirm_text || &c != expected {
+        return Err("请求过期或配置已改变，请重新发送。".into());
+    }
+    c.confirm_text = false;
+    if env {
+        save_env_direct(root, &c)
+    } else {
+        save(root, &c)
+    }
+    .map_err(|_| "未能保存发送偏好，本次未发送。请检查本地设置。".into())
+}
 fn save(root: &Path, c: &Config) -> Res<()> {
     let mut data = c.fields();
     data["v"] = json!(1);
@@ -270,6 +337,7 @@ fn save(root: &Path, c: &Config) -> Res<()> {
             "CREATE TABLE IF NOT EXISTS model_profile(id INTEGER PRIMARY KEY, body BLOB NOT NULL)",
             &[],
         )?;
+        db.exec("DROP TABLE IF EXISTS env_text_grant", &[])?;
         db.put(
             "INSERT OR REPLACE INTO model_profile VALUES(1,?)",
             &[],
@@ -380,6 +448,26 @@ impl Drop for Permit {
     }
 }
 
+fn update_profile(root: &Path, v: &Value) -> Res<Config> {
+    let _lock = PROFILE_WRITE.lock().map_err(|_| PROFILE_ERROR)?;
+    // A complete replacement can recover a bad profile without borrowing
+    // credentials or a previous grant when decryption fails.
+    let prior = read(root).unwrap_or_default();
+    let unchanged_grant = !prior.confirm_text
+        && v["base"] == prior.base
+        && v["model"] == prior.model
+        && v["tools"] == prior.tools
+        && v["vision"] == prior.vision
+        && v["clearKey"] != true
+        && v["key"].as_str().unwrap_or("").is_empty();
+    let mut c = Config::parse(v, prior, false, false)?;
+    if !unchanged_grant && v["directTextChosen"] != true {
+        c.confirm_text = true;
+    }
+    save(root, &c).map_err(|_| "无法加密保存模型配置，请检查本地设置。")?;
+    Ok(c)
+}
+
 pub fn handle(root: &Path, v: &Value, post: impl Fn(Value) + Send + 'static) {
     let cmd = v["cmd"].as_str().unwrap_or_default();
     let list = cmd == "modelList";
@@ -393,24 +481,18 @@ pub fn handle(root: &Path, v: &Value, post: impl Fn(Value) + Send + 'static) {
         return;
     }
     let probe = list || cmd == "modelTest";
-    // A complete user-supplied replacement can recover a bad profile.
-    // Never silently borrow the environment key on read or decrypt errors.
-    let prior = read(root).unwrap_or_default();
-    let config = Config::parse(v, prior, probe, list);
     if !probe {
         if cmd != "modelSave" {
             post(error("无效的模型设置操作。".into()));
             return;
         }
-        post(match config {
-            Ok(c) => match save(root, &c) {
-                Ok(()) => c.view("modelSaved", false),
-                Err(_) => error("无法加密保存模型配置，请检查本地设置。".into()),
-            },
+        post(match update_profile(root, v) {
+            Ok(c) => c.view("modelSaved", false),
             Err(e) => error(e),
         });
         return;
     }
+    let config = Config::parse(v, read(root).unwrap_or_default(), true, list);
     let fail = |message: &str| result(id, list, Err(message.into()));
     let c = match config {
         Ok(c) => c,
@@ -484,6 +566,105 @@ mod tests {
     }
 
     #[test]
+    fn text_preference_is_independent_and_limited_to_the_saved_service() {
+        let temp = Temp::new();
+        let mut v = json!({"cmd":"modelSave","base":"https://example.invalid/v1","model":"demo",
+            "enabled":true, "tools":true, "vision":true,"key":"old-key"});
+        // A v1 profile and the old editor both lack the new field.
+        let cfg = Config::parse(&v, Config::default(), false, false).unwrap();
+        assert!(cfg.confirm_text);
+        assert_eq!(temp.dispatch(v.clone())["confirmText"], true);
+        v["key"] = json!("");
+        v["confirmText"] = json!(false);
+        v["directTextChosen"] = json!(true);
+        assert_eq!(temp.dispatch(v.clone())["confirmText"], false);
+        let reopened = temp.dispatch(json!({"cmd":"modelConfig"}));
+        assert_eq!(reopened["enabled"], true);
+        assert_eq!(reopened["confirmText"], false);
+        assert_eq!(read(&temp.0).unwrap().key, "old-key");
+        v["directTextChosen"] = json!(false);
+        v["enabled"] = json!(false);
+        assert_eq!(temp.dispatch(v.clone())["enabled"], false);
+        let off = read(&temp.0).unwrap();
+        assert!(!off.enabled && !off.confirm_text);
+        v["enabled"] = json!(true);
+        assert_eq!(temp.dispatch(v.clone())["confirmText"], false);
+        let saved = read(&temp.0).unwrap();
+        for (k, x) in [
+            ("base", json!("https://example.invalid/other")),
+            ("model", json!("other")),
+            ("tools", json!(false)),
+            ("vision", json!(false)),
+            ("key", json!("rotated-key")),
+            ("clearKey", json!(true)),
+        ] {
+            save(&temp.0, &saved).unwrap();
+            let mut changed = v.clone();
+            changed[k] = x;
+            assert_eq!(temp.dispatch(changed)["confirmText"], true, "{k}");
+        }
+        save(&temp.0, &saved).unwrap();
+        v["confirmText"] = json!(true);
+        assert_eq!(temp.dispatch(v.clone())["confirmText"], true);
+        assert!(read(&temp.0).unwrap().enabled);
+        v["confirmText"] = json!("false");
+        assert_eq!(temp.dispatch(v)["type"], "modelError");
+    }
+
+    #[test]
+    fn stale_or_cancelled_requests_cannot_change_the_profile() {
+        let temp = Temp::new();
+        let mut c = Config {
+            enabled: true,
+            base: "https://example.invalid/v1".into(),
+            model: "first".into(),
+            ..Default::default()
+        };
+        save(&temp.0, &c).unwrap();
+        assert!(remember_text(&temp.0, &c, || false).is_err());
+        c.model = "other".into();
+        assert!(remember_text(&temp.0, &c, || true).is_err());
+        let latest = read(&temp.0).unwrap();
+        assert_eq!(latest.model, "first");
+        assert!(latest.confirm_text);
+    }
+
+    #[test]
+    fn env_text_preference_never_materializes_env_credentials() {
+        let temp = Temp::new();
+        let mut c = Config {
+            enabled: true,
+            base: "https://example.invalid/v1".into(),
+            key: "env-fixture-only".into(),
+            model: "demo".into(),
+            ..Default::default()
+        };
+        save_env_direct(&temp.0, &c).unwrap();
+        let path = temp.0.join("location.db");
+        let db = Db::reader(&path).unwrap();
+        assert!(env_direct(&db, &c).unwrap());
+        assert_eq!(
+            db.one(
+                "SELECT count(*) FROM sqlite_master WHERE name='model_profile'",
+                &[]
+            )
+            .unwrap(),
+            0
+        );
+        db.query("SELECT body FROM env_text_grant", &[], |row| {
+            let plain = crypt(row.bytes(0), false)?;
+            assert!(!String::from_utf8(plain).unwrap().contains(&c.key));
+            Ok(())
+        })
+        .unwrap();
+        c.model = "other".into();
+        assert!(!env_direct(&db, &c).unwrap());
+        drop(db);
+        save(&temp.0, &c).unwrap();
+        c.model = "demo".into();
+        assert!(!env_direct(&Db::reader(&path).unwrap(), &c).unwrap());
+    }
+    #[test]
     fn address_and_fields_are_validated_before_use() {
         for bad in [
             "http://example.invalid/v1",
@@ -525,6 +706,7 @@ mod tests {
             model: "demo".into(),
             key: "fixture-credential".into(),
             enabled: true,
+            confirm_text: true,
             tools: false,
             vision: true,
             thinking: true,

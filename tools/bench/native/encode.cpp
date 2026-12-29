@@ -83,6 +83,15 @@ struct QualityFailure {
     unsigned hr, expected, vt, actual;
 };
 thread_local QualityFailure qualityFailure{};
+// Set only by the optional synthetic HEVC child. Never treat S_FALSE or an
+// error from a different operation as a missing IsModifiable implementation.
+thread_local bool probeUnknownQuality=false;
+thread_local unsigned probedChanges=0;
+constexpr bool probeMissingQuery(bool enabled,HRESULT hr) {
+    return enabled && hr==E_NOTIMPL;
+}
+static_assert(!probeMissingQuery(false,E_NOTIMPL) && !probeMissingQuery(true,S_FALSE)
+              && !probeMissingQuery(true,E_FAIL) && probeMissingQuery(true,E_NOTIMPL));
 #endif
 void rememberQualityFailure(const char* stage,HRESULT hr,ULONG expected=0,
                             const VARIANT* value=nullptr) noexcept {
@@ -175,6 +184,9 @@ bool confirms(ICodecAPI* c,const GUID& key,ULONG expected,const char* stage) noe
     VARIANT result{};
     const HRESULT hr=c->GetValue(&key,&result);
     const bool matched=SUCCEEDED(hr)&&
+#ifdef LIFEOS_ACCEPTANCE
+        (!probeUnknownQuality || hr==S_OK) &&
+#endif
         ((result.vt==VT_UI4&&result.ulVal==expected)||
          (result.vt==VT_I4&&ULONG(result.lVal)==expected));
     if(!matched && stage) rememberQualityFailure(stage,hr,expected,&result);
@@ -559,6 +571,11 @@ extern "C" int enc_quality(void* h,unsigned q) noexcept {
     if(!verified(q==70?82:70,"GetValue.initial.rateControl","GetValue.initial.quality"))
         return q==70?0:-1;
     const HRESULT modifiable=codec->IsModifiable(&key);
+#ifdef LIFEOS_ACCEPTANCE
+    if(probeMissingQuery(probeUnknownQuality,modifiable)) {
+        ++probedChanges;
+    } else
+#endif
     if(modifiable!=S_OK) {
         rememberQualityFailure("IsModifiable.quality",modifiable);
         return q==70?0:-1;
@@ -573,6 +590,8 @@ extern "C" void enc_shutdown_stats(unsigned* out) noexcept {
     out[0]=closedCount;out[1]=confirmedCount;out[2]=timeoutCount;
 }
 #ifdef LIFEOS_ACCEPTANCE
+extern "C" void enc_probe_unknown_quality() noexcept { probeUnknownQuality=true; }
+extern "C" unsigned enc_probe_count() noexcept { return probedChanges; }
 // All stage names are string literals. No native allocations cross the ABI.
 extern "C" const char* enc_take_quality_failure(unsigned* out) noexcept {
     const auto failure=qualityFailure;

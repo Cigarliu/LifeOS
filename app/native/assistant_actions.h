@@ -10,9 +10,9 @@ vector<wstring> Model::suggestions(){
 }
 void Model::cancelAsk(){
     if(!asking())return;
-    if(auto t=turn())setDraft(t->q);
+    if(auto t=turn();t&&chatDraft.empty())setDraft(t->q);
     send(modelCommand("cancelAsk","\"id\":"+std::to_string(chatId)));
-    ++chatId;chatState.clear();chatPayload.clear();
+    ++chatId;chatState.clear();chatPayload.clear();chatScroll=0;
     if(turn())chats[chatIndex].pop_back();
 }
 void Model::forgetAsk(){
@@ -23,21 +23,34 @@ void Model::sendAsk(bool retry){
     if(asking())return;
     if(needsModel()){tell(L"请先在设置中启用模型");return;}
     AskTurn entry;
-    if(retry&&turn()){
-        entry.q=turn()->q;entry.scope=turn()->scope;entry.at=turn()->at;entry.lane=turn()->lane;
-        // A retry is a new request. Never reuse an old attachment
-        // (especially across an endpoint change) without a new selection.
-        if(chatImage&&visionEnabled){
-            entry.image=true;entry.lane=imageLane;entry.at=imageAt;entry.scope=1;
+    entry.scope=chatScope;entry.at=pos;entry.lane=chatAttached?lane:2;
+    if(chatImage&&visionEnabled){
+        entry.image=true;entry.lane=imageLane;entry.at=imageAt;entry.scope=1;
+    }
+    entry.revision=configRevision;
+    entry.issued=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    auto sameGrant=[&](const AskTurn& prior){
+        return providerLoaded&&prior.revision==entry.revision&&prior.scope==entry.scope&&
+            prior.lane==entry.lane&&(entry.scope!=1||prior.at==entry.at)&&
+            ((entry.scope!=0&&entry.scope!=2)||dateLabel(prior.issued)==dateLabel(entry.issued));
+    };
+    if(retry){
+        auto prior=turn();
+        if(!prior)return;
+        if(!chatDraft.empty()){tell(L"已保留正在编辑的问题，请先处理草稿。");return;}
+        if(!sameGrant(*prior)||prior->image!=entry.image){
+            // Keep the original answer intact and let the user review the
+            // current destination, scope and attachments before a new send.
+            setDraft(prior->q);
+            tell(L"已放回原问题。请核对当前设置与附图后发送。");
+            return;
         }
+        entry.q=prior->q;
     }else{
         auto a=chatDraft.find_first_not_of(L" \r\n\t");
         if(a==wstring::npos)return;
         entry.q=chatDraft.substr(a,chatDraft.find_last_not_of(L" \r\n\t")-a+1);
-        entry.scope=chatScope;entry.at=pos;entry.lane=chatAttached?lane:2;
-        if(chatImage&&visionEnabled){
-            entry.image=true;entry.lane=imageLane;entry.at=imageAt;entry.scope=1;
-        }
     }
     // A follow-up to an earlier turn must never include replies after it.
     // Preserve the original conversation when continuing from that point.
@@ -55,17 +68,12 @@ void Model::sendAsk(bool retry){
     auto& session=chats[chatIndex];
     if(retry&&!session.empty())session.pop_back();
     if(session.size()==12)session.erase(session.begin());
-    entry.revision=configRevision;
-    entry.issued=std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
     string context;
     int remaining=3;
     for(auto i=session.rbegin();i!=session.rend()&&remaining;++i){
         // Stop at the first boundary. Changing back to a previous endpoint
         // or scope must not resurrect a different run of conversation.
-        if(!providerLoaded||i->revision!=entry.revision||i->scope!=entry.scope||i->lane!=entry.lane||
-           (entry.scope==1&&i->at!=entry.at)||
-           ((entry.scope==0||entry.scope==2)&&dateLabel(i->issued)!=dateLabel(entry.issued)))break;
+        if(!sameGrant(*i))break;
         if(!i->done)continue;
         context="{\"q\":"+quote(utf(i->q))+",\"answer\":"+quote(utf(i->answer))+
             ",\"scope\":"+quote(scopes[i->scope])+",\"lane\":"+std::to_string(i->lane)+
@@ -87,13 +95,15 @@ void Model::readAsk(const Json& j){
     if(!t||j["id"].num(-1)!=chatId||chatState!="working")return;
     auto state=j["state"].str();
     if(state=="setup"){
-        setDraft(t->q);chats[chatIndex].pop_back();
+        if(chatDraft.empty())setDraft(t->q);
+        chats[chatIndex].pop_back();
         ++configRevision;providerLoaded=true;configuredBase.clear();configuredModel.clear();visionEnabled=historyTools=false;
         chatState="setup";chatPayload.clear();chatPop.clear();chatScroll=0;
         repaint();return;
     }
     if(state!="working"&&state!="confirm"&&state!="error"&&state!="done")return;
     chatState=state;t->answer=wide(j["text"].str());t->provider=wide(j["model"].str());
+    t->canRemember=state=="confirm"&&!t->image&&j["canRemember"].boolean();
     if(state=="working"||state=="confirm"){chatScroll=0;chatPop.clear();repaint();return;}
     chatPayload.clear();
     t->done=state=="done";
@@ -118,6 +128,10 @@ void Model::readAsk(const Json& j){
     }
     chatScroll=0;
     repaint();
+}
+static string approvedAsk(const string& payload,bool remember){
+    return modelCommand("ask",payload+(remember?
+        ",\"consent\":true,\"rememberText\":true":",\"consent\":true"));
 }
 void Model::askAction(string op){
     if(op=="toggle"){
@@ -154,9 +168,10 @@ void Model::askAction(string op){
         chatCursor=std::clamp(cursor+(op=="prev"?-1:1),0,latest);
         if(chatCursor==latest)chatCursor=-1;
         chatScroll=0;chatTrace=false;
-    }else if(op=="allow"&&chatState=="confirm"&&t){
-        chatState="working";t->answer.clear();chatScroll=0;
-        send(modelCommand("ask",chatPayload+",\"consent\":true"));
+    }else if((op=="allow"||op=="remember")&&chatState=="confirm"&&t){
+        if(op=="remember"&&(!t->canRemember||t->image))return;
+        chatState="working";t->canRemember=false;t->answer.clear();chatScroll=0;
+        send(approvedAsk(chatPayload,op=="remember"));
     }else if(op=="new"){
         cancelAsk();chatCursor=chatIndex=-1;chatState.clear();setDraft({});chatScroll=chatScope=0;chatImage=chatAttached=false;
     }else if(op=="history"||op=="scope"||op=="tasks"||op=="help"||op=="followSheet"){

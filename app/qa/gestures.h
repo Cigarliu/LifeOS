@@ -242,9 +242,17 @@ static void exerciseControls(){
     act("prefs");act("cfg/open");
     test(x.sheet=="model","general settings opens provider");
     receiveTest(R"({"type":"modelConfig","enabled":false})");
+    test(x.provider.confirmText&&!x.provider.directTextChosen,"old profile defaults to confirmation");
     act("cfg/enabled");x.provider.input[0]=L"https://example.invalid/v1";x.provider.input[2]=L"test";
+    test(x.provider.enabled&&x.provider.confirmText,"enabling Ask does not consent");
+    act("cfg/confirmText");
+    test(x.provider.enabled&&!x.provider.confirmText&&x.provider.directTextChosen,"direct text leaves Ask enabled");
+    test(x.provider.confirmationFields(true)==R"(,"confirmText":false,"directTextChosen":true)"&&
+        x.provider.confirmationFields(false)==R"(,"confirmText":false)","only save forwards explicit choice");
+    act("cfg/enabled");test(!x.provider.enabled&&!x.provider.confirmText,"Ask switch independent from confirmation");
+    act("cfg/enabled");
     act("cfg/save");
-    receiveTest(R"({"type":"modelSaved","base":"https://example.invalid/v1","model":"test","enabled":true,"tools":true})");
+    receiveTest(R"({"type":"modelSaved","base":"https://example.invalid/v1","model":"test","enabled":true,"tools":true,"confirmText":false})");
     act("esc");
     test(x.chatOpen&&!x.needsModel()&&x.chatDraft==L"你好"&&!x.turn(),"saving does not auto-send");
     auto originalPos=x.pos;
@@ -252,6 +260,25 @@ static void exerciseControls(){
     askReply(x.chatId,"\"state\":\"done\",\"text\":\"嗨 [1]\",\"searched\":false,\"refs\":[{\"lane\":0,\"at\":"+s(100000)+"}]");
     test(x.turn()->done&&!x.turn()->searched&&x.turn()->refs.empty()&&x.turn()->answer==L"嗨 [1]"&&
         x.suggestions().empty()&&x.pos==originalPos,"plain conversation, no synthetic sources or follow-ups");
+    {
+        auto trial=x;trial.act("ask/retry");
+        test(trial.asking()&&trial.turn()->q==L"你好"&&trial.chatId>x.chatId,"retry in unchanged visible scope");
+        trial.setDraft(L"下一条");trial.act("ask/stop");
+        test(trial.chatEditing()&&trial.chatDraft==L"下一条","stop keeps a newer draft");
+        trial=x;trial.setDraft(L"正在编辑");trial.act("ask/retry");
+        test(!trial.asking()&&trial.chatDraft==L"正在编辑"&&trial.chatId==x.chatId,"retry does not replace draft");
+        for(int boundary=0;boundary<5;++boundary){
+            trial=x;
+            if(boundary==0)++trial.configRevision;
+            if(boundary==1)trial.act("ask/setScope2");
+            if(boundary==2)trial.turn()->lane=1;
+            if(boundary==3){trial.turn()->scope=trial.chatScope=1;--trial.turn()->at;}
+            if(boundary==4)trial.turn()->issued-=86400000;
+            trial.act("ask/retry");
+            test(!trial.asking()&&trial.chatId==x.chatId&&trial.chatDraft==L"你好"&&trial.turn()->done,
+                "changed grant requires manual resend and preserves reply");
+        }
+    }
     x.setDraft(L"再说一次");act("ask/send");
     {
         auto data=payload();auto context=Json{data.get()}["context"];
@@ -274,7 +301,10 @@ static void exerciseControls(){
     askReply(x.chatId,R"("state":"done","text":"没有结果","searched":true,"searches":2)");
     test(x.turn()->searched&&x.turn()->searches==2&&x.turn()->refs.empty()&&x.pos==originalPos,"real search without matching rows");
     act("prefs");act("cfg/open");
-    receiveTest(R"({"type":"modelConfig","base":"https://example.invalid/v1","model":"test","enabled":true,"tools":true})");
+    receiveTest(R"({"type":"modelConfig","base":"https://example.invalid/v1","model":"test","enabled":true,"tools":true,"confirmText":false})");
+    test(!x.provider.confirmText&&!x.provider.directTextChosen&&
+        x.provider.confirmationFields(true)==R"(,"confirmText":false)","readback does not re-grant trust");
+    act("cfg/confirmText");test(x.provider.enabled&&x.provider.confirmText&&!x.provider.directTextChosen,"restore confirmation without disabling Ask");
     act("cfg/save");
     receiveTest(R"({"type":"modelSaved","base":"https://example.invalid/v1","model":"test","enabled":true,"tools":true})");
     act("esc");x.setDraft(L"继续");act("ask/send");
@@ -283,9 +313,23 @@ static void exerciseControls(){
     act("ask/suggest0");test(!x.turn()&&!x.chatDraft.empty(),"examples never auto-submit");
     x.setDraft(L"帮我找到「文档」");act("ask/send");
     auto first=x.chatId;
-    askReply(first,R"("state":"confirm","text":"仅在确认后发送")");
-    test(x.chatState=="confirm"&&!x.chatEditing(),"per-turn consent");
-    act("ask/stop");test(!x.turn()&&x.chatDraft==L"帮我找到「文档」","cancel restores draft");
+    askReply(first,R"("state":"confirm","text":"仅在确认后发送","canRemember":true)");
+    test(x.chatState=="confirm"&&!x.chatEditing()&&x.turn()->canRemember,"per-turn consent with optional remember");
+    {
+        auto command=[&](bool remember){
+            auto data=approvedAsk(x.chatPayload,remember);
+            return OwnedMessage(view_parse(data.c_str()),view_drop);
+        };
+        auto once=command(false),persistent=command(true);
+        test(Json{once.get()}["consent"].boolean()&&!Json{once.get()}["rememberText"].ptr,"one-shot never persists");
+        test(Json{persistent.get()}["consent"].boolean()&&Json{persistent.get()}["rememberText"].boolean()&&
+            Json{persistent.get()}["id"].num()==first,"remember choice applies to matching question");
+        auto trial=x;trial.act("ask/remember");
+        test(trial.chatState=="working"&&!trial.turn()->canRemember,"approve direct text only once");
+        trial=x;trial.act("esc");
+        test(trial.chatOpen&&trial.chatEditing()&&trial.chatDraft==L"帮我找到「文档」","escape keeps draft and conversation");
+    }
+    act("ask/stop");test(x.chatOpen&&x.chatEditing()&&!x.turn()&&x.chatDraft==L"帮我找到「文档」","cancel restores draft");
     act("ask/send");askReply(first,R"("state":"done","text":"过期结果")");
     test(x.asking()&&x.turn()->answer.empty(),"stale answer ignored");
     askReply(x.chatId,"\"state\":\"done\",\"text\":\"找到两个时刻\",\"searched\":true,\"searches\":1,\"refs\":[{\"lane\":0,\"at\":"+s(100000)+"},{\"lane\":2,\"at\":"+s(0)+"},{\"lane\":1,\"at\":"+s(600000)+"}]");
@@ -299,16 +343,27 @@ static void exerciseControls(){
     test(x.sheet=="model"&&!x.provider.loaded,"settings to provider");
     receiveTest(R"({"type":"modelConfig","base":"https://example.invalid/v1","model":"offline-sample","key":"must-not-hydrate","hasKey":true,"enabled":true,"vision":true,"context":262144,"output":65536,"effort":"high"})");
     test(x.provider.input[1].empty()&&x.provider.hasKey&&x.provider.effort==4,"never hydrate stored key");
+    for(auto key:{"cfg/tools","cfg/vision","cfg/remove"}){
+        auto trial=x;trial.act("cfg/confirmText");trial.act(key);
+        test(trial.provider.confirmText&&!trial.provider.directTextChosen,"capability or key removal resets trust");
+    }
+    act("cfg/confirmText");
     act("cfg/field1");x.provider.input[1]=L"temporary";x.providerChanged();act("cfg/eye");
     test(x.provider.showKey,"reveal new key");
+    test(x.provider.confirmText&&!x.provider.directTextChosen,"key rotation resets trust");
+    act("cfg/confirmText");
     act("cfg/field0");x.provider.input[0]=L"https://other.invalid/v1";x.providerChanged();
     test(x.provider.input[1].empty()&&x.provider.clearKey&&!x.provider.hasKey&&!x.provider.showKey,"credential isolated by destination");
+    test(x.provider.confirmText&&!x.provider.directTextChosen,"address change resets trust");
+    act("cfg/confirmText");
     act("cfg/list");auto staleId=x.providerId;act("cfg/field2");x.provider.input[2]=L"new";x.providerChanged();
+    test(x.provider.confirmText&&!x.provider.directTextChosen,"typed model resets trust");
     receiveTest("{\"type\":\"modelResult\",\"id\":"+to_string(staleId)+",\"ok\":true,\"models\":[\"obsolete\"]}");
     test(x.provider.models.empty(),"ignore stale provider response");
-    act("cfg/list");
+    act("cfg/confirmText");act("cfg/list");
     receiveTest("{\"type\":\"modelResult\",\"id\":"+to_string(x.providerId)+",\"ok\":true,\"models\":[\"model-a\",\"model-b\"]}");
     act("cfg/choice1");test(x.provider.input[2]==L"model-b","choose fetched model");
+    test(x.provider.confirmText&&!x.provider.directTextChosen,"fetched model resets trust");
     act("cfg/size0");act("cfg/size7");act("cfg/save");
     test(x.provider.error&&!x.provider.saving,"reject oversized output");
     act("cfg/size3");act("cfg/thinking");act("cfg/effort");act("cfg/choice5");
@@ -324,9 +379,14 @@ static void exerciseControls(){
     act("view",0);act("seek",a);act("ask/image");act("seek",a+100000);
     x.setDraft(L"图片内容");act("ask/send");
     test(x.turn()->image&&x.turn()->lane==0&&x.turn()->at==a&&!x.chatImage,"one-shot pinned frame");
+    askReply(x.chatId,R"("state":"confirm","text":"附图","canRemember":true)");
+    act("ask/remember");test(x.chatState=="confirm"&&!x.turn()->canRemember,"even a malformed response cannot grant persistent image consent");
+    act("ask/allow");test(x.chatState=="working","image can only be sent once");
     askReply(x.chatId,R"("state":"done","text":"图片内容","image":true,"searched":false)");
     test(x.turn()->image&&!x.turn()->searched,"image-only conversation");
     act("ask/retry");
+    test(!x.asking()&&!x.chatImage&&x.chatDraft==L"图片内容","image retry returns only the question to the composer");
+    act("ask/send");
     test(x.turn()&&!x.turn()->image,"retry must not reattach private evidence");
     x.forgetAsk();
     receiveTest(R"({"type":"timeline","times":[[],[]],"runs":[],"stars":[],"paused":true})");

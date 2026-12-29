@@ -135,7 +135,12 @@ void askComposer(float x,float bottom,bool active){
     if(active)round(rect(px+end,field.top+11,1.3f,19),.5f,indigo);
     dc->PopAxisAlignedClip();
     float y=bottom-42;
-    if(model.historyTools){
+    if(model.chatState=="confirm"&&model.turn()){
+        const auto& pending=*model.turn();
+        auto scope=wstring(model.scopeLabels[pending.scope])+
+            (pending.lane==2?L"  ·  全部屏幕":pending.lane?L"  ·  副屏":L"  ·  主屏");
+        text(rect(x+31,y-15,336,30),model.historyTools?scope:L"已关闭历史检索",12.5f,450,muted);
+    }else if(model.historyTools){
         askButton(x+43,y,"attach");askIcon(x+76,y,"clock");
         auto label=model.chatImage?L"前后 15 分钟":model.chatAttached?L"当前画面附近":model.scopeLabels[model.chatScope];
         text(rect(x+90,y-15,153,30),wstring(label)+L"  ⌄",12.5f,450,0x415d94ff);
@@ -175,7 +180,7 @@ void askMenu(float x,float y,float bottom){
         text(rect(x+24,y+26,390,34),L"检索与隐私",18,600,ink);
         wstring body=L"按 Ctrl + K 在本机搜索文字、应用与日期。按 Ctrl + J 打开或收起对话。\n\n"
             L"在「设置 → 模型配置」中启用工具调用后，模型可以按需查找你选择范围内的历史。点击引用即可回到原画面。\n\n"
-            L"每轮发送前都会请求确认。模型可能收到当前问题、最近三轮问答、匹配的文字及应用名称。请确认接口可信。\n\n"
+            L"模型可能收到当前问题、最近三轮问答、匹配的文字和应用名称。信任此模型后可直接发送文字，在「设置 → 模型配置」里可随时恢复确认。\n\n"
             L"选择「本次附图」才会发送一张单屏画面。后续追问不会重复附图。回到桌面时清除本次对话。";
         auto l=layout(body,14,400,401,430,true);
         l->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,23,17);
@@ -298,8 +303,16 @@ void askBody(float x,float y,float end){
     }
     a+=metrics.height+12;
     if(confirm){
-        askTag(rect(l,a,98,33),"stop",L"取消");
-        button(rect(r-157,a,157,33),"ask/allow",L"仅本次允许发送",true);a+=48;
+        askTag(rect(l,a,78,34),"stop",L"取消");
+        if(t->canRemember){
+            button(rect(r-266,a,112,34),"ask/allow",L"仅本次发送");
+            button(rect(r-144,a,144,34),"ask/remember",L"以后直接发送",true);
+            text(rect(l,a+42,418,23),L"仅对当前模型的文字生效。可在设置中恢复确认。",12,400,muted);
+            a+=76;
+        }else{
+            button(rect(r-144,a,144,34),"ask/allow",L"仅本次发送",true);
+            a+=48;
+        }
     }
     if(!t->refs.empty()){
         text(rect(l,a,154,26),L"相关时刻   ·  "+std::to_wstring(t->refs.size()),12.5f,450,muted);

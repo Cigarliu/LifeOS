@@ -54,12 +54,20 @@ void modelEditor(){
     auto close=rect(984,70,33,33);round(close,17,0x536fa411);
     text(close,L"×",18,400,muted,1);hit(close,"esc");
     round(rect(423,119,594,1),0,0x3e58871a);
-    text(rect(423,133,125,29),L"Ask LifeOS",15,600,ink);
-    text(rect(423,160,497,21),c.enabled?L"每次发送前确认，密钥仅在此电脑上加密保存。":L"打开右侧开关即可与模型对话。本机搜索始终可用。",12.5f,400,muted);
-    auto toggle=rect(974,146,42,25);
-    round(toggle,13,c.enabled?0x2477f7ff:0xaab9cfff);
-    round(rect(toggle.left+(c.enabled?20:3),toggle.top+3,19,19),10,0xffffffff);
-    hit(toggle,"cfg/enabled",false);
+    auto toggle=[&](float x,const string& id,const wchar_t* label,bool on){
+        auto row=rect(x,129,285,34);
+        auto track=rect(row.right-42,134,42,25);
+        text(rect(x,129,229,34),label,14,560,ink);
+        round(track,13,on?(hover==id?0x1269ebff:0x2477f7ff):(hover==id?0x94a8c6ff:0xaab9cfff));
+        round(rect(track.left+(on?20:3),track.top+3,19,19),10,0xffffffff);
+        if(c.loaded&&!c.saving)hit(row,id,false);
+    };
+    toggle(423,"cfg/enabled",L"启用 Ask LifeOS",c.enabled);
+    toggle(732,"cfg/confirmText",L"发送文字前确认",c.confirmText);
+    auto policy=c.confirmText?L"每次提问前确认。关闭右侧开关后，文字直接发送，附图仍需确认。":
+        c.tools?L"问题、最近问答和按需检索的文字将直接发给此模型。附图仍需确认。":
+                L"问题与最近问答将直接发给此模型。附图仍需确认。";
+    text(rect(423,164,594,22),policy,12.5f,400,muted);
     auto caption=[&](float y,const wstring& textValue){text(rect(423,y,410,24),textValue,13.5f,520,ink);};
     caption(195,L"接口地址");
     configField(rect(423,224,594,41),0,L"https://api.example.com/v1");
@@ -110,7 +118,7 @@ void modelEditor(){
             text(choice,std::to_wstring(k)+L"K",12.5f,500,active?indigo:0x475978ff,1);hit(choice,id);
         }
     }
-    auto note=c.vision?L"图片输入需在提问时单独附加，仅包含选择的单屏历史画面。":L"仅在点击获取模型、测试连接或确认发送问题后访问接口。";
+    auto note=c.vision?L"请手动附加所选屏幕的画面。图片只在本次提问中发送。":L"密钥仅在此电脑上加密保存。请只使用可信的模型服务。";
     text(rect(424,708,592,25),note,12.5f,400,muted);
     round(rect(423,752,594,1),0,0x4961921e);
     if(!c.tools)text(rect(423,778,316,36),L"已关闭工具调用，模型无法检索历史。",12.5f,450,muted);

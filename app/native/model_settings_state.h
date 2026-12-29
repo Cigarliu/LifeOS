@@ -2,12 +2,19 @@
 struct ProviderEdit {
     std::array<wstring,5> input{{L"",L"",L"",L"32768",L"2048"}};
     bool enabled=false,hasKey=false,clearKey=false,showKey=false;
+    bool confirmText=true,directTextChosen=false;
     bool tools=true,vision=false,thinking=false,env=false;
     bool loaded=false,error=false,saving=false;
     int field=-1,effort=0,offset=0,index=0;
     string popup,pending;
     wstring status;
     vector<wstring> models;
+    void resetConfirmation(){confirmText=true;directTextChosen=false;}
+    string confirmationFields(bool save)const{
+        string fields=confirmText?",\"confirmText\":true":",\"confirmText\":false";
+        if(save&&directTextChosen&&!confirmText)fields+=",\"directTextChosen\":true";
+        return fields;
+    }
     void eraseKey(){
         auto& key=input[1];
         if(!key.empty()){

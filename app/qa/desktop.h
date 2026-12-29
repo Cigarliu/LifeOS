@@ -169,9 +169,10 @@ static void qaStep(){
             snap("ask-greeting");
             ensure(hasHit("ask/copy")&&!hasHit("ask/trace")&&!hasHit("ask/ref0")&&!hasHit("ask/suggest0"),"plain answer without search traces or suggestions");
             model.act("ask/new");model.setDraft(L"刚才在哪看到 needle？");model.act("ask/send");
-            reply(R"("state":"confirm","model":"验收样例","text":"本次问题将发给 example.invalid。若模型调用工具，可能发送匹配的应用名和文字。不会发送截图。是否继续？")");
+            reply(R"("state":"confirm","model":"验收样例","canRemember":true,"text":"将问题发往 https://example.invalid。模型可按需读取授权范围内最多 12 条应用和文字摘录。不发送截图。是否继续？")");
             ensure(model.chatState=="confirm","Ask explicit permission");snap("ask-permission");
-            model.act("ask/allow");
+            ensure(hasHit("ask/remember")&&hasHit("ask/allow")&&hasHit("ask/stop"),"distinct choices for text");
+            model.act("ask/remember");
             reply("\"state\":\"done\",\"model\":\"验收样例\",\"text\":\"在记事本里找到了 needle。点击下方时刻可以回到原画面。\",\"searched\":true,\"searches\":2,\"keyword\":\"needle\",\"refs\":[{\"lane\":0,\"at\":"+std::to_string(model.pos)+",\"app\":\"notepad\",\"text\":\"验收记录 · needle\"}]");
             ensure(model.turn()&&model.turn()->refs.size()==1,"Ask source");snap("ask-answer");
             ensure(hasHit("ask/ref0")&&hasHit("ask/trace")&&!hasHit("cfg/open"),"clickable source after tool use");
@@ -182,11 +183,20 @@ static void qaStep(){
             configuration(R"({"type":"modelConfig","enabled":true,"base":"https://example.invalid/v1","model":"example-vision","hasKey":true,"tools":true,"vision":true,"thinking":true,"effort":"high","context":262144,"output":65536})");
             ensure(model.provider.input[1].empty(),"no saved key in screenshot");
             snap("model-editor");
+            ensure(hasHit("cfg/enabled")&&hasHit("cfg/confirmText"),"independent model and confirmation switches");
+            model.act("cfg/confirmText");snap("model-direct");
+            ensure(model.provider.enabled&&!model.provider.confirmText&&model.provider.directTextChosen,"text direct mode keeps Ask enabled");
             model.act("cfg/list");
             configuration("{\"type\":\"modelResult\",\"id\":"+std::to_string(model.providerId)+",\"ok\":true,\"models\":[\"example-local\",\"example-vision\",\"example-tools\"]}");
             snap("model-list");model.act("cfg/choice1");
             model.act("cfg/effort");snap("model-effort");model.act("esc");model.act("esc");model.act("esc");
             model.act("ask/image");ensure(model.chatImage,"explicit attachment");snap("ask-image");
+            model.setDraft(L"帮我看一下这张图");model.act("ask/send");
+            reply(R"("state":"confirm","model":"验收样例","canRemember":false,"text":"将问题和所选屏幕的一张完整画面发往 https://example.invalid。多轮工具调用可能重发这张图。是否继续？")");
+            snap("ask-image-permission");
+            ensure(!hasHit("ask/remember")&&hasHit("ask/allow")&&hasHit("ask/stop"),"image has no persistent approval");
+            model.act("ask/stop");
+            ensure(model.chatEditing()&&model.chatDraft==L"帮我看一下这张图","decline returns to editable draft");
             model=std::move(restore);displays[0]=restoreDisplay;
             parityRendering=false;isolated=previousIsolated;
         }

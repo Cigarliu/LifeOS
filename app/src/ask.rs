@@ -64,6 +64,7 @@ impl Endpoint {
             thinking: false,
             effort: "auto".into(),
             enabled: true,
+            confirm_text: true,
         })
     }
 }
@@ -75,12 +76,21 @@ pub fn revoke() {
         *g = None;
     }
 }
+fn confirm_before_send(v: &Value, ep: &Endpoint) -> bool {
+    ep.profile.confirm_text || v["image"] == true
+}
 fn authorize(v: &Value, ticket: u64, ep: &Endpoint) -> Res<()> {
     let mut normalized = v.clone();
     normalized["consent"] = Value::Null;
+    normalized["rememberText"] = Value::Null;
     normalized["askRevision"] = Value::Null;
-    normalized["_capabilities"] = json!([ep.profile.tools, ep.profile.vision]);
+    normalized["_capabilities"] =
+        json!([ep.profile.tools, ep.profile.vision, ep.profile.confirm_text]);
     let mut pending = GRANT.lock().map_err(|_| "请重新提问")?;
+    if v["rememberText"] == true && (v["consent"] != true || v["image"] == true) {
+        *pending = None;
+        return Err("请单独确认本次发送。".into());
+    }
     if v["consent"] == true {
         match pending.take() {
             Some((rev, payload, url, model))
@@ -94,6 +104,10 @@ fn authorize(v: &Value, ticket: u64, ep: &Endpoint) -> Res<()> {
             _ => Err("问题或配置已改变，请重新提问并确认".into()),
         }
     } else {
+        if !confirm_before_send(v, ep) {
+            *pending = None;
+            return Ok(());
+        }
         *pending = Some((
             ticket,
             normalized,
@@ -609,7 +623,7 @@ fn run(s: &Search, ep: Option<Endpoint>, v: &Value, progress: impl Fn(&str)) -> 
         return Err("请输入 1 至 1500 字的问题".into());
     }
     if let Some(ep) = ep {
-        if v["consent"] != true {
+        if v["consent"] != true && confirm_before_send(v, &ep) {
             let attachment = match media_time(s, v, &ep)? {
                 Some(t) => format!(
                     "将发送屏幕 {} 在 {} 的一张完整画面。多轮工具调用可能重发这张图。",
@@ -635,7 +649,7 @@ fn run(s: &Search, ep: Option<Endpoint>, v: &Value, progress: impl Fn(&str)) -> 
                 format!("和最近 {paired} 轮问答摘录")
             };
             return Ok(
-                json!({"state":"confirm","model":ep.profile.model,"text":format!("将问题{conversation}发往 {}。{access}{attachment}{caution}是否继续？",ep.origin)}),
+                json!({"state":"confirm","canRemember":v["image"]!=true,"model":ep.profile.model,"text":format!("将问题{conversation}发往 {}。{access}{attachment}{caution}",ep.origin)}),
             );
         }
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -698,6 +712,9 @@ pub fn launch(
                         return Err("已取消".into());
                     }
                     authorize(&v, ticket, ep)?;
+                    if v["rememberText"] == true {
+                        crate::model_config::remember_text(&root, &ep.profile, current)?;
+                    }
                 }
                 run(&s, profile, &v, |status| {
                     send(json!({"state":"working","text":status}))
@@ -718,6 +735,7 @@ mod tests {
         io::{BufRead, BufReader, Read, Write},
         net::{TcpListener, TcpStream},
     };
+    static CONSENT_TEST: Mutex<()> = Mutex::new(());
     struct Fixture(Search, Archive);
     fn fixture() -> Fixture {
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -847,6 +865,7 @@ mod tests {
     }
     #[test]
     fn explicit_picture_consent_is_one_shot_and_cannot_change_target() {
+        let _guard = CONSENT_TEST.lock().unwrap();
         let f = fixture();
         let mut ep = Endpoint::new(
             "http://127.0.0.1:8080/v1".into(),
@@ -1004,6 +1023,81 @@ mod tests {
             json!({"role":"assistant","tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
             "tool_calls",
         )
+    }
+    #[test]
+    fn remember_once_then_text_goes_straight_to_the_provider_after_reload() {
+        let _guard = CONSENT_TEST.lock().unwrap();
+        let f = fixture();
+        let root = f.0.path.with_extension("profile");
+        std::fs::create_dir(&root).unwrap();
+        let (ep, server) = provider(
+            true,
+            vec![reply("一次"), reply("记住"), reply("追问"), reply("继续")],
+        );
+        let save = |confirm: bool| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            crate::model_config::handle(
+                &root,
+                &json!({"cmd":"modelSave","enabled":true,
+                "base":ep.profile.base,"model":ep.profile.model,"tools":true,
+                "vision":true,"confirmText":confirm}),
+                move |v| tx.send(v).unwrap(),
+            );
+            let view = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(view["type"], "modelSaved");
+            assert_eq!(view["confirmText"], confirm);
+        };
+        let ask = |n: u64, question: &str, consent: bool, remember: bool, image: bool| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let v = json!({"id":1,"q":question,"lane":0,"scope":"all","at":2400,"image":image,
+                 "askRevision":n,"consent":consent,"rememberText":remember});
+            launch(
+                root.clone(),
+                f.0.path.clone(),
+                v,
+                3999,
+                Arc::new(AtomicU64::new(n)),
+                move |v| {
+                    if v["state"] != "working" {
+                        let _ = tx.send(v);
+                    }
+                },
+            )
+            .unwrap();
+            rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        };
+        save(true);
+        let first = ask(1, "问题一", false, false, false);
+        assert_eq!(first["state"], "confirm");
+        assert_eq!(first["canRemember"], true);
+        assert_eq!(ask(2, "问题一", true, false, false)["text"], "一次");
+        assert!(crate::model_config::read(&root).unwrap().confirm_text);
+        assert_eq!(ask(3, "问题二", false, false, false)["state"], "confirm");
+        assert_eq!(ask(4, "问题二", true, true, false)["text"], "记住");
+        assert!(!crate::model_config::read(&root).unwrap().confirm_text);
+        assert_eq!(ask(5, "再详细点", false, false, false)["text"], "追问");
+        assert_eq!(ask(6, "新的对话", false, false, false)["text"], "继续");
+        let image = ask(7, "看一下", false, false, true);
+        assert_eq!(image["state"], "confirm");
+        assert_eq!(image["canRemember"], false);
+        assert_eq!(ask(8, "看一下", true, true, true)["state"], "error");
+        assert_eq!(ask(9, "无待确认", true, false, false)["state"], "error");
+        save(true);
+        assert_eq!(ask(10, "重新确认", false, false, false)["state"], "confirm");
+        revoke();
+        assert_eq!(ask(11, "重新确认", true, true, false)["state"], "error");
+        assert!(crate::model_config::read(&root).unwrap().confirm_text);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        for (req, q) in requests
+            .iter()
+            .zip(["问题一", "问题二", "再详细点", "新的对话"])
+        {
+            assert!(req["messages"].to_string().contains(q));
+            assert!(!req.to_string().contains("rememberText"));
+        }
+        f.close();
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn yoagent_accepts_plain_answers_with_or_without_tools_and_without_an_archive() {

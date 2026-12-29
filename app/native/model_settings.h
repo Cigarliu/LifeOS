@@ -10,6 +10,8 @@ void Model::providerFocus(int field){
 }
 void Model::providerChanged(){
     auto& c=provider;
+    // Never carry a saved direct-send preference to a different provider.
+    if(c.field>=0&&c.field<=2)c.resetConfirmation();
     if(c.field==0){
         // Once the destination changes, never forward an old (including
         // environment-supplied) credential, even if the user changes it back.
@@ -50,6 +52,7 @@ void Model::providerMessage(const Json& j){
         c.input[0]=wide(j["base"].str());c.input[2]=wide(j["model"].str());
         c.input[3]=std::to_wstring(j["context"].num(32768));c.input[4]=std::to_wstring(j["output"].num(2048));
         c.hasKey=j["hasKey"].boolean();c.enabled=j["enabled"].boolean();
+        c.confirmText=j["confirmText"].boolean(true);
         c.env=j["env"].boolean();c.tools=j["tools"].boolean(true);
         c.vision=j["vision"].boolean();c.thinking=j["thinking"].boolean();
         for(int n=0;n<6;++n)if(j["effort"].str()==efforts[n])c.effort=n;
@@ -107,15 +110,21 @@ void Model::providerAction(const string& action){
     if(action.starts_with("choice")){
         int n=itemIndex(action,6);
         if(popup=="models"&&n>=0&&n<int(c.models.size())){
+            if(c.input[2]!=c.models[n])c.resetConfirmation();
             c.input[2]=c.models[n];providerFocus(2);
         }else if(popup=="effort"&&n>=0&&n<6)c.effort=n;
         else return;
     }else if(action=="remove"){
+        c.resetConfirmation();
         c.eraseKey();c.clearKey=true;c.hasKey=false;c.models.clear();
         c.note(L"保存后移除密钥。");
     }else if(action=="enabled")c.enabled=!c.enabled;
-    else if(action=="tools")c.tools=!c.tools;
-    else if(action=="vision")c.vision=!c.vision;
+    else if(action=="confirmText"){
+        c.confirmText=!c.confirmText;
+        c.directTextChosen=!c.confirmText;
+    }
+    else if(action=="tools"){c.tools=!c.tools;c.resetConfirmation();}
+    else if(action=="vision"){c.vision=!c.vision;c.resetConfirmation();}
     else if(action=="thinking")c.thinking=!c.thinking;
     else if(action.starts_with("size")){
         int choice=itemIndex(action,4);if(choice<0||choice>=8)return;
@@ -131,6 +140,7 @@ void Model::providerAction(const string& action){
         auto tf=[](bool flag){return flag?"true":"false";};
         string args="\"id\":"+std::to_string(++providerId)+",\"base\":"+quote(utf(c.input[0]))+
             ",\"model\":"+quote(utf(c.input[2]))+",\"enabled\":"+tf(c.enabled)+
+            c.confirmationFields(action=="save")+
             ",\"clearKey\":"+tf(c.clearKey&&c.input[1].empty())+",\"tools\":"+tf(c.tools)+
             ",\"vision\":"+tf(c.vision)+",\"thinking\":"+tf(c.thinking)+",\"effort\":"+quote(efforts[c.effort])+
             ",\"context\":"+std::to_string(context)+",\"output\":"+std::to_string(output)+

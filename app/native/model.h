@@ -802,6 +802,7 @@ void Model::act(string op,int64_t n){
             if(sheet=="settings"){days=originalDays;gib=originalGib;}
             sheet="-";field=-1;scroll=0;
         }else if(large)large=false;
+        else if(chatOpen&&chatState=="confirm"&&chatPop.empty())cancelAsk();
         else if(saved.valid){
             sheet=saved.app.empty()?"search":"filter";
             query=std::move(saved.query);caret=std::min(saved.caret,query.size());

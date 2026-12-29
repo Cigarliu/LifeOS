@@ -5,7 +5,7 @@ struct AskTurn {
     int scope=0,lane=2,pick=-1,searches=0;
     int64_t at=0,issued=0,revision=0;
     vector<Result> refs;
-    bool follow=false,done=false,image=false,searched=false;
+    bool follow=false,done=false,image=false,searched=false,canRemember=false;
 };
 using Conversation=vector<AskTurn>;
 vector<Conversation> chats;
