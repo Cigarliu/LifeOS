@@ -44,7 +44,7 @@ summary{cursor:pointer;font-weight:600}summary span{font-weight:400;margin-left:
 <div class="line" id="numbers"></div><p id="caption"></p>
 <small>拖动中线或按左右键对比。橙点标出需要复核的场景。数字来自原始像素，报告为减小体积嵌入了 JPEG 预览。原始 PNG 位于同目录的 A、B、C 子目录。</small>
 </section>
-<section><div><h2>性能与资源</h2><span class="weak end">每组使用相同输入，越低越好，吞吐除外</span></div>
+<section><div><h2>性能与资源</h2><span class="weak end">每组使用相同输入，耗时越低越好，更新频率越高越好</span></div>
 <div class="table"><table id="metrics"></table></div><div id="path"></div></section>
 <section><div><h2>交互与帧校验</h2><span id="result" class="end pill"></span></div>
 <div id="checks"></div><p id="errors"></p>
@@ -52,7 +52,7 @@ summary{cursor:pointer;font-weight:600}summary span{font-weight:400;margin-left:
 </section>
 <details open><summary>测试范围与判定规则</summary>
 <p>A 使用 0.4.5 的内嵌界面与 JPEG / Base64 传输。B 保留同一套 WebView2 控件，视频通过 DirectComposition 底层显示，截图由 WebView2 透明层和实际视频渲染目标合成。C 通过 Direct2D 和 DirectWrite 绘制矢量控件并用 DirectComposition 显示。三组共享同一 Media Foundation 解码器实现。显示素材来自合成短片循环，包含屏幕编号和帧号。</p>
-<p>原生首绘与就绪各计一次，从创建测试窗口开始。就绪包括解码和渲染提交。随机定位清空图片或纹理缓存，按真实 IDR 到目标帧解码 20 次。连续拖动双屏 40 步，每步前进 2 秒。计时至渲染器确认并调用 DwmFlush，包含消息往返。吞吐为顺序完成的双屏更新频率，不能直接代表显示器实刷 FPS。CPU 是定位与拖动区间的整机归一化进程树均值。工作集和专用显存为抽样峰值，工作集可能重复计入共享页。缺失值显示为横线。</p>
+<p>原生首绘与就绪各计一次，从创建测试窗口开始。就绪包括解码和渲染提交。随机定位清空图片或纹理缓存，按真实 IDR 到目标帧解码 20 次。连续拖动双屏 40 步，每步前进 2 秒。计时至渲染器确认并调用 DwmFlush，包含消息往返。吞吐为顺序完成的双屏更新频率，不能直接代表显示器实刷 FPS。另在 60× 回放约 1.7 秒，记录每秒 UI 更新、两屏均换帧的频率和 UI 最长间隔。A/B 统计动画帧回调与图像就绪，C 统计原生绘制及合成提交，均非物理上屏时间。CPU 是定位与拖动区间的整机归一化进程树均值。工作集和专用显存为抽样峰值，工作集可能重复计入共享页。缺失值显示为横线。</p>
 <p>视觉筛查采用 8 × 8 亮度 SSIM。全图要求 ≥ 0.94，平均 RGB 绝对误差 ≤ 8，顶部与重点区域 SSIM 均 ≥ 0.90，重点区域通道平均误差大于 24 的像素占比 ≤ 8%。任一场景或交互失败都阻止替换。通过截图筛查后仍需对照动画、键鼠与中文输入体验。</p>
 <p>本实验固定 1440 × 900 画布，读取内存中的两路 1080p 素材，未访问个人历史、真实屏幕、OCR、托盘或系统设置。C 验证所列场景的原生实现，界面布局在构建时从 0.4.5 提取为矢量部件。真实键盘输入法、全局热键注册、后台功耗和完整产品包大小需另测。GPU 路径按实际纹理处理计数，无法据此证明视频解码引擎使用率。</p>
 </details>
@@ -74,10 +74,10 @@ $('summary').innerHTML='<strong>'+(passC?'C 通过当前场景筛查':'C 暂不�
 const p95=rows.map(r=>pct(r.seek,.95));
 $('cards').innerHTML=rows.map((r,i)=>'<article style="--c:'+colors[i]+';--t:'+colors[i]+'14"><div class="row"><span class="letter">'+letters[i]+'</span>'+names[i]+'<small class="end">定位 P95</small></div><b>'+f(p95[i])+' <sub>ms</sub></b><div class="track"><i style="width:'+Math.min(100,(p95[i]||0)*100/Math.max(1,...p95.filter(Number.isFinite)))+'%"></i></div><div class="row"><small>就绪 '+f(r.ready,0)+' ms</small><small class="end">视觉 '+(views.length-issues(i).length)+' / '+views.length+'</small></div></article>').join('');
 const items=[
- ['原生首绘','first','ms'],['首帧就绪','ready','ms'],['随机定位 P50',r=>pct(r.seek,.50),'ms'],['随机定位 P95',r=>pct(r.seek,.95),'ms'],['双屏拖动 P95',r=>pct(r.drag,.95),'ms'],['双屏更新吞吐','hz','次/s'],['进程树 CPU','cpu','%',2],['工作集峰值','ws','MiB'],['私有提交峰值','commit','MiB'],['专用显存峰值','vram','MiB'],['进程数峰值','processes','',0],['解码与取帧总耗时','decode','ms'],['CPU 格式转换与传输准备','transfer','ms'],['Base64 画面传输量',r=>r.base64/1048576,'MiB',2],['D3D11 视频处理','direct','帧',0],['系统内存路径','staged','帧',0],['画面缓存命中','cache','次',0]];
+ ['原生首绘','first','ms'],['首帧就绪','ready','ms'],['随机定位 P50',r=>pct(r.seek,.50),'ms'],['随机定位 P95',r=>pct(r.seek,.95),'ms'],['双屏拖动 P95',r=>pct(r.drag,.95),'ms'],['双屏更新吞吐','hz','次/s'],['播放时 UI 更新','playHz','次/s'],['双屏画面共同更新','playVideo','次/s'],['播放最长 UI 间隔','gap','ms'],['进程树 CPU','cpu','%',2],['工作集峰值','ws','MiB'],['私有提交峰值','commit','MiB'],['专用显存峰值','vram','MiB'],['进程数峰值','processes','',0],['解码与取帧总耗时','decode','ms'],['CPU 格式转换与传输准备','transfer','ms'],['Base64 画面传输量',r=>r.base64/1048576,'MiB',2],['D3D11 视频处理','direct','帧',0],['系统内存路径','staged','帧',0],['画面缓存命中','cache','次',0]];
 $('metrics').innerHTML='<thead><tr><th>指标</th>'+names.map((n,i)=>'<th>'+letters[i]+' · '+n+'</th>').join('')+'</tr></thead><tbody>'+items.map(([label,k,unit,d],j)=>{
  const vals=rows.map(r=>typeof k==='string'?r[k]:k(r));
- const best=(k==='hz'?Math.max:Math.min)(...vals.filter(v=>v>=0));
+ const best=(['hz','playHz','playVideo'].includes(k)?Math.max:Math.min)(...vals.filter(v=>v>=0));
  return '<tr><td>'+label+'</td>'+vals.map(v=>'<td class="'+(j<10&&best===v&&!flag?'good':'')+'">'+f(v,d)+(v>=0?' '+unit:'')+'</td>').join('')+'</tr>'
 }).join('')+'</tbody>';
 $('path').innerHTML=rows.map((r,i)=>'<div>'+letters[i]+' · '+safe(r.decoder||'无解码结果')+(r.fallback?' · '+safe(r.fallback):'')+(r.partial?' · 进程采样不完整':'')+'</div>').join('');

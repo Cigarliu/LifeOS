@@ -35,6 +35,7 @@ html,body,#shell,#shell.enlarge,#stage .canvasBox,#hits .canvasBox,.canvasBox im
 #stage .canvasBox,.hit .canvasBox{background:transparent!important;box-shadow:none!important}
 </style>''')
 plane=swap(plane,"im.src='data:image/jpeg;base64,'+data.image;",'''im.src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";''')
+plane=swap(plane,'const originMs=', 'window.composed=true;const originMs=')
 write(out/'b.html',plane)
 qa=src(app/'qa/fixture.js')
 art=qa[qa.index(" const history="):qa.index(" const images=")]

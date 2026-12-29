@@ -2,7 +2,7 @@ using Rect=D2D1_RECT_F;
 using Color=D2D1_COLOR_F;
 static Rect rect(float x,float y,float w,float h){return {x,y,x+w,y+h};}
 static Color color(unsigned v){return {float(v>>24)/255.f,float(v>>16&255)/255.f,float(v>>8&255)/255.f,float(v&255)/255.f};}
-struct Slot {int lane=0,n=0,small=0;Rect r{};float radius=0;};
+struct Slot {int lane=0,n=0,isThumb=0;Rect r{};float radius=0;};
 struct Shape {
  char kind='?';Rect r{};string id;wstring value;
  float radius=0,stroke=0,font=0;int weight=0;unsigned fill=0,edge=0;
@@ -161,7 +161,7 @@ struct Surface {
      if(k=='H')s>>item.id;
      if(k=='S')s>>item.radius;
      if(k=='R')s>>item.radius>>std::hex>>item.fill>>std::dec>>item.stroke;
-     if(k=='V'){item.slot.r=item.r;s>>item.slot.radius>>item.slot.lane>>item.slot.n>>item.slot.small;}
+     if(k=='V'){item.slot.r=item.r;s>>item.slot.radius>>item.slot.lane>>item.slot.n>>item.slot.isThumb;}
      if(k=='T'){
       s>>item.font>>item.weight>>std::hex>>item.fill>>std::dec>>item.id;
       string t;std::getline(s,t);item.value=wide(t.size()?t.substr(1):"");
@@ -191,7 +191,7 @@ struct Surface {
    dc->DrawTextLayout({r.left,r.top},layout.Get(),brush(fill));
  }
  void video(Slot a){
-   auto& f=film.get(a.lane,a.n,a.small!=0);
+   auto& f=film.get(a.lane,a.n,a.isThumb!=0);
    auto pic=bitmap(f.surface.Get());
    if(a.radius>0)shadow(a.r,a.radius);
    D2D1_ROUNDED_RECT rr{a.r,a.radius,a.radius};
@@ -248,7 +248,7 @@ struct Surface {
      if(hover==a.id)round(r,10,0x3377ff25);
     }else if(a.kind=='V'){
      auto slot=a.slot;
-     if(!slot.small){slot.n=model.pos/2;if(model.large)slot.lane=model.lane;}
+     if(!slot.isThumb){slot.n=model.pos/2;if(model.large)slot.lane=model.lane;}
      video(slot);
     }else if(a.kind=='T'){
      auto t=a.value;

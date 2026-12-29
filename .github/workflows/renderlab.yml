@@ -39,6 +39,8 @@ jobs:
         run: |
           cargo fmt --check
           if ($LASTEXITCODE) {exit 1}
+          cargo test --locked
+          if ($LASTEXITCODE) {exit 1}
           cargo build --release --locked
           if ($LASTEXITCODE) {exit 1}
           Copy-Item target/release/lifeos-renderlab.exe stage/LifeOS-RenderLab.exe
@@ -51,6 +53,36 @@ jobs:
             Get-Content $f | Where-Object {$_ -notmatch '^(shot|check|seek|drag)\s'}
           }
           exit $status
+      - name: Inspect all screenshots and operate offline report in Edge
+        run: python verify.py
+      - name: Assemble and check the portable bundle
+        run: |
+          New-Item -ItemType Directory -Path out
+          $files = '0.h264','1.h264','0.hevc','1.hevc','a.html','b.html','ui.vec','actions.txt','LifeOS-RenderLab.exe'
+          foreach ($f in $files) {Copy-Item "stage/$f" out}
+          Copy-Item RUN.cmd,Inspect-C.cmd,README-zh.md out
+          $env:GITHUB_SHA | Set-Content out/COMMIT.txt -Encoding ascii
+          Get-ChildItem out -File | ForEach-Object { (Get-FileHash $_).Hash.ToLower() + '  ' + $_.Name } | Set-Content sums.txt -Encoding ascii
+          Move-Item sums.txt out/SHA256SUMS
+          if ((Get-ChildItem out).Count -ne 14) {throw "Unexpected payload"}
+          if ((Get-Item out/LifeOS-RenderLab.exe).Length -gt 5MB) {throw "Size budget exceeded"}
+          Copy-Item -Recurse out broken
+          Add-Content broken/actions.txt 'corruption test'
+          $p = Start-Process "$PWD/broken/LifeOS-RenderLab.exe" -ArgumentList '--ci' -Wait -PassThru
+          if ($p.ExitCode -eq 0 -or (Test-Path broken/evidence)) { throw 'Invalid input accepted' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LifeOS-RenderLab-0.4.5-Windows-x64
+          path: tools/renderlab/out/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: RenderLab-Report
+          path: |
+            tools/renderlab/stage/evidence/*.html
+            tools/renderlab/stage/evidence/*.json
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -58,6 +90,4 @@ jobs:
           path: |
             tools/renderlab/stage/evidence/*/events.tsv
             tools/renderlab/stage/evidence/*/*.png
-            tools/renderlab/stage/evidence/*.html
-            tools/renderlab/stage/evidence/*.json
           if-no-files-found: warn

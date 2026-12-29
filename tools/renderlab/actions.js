@@ -29,12 +29,31 @@ async function settle(){
  if(!welcome.hidden)return;
  if(!images.length)throw Error('no visible frame')
 }
+async function playback(){
+ const clock=()=>performance.now(),start=clock(),t=pos;
+ let last=start,gap=0,updates=0,ticks=0,prev=[$('first').dataset.at,$('second').dataset.at];
+ keyLab(' ');
+ if(!playing)throw Error('space did not start playback');
+ while(clock()-start<1700){
+   await rafLab();
+   let now=clock();gap=Math.max(gap,now-last);last=now;ticks++;
+   const boxes=[$('first'),$('second')],stamps=boxes.map(e=>e.dataset.at);
+   if(boxes.every((el,i)=>stamps[i]&&stamps[i]!==prev[i]&&el.firstChild?.complete)){
+     updates++;prev=stamps;
+     if(window.composed)sendHost('plane '+signature()+' '+layers())
+   }
+ }
+ keyLab(' ');
+ if(playing||pos<=t)throw Error('invalid playback state');
+ sendHost('motion '+[ticks,updates,last-start,gap,pos-t].join(' '));
+}
 async function operate(op,n=0){
  switch(op){
  case 'tab':keyLab('Tab');break;
  case 'backtab':keyLab('Tab',{shiftKey:true});break;
  case 'esc':keyLab('Escape');break;
  case 'space':keyLab(' ');break;
+ case 'motion':await playback();break;
  case 'seek':go(originMs/1000+n);break;
  case 'slide':{
    const x0=innerWidth/2;

@@ -10,6 +10,7 @@
 #include <wincodec.h>
 #include <mfapi.h>
 #include <pdh.h>
+#include <pdhmsg.h>
 #include <psapi.h>
 #include <bcrypt.h>
 #include <roapi.h>

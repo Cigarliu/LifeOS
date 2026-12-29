@@ -149,6 +149,24 @@ struct Lab {
    metric("cpu",cpu0<0||cpu1<cpu0?-1:(cpu1-cpu0)*100/std::max(1.,t1-t)/GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
    metric("wall",t1-t);stats.sample(true);
    run("seek",600);
+   if(group=='C'){
+     model.act("space");
+     double start=ms(),last=start,gap=0,elapsed=0,position=model.pos;
+     int ticks=0,video=0;
+     while(elapsed<1700){
+       int previous=model.pos/2;
+       position+=model.rate*std::min(.14,(ms()-last)/1000.);
+       last=ms();
+       model.move(int(position));surface.native();present();ticks++;
+       video+=previous!=model.pos/2;
+       gap=std::max(gap,ms()-last);elapsed=ms()-start;
+     }
+     model.act("space");
+     ensure(!model.playing&&model.pos>600,"native playback");
+     metric("playHz",1000.*ticks/elapsed);metric("playVideo",1000.*video/elapsed);
+     metric("gap",gap);metric("advance",position-600);
+   }else run("motion",0);
+   run("seek",600);
  }
  void inspect(){
    double previous=ms(),base=0;

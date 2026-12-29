@@ -40,12 +40,17 @@ struct Browser {
    auto& f=film.get(m,n,thumb!=0);
    auto json=L"{\"type\":\"frame\",\"id\":"+std::to_wstring(id)+L",\"index\":"+std::to_wstring(n)+L",\"image\":\""+(group=='A'?wide(f.jpeg):L"plane")+L"\"}";
    OK(view->PostWebMessageAsJson(json.c_str()));
-  }else if(op=="ack"){
+  }else if(op=="motion"){
+   int ticks,video;double elapsed,gap,distance;
+   ensure(bool(s>>ticks>>video>>elapsed>>gap>>distance)&&elapsed>0&&distance>0,"playback");
+   metric("playHz",1000.*ticks/elapsed);metric("playVideo",1000.*video/elapsed);
+   metric("gap",gap);metric("advance",distance);
+  }else if(op=="ack"||op=="plane"){
    int clear;ensure(bool(s>>status>>clear),"incomplete state");
    if(group=='B'){
     vector<Slot> slots;
     Slot v;float x,y,w,h;
-    while(s>>v.lane>>v.n>>v.small>>x>>y>>w>>h>>v.radius){
+    while(s>>v.lane>>v.n>>v.isThumb>>x>>y>>w>>h>>v.radius){
       ensure(w>0&&h>0&&w<W*2&&h<H*2,"bad plane geometry");
       v.r=rect(x,y,w,h);slots.push_back(v);
     }
@@ -53,7 +58,7 @@ struct Browser {
     ensure(welcome||!slots.empty(),"missing DComp video layout");
     surface.hybrid(slots,!clear,welcome);
    }
-   waiting=false;
+   if(op=="ack")waiting=false;
   }else if(op=="error")throw std::runtime_error(p.substr(0,240));
  }
  void dispatch(){

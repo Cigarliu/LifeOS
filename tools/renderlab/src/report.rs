@@ -197,6 +197,7 @@ pub fn write(root: &Path, hevc: bool, ci: bool) -> io::Result<bool> {
     for (i, row) in rows.iter_mut().enumerate() {
         let valid = row["done"] == 1.0
             && row["miss"] == 0.0
+            && row["advance"].as_f64().unwrap_or(0.0) > 0.0
             && row["check"].as_array().unwrap().len() == expected
             && row["seek"].as_array().unwrap().len() == 20
             && row["drag"].as_array().unwrap().len() == 40
