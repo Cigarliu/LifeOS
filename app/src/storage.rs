@@ -121,7 +121,7 @@ pub fn relocate(root: &Path, current: &mut PathBuf, db: &mut Archive, dir: &Path
         if !ok {
             return Err("未能验证新库".into());
         }
-        for table in ["frames", "words", "stars", "apps", "options"] {
+        for table in ["frames", "words", "stars", "apps", "options", "breaks"] {
             let count = format!("SELECT COUNT(*) FROM {table}");
             if db.db.one(&count, &[])? != copy.db.one(&count, &[])? {
                 return Err("历史记录数量不一致".into());

@@ -62,7 +62,7 @@ void tray(bool add=false,const wchar_t* balloon=nullptr){
     icon.hWnd=host; icon.uID=1;icon.uCallbackMessage=TRAY;
     icon.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;
     icon.hIcon=glyph(paused||failed||open||locked||authorizing);
-    wcscpy_s(icon.szTip,authorizing?L"LifeOS · 正在等待无边框授权，采集暂停":failed?L"LifeOS · 采集异常，请打开硬件诊断":
+    wcscpy_s(icon.szTip,authorizing?L"LifeOS · 等待记录方式确认，采集暂停":failed?L"LifeOS · 采集异常，请打开硬件诊断":
         paused?L"LifeOS · 已暂停":open||locked?L"LifeOS · 暂停采集":L"LifeOS · 自动记录中 · Ctrl+Alt+Space");
     if(balloon){
         icon.uFlags|=NIF_INFO;
@@ -271,7 +271,18 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
         // Keep the native system dialog in front of the full-screen overlay.
         if(open)dismiss();
         authorizing=true;tray();
-        dialogOpen=true; border_dialog(unsigned(a),b!=0,consent); dialogOpen=false;
+        dialogOpen=true;
+        if(b==2){
+            const int answer=MessageBoxW(nullptr,
+                L"是否使用 DXGI 桌面复制记录本机活动屏幕？\n\n"
+                L"是 · DDA 记录所有活动屏幕，不显示 WGC 黄边。\n"
+                L"否 · 选择 WGC 记录，并保留系统边框。\n"
+                L"取消 · 不开始记录。\n\n"
+                L"历史和文字索引仅保存在本机。托盘图标持续提示，Ctrl + Alt + P 可暂停或恢复。",
+                L"LifeOS · 选择记录方式",MB_YESNOCANCEL|MB_ICONQUESTION|MB_DEFBUTTON3|MB_SETFOREGROUND|MB_TOPMOST);
+            consent(0,answer==IDYES?3:answer==IDNO?2:0);
+        }else border_dialog(unsigned(a),b!=0,consent);
+        dialogOpen=false;
         return 0;
     }
     case WM_APP+8:{

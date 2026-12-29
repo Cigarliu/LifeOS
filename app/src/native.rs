@@ -19,9 +19,15 @@ extern "C" {
     fn process_ms() -> f64;
     fn texture_new(p: P, w: i32, h: i32) -> P;
     fn texture_free(t: P);
-    fn desk_open_with_access(
+    fn shares_display(device: P, lane: i32) -> i32;
+    fn gpu_copy(device: P) -> f64;
+    fn capture_metrics(h: P, i: i32, out: *mut u64);
+    fn duplicate_take(h: P, i: i32, tex: P, e: *mut u8, cap: i32) -> i32;
+    fn capture_open(
         dev: P,
+        second: P,
         ci: i32,
+        path: i32,
         dims: *mut i32,
         granted: i32,
         states: *mut i32,
@@ -103,14 +109,26 @@ impl Device {
         if warp && !cfg!(test) {
             return Err("WARP only allowed in tests".into());
         }
+        Self::create(warp as i32)
+    }
+    pub fn for_display(lane: i32) -> Res<Self> {
+        Self::create(2 + lane)
+    }
+    pub fn shares(&self) -> bool {
+        unsafe { shares_display(self.p.0, 1) != 0 }
+    }
+    pub fn copy_peak(&self) -> f64 {
+        unsafe { gpu_copy(self.p.0) }
+    }
+    fn create(mode: i32) -> Res<Self> {
         let (mut d, mut mf, mut e) = (null_mut(), 0, [0; 1024]);
         let p = own(
-            unsafe { platform_open(warp as i32, &mut d, &mut mf, e.as_mut_ptr(), 1024) },
+            unsafe { platform_open(mode, &mut d, &mut mf, e.as_mut_ptr(), 1024) },
             platform_close,
             &e,
         )
         .map_err(|s| format!("未找到支持 D3D11 视频的硬件适配器 · {s}"))?;
-        if d.is_null() || (!warp && mf != 1) {
+        if d.is_null() || (mode != 1 && mf != 1) {
             return Err("D3D11 / Media Foundation 初始化失败".into());
         }
         Ok(Self {
@@ -142,9 +160,16 @@ impl Texture {
 pub struct Desktop {
     h: Handle,
     pub sizes: Vec<Size>,
+    pub path: i32,
 }
 impl Desktop {
-    pub fn open(device: &Device, granted: bool, states: &mut [i32; 2]) -> Res<Self> {
+    pub fn open(
+        device: &Device,
+        secondary: Option<&Device>,
+        path: i32,
+        granted: bool,
+        states: &mut [i32; 2],
+    ) -> Res<Self> {
         *states = [0, 0];
         let single = match unsafe { monitors() } {
             1 => true,
@@ -154,9 +179,11 @@ impl Desktop {
         let (mut dims, mut e) = ([0; 4], [0; 1024]);
         let h = own(
             unsafe {
-                desk_open_with_access(
+                capture_open(
                     device.dev,
+                    secondary.map_or(null_mut(), |d| d.dev),
                     single as _,
+                    path,
                     dims.as_mut_ptr(),
                     granted as i32,
                     states.as_mut_ptr(),
@@ -176,7 +203,10 @@ impl Desktop {
                 return Err(format!("NV12 硬件编码需要偶数宽高，检测到 {w} × {h}"));
             }
         }
-        let s = Self { h, sizes };
+        let s = Self { h, sizes, path };
+        if path == 3 {
+            return Ok(s);
+        }
         let start = Instant::now();
         while unsafe { desk_ready(s.h.0) } != 1 {
             if start.elapsed() > Duration::from_secs(8) {
@@ -189,6 +219,11 @@ impl Desktop {
         }
         Ok(s)
     }
+    pub fn stats(&self, i: usize) -> [u64; 13] {
+        let mut stats = [0; 13];
+        unsafe { capture_metrics(self.h.0, i as _, stats.as_mut_ptr()) };
+        stats
+    }
     pub fn pump(&self, wait: i32) -> Res<()> {
         let mut e = [0; 1024];
         if unsafe { desk_pump(self.h.0, wait, e.as_mut_ptr(), 1024) } == 1 {
@@ -198,6 +233,22 @@ impl Desktop {
         }
     }
     pub fn take(&self, index: usize, tex: Rc<Texture>) -> Res<bool> {
+        if self.path == 3 {
+            let mut e = [0; 1024];
+            let start = Instant::now();
+            loop {
+                match unsafe {
+                    duplicate_take(self.h.0, index as _, tex.ptr(), e.as_mut_ptr(), 1024)
+                } {
+                    0 => return Ok(false),
+                    1 => return Ok(true),
+                    2 if super::cancelled() => return Err("已暂停".into()),
+                    2 if start.elapsed() < Duration::from_secs(4) => continue,
+                    2 => return Err("DDA 首帧超时，请检查显示器或选用 WGC".into()),
+                    _ => return Err(msg(&e)),
+                }
+            }
+        }
         let size = self.sizes[index];
         let mut mask = vec![0; (size.0 as usize).div_ceil(32) * (size.1 as usize).div_ceil(32)];
         let mut c = [0; 5];
@@ -484,7 +535,7 @@ pub(crate) mod integration {
         }
         let d = Device::open(true).unwrap();
         let mut states = [0; 2];
-        let desktop = Desktop::open(&d, false, &mut states).unwrap();
+        let desktop = Desktop::open(&d, None, 1, false, &mut states).unwrap();
         for value in &states[..desktop.sizes.len()] {
             assert_eq!(*value, 1, "default WGC must request a visible border");
         }

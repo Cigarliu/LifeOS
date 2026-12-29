@@ -52,5 +52,16 @@
  check(!document.querySelector('[data-act=requestBorder]'),'no duplicate requests');hideMenu();
  $('fit').click();check($('shell').classList.contains('enlarge'),'enlarge');$('fit').click();
  $('play').click();await delay(160);check(playing,'play');$('play').click();
+ const cut=1798556031321;
+ const row=(start,end,m)=>[start,end,m,'Code'];
+ load({...state,backend:3,runs:[row(cut-3000,cut,0),row(cut+2000,cut+5000,0),row(cut-3000,cut+5000,1)],times:[[cut-3000,cut+2000],[cut-3000]],gaps:[[cut,cut+2000,1]]});
+ setScreen(2);go(cut/1000);
+ check(await ready('second')&&$('first').querySelector('.gap')?.textContent.includes('回溯'),'only missing lane has gap');
+ $('first').querySelectorAll('.gap button')[0].click();
+ check(instant(pos)===cut-1&&await ready('first'),'one ms before cut');
+ go(cut/1000);$('first').querySelectorAll('.gap button')[1].click();
+ check(instant(pos)===cut+2000&&await ready('first'),'exact resume time');
+ preferences();check($('backend').value==='3'&&$('borderRow').hidden,'DDA preference');
+ $('help').hidden=true;
  original.postMessage('done');
 })().catch(e=>original.postMessage('QA: '+e.message));

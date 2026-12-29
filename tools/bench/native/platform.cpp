@@ -18,7 +18,17 @@
 #include <memory>
 #include "lab.h"
 using Microsoft::WRL::ComPtr;
+static bool has_display(IDXGIAdapter* a,int lane){
+    for(UINT i=0;;++i){
+        ComPtr<IDXGIOutput> out;
+        if(FAILED(a->EnumOutputs(i,&out)))return false;
+        DXGI_OUTPUT_DESC desc{};MONITORINFO mi{sizeof(mi)};
+        if(SUCCEEDED(out->GetDesc(&desc))&&desc.AttachedToDesktop&&
+           GetMonitorInfoW(desc.Monitor,&mi)&&int(!(mi.dwFlags&MONITORINFOF_PRIMARY))==lane)return true;
+    }
+}
 struct Platform{
+    double copy=-1.;
     ComPtr<ID3D11Device> d;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<IDXGIAdapter3> adapter;
@@ -35,10 +45,10 @@ struct Platform{
         adapter.Reset();context.Reset();d.Reset();
         if(com)RoUninitialize();
     }
-    bool setup(bool warp){
+    bool setup(int mode){
         com=SUCCEEDED(RoInitialize(RO_INIT_MULTITHREADED));
         mf=com&&SUCCEEDED(MFStartup(MF_VERSION,MFSTARTUP_FULL));
-        if(warp){
+        if(mode==1){
             gpu="WARP (software test device)";
             return SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&d,nullptr,&context));
@@ -53,6 +63,7 @@ struct Platform{
             if(FAILED(hr))break;
             DXGI_ADAPTER_DESC1 desc{};
             if(FAILED(a->GetDesc1(&desc))||(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE))continue;
+            if(mode>=2&&!has_display(a.Get(),mode-2))continue;
             if(FAILED(D3D11CreateDevice(a.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_VIDEO_SUPPORT,nullptr,0,
                 D3D11_SDK_VERSION,&d,nullptr,&context)))continue;
@@ -95,6 +106,7 @@ struct Platform{
             if(s.find(process)!=0)continue;
             auto val=a[i].FmtValue.doubleValue;
             v[3]=std::max(v[3],val);
+            if(s.find(L"engtype_Copy")!=s.npos)copy=std::max(copy,val);
             if(s.find(L"engtype_VideoEncode")!=s.npos)v[4]=std::max(v[4],val);
             if(s.find(L"engtype_VideoDecode")!=s.npos)v[5]=std::max(v[5],val);
         }
@@ -105,7 +117,7 @@ extern "C" void* platform_open(int warp,void** d,int* mf,char* name,int cap){
     *d=nullptr;*mf=0;
     try {
         auto p=std::make_unique<Platform>();
-        bool ok=p->setup(warp!=0);
+        bool ok=p->setup(warp);
         snprintf(name,cap,"%s",p->gpu.c_str());
         if(!ok)return nullptr;
         *mf=p->mf;*d=p->d.Get();
@@ -176,3 +188,6 @@ extern "C" void live_reset(Platform* p) {
     if(p->query) PdhCloseQuery(p->query);
     p->query=nullptr; p->counter=nullptr; p->last=0;
 }
+
+extern "C" int shares_display(Platform* p,int lane){return p->adapter&&has_display(p->adapter.Get(),lane);}
+extern "C" double gpu_copy(Platform* p){return p->copy;}

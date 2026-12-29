@@ -109,6 +109,8 @@ struct State {
     paused: bool,
     locked: bool,
     started: bool,
+    backend: i32,
+    picking: bool,
     diag: Value,
     error: String,
     retry: Instant,
@@ -131,6 +133,7 @@ impl State {
         let pref = db
             .db
             .one("SELECT v FROM options WHERE id=?", &[Border::key(package)])?;
+        let backend = db.db.one("SELECT v FROM options WHERE id=7", &[])?;
         let diag = json!({"系统":format!("Windows {} · x64",native::build()),"回放":"等待首次解码","版本":concat!(env!("CARGO_PKG_VERSION")," · ",env!("BUILD_ID"))});
         Ok(Self {
             border: Border::new(package, pref),
@@ -146,6 +149,11 @@ impl State {
             locked: false,
             paused,
             started: false,
+            backend: match backend {
+                1..=3 => backend as i32,
+                _ => 0,
+            },
+            picking: false,
             diag,
             error: String::new(),
             retry: Instant::now(),
@@ -160,13 +168,54 @@ impl State {
             )
         }
     }
-    fn stop(&mut self) {
-        if let Some(session) = self.record.take() {
+    fn interrupt(&mut self, reason: i64) {
+        let at = now();
+        if let Some(mut session) = self.record.take() {
             if let Err(e) = session.finish(&self.db, &mut self.diag) {
                 self.error = e;
             }
         }
+        if self.started {
+            if let Err(e) = self.db.interruption(at, reason) {
+                self.error = e;
+            }
+        }
         self.tray()
+    }
+    fn switch(&mut self, path: i32) -> Res<()> {
+        if !(1..=3).contains(&path) || self.border.awaiting() {
+            return Err("请选择可用的采集方式".into());
+        }
+        self.db
+            .db
+            .exec("INSERT OR REPLACE INTO options VALUES(7,?)", &[path as i64])?;
+        if path != 3 && (self.backend == 0 || self.border.saved() == 0) {
+            self.border.keep();
+            self.save_border()?;
+        }
+        self.border.screens = [0; 2];
+        self.backend = path;
+        self.error.clear();
+        self.retry = Instant::now();
+        for k in [
+            "采集",
+            "采集统计 1",
+            "采集统计 2",
+            "屏幕 1",
+            "屏幕 2",
+            "编码格式",
+            "WGC 最小间隔",
+            "本段平均 CPU",
+            "采样提交 P95",
+            "本段时长",
+            "提交 / 复用",
+            "本段视频净量",
+            "工作集 / 显存峰值",
+            "编码引擎采样峰值",
+        ] {
+            self.diag.as_object_mut().unwrap().remove(k);
+        }
+        Ok(())
     }
     fn save_border(&self) -> Res<()> {
         self.db.db.exec(
@@ -175,6 +224,18 @@ impl State {
         )
     }
     fn request(&mut self, manual: bool) {
+        if self.backend == 0 {
+            if !self.picking {
+                self.picking = true;
+                if unsafe { request_border(0, 2) } == 0 {
+                    report_consent(0, 0)
+                }
+            }
+            return;
+        }
+        if self.backend == 3 {
+            return;
+        }
         if let Some((serial, ask)) = self.border.begin(manual) {
             self.announce_grant = ask;
             if unsafe { request_border(serial, i32::from(ask)) } == 0 {
@@ -205,6 +266,10 @@ impl State {
         v["prefs"] = json!({"days":self.retention.days,"gib":self.retention.gib,
             "folder":self.path.parent().map(|p|p.to_string_lossy())});
         self.border.report(&mut self.diag);
+        v["backend"] = json!(self.backend);
+        if self.backend == 3 {
+            self.diag["无边框授权"] = json!("DDA · 不使用 WGC 会话")
+        }
         v["border"] = self.border.ui();
         v["diag"] = self.diag.clone();
         v["paused"] = json!(self.paused);
@@ -224,7 +289,7 @@ impl State {
                 if !self.paused && !self.locked {
                     self.request(false);
                 }
-                if !self.border.awaiting() {
+                if !self.picking && !self.border.awaiting() {
                     unsafe { border_notice(0) }
                 }
                 self.tray()
@@ -232,6 +297,21 @@ impl State {
             "_wgc" => {
                 let serial = v["serial"].as_u64().ok_or("授权序号无效")? as u32;
                 let status = v["status"].as_i64().ok_or("授权状态无效")? as i32;
+                if self.picking && serial == 0 {
+                    self.picking = false;
+                    unsafe { border_notice(0) }
+                    self.paused = true;
+                    if matches!(status, 2 | 3) {
+                        self.switch(status)?;
+                        self.paused = false;
+                    }
+                    self.db.db.exec(
+                        "INSERT OR REPLACE INTO options VALUES(1,?)",
+                        &[self.paused as _],
+                    )?;
+                    self.tray();
+                    return self.timeline();
+                }
                 if self.border.finish(serial, status) {
                     self.retry = Instant::now();
                     unsafe {
@@ -248,11 +328,13 @@ impl State {
             }
             "show" => {
                 self.shown = true;
-                self.stop()
+                if !self.paused && !self.locked {
+                    self.interrupt(1)
+                }
             }
             "lock" => {
                 self.locked = true;
-                self.stop();
+                self.interrupt(3);
                 self.replay = None
             }
             "unlock" => {
@@ -267,7 +349,9 @@ impl State {
             "pause" => {
                 self.paused = !self.paused;
                 if self.paused {
-                    self.stop()
+                    self.interrupt(2)
+                } else if self.shown {
+                    self.interrupt(1)
                 }
                 self.tray();
                 self.retry = Instant::now();
@@ -326,7 +410,16 @@ impl State {
                 post(json!({"type":"move","busy":false,"message":note}));
                 self.timeline()?;
             }
-            "requestBorder" => self.request(true),
+            "backend" if !self.picking => {
+                let chosen = v["path"]
+                    .as_i64()
+                    .and_then(|x| i32::try_from(x).ok())
+                    .unwrap_or(0);
+                self.switch(chosen)?;
+                self.timeline()?;
+                post(json!({"message":"采集方式已保存，恢复记录时生效"}))
+            }
+            "requestBorder" if self.backend != 3 => self.request(true),
             "keepBorder" if !self.border.awaiting() => {
                 self.border.keep();
                 self.save_border()?;
@@ -399,11 +492,11 @@ impl State {
             self.prune = Instant::now()
         }
         if let Some(session) = &mut self.record {
-            session.cycle(&mut self.db, &mut self.idx, &mut self.diag)
+            session.cycle(&mut self.db, &mut self.idx, &mut self.diag, false)
         } else {
             INTERRUPT.store(false, Ordering::Release);
             let granted = self.border.granted();
-            let result = Recorder::open(&mut self.diag, &mut self.border);
+            let result = Recorder::open(&mut self.diag, &mut self.border, self.backend);
             if granted && !self.border.granted() {
                 self.save_border()?;
                 unsafe { border_notice(3) }
@@ -420,9 +513,12 @@ impl State {
             if ready && self.record.is_none() {
                 self.request(false)
             }
-            let active = ready && !self.border.awaiting();
+            let active = ready && self.backend > 0 && !self.picking && !self.border.awaiting();
             let delay = if active {
-                self.retry.saturating_duration_since(Instant::now())
+                self.record.as_ref().map_or_else(
+                    || self.retry.saturating_duration_since(Instant::now()),
+                    Recorder::wait,
+                )
             } else {
                 Duration::from_secs(3600)
             };
@@ -449,14 +545,16 @@ impl State {
                         if !cancelled() {
                             self.error = e
                         }
-                        self.stop();
-                        self.retry = Instant::now() + Duration::from_secs(12);
+                        if !cancelled() {
+                            self.interrupt(4);
+                        }
+                        self.retry = Instant::now() + Duration::from_secs(4);
                     }
                 }
                 _ => {}
             }
         }
-        self.stop()
+        self.interrupt(5)
     }
 }
 fn fatal(e: &str) {

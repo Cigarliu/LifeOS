@@ -150,7 +150,21 @@ struct Guards {
     }
 };
 
+struct Metrics {
+    uint64_t frames=0,copies=0,rects=0,moves=0,coalesced=0,pointer=0,missing=0,timeouts=0,
+        accumulated=0,age=0,interval=0,masked=0,system=0;
+    void timestamp(double seconds){
+        LARGE_INTEGER q{},hz{};QueryPerformanceCounter(&q);QueryPerformanceFrequency(&hz);
+        const double elapsed=(double(q.QuadPart)/hz.QuadPart-seconds)*1000.;
+        age=elapsed>=0?uint64_t(elapsed+.5)+1:0;
+    }
+};
+static_assert(sizeof(Metrics)==13*sizeof(uint64_t));
+#include "duplication.h"
+
 struct Stream {
+    Metrics metrics;
+    bool paced=false;
     int width=0,height=0,columns=0;
     int frames=0,rectangles=0,full=0,uncertain=0;
     int max_pause_ms=60;
@@ -208,6 +222,13 @@ struct Stream {
         step = "GraphicsCaptureSession.IsCursorCaptureEnabled";
         session.IsCursorCaptureEnabled(false);
         require(!session.IsCursorCaptureEnabled(),"Cursor capture could not be disabled");
+        if(paced){
+            step="WGC / MinUpdateInterval";
+            // Keep the latest frame reasonably fresh despite a 2s archive cadence.
+            session.MinUpdateInterval(std::chrono::milliseconds(500));
+            metrics.interval=session.MinUpdateInterval().count()/10;
+            require(metrics.interval>0,"WGC rejected the update interval");
+        }
         // Configure the border for BOTH sessions immediately before StartCapture.
         step = "GraphicsCaptureSession.DirtyRegionMode";
         auto ext = session.as<wgc::IGraphicsCaptureSession4>();
@@ -245,7 +266,7 @@ struct Stream {
                         unsafe_area = true;
                         continue;
                     }
-                    ++rectangles;
+                    ++rectangles;++metrics.rects;
                     if (r.Width==width && r.Height==height) ++full;
                     int left=r.X/tile, right=(r.X+r.Width-1)/tile;
                     for (int y=r.Y/tile;y<=(r.Y+r.Height-1)/tile;++y)
@@ -254,7 +275,7 @@ struct Stream {
             }
             if (unsafe_area) ++uncertain;
             if (unsafe_area || !latest) std::fill(mask.begin(),mask.end(),1);
-            ++frames;
+            ++frames;++metrics.frames;
             step = "Direct3D11CaptureFrame.Close";
             if (latest) latest.Close();
             latest = std::move(frame);
@@ -266,6 +287,12 @@ struct Stream {
         step = "Snapshot arguments";
         require(target && tiles && counts && len>=int(mask.size()),"Missing texture or short tile array");
         if (!latest) return 0;
+        metrics.age=0;
+        if(paced&&!frames){
+            std::memset(tiles,0,mask.size());std::fill_n(counts,5,0);
+            return 1;
+        }
+        if(frames)metrics.timestamp(last_time/10000000.);
         step = "Direct3D11CaptureFrame.Surface";
         auto access = latest.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
         com_ptr<ID3D11Texture2D> image;
@@ -280,7 +307,7 @@ struct Stream {
                     desc.ArraySize==1 && desc.SampleDesc.Count==1,"Incompatible BGRA texture");
         }
         step = "D3D11.CopyResource";
-        ctx->CopyResource(target,image.get());
+        ctx->CopyResource(target,image.get());++metrics.copies;
         std::memcpy(tiles,mask.data(),mask.size());
         counts[0] = frames;
         counts[1] = rectangles;
@@ -301,15 +328,29 @@ struct Desktop {
     com_ptr<ID3D11DeviceContext> ctx;
     dx::Direct3D11::IDirect3DDevice device{nullptr};
     Stream streams[2];
+    Duplicate duplicate[2];
+    int backend=1;
     Clock::time_point last_check{},last_pump{};
 
-    void open(void* raw,int ci,int* dims,bool borderless=false,int* states=nullptr) {
+    void open(void* raw,int ci,int* dims,bool borderless=false,int* states=nullptr,int path=1,void* second=nullptr) {
         step = "Desktop initialization";
         require(raw && dims && (ci==0 || ci==1) && wake->event,"Invalid device, output or wake event");
         guards.dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         require(guards.dpi!=nullptr,"Cannot enable per-monitor DPI awareness");
         active_desktop();
         topology.scan(ci ? 1 : 2);
+        backend=path;
+        d.copy_from(static_cast<ID3D11Device*>(raw));
+        if(backend==3){
+            for(int i=0;i<topology.count;i++){
+                screen_id=i+1;
+                auto& src=duplicate[i];
+                src.open(i&&second?static_cast<ID3D11Device*>(second):d.get(),
+                         topology.displays[i],streams[i].metrics);
+                dims[2*i]=src.width;dims[2*i+1]=src.height;
+            }
+            return;
+        }
         step = "ApiInformation.IsPropertyPresent(DirtyRegionMode)";
         using winrt::Windows::Foundation::Metadata::ApiInformation;
         require(ApiInformation::IsPropertyPresent(L"Windows.Graphics.Capture.GraphicsCaptureSession",
@@ -317,7 +358,6 @@ struct Desktop {
                 "WGC Dirty Regions require Windows build 26100 or newer");
         step = "GraphicsCaptureSession.IsSupported";
         require(wgc::GraphicsCaptureSession::IsSupported(),"WGC unavailable");
-        d.copy_from(static_cast<ID3D11Device*>(raw));
         d->GetImmediateContext(ctx.put());
         step = "ID3D11Multithread.QueryInterface";
         guards.threads = ctx.as<ID3D11Multithread>();
@@ -332,6 +372,7 @@ struct Desktop {
         device = wrapped.as<dx::Direct3D11::IDirect3DDevice>();
         for (int i=0;i<topology.count;++i) {
             screen_id = i+1;
+            streams[i].paced=backend==2;
             streams[i].open(topology.displays[i],device,wake);
             dims[2*i] = streams[i].width;
             dims[2*i+1] = streams[i].height;
@@ -381,6 +422,28 @@ extern "C" void* desk_open_with_access(void* dev,int ciSingle,int* dims,int gran
         p->open(dev,ciSingle,dims,granted==1,states);
         return p.release();
     } catch (...) { error(err,cap); return nullptr; }
+}
+
+extern "C" void* capture_open(void* dev,void* second,int single,int path,int* dims,int granted,int* states,char* err,int cap){
+    screen_id=0;step="Capture initialization";
+    try {
+        auto p=std::make_unique<Desktop>();
+        p->open(dev,single,dims,granted==1,states,path,second);
+        return p.release();
+    } catch (...) {error(err,cap);return nullptr;}
+}
+extern "C" void capture_metrics(void* h,int i,uint64_t* out){
+    auto& p=*static_cast<Desktop*>(h);
+    if(i>=0&&i<p.topology.count)std::memcpy(out,&p.streams[i].metrics,sizeof(Metrics));
+}
+extern "C" int duplicate_take(void* h,int i,void* tex,char* err,int cap){
+    screen_id=i+1;
+    try {
+        auto& p=*static_cast<Desktop*>(h);
+        require(p.backend==3&&i>=0&&i<p.topology.count,"Invalid DDA lane");
+        p.check(true);screen_id=i+1;
+        return p.duplicate[i].take(static_cast<ID3D11Texture2D*>(tex),p.streams[i].metrics);
+    }catch(...){error(err,cap);return -1;}
 }
 
 // Preserve the original lab ABI. The lab never requests borderless capture.

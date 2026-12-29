@@ -1,4 +1,4 @@
-//! A live WGC session and its independent E pipelines. Never share textures across threads.
+//! A live DXGI/WGC session and its independent E pipelines. Never share textures across threads.
 use crate::{
     archive::{Archive, Sample, Size},
     border::Border,
@@ -13,6 +13,11 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
     time::{Duration, Instant},
 };
+extern "C" {
+    #[link_name = "monitors"]
+    fn monitor_count() -> i32;
+    fn battery_watts() -> f64;
+}
 type Scan = (i64, i64, Size, Vec<u8>);
 pub struct Indexer {
     tx: SyncSender<Scan>,
@@ -180,6 +185,7 @@ pub struct Recorder {
     streams: Vec<Stream>,
     desktop: Desktop,
     device: Device,
+    second: Option<Device>,
     next: Instant,
     last_poll: Instant,
     start: Instant,
@@ -189,6 +195,12 @@ pub struct Recorder {
     submitted: u64,
     latencies: VecDeque<f64>,
     peak: [f64; 6],
+    pub cycles: u64,
+    pub samples: u32,
+    ages: VecDeque<f64>,
+    lag: f64,
+    skew: f64,
+    battery: (f64, u32),
 }
 fn pct(v: &VecDeque<f64>) -> f64 {
     let mut a = v.iter().copied().collect::<Vec<_>>();
@@ -200,8 +212,17 @@ fn pct(v: &VecDeque<f64>) -> f64 {
     }
 }
 impl Recorder {
-    pub fn open(diag: &mut Value, border: &mut Border) -> Res<Self> {
-        let device = Device::open(false)?;
+    pub fn open(diag: &mut Value, border: &mut Border, path: i32) -> Res<Self> {
+        let device = if path == 3 {
+            Device::for_display(0)?
+        } else {
+            Device::open(false)?
+        };
+        let second = if path == 3 && unsafe { monitor_count() } == 2 && !device.shares() {
+            Some(Device::for_display(1)?)
+        } else {
+            None
+        };
         for old in ["本段平均 CPU", "编码引擎采样峰值", "屏幕 2", "本段视频净量"]
         {
             diag.as_object_mut().unwrap().remove(old);
@@ -210,13 +231,34 @@ impl Recorder {
         extern "C" {
             fn check_border_access() -> i32;
         }
-        border.recheck(|| unsafe { check_border_access() });
-        let desktop = Desktop::open(&device, border.granted(), &mut border.screens)?;
+        if let Some(gpu) = second.as_ref() {
+            diag["第二显卡"] = json!(gpu.name)
+        } else {
+            diag.as_object_mut().unwrap().remove("第二显卡");
+        }
+        if path != 3 {
+            border.recheck(|| unsafe { check_border_access() });
+        }
+        let desktop = Desktop::open(
+            &device,
+            second.as_ref(),
+            path,
+            border.granted(),
+            &mut border.screens,
+        )?;
+        let pick = |i| {
+            if i == 1 {
+                second.as_ref().unwrap_or(&device)
+            } else {
+                &device
+            }
+        };
         let build = |hv| {
             desktop
                 .sizes
                 .iter()
-                .map(|s| Stream::new(&device, *s, hv))
+                .enumerate()
+                .map(|(i, s)| Stream::new(pick(i), *s, hv))
                 .collect::<Res<Vec<_>>>()
         };
         let streams = match build(true) {
@@ -231,7 +273,17 @@ impl Recorder {
                 build(false).map_err(|e| format!("Windows 硬编或解码器不可用 · {e}"))?
             }
         };
-        diag["采集"] = json!(format!("WGC ReportOnly · {} 屏 · 2 秒", streams.len()));
+        let method = match path {
+            1 => "A · WGC ReportOnly",
+            2 => "B · WGC 限频",
+            _ => "C · DXGI Desktop Duplication",
+        };
+        diag["采集"] = json!(format!("{method} · {} 屏 · 2 秒", streams.len()));
+        if path == 2 {
+            diag["WGC 最小间隔"] = json!(format!("{} ms", desktop.stats(0)[10] / 1000))
+        } else {
+            diag.as_object_mut().unwrap().remove("WGC 最小间隔");
+        }
         for (i, s) in streams.iter().enumerate() {
             diag[format!("屏幕 {}", i + 1)] =
                 json!(format!("{} × {} · {}", s.size.0, s.size.1, s.codec.info))
@@ -241,6 +293,13 @@ impl Recorder {
             streams,
             desktop,
             device,
+            second,
+            cycles: 0,
+            samples: 0,
+            ages: VecDeque::new(),
+            lag: 0.,
+            skew: 0.,
+            battery: (0., 0),
             next: start,
             start,
             cpu: native::cpu(),
@@ -252,8 +311,33 @@ impl Recorder {
             peak: [-1.; 6],
         })
     }
-    pub fn cycle(&mut self, db: &mut Archive, idx: &mut Indexer, diag: &mut Value) -> Res<()> {
-        self.desktop.pump(35)?;
+    pub fn wait(&self) -> Duration {
+        if self.desktop.path != 3 {
+            return Duration::ZERO;
+        }
+        let d = self.next.saturating_duration_since(Instant::now());
+        if self.streams.iter().any(|s| !s.pending.is_empty()) {
+            d.min(Duration::from_millis(60))
+        } else {
+            d
+        }
+    }
+    pub fn cycle(
+        &mut self,
+        db: &mut Archive,
+        idx: &mut Indexer,
+        diag: &mut Value,
+        lab: bool,
+    ) -> Res<()> {
+        self.cycles += 1;
+        if self.desktop.path != 3 {
+            self.desktop.pump(
+                self.next
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(35) as i32,
+            )?;
+        }
         if super::cancelled() {
             return Ok(());
         }
@@ -277,16 +361,35 @@ impl Recorder {
             return Err("采样时钟中断，重新连接".into());
         }
         self.previous = t;
+        self.lag = self
+            .lag
+            .max(before.saturating_duration_since(self.next).as_secs_f64() * 1000.);
         self.next = before + Duration::from_secs(2);
         let mut changed = [false; 2];
         for (i, s) in self.streams.iter_mut().enumerate() {
-            changed[i] = s.tick(&self.device, &self.desktop, db, i, t)?;
+            let device = if i == 1 {
+                self.second.as_ref().unwrap_or(&self.device)
+            } else {
+                &self.device
+            };
+            changed[i] = s.tick(device, &self.desktop, db, i, t)?;
+            let age = self.desktop.stats(i)[9];
+            if age > 0 {
+                self.ages.push_back((age - 1) as f64);
+                if self.ages.len() > 1800 {
+                    self.ages.pop_front();
+                }
+            }
+            if i == 0 && self.desktop.sizes.len() == 2 {
+                self.skew = self.skew.max(before.elapsed().as_secs_f64() * 1000.)
+            }
             if changed[i] {
                 self.submitted += 1
             } else {
                 self.reused += 1
             }
         }
+        self.samples += 1;
         self.latencies
             .push_back(before.elapsed().as_secs_f64() * 1000.);
         if self.latencies.len() > 900 {
@@ -297,10 +400,28 @@ impl Recorder {
                 idx.offer(i, t, s.size, &s.tex)
             }
         }
-        for (p, v) in self.peak.iter_mut().zip(self.device.counters()) {
+        let mut live = self.device.counters();
+        if let Some(other) = &self.second {
+            let more = other.counters();
+            if more[1] >= 0. && live[1] >= 0. {
+                live[1] += more[1]
+            } else {
+                live[1] = -1.
+            }
+        }
+        if lab {
+            let watts = unsafe { battery_watts() };
+            if watts > 0. {
+                self.battery.0 += watts;
+                self.battery.1 += 1;
+            }
+        }
+        for (p, v) in self.peak.iter_mut().zip(live) {
             *p = p.max(v)
         }
-        self.measure(diag);
+        if !lab && self.samples % 5 == 1 {
+            self.measure(diag);
+        }
         Ok(())
     }
     fn measure(&self, diag: &mut Value) {
@@ -330,7 +451,23 @@ impl Recorder {
             self.latencies.len()
         ));
     }
-    pub fn finish(mut self, db: &Archive, diag: &mut Value) -> Res<()> {
+    pub fn metrics(&self) -> Value {
+        let millis = self.start.elapsed().as_secs_f64() * 1000.;
+        let cpu = (native::cpu() - self.cpu) * 100.
+            / millis.max(1.)
+            / std::thread::available_parallelism().map_or(1, usize::from) as f64;
+        let lanes = (0..self.streams.len())
+            .map(|i| self.desktop.stats(i))
+            .collect::<Vec<_>>();
+        let bytes = self.streams.iter().map(|s| s.video_bytes).sum::<u64>();
+        let (watts, n) = self.battery;
+        json!({"path":self.desktop.path,"size":self.desktop.sizes,"hevc":self.streams[0].hevc,
+            "ms":millis,"cpu":cpu,"loops":self.cycles,"samples":self.samples,"sent":self.submitted,"reuse":self.reused,
+            "bytes":bytes,"peaks":self.peak,"copy":self.device.copy_peak(),"lanes":lanes,
+            "p95":pct(&self.latencies),"age":(!self.ages.is_empty()).then(||pct(&self.ages)),
+            "lag":self.lag,"skew":self.skew,"watts":(n>0).then(||watts/n as f64)})
+    }
+    pub fn finish(&mut self, db: &Archive, diag: &mut Value) -> Res<()> {
         let end = now();
         let mut result = Ok(());
         for (m, s) in self.streams.iter_mut().enumerate() {
@@ -342,6 +479,13 @@ impl Recorder {
             }
         }
         self.measure(diag);
+        for i in 0..self.streams.len() {
+            let a = self.desktop.stats(i);
+            diag[format!("采集统计 {}", i + 1)] = json!(format!(
+                "取帧 {} · 拷贝 {} · 脏区 {} · 移动 {} · 指针 {} · 超时 {} · 受保护 {}",
+                a[0], a[1], a[2], a[3], a[5], a[7], a[11]
+            ));
+        }
         result
     }
 }

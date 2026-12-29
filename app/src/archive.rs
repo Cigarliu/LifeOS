@@ -42,6 +42,8 @@ impl Archive {
         "CREATE TABLE IF NOT EXISTS apps(id INTEGER PRIMARY KEY,body BLOB NOT NULL)",
         "CREATE TABLE IF NOT EXISTS words(m INTEGER,t INTEGER,body BLOB NOT NULL,PRIMARY KEY(m,t))",
         "CREATE TABLE IF NOT EXISTS stars(m INTEGER,t INTEGER,PRIMARY KEY(m,t))",
+        "CREATE TABLE IF NOT EXISTS breaks(a INTEGER PRIMARY KEY,b INTEGER,reason INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS open_break ON breaks(b)",
         "CREATE TABLE IF NOT EXISTS options(id INTEGER PRIMARY KEY,v INTEGER)"
     ]{db.exec(sql,&[])?}
         let mut s = Self {
@@ -83,6 +85,11 @@ impl Archive {
         self.db.transaction(|| {
             if let Some(p) = previous {
                 self.extend(s.m, p, s.t)?
+            } else {
+                // A gap ends only when the first frame is committed, not when
+                // the user dismisses the UI or capture initialization starts.
+                self.db
+                    .exec("UPDATE breaks SET b=?1 WHERE b IS NULL AND a<=?1", &[s.t])?;
             }
             self.db.put(
                 "INSERT INTO frames VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -107,6 +114,19 @@ impl Archive {
             &[end, m, p, end],
         )
     }
+    pub fn interruption(&self, t: i64, reason: i64) -> Res<()> {
+        if self.db.one("SELECT EXISTS(SELECT 1 FROM frames)", &[])? == 0 {
+            return Ok(());
+        }
+        self.db.transaction(|| {
+            self.db
+                .exec("UPDATE breaks SET b=?1 WHERE b IS NULL AND a<=?1", &[t])?;
+            self.db.exec(
+                "INSERT OR REPLACE INTO breaks VALUES(?,NULL,?)",
+                &[t, reason],
+            )
+        })
+    }
     pub fn annotate(&self, m: i64, t: i64, text: &str) -> Res<()> {
         if text.is_empty() {
             return Ok(());
@@ -130,7 +150,7 @@ impl Archive {
                 Ok(())
             },
         )?;
-        clip.ok_or_else(|| "此刻没有记录".into())
+        clip.ok_or_else(|| "该屏幕此时没有有效画面".into())
     }
     pub fn packets(&self, m: i64, c: &Clip, mut f: impl FnMut(&[u8], bool) -> Res<()>) -> Res<()> {
         let mut first = true;
@@ -195,7 +215,18 @@ impl Archive {
                 Ok(())
             })?;
         let icons: HashMap<_, _> = self.apps.values().map(|(s, i)| (s, i)).collect();
-        Ok(json!({"type":"timeline","icons":icons,"runs":runs,"times":times,"stars":self.stars()?}))
+        let mut gaps = Vec::new();
+        self.db.query(
+            "SELECT a,COALESCE(b,0),reason FROM breaks WHERE b IS NULL OR b>a ORDER BY a",
+            &[],
+            |r| {
+                gaps.push([r.n(0), r.n(1), r.n(2)]);
+                Ok(())
+            },
+        )?;
+        Ok(
+            json!({"type":"timeline","gaps":gaps,"icons":icons,"runs":runs,"times":times,"stars":self.stars()?}),
+        )
     }
     #[cfg(test)]
     fn search(&self, q: &str, filter: &str, aliases: &Value) -> Res<Value> {
@@ -315,6 +346,9 @@ impl Archive {
     }
     pub fn erase(&mut self, cut: i64) -> Res<()> {
         self.db.transaction(|| {
+            self.db.exec("DELETE FROM breaks WHERE a>=?", &[cut])?;
+            self.db
+                .exec("UPDATE breaks SET b=?1 WHERE b IS NULL OR b>?1", &[cut])?;
             self.db.exec("DELETE FROM stars WHERE t>=?", &[cut])?;
             self.db.exec("DELETE FROM frames WHERE t>=?", &[cut])?;
             self.db
@@ -335,6 +369,7 @@ impl Archive {
     pub fn prune(&mut self, now: i64, days: i64, gib: i64) -> Res<()> {
         let cutoff = now - days * 86400000;
         let limit = gib * 1073741824;
+        self.db.exec("DELETE FROM breaks WHERE b<?", &[cutoff])?;
         let mut excess = self.bytes()? - limit;
         if excess <= 0
             && self.db.one(
@@ -426,6 +461,26 @@ mod tests {
         assert!(a.clip(0, 14000).is_err() && a.clip(1, 5010).is_err());
         assert_eq!(a.timeline().unwrap()["runs"].as_array().unwrap().len(), 3);
         assert!(a.star(2, 15100, true).is_err())
+    }
+    #[test]
+    fn gap_reasons_never_fill_missing_pixels() {
+        let mut a = db();
+        frame(&mut a, 0, 1000, 1000, None);
+        a.extend(0, 1000, 1500).unwrap();
+        a.interruption(1500, 1).unwrap();
+        a.interruption(2000, 3).unwrap();
+        frame(&mut a, 0, 5000, 5000, None);
+        assert_eq!(
+            a.timeline().unwrap()["gaps"],
+            json!([[1500, 2000, 1], [2000, 5000, 3]])
+        );
+        assert!(a.clip(0, 1499).is_ok());
+        for t in [1500, 1999, 2000, 4999] {
+            assert!(a.clip(0, t).is_err())
+        }
+        assert_eq!(a.clip(0, 5000).unwrap().t, 5000);
+        a.erase(0).unwrap();
+        assert_eq!(a.timeline().unwrap()["gaps"], json!([]));
     }
     #[test]
     fn dual_bookmarks_retention_and_manual_delete() {

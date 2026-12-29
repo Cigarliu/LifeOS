@@ -56,6 +56,7 @@ fn main() {
         "ole32",
         "psapi",
         "pdh",
+        "powrprof",
         "mf",
         "mfplat",
         "mfuuid",

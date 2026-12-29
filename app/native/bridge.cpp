@@ -86,3 +86,13 @@ extern "C" int app_icon(const wchar_t* file, BYTE* out){
     }
     DeleteObject(bmp);DeleteDC(dc);DestroyIcon(info.hIcon);return ok;
 }
+
+// Optional whole-system battery discharge, never a process power estimate.
+#include <powrprof.h>
+extern "C" double battery_watts() {
+    SYSTEM_BATTERY_STATE state{};
+    if(CallNtPowerInformation(SystemBatteryState,nullptr,0,&state,sizeof(state))!=0 ||
+        !state.BatteryPresent||!state.Discharging||state.AcOnLine)return -1.;
+    LONG rate=static_cast<LONG>(state.Rate);
+    return rate<0&&rate!=LONG_MIN?-double(rate)/1000.:-1.;
+}
