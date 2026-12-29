@@ -12,6 +12,39 @@ using Bytes = std::vector<uint8_t>;
 using Picture = D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_CODEC_DATA;
 using Post = D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES;
 using Tiles = D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_SUBREGIONS_LAYOUT_DATA_TILES;
+using Restoration = D3D12_VIDEO_ENCODER_AV1_RESTORATION_CONFIG;
+using Capabilities = D3D12_VIDEO_ENCODER_AV1_CODEC_CONFIGURATION_SUPPORT;
+
+// One Y unit size, shared U/V size (Y or Y/2) for this 4:2:0 stream.
+// Enumerate only representable combinations. A plane with no supported
+// filter stays disabled. The exact same values feed the driver and OBU.
+inline Restoration chooseRestoration(const Capabilities& caps,bool largeSB) {
+    Restoration best{};
+    unsigned count=0;
+    for (int y=4;y>=(largeSB?3:2);--y) {
+        for (int uv=y;uv>=y-1;--uv) {
+            Restoration candidate{};
+            unsigned enabled=0;
+            for (unsigned plane=0;plane<3;++plane) {
+                int unit=plane?uv:y;
+                // SupportedRestorationParams[type-1][plane] contains
+                // size flags. A size enum of zero means disabled.
+                for (int type : {2,3,1}) {
+                    if (!(caps.SupportedRestorationParams[type-1][plane] & (1u<<(unit-1))))
+                        continue;
+                    candidate.FrameRestorationType[plane]=
+                        static_cast<D3D12_VIDEO_ENCODER_AV1_RESTORATION_TYPE>(type);
+                    candidate.LoopRestorationPixelSize[plane]=
+                        static_cast<D3D12_VIDEO_ENCODER_AV1_RESTORATION_TILESIZE>(unit);
+                    ++enabled;
+                    break;
+                }
+            }
+            if (enabled>count) { best=candidate; count=enabled; }
+        }
+    }
+    return best;
+}
 
 struct Bits {
     Bytes bytes;
@@ -95,13 +128,35 @@ struct Header {
         for (unsigned i=0;i<8;++i) {
             const auto& seg=s.SegmentsData[i];
             for (unsigned j=0;j<8;++j) {
-                bool active = i < s.NumSegments && (seg.EnabledFeatures & (1u<<j));
+                // D3D12 reserves mode 0 for DISABLED. The flags are
+                // 1-based, but the feature values and AV1 syntax are not.
+                bool active = i < s.NumSegments && (seg.EnabledFeatures & (1u<<(j+1)));
                 b.put(active);
                 if (!active) continue;
                 if (j<5) b.signedField(seg.FeatureValue[j], j==0 ? 9 : 7);
                 if (j==5) b.put(seg.FeatureValue[j], 3);
             }
         }
+    }
+    void restoration(Bits& b,const Restoration& cfg) const {
+        int y=0,uv=0;
+        for (unsigned i=0;i<3;++i) {
+            auto type=cfg.FrameRestorationType[i];
+            b.put(type,2);
+            if (type==D3D12_VIDEO_ENCODER_AV1_RESTORATION_TYPE_DISABLED) continue;
+            int unit=cfg.LoopRestorationPixelSize[i];
+            if (unit<1 || unit>4 || (i && uv && uv!=unit))
+                throw std::runtime_error("AV1 inconsistent restoration size");
+            (i?uv:y)=unit;
+        }
+        if (!y && !uv) return;
+        const int minY=use(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_128x128_SUPERBLOCK)?3:2;
+        if (!y) y=uv<minY?minY:uv;
+        if (y<minY || (uv && uv!=y && uv+1!=y))
+            throw std::runtime_error("AV1 unsupported restoration size");
+        if (minY==2) b.put(y>2);
+        if (y>2) b.put(y==4);
+        if (uv) b.put(uv<y);
     }
     static void filters(Bits& b, const Post& meta) {
         const auto& f = meta.LoopFilter;
@@ -187,7 +242,7 @@ struct Header {
         if (!copy) {
             filters(b,meta);
             if (use(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_LOOP_RESTORATION_FILTER))
-                b.put(0,6); // all three planes use RESTORE_NONE
+                restoration(b,pic.FrameRestorationConfig);
         }
         b.put(pic.TxMode == D3D12_VIDEO_ENCODER_AV1_TX_MODE_SELECT);
         if (!key) {

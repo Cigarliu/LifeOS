@@ -9,6 +9,7 @@ block = re.search(r'<script type="application/json" id="data">(.*?)</script>', t
 assert '<' not in block
 data = json.loads(block)
 assert data['version'] == os.environ['GITHUB_SHA']
+assert data['revision'] == 2 and '0.5.3 R2' in text
 rows = data['rows']
 assert ''.join(r['id'] for r in rows) in ('RABCDEFGH','RABCDEFGHK')
 ref = rows[0]
@@ -17,6 +18,7 @@ assert ref['ocr']['keyCount']==240 and ref['ocr']['chars']==1260 and ref['ocr'][
 assert abs(ref['quality'][0]-100)<.0001 and abs(ref['quality'][1]-1)<.0001
 for r in rows:
     print(r['id'],r['status'],r.get('error',''),flush=True)
+    assert not any(r.get(k) for k in ('firstFailure','shutdownError','seekError','compat')),r['id']
     if r['status']!='ok':
         assert r['error'] and 'gain' not in r and 'bytes' not in r
         assert '子进程退出' not in r['error'] and '超时' not in r['error']

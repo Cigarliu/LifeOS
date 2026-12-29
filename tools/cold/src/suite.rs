@@ -56,10 +56,18 @@ struct ResultSet {
 fn elapsed(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.
 }
-fn route(d: &Device, id: char, lane: usize, root: &Path, orig: &Frames) -> Res<ResultSet> {
+fn route(
+    d: &Device,
+    id: char,
+    lane: usize,
+    root: &Path,
+    orig: &Frames,
+    compat: bool,
+) -> Res<ResultSet> {
     let cold = matches!(id, 'D' | 'G' | 'H');
     let av = matches!(id, 'C' | 'D' | 'E' | 'K');
 
+    native::mark(c"source.read", 0);
     let source = Instant::now();
     let a = if cold {
         let p = segment::load(&root.join(format!("A{lane}.seg")), lane, 0)?;
@@ -80,6 +88,7 @@ fn route(d: &Device, id: char, lane: usize, root: &Path, orig: &Frames) -> Res<R
         });
     }
     if matches!(id, 'G' | 'H') {
+        native::mark(c"research.run", 0);
         let (v, bytes, enc, dec, info) = research::run(id, frames, W, H)?;
         row["bytes"] = json!(bytes);
         row["enc"] = json!(enc);
@@ -100,6 +109,7 @@ fn route(d: &Device, id: char, lane: usize, root: &Path, orig: &Frames) -> Res<R
     row["policy"] = json!(elapsed(policy));
     let mut tried = vec![];
     let paths: &[bool] = match id {
+        'C' | 'D' if compat => &[true],
         'C' | 'D' => &[false, true],
         'E' | 'K' => &[true],
         _ => &[false],
@@ -117,9 +127,11 @@ fn route(d: &Device, id: char, lane: usize, root: &Path, orig: &Frames) -> Res<R
             } else {
                 path
             };
+            native::mark(c"segment.save", 0);
             let write = Instant::now();
             let sealed = segment::save(&path, lane, av as u8, &stream.packets)?;
             let write_ms = elapsed(write);
+            native::mark(c"segment.reopen", 0);
             let reopen = Instant::now();
             let packets = segment::load(&path, lane, av as u8)?;
             let reload = elapsed(reopen);
@@ -142,19 +154,6 @@ fn route(d: &Device, id: char, lane: usize, root: &Path, orig: &Frames) -> Res<R
             m::verify(&dec.frames, lane).map_err(|e| format!("{} · {e}", stream.details))?;
             peaks.tick();
             let cpu_ms = native::cpu() - cpu;
-            // Measure independent *cold decoder* seeks from disk incl. unseal,
-            // decoder construction, all prefix readbacks & drain. File cache
-            // stays warm. Never accept a seek that differs from the same target.
-            let mut seeks = vec![];
-            for end in [29, 1, 14, 7, 22, 0, 19, 4, 27, 11] {
-                let start = Instant::now();
-                let p = segment::load(&path, lane, av as u8)?;
-                let fresh = d.decode(&p[..=end], av as i32, None)?;
-                seeks.push(elapsed(start));
-                if fresh.frames.last() != dec.frames.get(end) {
-                    return Err(format!("定位不一致 · 轨道 {} / 帧 {}", lane + 1, end + 1));
-                }
-            }
             let mut r = row.clone();
             r["path"] = json!(stream.details);
             r["d12"] = json!(stream.d12);
@@ -167,7 +166,7 @@ fn route(d: &Device, id: char, lane: usize, root: &Path, orig: &Frames) -> Res<R
             r["read"] = json!(reload);
             r["cpu"] = json!(cpu_ms);
             r["peaks"] = json!(peaks.peak);
-            r["seeks"] = json!(seeks);
+
             r["times"] = json!(dec.times);
             Ok(ResultSet {
                 decoded: dec.frames,
@@ -191,8 +190,7 @@ fn route(d: &Device, id: char, lane: usize, root: &Path, orig: &Frames) -> Res<R
     Err(e)
 }
 
-pub fn run(id: char, root: &Path) -> Res<Value> {
-    let d = Device::new()?;
+pub fn run(d: &Device, id: char, root: &Path, compat: bool) -> Res<Value> {
     if id != 'R' && d.name.contains("WARP") {
         return Err(format!("SKIP: {} · 无可用硬件编码设备", d.name));
     }
@@ -200,22 +198,31 @@ pub fn run(id: char, root: &Path) -> Res<Value> {
     let mut evidence = vec![];
     let mut samples = vec![];
     let mut total = 0;
+    native::mark(c"ocr.open", 0);
     let engine = inference::Session::open()?;
     for lane in 0..2 {
+        native::track(lane + 1);
         let orig = native::reference(lane)?;
         let ResultSet {
             decoded: v,
             mut row,
-        } = route(&d, id, lane, root, &orig)?;
+        } = route(d, id, lane, root, &orig, compat)?;
         m::verify(&v, lane)?;
         row["output"] = json!(signature(&v));
+        // Seek validation in a dedicated worker must agree with the
+        // sequential result, not with another decode in the same worker.
+        if !matches!(id, 'R' | 'G' | 'H') {
+            row["targets"] = json!(TARGETS.map(|end| frame_id(&v[end])));
+        }
         let mut quality = vec![];
         for (i, (src, dst)) in orig.iter().zip(v.iter()).enumerate() {
             let b = m::unpack(dst, W, H);
             if i == 29 {
                 evidence.extend(pictures(&b, lane)?)
             }
+            native::mark(c"ocr.run", i + 1);
             samples.push(read_text(&engine, &b)?);
+            native::mark(c"quality", i + 1);
             let a = m::unpack(src, W, H);
             let (p, s) = m::metrics(&a, &b, W, H);
             let (tp, ts) = m::metrics(
@@ -230,6 +237,8 @@ pub fn run(id: char, root: &Path) -> Res<Value> {
         total += row["bytes"].as_u64().unwrap_or(0);
         lanes.push(row);
     }
+    native::mark(c"ocr.close", 0);
+    drop(engine);
     if id != 'R' && total == 0 {
         return Err("无有效载荷".into());
     }
@@ -247,4 +256,51 @@ fn header_oracle() {
         fn av12_selftest() -> i32;
     }
     assert_eq!(unsafe { av12_selftest() }, 1);
+}
+
+const TARGETS: [usize; 10] = [29, 1, 14, 7, 22, 0, 19, 4, 27, 11];
+
+fn frame_id(bytes: &[u8]) -> String {
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+pub fn seek(d: &Device, id: char, root: &Path) -> Res<Value> {
+    let base: Value =
+        serde_json::from_slice(&std::fs::read(root.join("result.json")).map_err(crate::io)?)
+            .map_err(|e| e.to_string())?;
+    if base["id"] != id.to_string() || base["status"] != "ok" || base["gpu"] != d.name {
+        return Err("定位组或硬件不匹配".into());
+    }
+    let av = matches!(id, 'C' | 'D' | 'E' | 'K');
+    let mut times = vec![];
+    for lane in 0..2 {
+        native::track(lane + 1);
+        let row = &base["lanes"][lane];
+        let dx12 = row["d12"].as_bool().ok_or("缺少编码路径")?;
+        let path = if id == 'A' {
+            root.join(format!("A{lane}.seg"))
+        } else {
+            root.join(format!("{id}{lane}-{}.seg", dx12 as u8))
+        };
+        let mut ms = vec![];
+        for (i, end) in TARGETS.into_iter().enumerate() {
+            native::mark(c"seek.read", end + 1);
+            let start = Instant::now();
+            let p = segment::load(&path, lane, av as u8)?;
+            let fresh = d.decode(&p[..=end], av as i32, None)?;
+            ms.push(elapsed(start));
+            if fresh.details != row["decoder"] || row["targets"][i] != frame_id(&fresh.frames[end])
+            {
+                return Err(format!(
+                    "定位画面或解码后端不一致 · 轨道 {} / 帧 {}",
+                    lane + 1,
+                    end + 1
+                ));
+            }
+        }
+        times.push(ms)
+    }
+    Ok(json!({"id":id,"status":"ok","seeks":times}))
 }

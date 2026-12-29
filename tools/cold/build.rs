@@ -23,7 +23,12 @@ fn main() {
         .flag("/Zc:__cplusplus")
         .define("NOMINMAX", None)
         .define("WIN32_LEAN_AND_MEAN", None)
-        .files(["native/mf.cpp", "native/scene.cpp", "native/av12.cpp"])
+        .files([
+            "native/mf.cpp",
+            "native/scene.cpp",
+            "native/av12.cpp",
+            "native/trace.cpp",
+        ])
         .compile("cold");
     for lib in [
         "crypt32",

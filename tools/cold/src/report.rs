@@ -58,12 +58,14 @@ pub fn summarize(r: &mut Value, prev: &[Value]) -> Res<()> {
             .filter(|v| *v > 0.)
             .ok_or("解码时长无效")?;
         if !external {
-            for v in lane["seeks"]
-                .as_array()
-                .filter(|s| s.len() == 10)
-                .ok_or("定位未完成")?
-            {
-                seeks.push(v.as_f64().ok_or("缺少定位值")?)
+            if !r["seekError"].is_string() {
+                for v in lane["seeks"]
+                    .as_array()
+                    .filter(|s| s.len() == 10)
+                    .ok_or("定位未完成")?
+                {
+                    seeks.push(v.as_f64().ok_or("缺少定位值")?)
+                }
             }
             let times = lane["times"]
                 .as_array()
@@ -90,6 +92,19 @@ pub fn summarize(r: &mut Value, prev: &[Value]) -> Res<()> {
         return Ok(());
     }
     let mut gates = vec![];
+    if r["compat"] == true {
+        gates.push("兼容模式，性能不可直接比较")
+    }
+    if r["shutdownError"].is_string() {
+        gates.push("退出异常，保留已校验数据")
+    }
+    if cold
+        && a.is_some_and(|a| {
+            a["compat"] == true || a["shutdownError"].is_string() || a["seekError"].is_string()
+        })
+    {
+        gates.push("A 组存在异常，须复测")
+    }
     if cold {
         if let Some(base) = ref_row {
             let overall = m::scores(
@@ -139,12 +154,18 @@ pub fn summarize(r: &mut Value, prev: &[Value]) -> Res<()> {
     }
     if !external {
         let fps = (N * 2) as f64 * 1000. / decode;
-        let seek = m::p95(&seeks);
+
         r["fps"] = json!(fps);
-        r["seek"] = json!(seek);
+
         r["gap"] = json!(m::p95(&p));
-        if seek > 200. {
-            gates.push("定位 P95 超过 200 ms")
+        if r["seekError"].is_string() {
+            gates.push("独立定位未完成")
+        } else {
+            let seek = m::p95(&seeks);
+            r["seek"] = json!(seek);
+            if seek > 200. {
+                gates.push("定位 P95 超过 200 ms")
+            }
         }
         if fps < 60. {
             gates.push("解码吞吐低于双屏 60× 所需的 60 帧/秒")
@@ -172,6 +193,25 @@ mod tests {
             lane["seeks"] = json!(vec![70; 10]);
         }
         json!({"id":id,"status":"ok","lanes":[lane,lane],"frames":60,"bytes":kb*2048,"samples":(0..60).map(|i|m::truth(i/N,i%N)).collect::<Vec<_>>(),"images":vec!["";6]})
+    }
+    #[test]
+    fn lost_seek_not_lost_baseline() {
+        let mut a = sample('A', 100);
+        a["seekError"] = json!("crash");
+        a["compat"] = json!(true);
+        for lane in a["lanes"].as_array_mut().unwrap() {
+            lane.as_object_mut().unwrap().remove("seeks");
+        }
+        let mut prev = vec![sample('R', 0)];
+        summarize(&mut prev[0], &[]).unwrap();
+        summarize(&mut a, &prev).unwrap();
+        assert!(a["seek"].is_null());
+        assert_eq!(a["gates"].as_array().unwrap().len(), 2);
+        prev.push(a);
+        let mut d = sample('D', 65);
+        summarize(&mut d, &prev).unwrap();
+        assert_eq!(d["gain"], 35.0);
+        assert_eq!(d["gates"].as_array().unwrap().len(), 1);
     }
     #[test]
     fn no_passing_missing_evidence_or_hiding_prior_loss() {

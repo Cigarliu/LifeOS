@@ -31,6 +31,8 @@ struct Resolved {
     Tiles grid;
     Post post;
 };
+static_assert(sizeof(Resolved)==sizeof(D3D12_VIDEO_ENCODER_OUTPUT_METADATA)+
+              sizeof(D3D12_VIDEO_ENCODER_FRAME_SUBREGION_METADATA)+sizeof(Tiles)+sizeof(Post));
 
 [[noreturn]] void fail(const char* stage, unsigned error) {
     char message[192];
@@ -103,6 +105,7 @@ struct Encoder {
     D3D12_VIDEO_ENCODER_RATE_CONTROL_CQP cqp{qIndex,qIndex,qIndex};
     D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_DESC controls{};
     Header header;
+    Restoration restoration{};
     Tiles grid{};
     bool array = false;
     UINT index = 0;
@@ -211,6 +214,8 @@ struct Encoder {
         controls.SelectedLayoutMode=fullFrame;
         controls.FrameSubregionsLayoutData=s.SubregionFrameEncodingData;
         header={size.Width,size.Height,std::max(8u,unsigned(level.Level)),unsigned(level.Tier),unsigned(enabled)};
+        if (header.use(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_LOOP_RESTORATION_FILTER))
+            restoration=chooseRestoration(caps,sb==128);
 
         D3D12_VIDEO_ENCODER_DESC e{};
         e.EncodeCodec=codec;
@@ -232,13 +237,16 @@ struct Encoder {
         req.PictureTargetResolution=size;
         query(D3D12_FEATURE_VIDEO_ENCODER_RESOURCE_REQUIREMENTS,req,"AV1 buffers");
         require(req.IsSupported && req.MaxEncoderOutputMetadataBufferSize,"unsupported AV1 buffer allocation");
-        allocate(req.MaxEncoderOutputMetadataBufferSize);
+        allocate(req.MaxEncoderOutputMetadataBufferSize,limits.MaxSubregionsNumber);
         transfer.init(d.Get(),D3D12_COMMAND_LIST_TYPE_COPY);
         encode.init(d.Get(),D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE);
         size_t n=std::strlen(details);
         std::snprintf(details+n,sizeof details-n,
-            " / enabled palette=%d IntraBC(key)=%d / CQP target %u / GOP30 / CPU upload + readback",
-            !!(enabled&pal),!!(enabled&copy),qIndex);
+            " / enabled palette=%d IntraBC(key)=%d autoSeg=%d LR=%d,%d,%d post=%X / CQP target %u / GOP30 / CPU upload + readback",
+            !!(enabled&pal),!!(enabled&copy),
+            header.use(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_AUTO_SEGMENTATION),
+            int(restoration.FrameRestorationType[0]),int(restoration.FrameRestorationType[1]),
+            int(restoration.FrameRestorationType[2]),unsigned(caps.PostEncodeValuesFlags),qIndex);
     }
 
     Resource create(D3D12_RESOURCE_DESC desc,D3D12_HEAP_TYPE pool,D3D12_RESOURCE_STATES state) {
@@ -259,7 +267,7 @@ struct Encoder {
         return create(desc,pool,pool==D3D12_HEAP_TYPE_READBACK ? D3D12_RESOURCE_STATE_COPY_DEST :
                                 pool==D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ : common);
     }
-    void allocate(UINT metadataBytes) {
+    void allocate(UINT metadataBytes,UINT maxTiles) {
         D3D12_RESOURCE_DESC tex{};
         tex.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         tex.Width=size.Width;
@@ -268,8 +276,17 @@ struct Encoder {
         tex.Format=format;
         input=create(tex,D3D12_HEAP_TYPE_DEFAULT,common);
         UINT64 bytes=0;
-        d->GetCopyableFootprints(&tex,0,2,0,layout,nullptr,nullptr,&bytes);
+        UINT rows[2]{};
+        UINT64 widths[2]{};
+        d->GetCopyableFootprints(&tex,0,2,0,layout,rows,widths,&bytes);
         require(bytes && bytes<=bitstreamCap,"invalid NV12 footprints");
+        for (UINT i=0;i<2;++i) {
+            const auto pitch=layout[i].Footprint.RowPitch;
+            require(rows[i]==(size.Height>>i) && widths[i]==size.Width && pitch>=size.Width &&
+                    layout[i].Offset<=bytes &&
+                    UINT64(rows[i]-1)*pitch+size.Width<=bytes-layout[i].Offset,
+                    "NV12 upload plane exceeds allocation");
+        }
         source=buffer(bytes,D3D12_HEAP_TYPE_UPLOAD);
         tex.Flags=D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE|D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY;
         tex.DepthOrArraySize=array ? 2 : 1;
@@ -277,13 +294,19 @@ struct Encoder {
         dpb[1]=array ? dpb[0] : create(tex,D3D12_HEAP_TYPE_DEFAULT,common);
         stream=buffer(bitstreamCap,D3D12_HEAP_TYPE_READBACK);
         opaque=buffer(metadataBytes,D3D12_HEAP_TYPE_DEFAULT);
-        resolved=buffer(sizeof(Resolved),D3D12_HEAP_TYPE_READBACK);
+        // ResolveEncoderOutputMetadata specifies the maximum tile count
+        // for allocation, but only the actual tile count in the wire layout.
+        require(maxTiles<=4096,"invalid driver maximum tile count");
+        const UINT extra=std::max(1u,maxTiles)-1;
+        resolved=buffer(sizeof(Resolved)+extra*sizeof(D3D12_VIDEO_ENCODER_FRAME_SUBREGION_METADATA),
+                        D3D12_HEAP_TYPE_READBACK);
     }
 
     void upload(const BYTE* ptr) {
         void* dst=nullptr;
         D3D12_RANGE empty{};
         check(source->Map(0,&empty,&dst),"NV12 map");
+        require(dst!=nullptr,"NV12 map returned no address");
         for (UINT i=0;i<2;++i) {
             BYTE* out=static_cast<BYTE*>(dst)+layout[i].Offset;
             for (UINT y=0;y<(size.Height>>i);++y) {
@@ -347,6 +370,7 @@ struct Encoder {
         else throw std::runtime_error("no supported lossy AV1 transform");
         p.Quantization.BaseQIndex=qIndex;
         if (!copy) {
+            p.FrameRestorationConfig=restoration;
             UINT strength=key?3:5;
             p.LoopFilter.LoopFilterLevel[0]=p.LoopFilter.LoopFilterLevel[1]=strength;
             p.LoopFilter.LoopFilterLevelU=p.LoopFilter.LoopFilterLevelV=strength;
@@ -405,9 +429,12 @@ struct Encoder {
         encode.submit(d.Get());
     }
     static void read(ID3D12Resource* src,void* target,size_t offset,size_t bytes) {
+        const auto capacity=src->GetDesc().Width;
+        require(offset<=capacity && bytes<=capacity-offset,"invalid AV1 readback range");
         D3D12_RANGE range{offset,offset+bytes}, noWrite{};
         void* data=nullptr;
         check(src->Map(0,&range,&data),"AV1 readback");
+        require(data!=nullptr,"AV1 readback returned no address");
         std::memcpy(target,static_cast<const BYTE*>(data)+offset,bytes);
         src->Unmap(0,&noWrite);
     }
@@ -547,6 +574,28 @@ extern "C" int av12_selftest() {
         if (out!=Bytes{0x12,0x00,0x0a,0x10,0x00,0x00,0x00,0x43,0xfc,0x07,0xfc,0x07,0xfd,0x02,
                        0x4e,0x88,0x30,0x30,0x30,0xa0,0x32,0xfe,0x17,0x14,0x00,0xa0,0x98,0x08})
             return 0;
+        // Simulate the mandatory restoration + auto segmentation tools
+        // reported by the field device, independent of the CI adapter.
+        Capabilities caps{};
+        caps.SupportedRestorationParams[1][0]=D3D12_VIDEO_ENCODER_AV1_RESTORATION_SUPPORT_FLAG_128x128;
+        caps.SupportedRestorationParams[2][1]=D3D12_VIDEO_ENCODER_AV1_RESTORATION_SUPPORT_FLAG_64x64;
+        caps.SupportedRestorationParams[0][2]=D3D12_VIDEO_ENCODER_AV1_RESTORATION_SUPPORT_FLAG_64x64;
+        auto lr=chooseRestoration(caps,false);
+        Bits rb;
+        h.restoration(rb,lr);
+        // WIENER / SGRPROJ / SWITCHABLE, lr_unit_shift=1, lr_uv_shift=1.
+        if (rb.pos!=9 || rb.bytes!=Bytes{0xb6,0x80}) return 0;
+        Post segmented{};
+        auto& sg=segmented.SegmentationConfig;
+        sg.NumSegments=1;
+        sg.SegmentsData[0].EnabledFeatures=D3D12_VIDEO_ENCODER_AV1_SEGMENTATION_MODE_FLAG_ALT_Q |
+                                          D3D12_VIDEO_ENCODER_AV1_SEGMENTATION_MODE_FLAG_ALT_GLOBALMV;
+        sg.SegmentsData[0].FeatureValue[0]=-1;
+        Bits ab;
+        Header::segmentation(ab,segmented,true);
+        // Enabled, first feature enabled, signed -1 (9 bits), six disabled
+        // features, global motion enabled, seven unused segments.
+        if (ab.pos!=74 || ab.bytes!=Bytes{0xff,0xe0,0x40,0,0,0,0,0,0,0}) return 0;
         out.clear();
         Bits{}.append(out,6,32767);
         if (out!=Bytes{0x32,0xff,0xff,0x01}) return 0;

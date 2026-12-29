@@ -10,7 +10,7 @@ section{background:#ffffffed;border:1px solid #ffffff;box-shadow:0 8px 32px #2a4
 table{border-collapse:collapse;width:100%;text-align:right;font-size:13px;white-space:nowrap}td,th{padding:11px 9px;border-bottom:1px solid #e8edf5}td:first-child,th:first-child{text-align:left;padding-left:0}td:last-child{padding-right:0}th{font-size:12px}tr:last-child td{border:0}.scroll{overflow:auto}
 b{font-weight:600}p{margin:6px 0 12px}p:last-child{margin-bottom:0}
 .tag,.status{font-size:12px;display:inline-block;padding:4px 10px;border-radius:20px;background:#eaf0fb;color:#425d8c}
-.tag{border:1px solid #ffffffc9;background:#ffffff91}.ok{color:#076d5e;background:#e1f7f2}.fail{color:#ac4422;background:#fff0e9}.skip{color:#61708b;background:#eef1f8}
+.tag{border:1px solid #ffffffc9;background:#ffffff91}.ok{color:#076d5e;background:#e1f7f2}.fail{color:#ac4422;background:#fff0e9}a.status{margin:0 0 12px}.issue{color:#9b401d}.skip{color:#61708b;background:#eef1f8}
 .key{display:inline-grid;place-items:center;width:26px;height:26px;border-radius:9px;background:#eaeffc;color:#38549d;margin-right:9px;font-weight:650}
 .gauge{display:inline-block;width:80px;height:7px;background:#ecf0f6;border-radius:9px;overflow:hidden;text-align:left;margin-right:9px}.gauge i{display:block;height:100%;background:#769aff;border-radius:9px}
 .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:24px}.metric{padding:17px 20px;background:#ffffffbc;border:1px solid #ffffffde;border-radius:18px}
@@ -22,7 +22,7 @@ details{border-top:1px solid #e5ebf4;padding:11px 0}details:first-child{border-t
 @media(max-width:730px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.metric{padding:11px}.metric b{font-size:21px}.pair{grid-template-columns:1fr}h1{margin-top:28px}header small{font-size:11px}}
 @media print{section{break-inside:avoid}.scroll{overflow:visible}table{font-size:9px}td,th{padding:6px 3px}.gauge{display:none}.controls,header nav{display:none}}
 </style></head><body><main>
-<header><strong><svg viewBox="0 0 30 20" width="28" height="20" aria-hidden="true"><path fill="#7959ef" d="M1 10 14 1v18zM15 10 28 1v18z"/></svg>LifeOS</strong><nav id="links"><a href="#matrix">八组对照</a><a href="#pictures">画质</a><a href="#resources">资源</a><a href="#details">诊断</a></nav><span class="tag">本地实验 · 0.5.3</span></header>
+<header><strong><svg viewBox="0 0 30 20" width="28" height="20" aria-hidden="true"><path fill="#7959ef" d="M1 10 14 1v18zM15 10 28 1v18z"/></svg>LifeOS</strong><nav id="links"><a href="#matrix">八组对照</a><a href="#pictures">画质</a><a href="#resources">资源</a><a href="#details">诊断</a></nav><span class="tag">本地实验 · 0.5.3 R2</span></header>
 <h1>三个月后，还能看清吗？</h1><div id="device"></div><small id="stamp"></small>
 <div class="metrics" id="stats"></div>
 <section id="matrix"><div class="line"><h2>体积与可读性</h2><small>两条 1080p 合成轨道 · 各 30 帧 · 每帧代表 2 秒</small></div>
@@ -46,13 +46,20 @@ const list=rows.slice(1), done=list.filter(ok), valid=rows.filter(ok), ref=rows[
 const peak=(r,i)=>{const v=Math.max(...r.lanes.map(l=>l.peaks?.[i]??-1));return v<0?null:v}
 const sum=(r,k)=>r.lanes.map(l=>l[k]).reduce((x,y)=>x+y)
 const key=r=>'<span class="key">'+esc(r.id)+'</span>'+esc(names[r.id])
-const status=r=>{let [s,t]=r.status==='skip'?['skip','跳过']:!ok(r)?['fail','未完成']:r.gates?.length?['fail','未达标']:ext(r)?['','仅往返']:r.id==='R'?['','源图']:['ok','已完成'];return '<span class="status '+s+'">'+t+'</span>'}
+const status=r=>{let [s,t]=r.status==='skip'?['skip','跳过']:!ok(r)?['fail','未完成']:r.shutdownError?['fail','退出异常']:r.seekError?['fail','缺定位']:r.compat?['fail','兼容模式']:r.gates?.length?['fail','未达标']:ext(r)?['','仅往返']:r.id==='R'?['','源图']:['ok','已完成'];return '<span class="status '+s+'">'+t+'</span>'}
 const grid=(labels,lines)=>'<table><thead><tr>'+labels.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+lines.map(line=>'<tr>'+line.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table>'
 $('device').textContent=valid[0]?valid[0].gpu+'  ·  Windows '+valid[0].os:'未能初始化基准设备'
 $('stamp').textContent=new Date(data.time).toLocaleString('zh-CN')+'    /    '+fmt(data.ms/1000,1,' s')+'    /    '+data.version.slice(0,10)
-const count=done.filter(x=>x.id!=='K').length
-$('stats').innerHTML=[['有效实测',count+' / 8','不计跳过或失败'],['A · HEVC 基线',size(a.bytes),'两条轨道净载荷'],['D · 二次转码节省',fmt(d.gain,1,'%'),'相对 A 组，负值为变大'],['D · 新增关键字段错误',ok(d)?d.ocr.lost+' 项':'—','逐帧对照 A 组']].map(([k,v,t])=>'<div class="metric"><small>'+k+'</small><b>'+v+'</b><small>'+t+'</small></div>').join('')
+const problem=r=>r.status==='error'||r.seekError||r.shutdownError||r.compat||r.firstFailure
+const count=done.filter(x=>x.id!=='K'&&!problem(x)).length
+const warnings=rows.filter(problem).map(r=>r.id)
+$('stats').innerHTML=[['正常完成',count+' / 8','不计跳过、异常或兼容运行'],['A · HEVC 基线',size(a.bytes),'两条轨道净载荷'],['D · 二次转码节省',fmt(d.gain,1,'%'),'相对 A 组，负值为变大'],['D · 新增关键字段错误',ok(d)?d.ocr.lost+' 项':'—','逐帧对照 A 组']].map(([k,v,t])=>'<div class="metric"><small>'+k+'</small><b>'+v+'</b><small>'+t+'</small></div>').join('')
 $('verdict').textContent=!ok(a)?'HEVC 基线未完成，暂无相对收益。请先查看 A 组诊断。':!ok(d)?'D 组缺少完整往返结果，暂不能判断旧录像转码收益。':d.gates.length?'D 组暂不建议归档。'+d.gates.join('、'):'D 组通过本次样本筛选，仍需在真实桌面验证画质和回放。'
+if(warnings.length){
+ const alert=document.createElement('a')
+ alert.href='#details';alert.className='status fail';alert.textContent=warnings.join('、')+' 组运行异常，查看诊断 ↓'
+ $('verdict').after(alert)
+}
 const max=Math.max(...done.map(r=>r.bytes),1)
 $('table').innerHTML=grid(['方案','视频载荷','节省 / A','PSNR · dB','SSIM','中文 CER','关键字段正确','新增错项','检查'],list.map(r=>[key(r),...(!ok(r)?Array(7).fill('—'):['<span class="gauge"><i style="width:'+(100*r.bytes/max)+'%"></i></span>'+size(r.bytes),fmt(r.gain,1,'%'),fmt(r.quality[0],2),fmt(r.quality[1],4),fmt(r.ocr.cer,2,'%'),r.ocr.keys+' / '+r.ocr.keyCount,r.ocr.lost]),status(r)]))
 for(const id of ['left','right']){for(const r of valid)$(id).add(new Option(r.id+'  '+names[r.id],r.id));$(id).onchange=paint}
@@ -82,6 +89,7 @@ $('routes').innerHTML=rows.map(r=>{
  if(r.id!=='R')info+=r.lanes.map((l,i)=>'<div class="mono">轨道 '+(i+1)+'　'+esc(l.path)+'<br>'+esc(l.decoder)+'　'+l.bytes.toLocaleString()+' B'+(l.sealed?'　DPAPI 分段 '+l.sealed.toLocaleString()+' B　保存及验证 '+fmt(l.write)+' ms':'')+(l.pre?'　读取 A 并解码 '+fmt(l.pre)+' ms':'')+(l.change!=null?'　像素变化 '+fmt(l.change,2,'%'):'')+(l.prior?.length?'<br>前序路径　'+esc(l.prior.join(' / ')):'')+'</div>').join('')
  if(o.diff.length)info+='<details><summary>识别差异 · '+o.diff.length+' 行</summary><div class="scroll">'+grid(['轨道','帧','原文','本组 OCR','参照 OCR'],o.diff.map(row=>row.map(esc)))+'</div></details>'
  }
- return '<details '+(r.status==='error'?'open':'')+'><summary>'+key(r)+'　'+status(r)+'　<small>'+esc(r.error)+'</small></summary><div class="mono">'+(ok(r)?info:'')+'</div></details>'
+ const issues=[r.firstFailure&&('首次运行 · '+r.firstFailure),r.seekError&&('独立定位 · '+r.seekError),r.shutdownError&&('退出 · '+r.shutdownError),r.compat&&'兼容模式 · 关闭 GPU 引擎采样，使用系统内存解码。仅供诊断，性能不可直接比较。'].filter(Boolean)
+ return '<details '+(problem(r)?'open':'')+'><summary>'+key(r)+'　'+status(r)+'　<small>'+esc(r.error)+'</small></summary><div class="mono">'+issues.map(t=>'<p class="issue">'+esc(t)+'</p>').join('')+(ok(r)?info:'')+'</div></details>'
 }).join('')
 </script></body></html>

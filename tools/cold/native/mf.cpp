@@ -13,17 +13,54 @@ namespace {
 // A device is owned by this thread from cold_init until cold_done. Destroy
 // all MFTs first. As in the recorder, a live Platform owns COM/MF lifetimes.
 thread_local Platform* owner = nullptr;
+thread_local bool conservative = false;
+
+// The source is tightly packed. D3D can pad each row, including the UV rows.
+// Even on a failed layout check the caller must unmap a successful Map.
+bool fill_nv12(const D3D11_MAPPED_SUBRESOURCE& mapped, const BYTE* src, UINT w, UINT h) {
+    if (!mapped.pData || !src || mapped.RowPitch < w) return false;
+    auto* base = static_cast<BYTE*>(mapped.pData);
+    for (size_t y = 0; y < h + h / 2; ++y)
+        std::memcpy(base + y * mapped.RowPitch, src + y * w, w);
+    return true;
+}
+
+HRESULT upload_nv12(ID3D11DeviceContext* dc, ID3D11Texture2D* upload, const BYTE* src, UINT w, UINT h) {
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr = dc->Map(upload, 0, D3D11_MAP_WRITE, 0, &mapped);
+    if (FAILED(hr)) return hr;
+    bool valid = fill_nv12(mapped, src, w, h);
+    dc->Unmap(upload, 0);
+    return valid ? S_OK : E_UNEXPECTED;
+}
+
+D3D11_TEXTURE2D_DESC upload_desc(UINT w, UINT h) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = w;
+    desc.Height = h;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_NV12;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    return desc;
+}
 
 struct Writer {
-    Encoder encoder;
+    // Encoder::makeInput copies into an independently owned sample. The
+    // staging resource lives until the encoder has finished shutting down.
     ComPtr<ID3D11Texture2D> upload;
+    Encoder encoder;
 
     // Independent of the SetValue return code: some drivers reset controls
     // during type negotiation. Do not compare two nominally different Qs if
     // the encoder reports that they were overridden.
     bool confirm(const GUID& key, ULONG expected) {
         VARIANT v{};
-        if (!encoder.codec || FAILED(encoder.codec->GetValue(&key, &v))) return false;
+        if (!encoder.codec) return false;
+        if (FAILED(encoder.codec->GetValue(&key, &v))) {
+            VariantClear(&v);
+            return false;
+        }
         bool known = v.vt == VT_UI4 || v.vt == VT_I4;
         ULONG actual = v.vt == VT_UI4 ? v.ulVal : v.vt == VT_I4 ? ULONG(v.lVal) : 0;
         VariantClear(&v);
@@ -35,6 +72,7 @@ struct Writer {
         ComPtr<IMFMediaType> type;
         GUID subtype{};
         check(encoder.mft->GetOutputCurrentType(encoder.outId, &type), "negotiated encoder type");
+        if (!type) throw std::runtime_error("Missing negotiated encoder type");
         check(type->GetGUID(MF_MT_SUBTYPE, &subtype), "negotiated subtype");
         if (subtype != (encoder.hevc ? MFVideoFormat_HEVC : MFVideoFormat_AV1))
             throw std::runtime_error("Wrong negotiated codec");
@@ -55,6 +93,12 @@ struct Reader : Decoder {
     using Decoder::Decoder;
     std::deque<Sample> buffered;
     bool finished = false;
+    ~Reader() {
+        // Drop all outstanding MFT samples and the readback resource before
+        // Decoder::~Decoder detaches the device manager and shuts down the MFT.
+        buffered.clear();
+        staging.Reset();
+    }
 
     HRESULT push(const BYTE* data, int len) {
         if (draining || !data || len <= 0 || submitted >= 36) {
@@ -126,10 +170,22 @@ extern "C" void cold_done(void* device) {
     if (owner && owner->d.Get() == device) {
         platform_close(owner);
         owner = nullptr;
+        conservative = false;
     }
 }
+extern "C" void cold_conservative() {
+    conservative = true;
+}
 extern "C" void cold_sample(double* values) {
-    if (values) live_sample(owner, values);
+    if (!values) return;
+    // Passing no Platform skips PDH entirely and preserves working set
+    // sampling. Restore just the DXGI allocation metric on this path.
+    live_sample(conservative ? nullptr : owner, values);
+    if (conservative && owner && owner->adapter) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO v{};
+        if (SUCCEEDED(owner->adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &v)))
+            values[1] = v.CurrentUsage / 1048576.;
+    }
 }
 extern "C" void* mf_open(void* device, int width, int height, int av1, int quality, char* info, int cap) {
     try {
@@ -151,13 +207,8 @@ extern "C" void* mf_open(void* device, int width, int height, int av1, int quali
                     auto& enc = writer->encoder;
                     enc.open(a, d, width, height, !av1, quality, pinned, dxgi);
                     writer->verify(quality);
-                    D3D11_TEXTURE2D_DESC desc{};
-                    desc.Width = width;
-                    desc.Height = height;
-                    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
-                    desc.Format = DXGI_FORMAT_NV12;
-                    desc.Usage = D3D11_USAGE_DEFAULT;
-                    check(d->CreateTexture2D(&desc, nullptr, &writer->upload), "NV12 upload texture");
+                    auto desc = upload_desc(width, height);
+                    check(d->CreateTexture2D(&desc, nullptr, &writer->upload), "NV12 staging upload texture");
                     write(info, cap, enc.details.c_str());
                     return writer.release();
                 } catch (const std::exception& e) {
@@ -177,7 +228,13 @@ extern "C" int mf_frame(void* handle, const BYTE* nv12, const BYTE** data, int* 
         return -1;
     }
     auto& w = *static_cast<Writer*>(handle);
-    w.encoder.dc->UpdateSubresource(w.upload.Get(), 0, nullptr, nv12, w.encoder.w, 0);
+    *data = nullptr;
+    *len = 0;
+    HRESULT hr = upload_nv12(w.encoder.dc.Get(), w.upload.Get(), nv12, w.encoder.w, w.encoder.h);
+    if (FAILED(hr)) {
+        if (info && cap > 0) std::snprintf(info, cap, "NV12 staging upload (0x%08lX)", (ULONG)hr);
+        return -1;
+    }
     int r = enc_frame(&w.encoder, w.upload.Get(), data, len, info, cap);
     return r == 2 ? 0 : r ? 1 : -1;
 }
@@ -196,7 +253,7 @@ extern "C" void* read_open(void* device, int width, int height, int av1, char* i
         return nullptr;
     }
     try {
-        auto d = std::make_unique<Reader>(owner->adapter ? device : nullptr, width, height);
+        auto d = std::make_unique<Reader>(!conservative && owner->adapter ? device : nullptr, width, height);
         d->av1 = av1 == 1;
         HRESULT hr = d->open(av1 == 0);
         if (FAILED(hr)) {
@@ -205,8 +262,10 @@ extern "C" void* read_open(void* device, int width, int height, int av1, char* i
         }
         d->ordered = true;
         // Match the recorder's sequential decoder: a buffering hint only.
-        ComPtr<ICodecAPI> codec;
-        if (SUCCEEDED(d->mft.As(&codec))) control(codec.Get(), CODECAPI_AVLowLatencyMode, 1, true);
+        if (!conservative) {
+            ComPtr<ICodecAPI> codec;
+            if (SUCCEEDED(d->mft.As(&codec))) control(codec.Get(), CODECAPI_AVLowLatencyMode, 1, true);
+        }
         d->describe(info, cap);
         return d.release();
     } catch (...) { write(info, cap, "Decoder initialization failed"); }
@@ -238,5 +297,57 @@ extern "C" int read_packet(void* handle, const BYTE* data, int len, BYTE* nv12, 
 extern "C" void read_close(void* handle) { delete static_cast<Reader*>(handle); }
 
 extern "C" void cold_reset() {
-    if (owner) live_reset(owner);
+    if (owner && !conservative) live_reset(owner);
+}
+
+// A deterministic pitch and plane check that runs even without a hardware MFT.
+extern "C" int cold_upload_test() {
+    if (!owner) return 0;
+    try {
+        constexpr UINT w = 318, h = 180, rows = h + h / 2, pitch = 384;
+        Bytes src(w * rows), padded(pitch * rows, 0xcc);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = BYTE(i % 251);
+        D3D11_MAPPED_SUBRESOURCE map{padded.data(), w - 1, 0};
+        if (fill_nv12(map, src.data(), w, h)) return 0;
+        map.RowPitch = pitch;
+        if (!fill_nv12(map, src.data(), w, h)) return 0;
+        for (UINT y = 0; y < rows; ++y) {
+            if (std::memcmp(padded.data() + y * pitch, src.data() + y * w, w)) return 0;
+            for (UINT x = w; x < pitch; ++x)
+                if (padded[y * pitch + x] != 0xcc) return 0;
+        }
+
+        ComPtr<ID3D11Device> d;
+        ComPtr<ID3D11DeviceContext> dc;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &d, nullptr, &dc))) return 0;
+        auto desc = upload_desc(w, h);
+        UINT support = 0;
+        if (FAILED(d->CheckFormatSupport(desc.Format, &support)) || !(support & D3D11_FORMAT_SUPPORT_TEXTURE2D)) {
+            // Older WARP lacks planar textures. Still run the real Map,
+            // CopyResource and readback with the same number of byte rows.
+            desc.Format = DXGI_FORMAT_R8_UNORM;
+            desc.Height = rows;
+        }
+        ComPtr<ID3D11Texture2D> upload, sample, readback;
+        if (FAILED(d->CreateTexture2D(&desc, nullptr, &upload))) return 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(d->CreateTexture2D(&desc, nullptr, &readback))) return 0;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.CPUAccessFlags = 0;
+        if (FAILED(d->CreateTexture2D(&desc, nullptr, &sample))) return 0;
+        for (int pass = 0; pass < 2; ++pass) {
+            if (FAILED(upload_nv12(dc.Get(), upload.Get(), src.data(), w, h))) return 0;
+            dc->CopyResource(sample.Get(), upload.Get());
+            dc->CopyResource(readback.Get(), sample.Get());
+            if (FAILED(dc->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &map))) return 0;
+            bool ok = map.pData && map.RowPitch >= w;
+            for (size_t y = 0; ok && y < rows; ++y)
+                ok = !std::memcmp(static_cast<const BYTE*>(map.pData) + y * map.RowPitch, src.data() + y * w, w);
+            dc->Unmap(readback.Get(), 0);
+            if (!ok) return 0;
+            std::reverse(src.begin(), src.end());
+        }
+        return 1;
+    } catch (...) { return 0; }
 }
