@@ -57,7 +57,10 @@ struct Model {
     wchar_t pendingHigh=0;
     string pressed;
     size_t caret=0;
-    wstring composition;
+    wstring composition,appTerm;
+    vector<int> appMatches;
+    bool appSelected=false;
+    void matchApps();
     string diag,focus;
     int64_t hoverTime=-1;
     int hoverLane=0;
@@ -358,9 +361,20 @@ static int itemIndex(const string& id,size_t at){
 void Model::copy(const wstring& text){
     if(!text.empty())send(modelCommand("clip","\"text\":"+quote(utf(text))));
 }
+void Model::matchApps(){
+    appMatches.clear();appOffset=0;focus.clear();
+    auto q=folded(utf(appTerm));
+    for(size_t i=0;i<apps.size();++i){
+        const auto& name=apps[i];
+        if(q.empty()||folded(name).find(q)!=string::npos||folded(utf(title(name))).find(q)!=string::npos)
+            appMatches.push_back(int(i));
+    }
+    if(!appMatches.empty())focus="app/"+std::to_string(appMatches.front());
+}
 void Model::clearSearch(){
     ++findId;findDue=0;searching=false;
     query.clear();composition.clear();pendingHigh=0;caret=0;selecting=false;filter.clear();app.clear();
+    appMatches.clear();appTerm.clear();appSelected=false;
     results.clear();appsOpen=false;resultOffset=appOffset=selected=0;
     send(modelCommand("cancelFind"));
 }
@@ -556,7 +570,7 @@ void Model::act(string op,int64_t n){
     if(op=="esc"){
         if(watch){watch=false;send("keyCancel");}
         else if(picker!="-")picker="-";
-        else if(appsOpen)appsOpen=false;
+        else if(appsOpen){appsOpen=false;composition.clear();}
         else if(sheet!="-"){
             if(onSearch())clearSearch();
             if(sheet=="settings"){days=originalDays;gib=originalGib;}
@@ -675,11 +689,14 @@ void Model::act(string op,int64_t n){
     else if(op=="search"||op=="query"||op=="stars"){
         playing=large=false;sheet="search";app.clear();query.clear();caret=0;selecting=false;
         filter=op=="stars"?"star":"";find(true);
-    }else if(op=="appSelect"){appsOpen=!appsOpen;appOffset=0;}
+    }else if(op=="appSelect"){
+        appsOpen=!appsOpen;appOffset=0;appTerm.clear();composition.clear();appSelected=selecting=false;
+        if(appsOpen)matchApps();
+    }
     else if(op=="all"||op.starts_with("app/")){
         int i=itemIndex(op,4);
         auto choice=i>=0&&i<int(apps.size())?apps[i]:"";
-        app=app==choice?"":choice;appsOpen=false;sheet=app.empty()?"search":"filter";find(true);
+        app=app==choice?"":choice;appsOpen=false;composition.clear();sheet=app.empty()?"search":"filter";find(true);
     }else if(op.starts_with("filter")){
         int i=itemIndex(op,6);
         filter=i==1?"0":i==2?"1":i==3?"star":"";

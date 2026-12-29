@@ -279,3 +279,50 @@ extern "C" ID3D11Texture2D* pb_test_pin(int lane,int64_t at,int thumb) {
     return playback::get(lane,at,thumb!=0).Detach();
 }
 extern "C" void pb_test_clear() {playback::clear();}
+
+// Keep existing archive icon blobs readable by 0.4.5 and avoid bundling
+// another JPEG encoder. Never called for replay frames. Only on first seeing
+// a new app name, with a white-backed 32px icon from DrawIconEx.
+#include <wincodec.h>
+#include <wincrypt.h>
+extern "C" DWORD pb_encode_icon(const BYTE* bgra, char* text, DWORD capacity) {
+    struct Apartment {
+        HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+        ~Apartment(){if(SUCCEEDED(hr))CoUninitialize();}
+    } com;
+    // A thread already in an STA can also use the inbox WIC codecs.
+    if ((FAILED(com.hr) && com.hr!=RPC_E_CHANGED_MODE) || !bgra || !text || !capacity)
+        return 0;
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IStream> stream;
+    ComPtr<IWICBitmapEncoder> jpeg;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> properties;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))) ||
+        FAILED(CreateStreamOnHGlobal(nullptr,TRUE,&stream)) ||
+        FAILED(factory->CreateEncoder(GUID_ContainerFormatJpeg,nullptr,&jpeg)) ||
+        FAILED(jpeg->Initialize(stream.Get(),WICBitmapEncoderNoCache)) ||
+        FAILED(jpeg->CreateNewFrame(&frame,&properties)))return 0;
+    if (properties) {
+        wchar_t quality[]=L"ImageQuality",sampling[]=L"JpegYCrCbSubsampling";
+        PROPBAG2 opts[2]{};opts[0].pstrName=quality;opts[1].pstrName=sampling;
+        VARIANT values[2]{};
+        values[0].vt=VT_R4;values[0].fltVal=.91f;
+        values[1].vt=VT_UI1;values[1].bVal=WICJpegYCrCbSubsampling444;
+        properties->Write(2,opts,values); // Older WIC versions can use defaults.
+    }
+    BYTE bgr[32*32*3];
+    for(int i=0;i<32*32;++i)for(int k=0;k<3;++k)bgr[3*i+k]=bgra[4*i+k];
+    WICPixelFormatGUID fmt=GUID_WICPixelFormat24bppBGR;
+    if (FAILED(frame->Initialize(properties.Get())) || FAILED(frame->SetSize(32,32)) ||
+        FAILED(frame->SetPixelFormat(&fmt)) || fmt!=GUID_WICPixelFormat24bppBGR ||
+        FAILED(frame->WritePixels(32,96,sizeof bgr,bgr)) || FAILED(frame->Commit()) ||
+        FAILED(jpeg->Commit()))return 0;
+    STATSTG stat{};BYTE data[8192];ULONG bytes=0;
+    if (FAILED(stream->Stat(&stat,STATFLAG_NONAME)) || stat.cbSize.QuadPart>sizeof data ||
+        !stat.cbSize.QuadPart || FAILED(stream->Seek({},STREAM_SEEK_SET,nullptr)) ||
+        FAILED(stream->Read(data,stat.cbSize.LowPart,&bytes)) || bytes!=stat.cbSize.LowPart ||
+        !CryptBinaryToStringA(data,bytes,CRYPT_STRING_BASE64|CRYPT_STRING_NOCRLF,text,&capacity))
+        return 0;
+    return capacity;
+}

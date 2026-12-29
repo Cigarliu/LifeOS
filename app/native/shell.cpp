@@ -202,7 +202,7 @@ void send(const string& cmd){
     if(cmd.starts_with("key")){keyCommand(wide(cmd).c_str());return;}
     if(cmd.empty()||cmd[0]!='{')return;
     if(cmd.starts_with("{\"cmd\":\"erase\"")||cmd.starts_with("{\"cmd\":\"retention\"")||cmd.starts_with("{\"cmd\":\"moveApproved\"")){
-        forgetFrames();model.timelineReady=false;
+        forgetFrames();surface.layouts.clear();surface.badges.clear();model.timelineReady=false;
     }
     receive(cmd.c_str());
 }
@@ -298,7 +298,7 @@ static void diagnostics(){
     repaint();
 }
 double lastDraw=-1000;
-bool animate(){return open&&entered&&(model.playing||model.gliding||ms()-reveal<145);}
+bool animate(){return open&&entered&&!dialogOpen&&model.timelineReady&&(model.playing||model.gliding||ms()-reveal<145);}
 void render(){
     if(!open||!gpu||dialogOpen)return;
     if(!welcoming&&!model.timelineReady)return;
@@ -415,12 +415,18 @@ LRESULT handle(HWND w,UINT msg,WPARAM a,LPARAM b){
     case SHOW: launch();return 0;
     case WM_DISPLAYCHANGE: if(open&&testDir.empty())dismiss();return 0;
     case WM_ENDSESSION: if(a)PostQuitMessage(0);return 0;
-    case WM_WTSSESSION_CHANGE:
-        if(a==WTS_SESSION_LOCK||a==WTS_CONSOLE_DISCONNECT||a==WTS_REMOTE_DISCONNECT){
+    case WM_WTSSESSION_CHANGE:{
+        static bool disconnected=false,sessionLocked=false;
+        if(a==WTS_SESSION_LOCK)sessionLocked=true;
+        if(a==WTS_SESSION_UNLOCK)sessionLocked=false;
+        if(a==WTS_CONSOLE_DISCONNECT||a==WTS_REMOTE_DISCONNECT)disconnected=true;
+        if(a==WTS_CONSOLE_CONNECT||a==WTS_REMOTE_CONNECT)disconnected=false;
+        if(locked==(sessionLocked||disconnected))return 0;
+        if(sessionLocked||disconnected){
             locked=true;receive("{\"cmd\":\"lock\"}");dismiss();tray();
         }else if(a==WTS_SESSION_UNLOCK||a==WTS_CONSOLE_CONNECT||a==WTS_REMOTE_CONNECT){
             locked=false;receive("{\"cmd\":\"unlock\"}");tray();
-        }return 0;
+        }return 0;}
     case TRAY: if(b==WM_LBUTTONUP)launch();else if(b==WM_RBUTTONUP)menu();return 0;
     case STATUS:{
         bool notify=!failed&&b;paused=a!=0;failed=b!=0;
@@ -505,7 +511,7 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
     try{
     if(testDir.empty()){
         taskbar=RegisterWindowMessageW(L"TaskbarCreated");
-        WTSRegisterSessionNotification(host,NOTIFY_FOR_THIS_SESSION);
+        ensure(WTSRegisterSessionNotification(host,NOTIFY_FOR_THIS_SESSION)!=FALSE,"session notifications");
         HKEY reg{};
         RegCreateKeyExW(HKEY_CURRENT_USER,L"Software\\LifeOS\\Rewind",0,nullptr,0,
             KEY_QUERY_VALUE|KEY_SET_VALUE,nullptr,&reg,nullptr);
@@ -535,7 +541,7 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
 #ifdef LIFEOS_ACCEPTANCE
         if(testDir==L"measure")measureStep();else if(!testDir.empty())qaStep();
 #endif
-        if(open&&dirty&&(entered||model.timelineReady&&complete()))continue;
+        if(open&&gpu&&!dialogOpen&&dirty&&(welcoming||model.timelineReady)&&(entered||complete()))continue;
         if(animate()&&surface.pace)continue;
         DWORD delay=animate()?DWORD(std::max(1.,16.-(ms()-lastDraw))):
                     open&&model.moving()?45:open&&instrument?1000:INFINITE;

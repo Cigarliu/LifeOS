@@ -1,7 +1,5 @@
 // All handles are owned by the engine thread. Drop streams before the MF platform.
 use super::archive::{Archive, Clip, Size};
-use base64::prelude::*;
-use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use lifeos::Res;
 use std::{
     ffi::c_void,
@@ -72,7 +70,7 @@ pub fn app(db: &mut Archive, m: usize) -> Res<i64> {
     db.label(if n.is_empty() { "桌面".into() } else { n }, || {
         let mut pix = [0; 4096];
         if unsafe { app_icon(path.as_ptr(), pix.as_mut_ptr()) } == 1 {
-            image(&pix, 32, 32, false).unwrap_or_default()
+            encode_icon(&pix)
         } else {
             String::new()
         }
@@ -461,6 +459,7 @@ pub struct Playback {
     sink: Handle,
     device: P,
     scratch: Vec<u8>,
+    packets: [crate::archive::PacketWindow; 2],
 }
 impl Playback {
     pub fn new() -> Res<Self> {
@@ -474,6 +473,7 @@ impl Playback {
             sink: Handle(sink, pb_close),
             device,
             scratch: Vec::new(),
+            packets: Default::default(),
         })
     }
     pub fn is_bound(&self) -> bool {
@@ -580,7 +580,7 @@ impl Playback {
         let (w, h) = c.size;
         let mut info = [0; 1024];
         let mut direct = false;
-        db.packets(lane, c, |data, last| {
+        self.packets[lane as usize].stream(db, lane, c, |data, last| {
             if unsafe { pb_valid(sink) } == 0 {
                 return Err("回放请求已取消".into());
             }
@@ -649,34 +649,18 @@ impl Playback {
     }
 }
 
-// Application icons only. The overlay samples native textures directly.
-pub fn image(bgra: &[u8], w: usize, h: usize, thumb: bool) -> Res<String> {
-    if bgra.len() != 4 * w * h {
-        return Err("图像尺寸不匹配".into());
+// Only new application labels use this legacy JPEG envelope. The replay
+// stream never leaves the native texture path to build image strings.
+fn encode_icon(pixels: &[u8; 4096]) -> String {
+    extern "C" {
+        fn pb_encode_icon(bgra: *const u8, text: *mut u8, capacity: u32) -> u32;
     }
-    let factor = if thumb { w.div_ceil(400) } else { 1 };
-    let mut compact = vec![];
-    let input = if factor > 1 {
-        for row in bgra.chunks_exact(w * 4).step_by(factor) {
-            for px in row.chunks_exact(4).step_by(factor) {
-                compact.extend_from_slice(px)
-            }
-        }
-        &compact[..]
-    } else {
-        bgra
-    };
-    let mut bytes = vec![];
-    let mut enc = Encoder::new(&mut bytes, if thumb { 76 } else { 91 });
-    enc.set_sampling_factor(SamplingFactor::F_1_1);
-    enc.encode(
-        input,
-        w.div_ceil(factor) as _,
-        h.div_ceil(factor) as _,
-        ColorType::Bgra,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(BASE64_STANDARD.encode(bytes))
+    let mut text = [0; 12288];
+    let n = unsafe { pb_encode_icon(pixels.as_ptr(), text.as_mut_ptr(), text.len() as _) };
+    text.get(..n as usize)
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .unwrap_or_default()
+        .into()
 }
 pub fn unpack(nv12: &[u8], w: usize, h: usize) -> Vec<u8> {
     assert!(w > 0 && h > 0 && (w | h) & 1 == 0);
@@ -690,8 +674,10 @@ fn resample(nv12: &[u8], w: usize, h: usize, out_w: usize, out_h: usize) -> Vec<
     for dy in 0..out_h {
         let y = dy * h / out_h;
         let uv = &chroma[(y / 2) * w..][..w];
-        let row = &mut bgra[y * w * 4..][..w * 4];
-        for (x, (px, &v)) in row.chunks_exact_mut(4).zip(&luma[y * w..][..w]).enumerate() {
+        let row = &mut bgra[dy * out_w * 4..][..out_w * 4];
+        for (dx, px) in row.chunks_exact_mut(4).enumerate() {
+            let x = if w == out_w { dx } else { dx * w / out_w };
+            let v = luma[y * w + x];
             let c = (v as i32 - 16) * 298;
             let u = uv[x & !1] as i32 - 128;
             let v = uv[x | 1] as i32 - 128;
@@ -745,6 +731,50 @@ pub(crate) mod integration {
     extern "system" {
         fn IsOS(kind: u32) -> i32;
     }
+    #[test]
+    fn wic_icon_matches_the_legacy_32px_jpeg_envelope() {
+        extern "system" {
+            fn CryptStringToBinaryA(
+                text: *const u8,
+                size: u32,
+                flags: u32,
+                buf: *mut u8,
+                count: *mut u32,
+                skip: *mut u32,
+                format: *mut u32,
+            ) -> i32;
+        }
+        let mut pixels = [255; 4096];
+        for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
+            p[0] = (i % 32 * 8) as u8;
+            p[1] = (i / 32 * 8) as u8;
+        }
+        // No recording device has been opened by this test thread.
+        let text = encode_icon(&pixels);
+        assert!(text.starts_with("/9j/") && !text.contains(char::is_whitespace));
+        let mut jpg = [0; 8192];
+        let mut len = jpg.len() as u32;
+        assert_ne!(
+            unsafe {
+                CryptStringToBinaryA(
+                    text.as_ptr(),
+                    text.len() as _,
+                    1,
+                    jpg.as_mut_ptr(),
+                    &mut len,
+                    null_mut(),
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let jpg = &jpg[..len as usize];
+        assert!(jpg.starts_with(&[0xff, 0xd8]) && jpg.ends_with(&[0xff, 0xd9]));
+        assert!(jpg.windows(9).any(|p| p[0] == 0xff
+            && matches!(p[1], 0xc0 | 0xc1 | 0xc2)
+            && p[4..] == [8, 0, 32, 0, 32]));
+    }
+
     #[test]
     fn replay_dimensions_and_software_thumbnail_are_bounded() {
         assert_eq!(std::mem::size_of::<ReplayStats>(), 64);

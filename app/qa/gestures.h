@@ -49,6 +49,8 @@ static void exerciseControls(){
     act("previous");test(x.pos==a+100000,"previous application");
     act("seek",a+280000);act("gapPrev0");test(x.pos==a+249999,"previous gap boundary");
     act("seek",a+280000);act("gapNext0");test(x.pos==a+300000,"next gap boundary");
+    x.glide(a+320000,true);test(x.gliding&&x.pos==a+300000,"deferred smooth step");
+    x.glideAt-=200;test(x.tick()&&!x.gliding&&x.pos==a+320000,"bounded easing");
     act("seek",a+600000);test(!x.starred(),"dual bookmark scope");
     act("tab");test(x.lane==1,"secondary");
     act("tab");test(x.lane==2&&x.starred(),"dual and bookmark");
@@ -127,7 +129,11 @@ static void exerciseControls(){
     };
     sendHit(x.findId-1);test(x.results.empty(),"ignore stale response");
     sendHit(x.findId);test(x.results.size()==1&&x.results[0].text==L"文档","Chinese result");
-    act("appSelect");test(x.appsOpen,"expand apps");
+    act("appSelect");test(x.appsOpen&&x.appMatches.size()==x.apps.size(),"expand apps");
+    x.appTerm=L"微信";x.matchApps();test(x.appMatches.size()==1&&x.apps[x.appMatches[0]]=="wechat","filter localized app aliases");
+    x.appTerm=L"CoDe";x.matchApps();test(x.appMatches.size()==1&&x.apps[x.appMatches[0]]=="code","case-insensitive app match");
+    x.appTerm=L"not installed";x.matchApps();test(x.appMatches.empty()&&x.focus.empty(),"empty app matches");
+    x.appTerm.clear();x.matchApps();test(x.appMatches.size()==4&&x.focus=="app/0","reset app filter");
     act("app/0");test(!x.appsOpen&&x.app==x.apps[0]&&x.sheet=="filter","choose app");
     act("all");test(x.app.empty()&&x.sheet=="search","clear app");
     act("filter1");test(x.filter=="0","filter primary");

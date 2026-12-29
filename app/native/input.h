@@ -21,6 +21,14 @@ static size_t afterCaret(const wstring& s,size_t i){
     return i+((highUnit(s[i])&&i+1<s.size()&&lowUnit(s[i+1]))?2:1);
 }
 static void replaceQuery(wstring text){
+    if(model.appsOpen){
+        if(model.appSelected){model.appSelected=false;model.appTerm.clear();}
+        for(auto& c:text)if(c<L' ')c=L' ';
+        model.appTerm+=text;
+        if(model.appTerm.size()>120)model.appTerm.resize(120);
+        if(!model.appTerm.empty()&&highUnit(model.appTerm.back()))model.appTerm.pop_back();
+        model.composition.clear();model.matchApps();return;
+    }
     if(model.selecting){model.query.clear();model.selecting=false;model.caret=0;}
     auto& s=model.query;
     auto begin=model.caret=std::min(model.caret,s.size());
@@ -46,8 +54,9 @@ static void pasteQuery(HWND w){
 }
 static void imePosition(HWND w){
     if(!model.onSearch()||!surface.dc)return;
-    for(const auto& h:surface.hits)if(h.id=="query"){
-        const float x=std::min(h.r.right-15,h.r.left+surface.measure(model.query.substr(0,model.caret),14));
+    for(const auto& h:surface.hits)if(h.id==(model.appsOpen?"appFilter":"query")){
+        const auto text=model.appsOpen?model.appTerm:model.query.substr(0,model.caret);
+        const float x=std::min(h.r.right-15,h.r.left+surface.measure(text,14));
         POINT p{LONG((x-surface.left)*surface.scale),LONG((h.r.bottom-surface.top)*surface.scale)};
         if(auto im=ImmGetContext(w)){
             COMPOSITIONFORM f{};f.dwStyle=CFS_POINT;f.ptCurrentPos=p;
@@ -121,6 +130,29 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         else if(wp==VK_TAB)model.act("esc");
         return true;
     }
+    if(model.onSearch()&&model.appsOpen){
+        auto& t=model.appTerm;
+        if(ctrl&&wp=='A')model.appSelected=true;
+        else if(ctrl&&wp=='V')pasteQuery(w);
+        else if(wp==VK_BACK||wp==VK_DELETE){
+            if(model.appSelected||wp==VK_DELETE)t.clear();
+            else t.resize(beforeCaret(t,t.size()));
+            model.appSelected=false;model.matchApps();
+        }else if(!model.appMatches.empty()){
+            const auto& matches=model.appMatches;
+            auto i=std::find(matches.begin(),matches.end(),itemIndex(model.focus,4));
+            int current=i==matches.end()?model.appOffset:int(i-matches.begin());
+            if(wp==VK_RETURN&&!repeat)model.act("app/"+std::to_string(matches[current]));
+            else if(wp==VK_UP||wp==VK_DOWN||wp==VK_TAB||wp==VK_PRIOR||wp==VK_NEXT){
+                int step=wp==VK_PRIOR?-model.visibleApps:wp==VK_NEXT?model.visibleApps:
+                    (wp==VK_UP||(wp==VK_TAB&&shift))?-1:1;
+                int index=std::clamp(current+step,0,int(matches.size())-1);
+                model.focus="app/"+std::to_string(matches[index]);
+                model.appOffset=std::clamp(model.appOffset,index-model.visibleApps+1,index);
+            }
+        }
+        imePosition(w);return true;
+    }
     if(model.onSearch()){
         auto& s=model.query;auto& at=model.caret;at=std::min(at,s.size());
         if(ctrl&&(wp=='K'||wp=='A')){model.selecting=true;at=s.size();}
@@ -138,17 +170,10 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             model.selecting=false;
         }else if(wp==VK_UP||wp==VK_DOWN||wp==VK_TAB){
             const int step=wp==VK_UP?-1:wp==VK_DOWN?1:shift?-1:1;
-            if(model.appsOpen){
-                const auto selected=itemIndex(model.focus,4);
-                const auto index=std::clamp(selected<0?model.appOffset:selected+step,0,std::max(0,int(model.apps.size())-1));
-                model.focus="app/"+std::to_string(index);
-                model.appOffset=std::clamp(model.appOffset,index-model.visibleApps+1,index);
-            }
-            else model.selectResult(model.selected+step);
+            model.selectResult(model.selected+step);
         }else if(wp==VK_PRIOR||wp==VK_NEXT)model.act(wp==VK_PRIOR?"prevPage":"nextPage");
         else if(wp==VK_RETURN&&!repeat){
-            if(model.appsOpen)model.act(model.focus.starts_with("app/")?model.focus:"app/"+std::to_string(model.appOffset));
-            else model.act("result",model.selected);
+            model.act("result",model.selected);
         }
         if(model.onSearch())imePosition(w);
         return true;
@@ -204,7 +229,7 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     if(msg==WM_TIMER&&wp==141){KillTimer(w,141);repaint();return true;}
     if(msg==WM_SETCURSOR&&LOWORD(lp)==HTCLIENT){
         if(model.dragging){SetCursor(LoadCursor(nullptr,IDC_SIZEWE));return true;}
-        if(surface.hover=="query"){SetCursor(LoadCursor(nullptr,IDC_IBEAM));return true;}
+        if(surface.hover=="query"||surface.hover=="appFilter"){SetCursor(LoadCursor(nullptr,IDC_IBEAM));return true;}
         if(!surface.hover.empty()&&!surface.hover.starts_with("video")){
             SetCursor(LoadCursor(nullptr,IDC_HAND));return true;
         }
@@ -247,7 +272,10 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             int count=model.picker=="backend"?3:model.picker=="days"?5:7;
             model.option=std::clamp(model.option+direction,0,count-1);
         }else if(model.onSearch()){
-            if(model.appsOpen)model.appOffset=std::clamp(model.appOffset+direction,0,std::max(0,int(model.apps.size())-model.visibleApps));
+            if(model.appsOpen){
+                model.appOffset=std::clamp(model.appOffset+direction,0,std::max(0,int(model.appMatches.size())-model.visibleApps));
+                if(!model.appMatches.empty())model.focus="app/"+std::to_string(model.appMatches[model.appOffset]);
+            }
             else model.act(direction>0?"nextPage":"prevPage");
         }else if(model.sheet=="text"||model.sheet=="diag")
             model.scroll=std::clamp(model.scroll+direction*3,0,model.scrollMax);
@@ -313,6 +341,7 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             if(model.picker!="-"||model.appsOpen||model.sheet=="main"||model.sheet=="time"||model.sheet=="screens")model.act("esc");
         }else{
             model.act(id);
+            if(model.appsOpen)imePosition(w);
             if(model.onSearch()&&id=="query"){
                 if(!model.query.empty()&&surface.dc){
                     size_t offset=0;

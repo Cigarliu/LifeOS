@@ -25,6 +25,66 @@ pub struct Clip {
     pub size: Size,
     pub hevc: bool,
 }
+// A worker keeps only the prefix of the current compressed GOP on each
+// screen. Adjacent seeks still decode from a real IDR, without re-reading
+// and DPAPI-opening every preceding packet. Never cache a decoded CPU bitmap.
+#[derive(Default)]
+pub struct PacketWindow {
+    group: Option<(i64, i64, Size, bool)>,
+    data: Vec<(i64, Vec<u8>)>,
+    bytes: usize,
+}
+impl PacketWindow {
+    fn reset(&mut self) {
+        for (_, pkt) in &mut self.data {
+            pkt.fill(0);
+            std::hint::black_box(pkt);
+        }
+        self.data.clear();
+        self.bytes = 0;
+        self.group = None;
+    }
+    pub fn stream(
+        &mut self,
+        db: &Archive,
+        lane: i64,
+        c: &Clip,
+        mut consume: impl FnMut(&[u8], bool) -> Res<()>,
+    ) -> Res<()> {
+        let group = Some((lane, c.key, c.size, c.hevc));
+        if self.group != group {
+            self.reset();
+            self.group = group;
+        }
+        let mut start = c.key;
+        for (at, packet) in &self.data {
+            if *at > c.t {
+                return Err("目标时间与当前视频段不符".into());
+            }
+            consume(packet, *at == c.t)?;
+            if *at == c.t {
+                return Ok(());
+            }
+            start = at.saturating_add(1);
+        }
+        let mut cache = true;
+        db.range(lane, c, start, |at, packet, last| {
+            consume(&packet, last)?;
+            if cache && self.data.len() < 32 && packet.len() + self.bytes <= 3 * 1024 * 1024 {
+                self.bytes += packet.len();
+                self.data.push((at, packet));
+            } else {
+                cache = false
+            }
+            Ok(())
+        })
+    }
+}
+impl Drop for PacketWindow {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
 pub struct Archive {
     pub db: Db,
     pub apps: HashMap<i64, (String, String)>,
@@ -178,11 +238,20 @@ impl Archive {
         clip.ok_or_else(|| "该屏幕此时没有有效画面".into())
     }
     pub fn packets(&self, m: i64, c: &Clip, mut f: impl FnMut(&[u8], bool) -> Res<()>) -> Res<()> {
-        let mut first = true;
+        self.range(m, c, c.key, |_, p, last| f(&p, last))
+    }
+    fn range(
+        &self,
+        m: i64,
+        c: &Clip,
+        start: i64,
+        mut f: impl FnMut(i64, Vec<u8>, bool) -> Res<()>,
+    ) -> Res<()> {
+        let mut first = start == c.key;
         let mut found = false;
         self.db.query(
             "SELECT t,payload FROM frames WHERE m=? AND t BETWEEN ? AND ? AND g=? ORDER BY t",
-            &[m, c.key, c.t, c.key],
+            &[m, start, c.t, c.key],
             |r| {
                 let pkt = crypt(r.bytes(1), false)?;
                 if first && (r.n(0) != c.key || !lifeos::is_idr(&pkt, c.hevc)) {
@@ -190,7 +259,7 @@ impl Archive {
                 }
                 first = false;
                 found = r.n(0) == c.t;
-                f(&pkt, found)
+                f(r.n(0), pkt, found)
             },
         )?;
         if found {
@@ -464,6 +533,45 @@ mod tests {
             &[0, 0, 1, if t == key { 101 } else { 65 }, 1],
         )
         .unwrap()
+    }
+    #[test]
+    fn packet_window_replays_idr_and_handles_cancellation_boundaries() {
+        let mut db = db();
+        let mut c = PacketWindow::default();
+        for m in [0, 1] {
+            for t in [2000, 4000, 6000, 8000] {
+                frame(&mut db, m, t, if t == 8000 { 8000 } else { 2000 }, None);
+            }
+        }
+        let run = |c: &mut PacketWindow, m, t| {
+            let mut head = vec![];
+            c.stream(&db, m, &db.clip(m, t).unwrap(), |packet, last| {
+                head.push((packet[3], last));
+                Ok(())
+            })
+            .unwrap();
+            head
+        };
+        assert!(c
+            .stream(&db, 0, &db.clip(0, 6000).unwrap(), |p, _| if p[3] == 65 {
+                Err("cancel".into())
+            } else {
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(c.data.len(), 1);
+        assert_eq!(
+            run(&mut c, 0, 6000),
+            vec![(101, false), (65, false), (65, true)]
+        );
+        assert_eq!(run(&mut c, 0, 4000), vec![(101, false), (65, true)]);
+        assert_eq!(run(&mut c, 1, 2000), vec![(101, true)]);
+        assert_eq!(c.data.len(), 1);
+        assert_eq!(run(&mut c, 1, 8000), vec![(101, true)]);
+        assert_eq!(c.data[0].0, 8000);
+        c.reset();
+        assert_eq!(c.bytes, 0);
+        assert!(c.data.is_empty());
     }
     #[test]
     fn acceptance_does_not_create_modify_or_prune_existing_frames() {

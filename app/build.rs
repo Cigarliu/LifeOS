@@ -66,6 +66,7 @@ fn main() {
         "cabinet",
         "dwmapi",
         "dxgi",
+        "dxguid",
         "d3dcompiler",
         "user32",
         "shell32",

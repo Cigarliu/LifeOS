@@ -70,7 +70,8 @@ struct Surface {
    ComPtr<ID3D11Texture2D> t;OK(gpu->CreateTexture2D(&d,nullptr,&t));return t;
  }
  void open(HWND window,ID3D11Device* device){
-   if(comp)close();
+   const bool reuse=windowOwner==window&&device==gpu.Get()&&chain&&dc;
+   if(comp&&!reuse)close();
    windowOwner=window;
    RECT bounds{};GetClientRect(window,&bounds);
    width=bounds.right;height=bounds.bottom;
@@ -79,6 +80,16 @@ struct Surface {
    float x=std::round((width-W*scale)*.5f),y=std::round((height-H*scale)*.5f);
    left=-x/scale;top=-y/scale;
    base=Mat::Scale(scale,scale)*Mat::Translation(x,y);
+   if(reuse){
+     // Retain the composition target while crossing monitors. Releasing and
+     // immediately rebinding the same HWND can race the DWM commit.
+     DXGI_SWAP_CHAIN_DESC1 desc{};OK(chain->GetDesc1(&desc));
+     dc->SetTarget(nullptr);buffer.Reset();frame.Reset();
+     OK(chain->ResizeBuffers(0,width,height,DXGI_FORMAT_UNKNOWN,desc.Flags));
+     frame=texture(width,height);buffer=bitmap(frame.Get(),true);dc->SetTarget(buffer.Get());
+     hits.clear();hover.clear();
+     return;
+   }
    gpu=device;gpu->GetImmediateContext(&ctx);
    ComPtr<IDXGIAdapter> adapter;
    ComPtr<IDXGIDevice> dx;OK(gpu.As(&dx));OK(dx->GetAdapter(&adapter));
@@ -371,9 +382,9 @@ struct Surface {
  void searchField(Rect r,const Shape& a){
    auto value=model.query;
    auto i=std::min(model.caret,value.size());
-   value.insert(i,model.composition);
+   if(!model.appsOpen)value.insert(i,model.composition);
    auto offset=measure(value.substr(0,i),14);
-   auto after=offset+measure(model.composition,14);
+   auto after=offset+(model.appsOpen?0:measure(model.composition,14));
    auto x=r.left-std::max(0.f,after-(r.right-r.left)+6);
    dc->PushAxisAlignedClip(r,D2D1_ANTIALIAS_MODE_ALIASED);
    if(value.empty())text(r,a.value,a.font,a.weight,a.fill);
@@ -382,7 +393,7 @@ struct Surface {
      text(rect(x,r.top,8192,41),value,14);
      if(after>offset)round(rect(x+offset,r.top+32,after-offset,1),0,0x2176f7ff);
    }
-   round(rect(x+after,r.top+11,1.4f,19),.5f,0x2176f7ff);
+   if(!model.appsOpen)round(rect(x+after,r.top+11,1.4f,19),.5f,0x2176f7ff);
    dc->PopAxisAlignedClip();
  }
  void binding(const string& name,const Shape& a,Rect r,int option){
@@ -649,23 +660,37 @@ struct Surface {
    }
    if(model.appsOpen){
       hits.clear();
-      auto r=rect(990,195,280,36.f*std::min(model.visibleApps,int(model.apps.size()))+65);
+      const int matches=int(model.appMatches.size());
+      auto r=rect(990,195,280,36.f*std::clamp(matches,1,model.visibleApps)+65);
       shadow(r,18);round(r,18,0xf6f9fffc);round(r,18,0xffffffff,1);
-      text(rect(1010,205,230,30),L"应用    "+std::to_wstring(model.apps.size()),13,600,0x41557aff);
+      auto field=rect(1007,203,220,31);
+      hit(field,"appFilter",false);
+      auto term=model.appTerm+model.composition;
+      const auto len=measure(term,13);
+      auto tx=field.left-std::max(0.f,len-208);
+      dc->PushAxisAlignedClip(field,D2D1_ANTIALIAS_MODE_ALIASED);
+      if(model.appSelected)round(rect(tx,208,len,21),2,0x2176f729);
+      if(term.empty())text(rect(1012,203,210,31),L"搜索应用",13,400,0x65708bff);
+      else text(rect(tx,203,4500,31),term);
+      if(!model.composition.empty())round(rect(tx+measure(model.appTerm),228,measure(model.composition),1),0,0x2176f7ff);
+      round(rect(tx+len,210,1.4f,17),.5f,0x2176f7ff);
+      dc->PopAxisAlignedClip();
+      round(rect(1006,237,244,1),0,0x34487621);
+      if(!matches)text(rect(1007,243,240,36),L"没有匹配的应用",13,400,0x637595ff,1);
       hit(rect(1230,203,30,30),"appSelect");
       text(rect(1230,203,30,30),L"×",17,400,0x41557aff,1);
-      for(int n=0;n<model.visibleApps&&model.appOffset+n<int(model.apps.size());++n){
-        int i=model.appOffset+n;
+      for(int n=0;n<model.visibleApps&&model.appOffset+n<matches;++n){
+        int i=model.appMatches[model.appOffset+n];
+        if(i<0||i>=int(model.apps.size()))continue;
         auto& key=model.apps[i];
         Rect row=rect(999,243+n*36.f,260,36);
         if(key==model.app)round(row,10,0xd9e7ffff);
-        if(!n)round(row,10,0x347ce8a8,1.2f);
         hit(row,"app/"+std::to_string(i));
         icon(rect(1010,row.top+8,20,20),key);
         text(rect(1043,row.top,189,36),model.title(key));
       }
-      if(int(model.apps.size())>model.visibleApps){
-        float k=36.f*model.visibleApps/float(model.apps.size());
+      if(matches>model.visibleApps){
+        float k=36.f*model.visibleApps/float(matches);
         round(rect(1260,243+model.appOffset*k,3,std::max(4.f,model.visibleApps*k)),2,0x39456350);
       }
    }
