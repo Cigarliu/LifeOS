@@ -1,10 +1,14 @@
 [package]
 name = "lifeos"
-version = "0.5.3"
+version = "0.6.0"
 edition = "2021"
 publish = false
 [dependencies]
 serde_json = "1"
+yoagent = { version = "=0.28.4", default-features = false }
+async-trait = "0.1"
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time", "macros", "net"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream", "json"] }
 qppocr = { version = "=0.5.0", default-features = false, features = ["std"] }
 qppocr-core = { version = "=0.5.0", default-features = false }
 qppocr-kernels = { version = "=0.5.0", default-features = false }

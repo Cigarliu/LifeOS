@@ -1,0 +1,31 @@
+name: Resolve pinned agent dependencies
+on:
+  push:
+    branches: [feature/lifeos-060]
+    paths: ['.github/workflows/resolve.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare reproducible Rust dependencies and target metadata
+        working-directory: app
+        run: |
+          export CARGO_HOME="$RUNNER_TEMP/isolated-registry"
+          cargo fetch --target x86_64-pc-windows-msvc --target x86_64-unknown-linux-gnu
+          cargo tree --locked --target x86_64-pc-windows-msvc > dependencies.txt
+          tar -C "$CARGO_HOME" -czf registry.tar.gz registry/index registry/cache
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lifeos-060-dependencies
+          retention-days: 1
+          path: |
+            app/Cargo.lock
+            app/dependencies.txt
+            app/registry.tar.gz
