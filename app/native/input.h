@@ -452,6 +452,7 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         if(id.empty()){
             if(model.picker!="-"||model.appsOpen||model.sheet=="main"||model.sheet=="time"||model.sheet=="screens")model.act("esc");
         }else{
+            const auto oldCaret=model.editingProvider()&&id=="cfg/field"+std::to_string(model.provider.field)?model.caret:0;
             if(model.sheet=="-"&&(id=="previous"||id=="next"))keyStep(false,id=="next");
             else model.act(id);
             if(model.appsOpen)imePosition(w);
@@ -460,9 +461,10 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
                 if(!data.empty()&&surface.dc&&model.provider.field!=1){
                     for(auto& h:surface.hits)if(h.id==id){
                         auto entry=surface.layout(data,14,400,131072,41);
-                        DWRITE_TEXT_METRICS metrics{};entry->GetMetrics(&metrics);
+                        FLOAT advance=0,dy=0;DWRITE_HIT_TEST_METRICS caret{};
+                        entry->HitTestTextPosition(UINT32(std::min(oldCaret,data.size())),FALSE,&advance,&dy,&caret);
                         const float width=h.r.right-h.r.left-(model.provider.field==2?54.f:24.f);
-                        float point=std::max(0.f,x-h.r.left-12+std::max(0.f,metrics.widthIncludingTrailingWhitespace-width+4));
+                        float point=std::max(0.f,x-h.r.left-12+std::max(0.f,advance-width+4));
                         BOOL trail=0,inside=0;DWRITE_HIT_TEST_METRICS hit{};
                         if(SUCCEEDED(entry->HitTestPoint(point,20,&trail,&inside,&hit)))
                             model.caret=std::min<size_t>(data.size(),hit.textPosition+(trail?hit.length:0));
