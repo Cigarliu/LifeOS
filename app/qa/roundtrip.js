@@ -42,6 +42,16 @@
  await expect('pause',()=>state.paused);
  preferences();
  await expect('startup response',()=>!$('login').disabled);
+ $('indexing').click();
+ await expect('index disabled',()=>!state.ocr);
+ closeSheet();
+ await expect('decoded frame before manual OCR',()=>ready('first',b));
+ $('first').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}));
+ await expect('manual OCR on blank synthetic picture',()=>$('extracted')?.value==='没有识别到文字');
+ closeSheet();
+ preferences();
+ $('indexing').click();
+ await expect('index enabled',()=>state.ocr);
  $('backend').click();pick.querySelector('[data-key="3"]').click();
  await expect('persist DDA preference',()=>state.backend===3&&$('borderRow').hidden);
  $('days').click();pick.querySelector('[data-key="14"]').click();$('apply').click();

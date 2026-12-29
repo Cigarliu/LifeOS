@@ -308,9 +308,10 @@ impl Recorder {
                     s.pump(db, false)?
                 }
             }
-            if self.streams.iter().all(|s| s.pending.is_empty()) {
-                idx.collect(db)?;
-            }
+            idx.collect_committed(
+                db,
+                std::array::from_fn(|m| self.streams.get(m).and_then(|s| s.previous)),
+            )?;
         }
         if !self.due() || (lab && self.samples >= 30) {
             return Ok(());

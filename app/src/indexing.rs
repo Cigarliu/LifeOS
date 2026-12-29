@@ -52,7 +52,7 @@ type Queue = Arc<(Mutex<Pending>, Condvar)>;
 fn worker(q: Queue, done: mpsc::Sender<Done>, notify: fn()) {
     let mut scanner = Scanner::default();
     let mut generation = 0;
-    let mut warm = false;
+    let mut deadline: Option<std::time::Instant> = None;
     loop {
         let mut p = q.0.lock().unwrap();
         if p.closed {
@@ -62,17 +62,21 @@ fn worker(q: Queue, done: mpsc::Sender<Done>, notify: fn()) {
             generation = p.generation;
             drop(p);
             scanner = Scanner::default();
-            warm = false;
+            deadline = None;
+            continue;
+        }
+        if deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+            drop(p);
+            scanner.idle();
+            deadline = None;
             continue;
         }
         let Some(job) = p.take() else {
-            if warm {
-                let (guard, timeout) = q.1.wait_timeout(p, IDLE).unwrap();
-                drop(guard);
-                if timeout.timed_out() {
-                    scanner.idle();
-                    warm = false;
-                }
+            if let Some(at) = deadline {
+                drop(
+                    q.1.wait_timeout(p, at.saturating_duration_since(std::time::Instant::now()))
+                        .unwrap(),
+                )
             } else {
                 drop(q.1.wait(p).unwrap())
             }
@@ -88,10 +92,16 @@ fn worker(q: Queue, done: mpsc::Sender<Done>, notify: fn()) {
         } = job;
         let out = scanner.scan(m, size, &pixels, manual.is_some());
         drop(pixels);
-        if out.is_err() {
-            scanner.idle();
+        match &out {
+            Err(_) => {
+                scanner.idle();
+                deadline = None;
+            }
+            Ok(result) if result.kind != "复用" => {
+                deadline = Some(std::time::Instant::now() + IDLE)
+            }
+            _ => {}
         }
-        warm = true;
         if q.0.lock().unwrap().generation == generation {
             if done
                 .send(Done {
@@ -143,6 +153,7 @@ pub struct Indexer {
     generation: u64,
     lanes: [Lane; 2],
     last_manual: Option<i64>,
+    deferred: [Option<Done>; 2],
     counts: [usize; 5],
 }
 impl Indexer {
@@ -174,6 +185,7 @@ impl Indexer {
             generation: 0,
             lanes: Default::default(),
             last_manual: None,
+            deferred: Default::default(),
             counts: [0; 5],
         }
     }
@@ -181,6 +193,7 @@ impl Indexer {
         self.generation += 1;
         self.lanes = Default::default();
         self.last_manual = None;
+        self.deferred = Default::default();
         let mut p = self.queue.0.lock().unwrap();
         p.generation = self.generation;
         p.slots = Default::default();
@@ -243,17 +256,22 @@ impl Indexer {
         }
     }
     pub fn collect(&mut self, db: &Archive) -> Res<()> {
-        for Done {
-            generation,
-            m,
-            t,
-            manual,
-            out,
-        } in self.rx.try_iter()
-        {
-            if generation != self.generation {
+        self.collect_committed(db, [Some(i64::MAX); 2])
+    }
+    // A codec may keep a frame pending across ticks, even as the other display
+    // commits. Only release the corresponding lane after its own frame exists.
+    pub fn collect_committed(&mut self, db: &Archive, through: [Option<i64>; 2]) -> Res<()> {
+        let previous = std::mem::take(&mut self.deferred);
+        for result in previous.into_iter().flatten().chain(self.rx.try_iter()) {
+            if result.generation != self.generation {
                 continue;
             }
+            let m = result.m;
+            if result.manual.is_none() && !through[m].is_some_and(|t| t >= result.t) {
+                self.deferred[m] = Some(result);
+                continue;
+            }
+            let Done { t, manual, out, .. } = result;
             if let Some(id) = manual {
                 if self.last_manual != Some(id) {
                     continue;
@@ -363,6 +381,37 @@ mod tests {
         .unwrap();
         idx.collect(&db).unwrap();
         assert_ne!(idx.status, "stale");
+    }
+    #[test]
+    fn one_delayed_encoder_cannot_hold_the_other_index() {
+        let mut idx = Indexer::new(true);
+        let (tx, rx) = mpsc::channel();
+        idx.rx = rx;
+        let db = Archive::open(std::path::Path::new(":memory:")).unwrap();
+        for m in 0..2 {
+            idx.lanes[m].busy = true;
+            tx.send(Done {
+                m,
+                t: 1000,
+                manual: None,
+                generation: 0,
+                out: Ok(Output {
+                    kind: "全屏",
+                    text: "check".into(),
+                    retried: 0,
+                    improved: 0,
+                    ms: 10,
+                }),
+            })
+            .unwrap()
+        }
+        idx.collect_committed(&db, [None, Some(1000)]).unwrap();
+        assert!(idx.lanes[0].busy && !idx.lanes[1].busy);
+        assert_eq!(idx.counts[0], 1);
+        idx.collect_committed(&db, [Some(1000), Some(1000)])
+            .unwrap();
+        assert!(!idx.lanes[0].busy);
+        assert_eq!(idx.counts[0], 2);
     }
     #[test]
     #[ignore = "release model and platform database integration"]

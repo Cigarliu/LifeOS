@@ -50,7 +50,7 @@ jobs:
           cargo test --locked --bin lifeos abc_report_snapshot -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
           if ((Get-ChildItem target/evidence/*.png).Count -ne 10) {throw 'Missing screenshots'}
-          cargo test --locked --bin lifeos native_ui_roundtrip -- --ignored --nocapture
+          cargo test --release --locked --bin lifeos native_ui_roundtrip -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
           foreach ($mode in @('cancel','close','escape','dda','wgc')) {
             $env:LIFEOS_TEST_WELCOME = $mode
@@ -112,6 +112,13 @@ jobs:
           name: LifeOS-0.4.5-Windows-x64-UPX
           path: app/target/packed/*
           if-no-files-found: error
+      - name: Measure synthetic full and partial screen inference on Windows
+        timeout-minutes: 3
+        run: |
+          python -X utf8 qa/measure-ocr.py release/LifeOS.exe
+          if ($LASTEXITCODE) {exit 1}
+          python -X utf8 qa/measure-ocr.py target/packed/LifeOS.exe
+          if ($LASTEXITCODE) {exit 1}
       - name: Validate optional Windows identity package
         run: ./package-test.ps1
       - uses: actions/upload-artifact@v4

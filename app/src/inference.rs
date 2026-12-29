@@ -44,7 +44,9 @@ pub fn child() -> std::io::Result<()> {
     }
     Ok(())
 }
+#[cfg_attr(test, allow(dead_code))]
 pub struct Session(Child);
+#[cfg_attr(test, allow(dead_code))]
 impl Session {
     pub fn open() -> Res<Self> {
         let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
@@ -61,7 +63,7 @@ impl Session {
             .map(Self)
             .map_err(|e| format!("无法启动本机识别 · {e}"))
     }
-    fn exchange(&mut self, w: u32, h: u32, rgb: Vec<u8>) -> std::io::Result<Res<Predictions>> {
+    fn exchange(&mut self, w: u32, h: u32, rgb: Vec<u8>) -> std::io::Result<Predictions> {
         let input = self.0.stdin.as_mut().unwrap();
         input.write_all(&w.to_le_bytes())?;
         input.write_all(&h.to_le_bytes())?;
@@ -76,11 +78,11 @@ impl Session {
         }
         let mut data = vec![0; n];
         output.read_exact(&mut data)?;
-        Ok(Ok(serde_json::from_slice(&data)?))
+        Ok(serde_json::from_slice(&data)?)
     }
     pub fn run(&mut self, w: u32, h: u32, rgb: Vec<u8>) -> Res<Predictions> {
         self.exchange(w, h, rgb)
-            .map_err(|e| format!("本机文字识别中断 · {e}"))?
+            .map_err(|e| format!("本机文字识别中断 · {e}"))
     }
 }
 impl Drop for Session {

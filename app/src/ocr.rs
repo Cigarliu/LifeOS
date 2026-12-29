@@ -109,6 +109,7 @@ struct Line {
     rect: Rect,
     text: String,
     score: f32,
+    signature: u64,
 }
 
 struct Frame<'a> {
@@ -140,6 +141,22 @@ impl<'a> Frame<'a> {
             .chunks_exact(stride)
             .map(move |s| &s[rect.l * 4..rect.r * 4])
     }
+    fn signature(&self, tile: Rect) -> u64 {
+        let mut sig = 0x9e3779b97f4a7c15u64;
+        for row in self.rows(tile) {
+            // Two BGR pixels at once. Some desktops vary only the alpha byte.
+            let mut pairs = row.chunks_exact(8);
+            for p in &mut pairs {
+                sig = (sig.rotate_left(17)
+                    ^ (u64::from_le_bytes(p.try_into().unwrap()) & 0x00ffffff00ffffff))
+                    .wrapping_mul(0x9e3779b185ebca87);
+            }
+            if let Ok(p) = pairs.remainder().try_into() {
+                sig = sig.rotate_left(17) ^ u64::from(u32::from_le_bytes(p) & 0xffffff);
+            }
+        }
+        sig
+    }
     fn tiles(&self, old: &[u64]) -> (Vec<u64>, Rect) {
         let mut hashes = Vec::with_capacity(self.all.r.div_ceil(TILE) * self.all.b.div_ceil(TILE));
         let mut dirty = Rect::default();
@@ -151,19 +168,7 @@ impl<'a> Frame<'a> {
                     r: (x + TILE).min(self.all.r),
                     b: (y + TILE).min(self.all.b),
                 };
-                let mut sig = 0x9e3779b97f4a7c15u64;
-                for row in self.rows(tile) {
-                    // Two BGR pixels at once. Some desktops vary only the alpha byte.
-                    let mut pairs = row.chunks_exact(8);
-                    for p in &mut pairs {
-                        sig = (sig.rotate_left(17)
-                            ^ (u64::from_le_bytes(p.try_into().unwrap()) & 0x00ffffff00ffffff))
-                            .wrapping_mul(0x9e3779b185ebca87);
-                    }
-                    if let Ok(p) = pairs.remainder().try_into() {
-                        sig = sig.rotate_left(17) ^ u64::from(u32::from_le_bytes(p) & 0xffffff);
-                    }
-                }
+                let sig = self.signature(tile);
                 if old.get(hashes.len()) != Some(&sig) {
                     dirty = dirty.union(tile)
                 }
@@ -196,8 +201,9 @@ impl<'a> Frame<'a> {
                     r.t = r.t.min(roi.t + y as usize);
                     r.b = r.b.max(roi.t + y.ceil() as usize);
                 }
-                (r.area() > 0).then_some(Line {
+                (r.area() > 0).then(|| Line {
                     rect: r,
+                    signature: self.signature(r),
                     text,
                     score,
                 })
@@ -233,10 +239,13 @@ impl Cache {
             (core, roi)
         }
     }
-    fn merge(&mut self, core: Rect, mut found: Vec<Line>) {
+    fn merge(&mut self, core: Rect, mut found: Vec<Line>, unchanged: impl Fn(&Line) -> bool) {
+        // Overlapping the tile margin does not prove a neighbouring line changed.
+        // Keep that line on an exact pixel match when the second detector misses it.
         found.retain(|l| l.rect.overlap(core) > 0);
         self.lines.retain(|old| {
-            old.rect.overlap(core) == 0 && !found.iter().any(|l| l.rect.matches(old.rect))
+            (old.rect.overlap(core) == 0 || unchanged(old))
+                && !found.iter().any(|l| l.rect.matches(old.rect))
         });
         self.lines.extend(found);
         self.lines.sort_by_key(|l| (l.rect.t, l.rect.l));
@@ -337,7 +346,7 @@ impl Scanner {
                 cache.edits = 0;
                 result.kind = "全屏";
             } else {
-                cache.merge(core, found);
+                cache.merge(core, found, |l| frame.signature(l.rect) == l.signature);
                 cache.edits += 1;
                 result.kind = "增量";
             }
@@ -372,9 +381,18 @@ pub fn verify(gray: &[u8], expected: &str) -> Res<()> {
     for row in px.chunks_exact_mut(512 * 4).skip(80).take(48) {
         row[100 * 4..].fill(255)
     }
+    s.idle(); // rehydrate the engine without losing lightweight screen state
     let c = s.scan(0, (512, 384), &px, false)?;
     #[cfg(test)]
     eprintln!("{a:?} {c:?}");
+    if !a
+        .text
+        .lines()
+        .filter(|l| !l.contains(expected))
+        .all(|l| c.text.lines().any(|v| v == l))
+    {
+        return Err("相邻行丢失".into());
+    }
     if c.kind != "增量" || c.text.contains(expected) || c.text.is_empty() {
         return Err("增量校验失败".into());
     }
@@ -397,6 +415,7 @@ mod tests {
     }
     fn line(x: usize, s: &str, score: f32) -> Line {
         Line {
+            signature: 0,
             rect: Rect {
                 l: x,
                 t: 20,
@@ -438,6 +457,7 @@ mod tests {
                 b: 42,
             },
             vec![line(0, "added", 1.), line(201, "noise", 0.61)],
+            |_| false,
         );
         assert_eq!(c.text(), "added\nright");
         c.merge(
@@ -448,8 +468,27 @@ mod tests {
                 b: 41,
             },
             vec![],
+            |_| false,
         );
         assert_eq!(c.text(), "right");
+    }
+    #[test]
+    fn margin_cannot_delete_an_unchanged_neighbor() {
+        let mut c = Cache {
+            lines: vec![line(0, "title", 1.), line(120, "erased", 1.)],
+            ..Default::default()
+        };
+        c.merge(
+            Rect {
+                l: 90,
+                t: 20,
+                r: 220,
+                b: 40,
+            },
+            vec![],
+            |l| l.text == "title",
+        );
+        assert_eq!(c.text(), "title");
     }
     #[test]
     fn full_geometry_resets_even_if_hash_count_matches() {
