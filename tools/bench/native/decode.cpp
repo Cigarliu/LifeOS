@@ -47,7 +47,7 @@ struct Decoder {
 #ifdef LIFEOS_PLAYBACK
     void* surface = nullptr;
     int (*publish)(void*, void*, unsigned) = nullptr;
-    bool ordered = false;
+    bool ordered = false, draining = false;
     UINT wanted = 0;
     UINT64 inputs = 0;
     HRESULT orderedStatus = S_OK;
@@ -102,6 +102,22 @@ struct Decoder {
 
     HRESULT setup(const GUID& subtype, bool gpu) {
         TRY_MF(active->ActivateObject(IID_PPV_ARGS(&mft)));
+#ifdef LIFEOS_PLAYBACK
+        // Some AVC MFTs fix their pipeline depth when the media type is set.
+        // Request low latency before negotiation, including on a CPU MFT.
+        // These are optional buffering hints, never enable fast/skip decoding.
+        if (subtype == MFVideoFormat_H264) {
+            ComPtr<IMFAttributes> hints;
+            if (SUCCEEDED(mft->GetAttributes(&hints)))
+                hints->SetUINT32(MF_LOW_LATENCY, TRUE);
+            ComPtr<ICodecAPI> codec;
+            if (SUCCEEDED(mft.As(&codec))) {
+                VARIANT v{};
+                v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
+                codec->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+            }
+        }
+#endif
         if (gpu) {
             ComPtr<IMFAttributes> attr;
             TRY_MF(mft->GetAttributes(&attr));
@@ -340,7 +356,8 @@ struct Decoder {
     HRESULT reset() {
         TRY_MF(mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0));
         submitted = received = wanted = 0;
-        ordered = false;
+        ordered = draining = false;
+        actualPts = -1;
         return S_OK;
     }
 
@@ -365,21 +382,26 @@ struct Decoder {
         wanted = target;
         Sample out;
         if (!ordinal) {
-            if (!target || target > submitted) return E_UNEXPECTED;
+            if (draining || !target || target > submitted) return E_UNEXPECTED;
             TRY_MF(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0));
             TRY_MF(mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0));
+            draining = true;
             TRY_MF(pump(out, false));
         } else if (ordinal > submitted) {
+            if (draining) return E_UNEXPECTED;
             TRY_MF(feed(data, size, out, false));
         } else if (target) {
             // Already submitted as lookahead on the previous request.
             TRY_MF(pump(out, false));
         }
-        if (!out) return ordinal ? S_FALSE : E_FAIL;
+        if (!out) return !draining || !target ? S_FALSE : E_FAIL;
         if (!target || received != target) return E_UNEXPECTED;
         TRY_MF(read(out.Get(), testPixels));
         out.Reset();
-        return ordinal ? S_OK : reset();
+        // A drain may expose several remaining display samples. Keep them in
+        // the MFT and validate each one only when requested. A seek, new IDR,
+        // invalidation or dropped decoder still flushes the entire queue.
+        return S_OK;
     }
 #endif
 };

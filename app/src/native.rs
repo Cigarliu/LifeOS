@@ -494,11 +494,48 @@ impl Position {
     }
 }
 
+// An invalid output poisons this decoder and its GOP, never every future
+// picture of that size. After repeated failures skip 1, 3, then at most 7
+// *additional* groups between probes. A new format starts without a penalty.
+#[derive(Default)]
+struct RetryWindow {
+    failed: Option<(Size, bool, i64)>,
+    level: u8,
+    skip: u8,
+}
+impl RetryWindow {
+    fn suppress(&mut self, c: &Clip) -> bool {
+        let Some((size, hevc, key)) = &mut self.failed else {
+            return false;
+        };
+        if (*size, *hevc) != (c.size, c.hevc) {
+            *self = Self::default();
+            return false;
+        }
+        if *key == c.key {
+            return true;
+        }
+        if self.skip == 0 {
+            return false;
+        }
+        *key = c.key;
+        self.skip -= 1;
+        true
+    }
+    fn fail(&mut self, c: &Clip) {
+        self.failed = Some((c.size, c.hevc, c.key));
+        self.skip = (1 << self.level) - 1;
+        self.level = (self.level + 1).min(3);
+    }
+}
+
 #[derive(Default)]
 struct Track {
     decoder: Option<Decoder>,
     previous: Option<Position>,
-    blocked: Option<(Size, bool)>,
+    // Failure to allocate the second MFT is independent of a bad sample.
+    pool_limited: Option<(Size, bool, i64)>,
+    retry: RetryWindow,
 }
 impl Track {
     fn active(&self) -> bool {
@@ -535,6 +572,8 @@ pub struct Playback {
     archive: Option<*const Archive>,
     #[cfg(test)]
     exercise_ordered: bool,
+    #[cfg(test)]
+    exercise_seek: bool,
 }
 impl Playback {
     pub fn new() -> Res<Self> {
@@ -553,6 +592,8 @@ impl Playback {
             archive: None,
             #[cfg(test)]
             exercise_ordered: false,
+            #[cfg(test)]
+            exercise_seek: false,
         })
     }
     pub fn is_bound(&self) -> bool {
@@ -569,7 +610,7 @@ impl Playback {
         let compatible = |d: &Decoder| d.size == c.size && d.hevc == c.hevc;
         // A single warmed decoder serves both screens for isolated seeks,
         // large pictures, software output and low-memory devices.
-        let dual = self.tracks[lane].blocked != Some((c.size, c.hevc))
+        let dual = self.tracks[lane].pool_limited != Some((c.size, c.hevc, c.key))
             && (self.exercise()
                 || (unsafe { pb_dual(self.sink.0) } != 0
                     && c.size.0 * c.size.1 <= 1920 * 1200
@@ -598,7 +639,7 @@ impl Playback {
                 Ok(d) => d,
                 Err(_) if self.tracks[other].decoder.is_some() => {
                     // Some system decoders cannot open a second pool.
-                    self.tracks[lane].blocked = Some((c.size, c.hevc));
+                    self.tracks[lane].pool_limited = Some((c.size, c.hevc, c.key));
                     self.tracks[other].flush();
                     return self.ensure_decoder(lane, c);
                 }
@@ -659,6 +700,10 @@ impl Playback {
             .is_some_and(|last| !std::ptr::eq(last, db))
         {
             unsafe { pb_archive_changed(sink) };
+            for track in &mut self.tracks {
+                track.retry = RetryWindow::default();
+                track.pool_limited = None;
+            }
         }
         let status = unsafe {
             pb_begin(
@@ -728,14 +773,21 @@ impl Playback {
         work: &mut Work,
     ) -> Res<String> {
         let sink = self.sink.0;
-        let previous = self.tracks[i].previous.filter(|prev| {
-            !thumb && prev.follows(c) && self.tracks[i].blocked != Some((c.size, c.hevc))
+        let lane = &mut self.tracks[i];
+        let previous = lane.previous.filter(|prev| {
+            !thumb
+                && prev.follows(c)
+                && lane.pool_limited != Some((c.size, c.hevc, c.key))
+                && !lane.retry.suppress(c)
         });
+        #[cfg(test)]
+        let previous = previous.filter(|_| !self.exercise_seek);
         if previous.is_none() && self.tracks[i].active() {
             self.tracks[i].flush();
         }
         self.ensure_decoder(i, c)?;
-        let previous = previous.filter(|_| self.tracks[i].blocked != Some((c.size, c.hevc)));
+        let previous =
+            previous.filter(|_| self.tracks[i].pool_limited != Some((c.size, c.hevc, c.key)));
         let mut ordinal = 0;
         let mut ready = None;
         if let Some(prev) = previous {
@@ -747,12 +799,11 @@ impl Playback {
                 return Err("回放请求已取消".into());
             }
             match trial {
-                Ok((target, live, direct)) => {
+                Ok((target, direct)) => {
                     work.baseline = u64::from(target);
                     work.resumed = prev.ordinal > 0;
-                    if live {
-                        ordinal = target
-                    }
+                    self.tracks[i].retry = RetryWindow::default();
+                    ordinal = target;
                     ready = Some((
                         if direct {
                             "DXGI NV12 · D3D11 顺序解码"
@@ -764,21 +815,35 @@ impl Playback {
                     ));
                 }
                 Err(_reason) => {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "acceptance"))]
                     {
                         extern "C" {
                             fn dec_issue(handle: P, out: *mut u8, cap: i32);
+                            #[cfg(feature = "acceptance")]
+                            fn benchmark_retry(lane: i32, kind: i32, detail: *const u8);
                         }
                         let mut issue = [0; 1024];
                         unsafe { dec_issue(d, issue.as_mut_ptr(), 256) };
-                        eprintln!("AVC probe lane {i}: {_reason} {}", msg(&issue));
+                        #[cfg(test)]
+                        eprintln!("Ordered decode retry, lane {i}: {_reason} {}", msg(&issue));
+                        // Never export arbitrary archive or OS error text.
+                        #[cfg(feature = "acceptance")]
+                        {
+                            let kind = match _reason.as_str() {
+                                "无法验证输出帧顺序" => 1,
+                                "视频解码器延迟过大" => 2,
+                                "预读帧序号不连续" | "视频段时间不连续" => 3,
+                                _ => 0,
+                            };
+                            unsafe { benchmark_retry(i as i32, kind, issue.as_ptr()) };
+                        }
                     }
                     // No pixels have been committed. Never continue a decoder
                     // after unexpected timing, unbounded delay or read failure.
                     work.retried = true;
                     self.tracks[i].previous = None;
                     self.tracks[i].decoder = None;
-                    self.tracks[i].blocked = Some((c.size, c.hevc));
+                    self.tracks[i].retry.fail(c);
                     self.ensure_decoder(i, c)?;
                 }
             }
@@ -828,8 +893,10 @@ impl Playback {
     }
 
     // A retained lane consumes only new access units. For delayed decoders,
-    // read at most four following packets from this same archive GOP. Every
-    // output must match both ordinal and synthetic PTS before conversion.
+    // feed only as many future packets as needed within this one GOP. The
+    // Windows AVC decoder can hold more than six inputs before frame one.
+    // Keep the compressed prefix cache bounded and validate each ordinal
+    // and synthetic PTS before conversion, including delayed tail samples.
     fn advance(
         &mut self,
         db: &Archive,
@@ -837,7 +904,7 @@ impl Playback {
         c: &Clip,
         d: P,
         previous: u32,
-    ) -> Res<(u32, bool, bool)> {
+    ) -> Res<(u32, bool)> {
         let sink = self.sink.0;
         let lane = i as i64;
         let mut index = 0u32;
@@ -872,11 +939,14 @@ impl Playback {
             return Err("视频段时间不连续".into());
         }
         if status == 1 {
-            let mut following = Vec::with_capacity(4);
+            // One extra timestamp distinguishes hitting the bounded lookahead
+            // limit from reaching the last packet, where draining is safe.
+            let limit = if c.hevc { 4usize } else { 16 };
+            let mut following = Vec::with_capacity(limit + 1);
             let mut ended = false;
             db.db.query(
-                "SELECT t,g,w,h,hv FROM frames WHERE m=? AND t>? ORDER BY t LIMIT 4",
-                &[lane, c.t],
+                "SELECT t,g,w,h,hv FROM frames WHERE m=? AND t>? ORDER BY t LIMIT ?",
+                &[lane, c.t, (limit + 1) as i64],
                 |row| {
                     ended |= row.n(1) != c.key;
                     if !ended {
@@ -891,7 +961,7 @@ impl Playback {
                     Ok(())
                 },
             )?;
-            for (n, at) in following.iter().enumerate() {
+            for (n, at) in following.iter().take(limit).enumerate() {
                 let next = Clip { t: *at, ..*c };
                 let mut seen = 0;
                 self.packets[i].stream(db, lane, &next, |data, last| {
@@ -909,17 +979,16 @@ impl Playback {
                 }
             }
             if status == 1 {
-                if following.len() == 4 {
+                if following.len() > limit {
                     return Err("视频解码器延迟过大".into());
                 }
                 status = step(&[], 0, index)?;
                 if status == 1 {
                     return Err("缺少目标画面".into());
                 }
-                return Ok((index, false, status == 2));
             }
         }
-        Ok((index, true, status == 2))
+        Ok((index, status == 2))
     }
     fn seek(&mut self, db: &Archive, lane: i64, c: &Clip, decoder: P) -> Res<(String, bool)> {
         let sink = self.sink.0;
@@ -1100,6 +1169,32 @@ pub(crate) mod integration {
     }
 
     #[test]
+    fn retry_only_after_a_new_group_and_at_bounded_intervals() {
+        let mut r = RetryWindow::default();
+        let mut c = Clip {
+            key: 1,
+            t: 1,
+            size: (1920, 1080),
+            hevc: false,
+        };
+        for delay in [0, 1, 3, 7, 7, 7] {
+            assert!(!r.suppress(&c));
+            r.fail(&c);
+            for _ in 0..=delay {
+                assert!(r.suppress(&c));
+                c.t += 2000;
+                assert!(r.suppress(&c));
+                c.key = c.t;
+            }
+        }
+        r.fail(&c);
+        c.hevc = true;
+        assert!(!r.suppress(&c));
+        c.hevc = false;
+        assert!(!r.suppress(&c));
+    }
+
+    #[test]
     fn replay_dimensions_and_software_thumbnail_are_bounded() {
         assert_eq!(std::mem::size_of::<ReplayStats>(), 112);
         assert_eq!(
@@ -1277,6 +1372,12 @@ pub(crate) mod integration {
                 .unwrap();
             }
         }
+        let fingerprint = |pixels: &[u8]| {
+            pixels.chunks_exact(8).fold(0u64, |hash, word| {
+                hash.rotate_left(13).wrapping_mul(0x1_0000_01b3)
+                    ^ u64::from_le_bytes(word.try_into().unwrap())
+            })
+        };
         let mut reference = Vec::new();
         for ordered in [false, true] {
             unsafe {
@@ -1284,24 +1385,24 @@ pub(crate) mod integration {
                 pb_test_expect(0, 31);
                 pb_test_expect(1, 40);
             }
-            for track in &mut playback.tracks {
-                track.blocked = (!ordered).then_some((size, false));
-            }
+            playback.exercise_seek = !ordered;
             playback.exercise_ordered = ordered;
             let before = replay_stats();
             let mut count = 0;
-            for n in (0..11).chain([3, 1, 4, 9]) {
+            let mut resumed = [0; 2];
+            for n in (0..13).chain([3, 1, 4, 9]) {
                 for (m, id) in [(0, 31), (1, 40)] {
+                    if m == 1 && n >= 11 {
+                        continue;
+                    }
+                    let prior = replay_stats().sequential;
                     let t = 1 + n * 2000;
                     let c = b.clip(m, t).unwrap();
                     playback
                         .frame(&b, m, &c, false, id, Instant::now())
                         .unwrap();
                     let pixels = pin(m as i32, t).pixels(size).unwrap();
-                    let fingerprint = pixels.chunks_exact(8).fold(0u64, |hash, word| {
-                        hash.rotate_left(13).wrapping_mul(0x1_0000_01b3)
-                            ^ u64::from_le_bytes(word.try_into().unwrap())
-                    });
+                    let fingerprint = fingerprint(&pixels);
                     if ordered {
                         assert_eq!(
                             fingerprint, reference[count],
@@ -1312,25 +1413,79 @@ pub(crate) mod integration {
                     }
                     let s = replay_stats();
                     assert!(s.bytes <= s.budget && s.budget <= 96 << 20);
+                    resumed[m as usize] += s.sequential - prior;
                     count += 1;
                 }
             }
             let after = replay_stats();
             if ordered {
-                if after.sequential > before.sequential {
-                    assert!(after.avoided > before.avoided);
-                } else {
-                    assert!(
-                        after.retries > before.retries,
-                        "neither continuation nor safe fallback ran"
-                    );
-                }
                 eprintln!(
-                    "Interleaved AVC: {} continued, {} saved inputs, {} retries",
-                    after.sequential, after.avoided, after.retries
+                    "Interleaved AVC: {} continued, {} saved inputs, {} retries, lanes {:?}, {count} matched frames",
+                    after.sequential, after.avoided, after.retries, resumed
                 );
+                // A safe seek alone can never pass the continuation gate.
+                assert_eq!(count, 32);
+                assert!(
+                    resumed.iter().all(|&n| n > 0),
+                    "continuation missing: {resumed:?}"
+                );
+                assert!(after.avoided > before.avoided, "no inputs saved");
+                assert_eq!(after.retries, before.retries, "unexpected fallback");
+            } else {
+                assert_eq!(after.sequential, before.sequential);
             }
         }
+        // Simulate a lost reference on the first lane: the I picture was
+        // drained, but a stale position claims the decoder still holds it.
+        // Re-seek this target exactly, do not probe the same GOP again, then
+        // verify continuation resumes across the next IDR of identical format.
+        unsafe {
+            pb_test_clear();
+            pb_test_expect(0, 31);
+            pb_test_expect(1, 40);
+        }
+        let before = replay_stats();
+        let key = 30_001;
+        for (n, data) in crate::resident::stress_packets(0)
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let t = key + n as i64 * 2000;
+            b.store(
+                &Sample {
+                    m: 0,
+                    t,
+                    until: t + 2000,
+                    app: name,
+                    size,
+                    hevc: false,
+                },
+                key,
+                None,
+                data,
+            )
+            .unwrap();
+        }
+        for base in [1, key] {
+            for n in 0..4 {
+                if base == 1 && n == 1 {
+                    playback.tracks[0].previous.as_mut().unwrap().ordinal = 1;
+                }
+                let t = base + n * 2000;
+                playback
+                    .frame(&b, 0, &b.clip(0, t).unwrap(), false, 31, Instant::now())
+                    .unwrap();
+                assert_eq!(
+                    fingerprint(&pin(0, t).pixels(size).unwrap()),
+                    reference[2 * n as usize]
+                );
+            }
+            let stats = replay_stats();
+            assert_eq!(stats.retries - before.retries, 1);
+            assert_eq!(stats.sequential > before.sequential, base == key);
+        }
+        eprintln!("AVC fault: one fallback, next IDR resumed, 8 matched frames");
         // The same timestamp in another archive cannot reuse this device's
         // retained frame or the previous decrypted packet prefix.
         playback.exercise_ordered = false;
