@@ -9,8 +9,11 @@ $output = Join-Path $fixture 'LifeOS-051-results.html'
 $destination = Join-Path $root 'target/ci-measurement.html'
 if (Test-Path -LiteralPath $fixture) {throw 'Refusing to reuse an existing test profile'}
 $previousTarget = $env:CARGO_TARGET_DIR
+$backgroundCheck = $null
 Push-Location -LiteralPath $root
 try {
+    # Run the two-minute OS counter check alongside the isolated playback tests.
+    $backgroundCheck = Start-Process -FilePath python -ArgumentList 'qa/check-background.py' -NoNewWindow -PassThru
     $env:CARGO_TARGET_DIR = Join-Path $root 'target/acceptance'
     cargo test --release --locked --features acceptance --bin lifeos resident::measurement_fixture -- --exact --ignored --nocapture
     if ($LASTEXITCODE) {throw 'Encrypted fixture generation failed'}
@@ -68,8 +71,14 @@ try {
     }
     if ((Get-FileHash -LiteralPath $history -Algorithm SHA256).Hash -ne $hash) {throw 'Isolation violated'}
     Move-Item -LiteralPath $stress -Destination (Join-Path $root 'target/ci-stress.html') -Force
+    if (!$backgroundCheck.WaitForExit(180000)) {throw 'Background launcher test timed out'}
+    if ($backgroundCheck.ExitCode -ne 0) {throw "Background launcher failed ($($backgroundCheck.ExitCode))"}
     Write-Host 'Synthetic dual AVC benchmark completed. History hash unchanged. Hardware gates remain device-specific.'
 } finally {
+    if ($null -ne $backgroundCheck) {
+        if (!$backgroundCheck.HasExited) { $backgroundCheck.Kill($true) }
+        $backgroundCheck.Dispose()
+    }
     $env:CARGO_TARGET_DIR = $previousTarget
     Pop-Location
     if (Test-Path -LiteralPath $fixture) {Remove-Item -LiteralPath $fixture -Recurse -Force}
