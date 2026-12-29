@@ -118,6 +118,15 @@ impl Archive {
         if self.db.one("SELECT EXISTS(SELECT 1 FROM frames)", &[])? == 0 {
             return Ok(());
         }
+        // Repeat failures during e.g. a disconnected monitor are a single
+        // interruption. Do not add a row for every reconnect attempt.
+        if self.db.one(
+            "SELECT EXISTS(SELECT 1 FROM breaks WHERE b IS NULL AND reason=? AND a<=?)",
+            &[reason, t],
+        )? != 0
+        {
+            return Ok(());
+        }
         self.db.transaction(|| {
             self.db
                 .exec("UPDATE breaks SET b=?1 WHERE b IS NULL AND a<=?1", &[t])?;
@@ -468,7 +477,9 @@ mod tests {
         frame(&mut a, 0, 1000, 1000, None);
         a.extend(0, 1000, 1500).unwrap();
         a.interruption(1500, 1).unwrap();
+        a.interruption(1700, 1).unwrap();
         a.interruption(2000, 3).unwrap();
+        a.interruption(3500, 3).unwrap();
         frame(&mut a, 0, 5000, 5000, None);
         assert_eq!(
             a.timeline().unwrap()["gaps"],
@@ -481,6 +492,19 @@ mod tests {
         assert_eq!(a.clip(0, 5000).unwrap().t, 5000);
         a.erase(0).unwrap();
         assert_eq!(a.timeline().unwrap()["gaps"], json!([]));
+    }
+    #[test]
+    fn temporary_history_keeps_static_coverage_and_drops_on_close() {
+        let mut a = Archive::open(Path::new("")).unwrap();
+        frame(&mut a, 0, 1000, 1000, None);
+        a.extend(0, 1000, 31000).unwrap();
+        frame(&mut a, 0, 31000, 1000, Some(1000));
+        assert_eq!(a.clip(0, 30999).unwrap().t, 1000);
+        assert_eq!(a.clip(0, 31000).unwrap().t, 31000);
+        assert_eq!(a.timeline().unwrap()["gaps"], json!([]));
+        drop(a);
+        let b = Archive::open(Path::new("")).unwrap();
+        assert!(b.timeline().unwrap()["runs"].as_array().unwrap().is_empty());
     }
     #[test]
     fn dual_bookmarks_retention_and_manual_delete() {

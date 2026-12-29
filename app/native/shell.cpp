@@ -97,7 +97,7 @@ void snapshot(const std::wstring& name){
         else PostQuitMessage(0);
         return;
     }
-    if(name!=L"single"&&name!=L"dual"&&name!=L"search"&&name!=L"settings"&&name!=L"gap"&&name!=L"compare"){fwprintf(stderr,L"UI test: %.140ls\n",name.c_str());PostQuitMessage(3);return;}
+    if(name!=L"single"&&name!=L"dual"&&name!=L"search"&&name!=L"settings"&&name!=L"gap"&&name!=L"compare"&&name!=L"report"){fwprintf(stderr,L"UI test: %.140ls\n",name.c_str());PostQuitMessage(3);return;}
     BOOL vis=FALSE;controller->get_IsVisible(&vis);
     fwprintf(stderr,L"QA capture %.10ls, controller visible %d\n",name.c_str(),vis);
     ComPtr<IStream> out;

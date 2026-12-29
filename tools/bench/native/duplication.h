@@ -1,6 +1,6 @@
 // Included by desktop.cpp inside its private namespace. One consumer and one
 // duplication object per display. A borrowed desktop surface is never encoded.
-struct Duplicate {
+struct Duplicate : lifeos::DdaState {
     com_ptr<IDXGIOutputDuplication> api;
     com_ptr<ID3D11DeviceContext> context;
     std::vector<DXGI_OUTDUPL_MOVE_RECT> moves;
@@ -37,37 +37,6 @@ struct Duplicate {
         }
     }
     int take(ID3D11Texture2D* target,Metrics& stats){
-        // Keep ownership between samples per IDXGIOutputDuplication::ReleaseFrame.
-        // There is no remaining texture reference past the release.
-        if(held){
-            step="DDA / ReleaseFrame";
-            held=false;
-            check_hresult(api->ReleaseFrame());
-        }
-        step="DDA / AcquireNextFrame";
-        DXGI_OUTDUPL_FRAME_INFO info{};
-        com_ptr<IDXGIResource> raw;
-        HRESULT hr=api->AcquireNextFrame(seeded?0:32,&info,raw.put());
-        stats.age=0;
-        if(hr==DXGI_ERROR_WAIT_TIMEOUT){++stats.timeouts;return lifeos::frame_action(seeded,false);}
-        check_hresult(hr);held=true;
-        ++stats.frames;
-        if(!info.LastPresentTime.QuadPart){++stats.pointer;return lifeos::frame_action(seeded,false);}
-        stats.accumulated+=info.AccumulatedFrames;
-        stats.coalesced+=!!info.RectsCoalesced;
-        stats.masked+=!!info.ProtectedContentMaskedOut;
-        step="DDA / update metadata";
-        lifeos::regions(*api.get(),info,stats,moves,dirty);
-        require(raw && target,"Missing DDA texture");
-        auto frame=raw.as<ID3D11Texture2D>();
-        D3D11_TEXTURE2D_DESC desc{};
-        frame->GetDesc(&desc);
-        require(desc.Width==UINT(width)&&desc.Height==UINT(height)&&
-            desc.Format==DXGI_FORMAT_B8G8R8A8_UNORM,"DDA mode changed");
-        LARGE_INTEGER hz{};QueryPerformanceFrequency(&hz);
-        stats.timestamp(info.LastPresentTime.QuadPart*1.0/hz.QuadPart);
-        context->CopyResource(target,frame.get());++stats.copies;
-        seeded=true;
-        return lifeos::frame_action(seeded,true);
+        return acquire(*api.get(),target,stats,step);
     }
 };

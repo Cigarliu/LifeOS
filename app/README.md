@@ -1,6 +1,6 @@
-# LifeOS 0.4.1 · Windows 双屏回溯
+# LifeOS 0.4.2 · Windows 双屏回溯
 
-**启动后会记录本机一台或两台活动显示器。** 只在获授权的个人桌面使用，请先关闭敏感内容。首次运行先选择采集边框，等待选择期间暂停采集。拒绝无边框会保留系统提示并继续记录。随时按 Ctrl + Alt + P 暂停或恢复。托盘可退出。开机自启默认关闭。应用筛选用于回溯，本版没有逐应用排除规则。
+**启动后会记录本机一台或两台活动显示器。** 只在获授权的个人桌面使用，请先关闭敏感内容。首次运行或从旧版升级后，选择“是”使用 DDA，“否”使用限频 WGC 并保留系统边框，“取消”暂停记录。已暂停的旧用户先恢复才会询问。以后会记住选择。随时按 Ctrl + Alt + P 暂停或恢复。托盘可退出。开机自启默认关闭。应用筛选用于回溯，本版没有逐应用排除规则。
 
 ## 第一次回溯
 
@@ -20,16 +20,34 @@
 
 右上角菜单包含硬件诊断、收藏、OCR、手动删除。热键冲突时用托盘右键暂停或退出。回溯、锁屏、切换安全桌面期间暂停采集。系统显示配置改变时会重连。没有可用硬编时显示诊断并定时重试。
 
-## 无黄边与两种发行包
+## 采集方式
 
-- 便携版仅需 LifeOS.exe。首次选“是”后，LifeOS 调用 Windows 的 Borderless 授权接口。Windows 允许后再对所有活动采集会话写入 IsBorderRequired=false，随后启动两路。授权与拒绝按便携版和包身份分别记忆。拒绝后需要手动重试。暂停、回溯、锁屏或显示器重连后重建的会话也使用同一授权策略。
+- 推荐 **C · DDA**。便携版仅需 LifeOS.exe。按活动屏幕所属显卡建立 DXGI Desktop Duplication，独立处理两路。无需 WGC 边框授权。托盘保留记录状态和暂停入口。若有其他应用在用 WGC，请分开检查黄边。
+- 在设置中可切换为 **A · WGC 原速** 或 **B · WGC 限频**。B 请求最小更新间隔 500 ms，实际间隔看诊断。DDA 出错每 4 秒重试，不会自动切换采集方式。旋转显示器、显示驱动不支持或桌面复制资源耗尽时可手动试 WGC。
+- 三组复用同一存储链。DDA 从首个有效桌面帧开始，区分纯指针帧、超时、移动和脏矩形。只要桌面有新内容，就保留对应整帧给硬编。元数据缺失不会被当作静止。静止期间延续时间索引，无需重复编码。
+
+## 为什么会有空档
+
+按每块屏幕的开始毫秒到结束毫秒查询，左闭右开。回溯界面显示时停止采集，收起后等待首帧。手动暂停、锁屏或会话断开、应用退出、显示器重连、硬编失败、时钟中断和双屏对比也会有空档。删除历史、超出保留范围或某块屏幕当时未连接也可能只剩部分时段。记录可能跨天，收藏只保留相应视频段。
+
+新版显示可确认的中断原因和前后画面入口。更早的历史缺少原因标记，无法还原的空档仅说明实际覆盖范围。空档不会用旧画面填补。解码或读取失败另行提示。若出现未预期的长空档，请一并查看硬件诊断、托盘状态和对应时间。
+
+## 一键双屏对比
+
+1. 使用两块处于扩展模式的显示器。先关闭敏感内容，在回溯右上角打开「硬件诊断 → 双屏采集对比 → 同意并开始对比」。测试会暂停个人历史，依次运行 A、B、C。前两组主动保留 WGC 系统黄边。约 3 分半钟，按 Ctrl + Alt + Space 中止并查看历史，Ctrl + Alt + P 中止并暂停，锁屏或退出也会中止。
+2. 每组 30 轮、间隔 2 秒，建议各自重复 20 秒静置、20 秒滚动、20 秒双屏切换。托盘提醒每组开始。每组重新打开一次，并检查能否重新写入两屏首帧。重建和活动采集分开计时，测试关闭 OCR，视频和应用信息使用 DPAPI 与独立临时 SQLite 库，关闭即清理。不会自动改选采集方式。
+3. 结束后打开本机 HTML，文件在 %LOCALAPPDATA%\LifeOS\Rewind\LifeOS-ABC-时间戳.html。本次会话可从硬件诊断重开。报告含适配器、编解码路径、时序、帧数和错误等，不包含屏幕内容或应用名，也不会自动发送。测试视频净量不含数据库开销。采集循环、等待返回和系统上下文切换口径不同。GPU 引擎计数器缺失、电池供电不可用等情况显示横线。同一桌面操作不一定产生相同的像素变化，比较时请保留三组原始数值。
+
+## 可选 WGC 无黄边与两种发行包
+
+- 仅使用 WGC 时，可在设置中选择“申请无黄边”并确认。LifeOS 调用 Windows 的 Borderless 授权接口。Windows 允许后再对所有活动采集会话写入 IsBorderRequired=false，随后启动两路。授权与拒绝按便携版和包身份分别记忆。拒绝后需要手动重试。暂停、回溯、锁屏或显示器重连后重建的会话也使用同一授权策略。
 - 查看右上角的“硬件诊断”。确认“无边框授权”为“Windows 已允许”，主屏、副屏分别回读 false。这里显示本应用最近的会话请求，其他录屏工具仍可能要求边框。未授权、回读异常或只有一路成功均会标明。通过“设置”可恢复黄边。
 - 微软文档要求在包清单声明 graphicsCaptureWithoutBorder。普通 EXE 缺少包身份，无法保证 Windows 接受。若出现缺少声明或系统不接受便携版，请先退出它，再考虑 MSIX 测试包。两个版本的 EXE 完全一致。切换前请关闭旧版本自启，避免两个入口争用。包数据目录可能被 Windows 隔离，请勿把不同入口当作同一份历史。
 - MSIX 仅供 Windows 11 本地测试，未签名，含可执行内容，需管理员权限并影响所有用户。请仅在有相应权限的测试机上操作。解压后核对 SHA256SUMS，在该目录打开管理员 Windows PowerShell，按需执行以下命令。不会自动安装或导入证书。
 
 ```powershell
-Get-FileHash .\LifeOS-0.4.1-x64.msix
-Add-AppxPackage -Path ".\LifeOS-0.4.1-x64.msix" -AllowUnsigned
+Get-FileHash .\LifeOS-0.4.2-x64.msix
+Add-AppxPackage -Path ".\LifeOS-0.4.2-x64.msix" -AllowUnsigned
 ```
 
 从开始菜单启动 LifeOS Rewind Test，接受所需系统授权。若权限受策略限制，保留黄边。测试结束按 Windows 应用管理流程卸载，卸载前请保护需要保留的历史。参阅 [WGC 无边框授权](https://learn.microsoft.com/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) 和 [未签名包说明](https://learn.microsoft.com/windows/msix/package/unsigned-package)。
@@ -45,9 +63,9 @@ Add-AppxPackage -Path ".\LifeOS-0.4.1-x64.msix" -AllowUnsigned
 ## 采集及数据
 
 - 需要 Windows 11 24H2（26100+）x64、正常的 Media Foundation、支持 D3D11 视频处理的 GPU 和系统 WebView2 Runtime。支持一台或两台扩展显示器，偶数宽高，面向 SDR。第三台活动屏幕会阻止本版采集。
-- 每屏 WGC ReportOnly，2 秒一次。没有新画面则延长时间引用。BGRA 转 NV12，优先 Windows MF HEVC 硬编，缺少可用 HEVC 编码或解码器时整组尝试硬件 H.264。每分钟请求独立帧，按实际 IDR 寻址。仅回放显示和图标会使用 JPEG。诊断区分硬件 MFT、CPU staging 与系统解码器路径，解码器名称本身不能证明 GPU 引擎负载。
+- DDA 和 WGC ReportOnly 均每屏 2 秒采样一次。没有新画面则延长时间引用。BGRA 转 NV12，优先 Windows MF HEVC 硬编，缺少可用 HEVC 编码或解码器时整组尝试硬件 H.264。每分钟请求独立帧，按实际 IDR 寻址。仅回放显示和图标会使用 JPEG。诊断区分硬件 MFT、CPU staging 与系统解码器路径，解码器名称本身不能证明 GPU 引擎负载。
 - 默认开启每屏约 20 秒一次的本机低频文字识别，仅采样发生提交的画面。Windows OCR 语言包或身份条件不满足时可按应用和时间检索。右键可重新识别该帧并添加到索引。搜索最多展示 60 条。应用按各屏最上层主要窗口估算，不采集键盘输入。
-- 历史默认位于 %LOCALAPPDATA%\\LifeOS\\Rewind。Windows SQLite 中的视频包、应用名和图标、OCR 文本由当前用户 DPAPI 保护。时间、屏幕序号、尺寸、编码标记、收藏位置等索引可见。没有云同步，回溯界面仅使用内嵌内容。沿用本目录中的 0.4.0 历史。
+- 历史默认位于 %LOCALAPPDATA%\\LifeOS\\Rewind。Windows SQLite 中的视频包、应用名和图标、OCR 文本由当前用户 DPAPI 保护。时间、屏幕序号、尺寸、编码标记、收藏位置等索引可见。没有云同步，回溯界面仅使用内嵌内容。沿用 0.4.0 / 0.4.1 历史，新增中断区间及原因编号。
 - 自动清理默认以 7 天和 2 GiB 为目标，保留最近视频段及收藏所在段，磁盘占用可能暂时超过目标。清空或手工删除最近 15 分钟包含对应收藏。删除后不可撤销。需要完全移除时，先从托盘退出，再自行清理本版目录。
 - 单个 exe 未进行商业代码签名，可用 Get-FileHash 校验 SHA256SUMS。单文件体积不包含系统 WebView2 和系统编解码器。启动回溯时才创建 WebView2，收起时关闭控制器，系统子进程退出可能稍有延迟。
 
@@ -64,6 +82,7 @@ Add-AppxPackage -Path ".\LifeOS-0.4.1-x64.msix" -AllowUnsigned
 $env:RUSTFLAGS='-C target-feature=+crt-static'
 cargo test --locked
 cargo test --locked --lib webview_snapshots -- --ignored --nocapture
+cargo test --locked --bin lifeos abc_report_snapshot -- --ignored --nocapture
 cargo test --locked --bin lifeos native_ui_roundtrip -- --ignored --nocapture
 cargo build --locked --release
 ```

@@ -10,6 +10,7 @@ use lifeos::Res;
 use serde_json::{json, Value};
 use std::{
     io::Write,
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{Condvar, Mutex},
     time::{Duration, Instant},
@@ -51,7 +52,6 @@ pub fn view(path: &Path) -> Res<()> {
         Err("无法打开报告，请在 LifeOS 本地目录查看".into())
     }
 }
-use std::os::windows::ffi::OsStrExt;
 pub fn complete(stage: i32) {
     unsafe { lab_stage(stage) }
 }
@@ -71,21 +71,23 @@ fn trial(path: i32, full: bool) -> Res<Value> {
     }
     let init = start.elapsed().as_secs_f64() * 1000.;
     let target = if full { 30 } else { 1 };
-    while rec.samples < target {
-        wait(rec.wait())?;
-        rec.cycle(&mut db, &mut idx, &mut diag, true)?;
-    }
+    let mut ticks = 0;
     // Include the last 2 s of real capture work, with no extra sample.
-    if full {
-        while !rec.due() {
-            wait(rec.wait())?;
-            rec.cycle(&mut db, &mut idx, &mut diag, true)?;
+    while rec.samples < target || (full && !rec.due()) {
+        let duration = rec.wait();
+        wait(duration)?;
+        if !duration.is_zero() {
+            ticks += 1;
         }
+        rec.cycle(&mut db, &mut idx, &mut diag, true)?;
     }
     check()?;
     rec.finish(&db, &mut diag)?;
     let ready = start.elapsed().as_secs_f64() * 1000.;
     let mut stats = rec.metrics();
+    if path == 3 {
+        stats["timers"] = json!(ticks);
+    }
     let rows = db.db.one("SELECT COUNT(*) FROM frames", &[])?;
     if rows!=stats["sent"].as_i64().unwrap_or(-1)
         || rows+stats["reuse"].as_i64().unwrap_or(-1)!=i64::from(target)*2
@@ -99,7 +101,7 @@ fn trial(path: i32, full: bool) -> Res<Value> {
     stats["rows"] = json!(rows);
     Ok(stats)
 }
-fn html(data: &Value) -> String {
+pub(crate) fn html(data: &Value) -> String {
     include_str!("../ui/abc.html").replace("__DATA__", &data.to_string().replace('<', "\\u003c"))
 }
 pub fn run(root: &Path) -> Res<PathBuf> {
@@ -116,7 +118,7 @@ pub fn run(root: &Path) -> Res<PathBuf> {
         if row["error"].is_null() {
             match trial(method, false) {
                 Ok(rebuilt)
-                    if ["size", "hevc", "gpu"]
+                    if ["size", "hevc", "gpu", "encoders"]
                         .iter()
                         .all(|key| rebuilt[*key] == row[*key]) =>
                 {
@@ -142,7 +144,7 @@ pub fn run(root: &Path) -> Res<PathBuf> {
     Ok(name)
 }
 #[test]
-fn report_escapes_script_and_never_writes_without_consent() {
+fn report_escapes_script_terminators() {
     let html = html(&json!({"error":"</script><script>alert(1)"}));
     assert_eq!(html.matches("</script>").count(), 1);
     assert!(!html.contains("__DATA__"));

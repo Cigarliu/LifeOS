@@ -14,6 +14,9 @@
  };
  await expect('initial timeline',()=>state.runs?.length===2);
  await expect('native readiness',()=>entryInfo);
+ if(state.backend!==0)throw Error('expected prompt before choice');
+ send('backend',{path:1});
+ await expect('select WGC',()=>state.backend===1);
  diagnostics();
  if(!document.querySelector('[data-act=requestBorder]')||!state.diag['无边框授权'])throw Error('capture access UI');
  hideMenu();
@@ -39,6 +42,8 @@
  await expect('pause',()=>state.paused);
  preferences();
  await expect('startup response',()=>!$('login').disabled);
+ $('backend').value='3';$('backend').onchange();
+ await expect('persist DDA preference',()=>state.backend===3&&$('borderRow').hidden);
  $('days').value='14';$('days').onchange();$('apply').click();
  await expect('retention update',()=>state.prefs.days===14);
  $('help').hidden=true;

@@ -46,7 +46,9 @@ jobs:
           $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--disable-features=CalculateNativeWinOcclusion --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-gpu'
           cargo test --locked --lib webview_snapshots -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
-          if ((Get-ChildItem target/evidence/*.png).Count -ne 6) {throw 'Missing screenshots'}
+          cargo test --locked --bin lifeos abc_report_snapshot -- --ignored --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          if ((Get-ChildItem target/evidence/*.png).Count -ne 7) {throw 'Missing screenshots'}
           cargo test --locked --bin lifeos native_ui_roundtrip -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
           Add-Type -AssemblyName System.Drawing
@@ -84,6 +86,7 @@ jobs:
           $bytes=[IO.File]::ReadAllBytes((Resolve-Path release/LifeOS.exe))
           $exe=[Text.Encoding]::UTF8.GetString($bytes)
           if ($exe.Contains('window.sampleFrames') -or $exe.Contains('mock_desktop')) {throw 'Test data in release'}
+          if (!$exe.Contains('LifeOS · 双屏采集对比') -or $exe.Contains('QA · 合成数据')) {throw 'Report template verification failed'}
           if (!$exe.Contains('const bridge=window.chrome.webview;')) {throw 'Production UI unavailable'}
           "Portable binary $($bytes.Length) bytes, SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
       - name: Validate optional Windows identity package

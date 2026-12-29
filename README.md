@@ -1,8 +1,8 @@
-# LifeOS · Windows 回溯 0.4.1
+# LifeOS · Windows 回溯 0.4.2
 
 当前分支的客户端位于 [app](app/README.md)。[Windows 构建与界面截图](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml) · [验收门禁](app/GATES.md)
 
-首次确认边框偏好后自动记录本机一或两台活动显示器。右键托盘进入设置，调整登录自启、文字索引、黄边、历史位置和保留范围。Ctrl + K 支持按应用筛选。按 Ctrl + Alt + Space 打开时间轴，按 Ctrl + Alt + P 暂停或恢复。请先关闭敏感内容。打包时仅包含新版客户端。
+首次确认记录方式后自动记录本机一或两台活动显示器。推荐单文件 DDA。硬件诊断提供 WGC 原速、WGC 限频和 DDA 三组真机对比。时间轴空档可查看已知原因并跳至相邻画面。右键托盘进入设置，调整登录自启、文字索引、黄边、历史位置和保留范围。Ctrl + K 支持按应用筛选。按 Ctrl + Alt + Space 打开时间轴，按 Ctrl + Alt + P 暂停或恢复。请先关闭敏感内容。打包时仅包含新版客户端。
 
 ---
 

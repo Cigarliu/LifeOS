@@ -195,7 +195,8 @@ pub struct Recorder {
     submitted: u64,
     latencies: VecDeque<f64>,
     peak: [f64; 6],
-    pub cycles: u64,
+    cycles: u64,
+    warm: [u64; 2],
     pub samples: u32,
     ages: VecDeque<f64>,
     lag: f64,
@@ -291,6 +292,7 @@ impl Recorder {
         let start = Instant::now();
         Ok(Self {
             streams,
+            warm: desktop.waits(),
             desktop,
             device,
             second,
@@ -340,7 +342,8 @@ impl Recorder {
             self.desktop.pump(
                 self.next
                     .saturating_duration_since(Instant::now())
-                    .as_millis()
+                    .as_nanos()
+                    .div_ceil(1_000_000)
                     .min(35) as i32,
             )?;
         }
@@ -467,8 +470,15 @@ impl Recorder {
             .collect::<Vec<_>>();
         let bytes = self.streams.iter().map(|s| s.video_bytes).sum::<u64>();
         let (watts, n) = self.battery;
+        let [signals, timers] = self.desktop.waits();
+        let paths = self
+            .streams
+            .iter()
+            .map(|s| &s.codec.info)
+            .collect::<Vec<_>>();
         json!({"path":self.desktop.path,"size":self.desktop.sizes,"hevc":self.streams[0].hevc,
-            "ms":millis,"cpu":cpu,"loops":self.cycles,"samples":self.samples,"sent":self.submitted,"reuse":self.reused,
+            "ms":millis,"cpu":(self.cpu>=0.&&cpu>=0.).then_some(cpu),"loops":self.cycles,
+            "signals":signals-self.warm[0],"timers":timers-self.warm[1],"encoders":paths,"samples":self.samples,"sent":self.submitted,"reuse":self.reused,
             "bytes":bytes,"peaks":self.peak,"copy":self.device.copy_peak(),"lanes":lanes,
             "p95":pct(&self.latencies),"age":(!self.ages.is_empty()).then(||pct(&self.ages)),
             "lag":self.lag,"skew":self.skew,"watts":(n>0).then(||watts/n as f64)})

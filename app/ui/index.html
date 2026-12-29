@@ -307,14 +307,16 @@ function blank(el,m,ms,i,thumb){
  const gap=gaps[beforeIndex(gaps,ms,x=>x[0])-1];
  const reason=gap&&(!gap[1]||ms<gap[1])?gap[2]:0;
  const label=['','当时正在查看回溯','当时已暂停记录','当时已锁屏或断开会话','当时采集中断，正在重连','当时 LifeOS 已退出','当时正在进行采集对比','当时在等待采集就绪'][reason];
- const memo=[m,i,reason].join('/');
+ const memo=[m,i,reason,gap?.[0]].join('/');
  if(el.dataset.key==='idle'&&el.dataset.gap===memo)return;
  pending.delete(el);el.replaceChildren();el.dataset.key='idle';el.dataset.gap=memo;delete el.dataset.at;
  el.dataset.empty=state.runs.length?(label||(!line.length?'此屏幕没有保留记录':!prev?'早于本屏首条记录':!next?'晚于本屏最后一条记录':'此时段没有保留画面')):state.error?'记录未就绪 · 打开右上角的硬件诊断':state.paused?'已暂停记录':'还没有记录 · 返回桌面后自动开始';
  if(thumb||!state.runs.length)return;
  const card=document.createElement('div');card.className='gap';
- const stamp=n=>date(n/1000)+' '+zTime(n/1000);
- const range=prev&&next?stamp(prev.end)+' – '+stamp(next.start):prev?'最后记录结束于 '+stamp(prev.end):next?'首条记录开始于 '+stamp(next.start):'';
+ const from=reason?Math.max(prev?.end??0,gap[0]):prev?.end;
+ const to=reason&&gap[1]?Math.min(next?.start??Infinity,gap[1]):next?.start;
+ const stamp=n=>date(n/1000)+' '+zTime(n/1000)+(to-from<1000?'.'+String(n%1000).padStart(3,'0'):'');
+ const range=from&&to?stamp(from)+' – '+stamp(to):prev?'最后记录结束于 '+stamp(prev.end):next?'首条记录开始于 '+stamp(next.start):'';
  card.innerHTML=symbol(reason===2?'pause':'clock',26)+'<strong>'+esc(el.dataset.empty)+'</strong><small>'+esc(range)+'</small><div></div>';
  function jump(value,title){
    const b=document.createElement('button');b.textContent=title;
@@ -630,7 +632,7 @@ function preferences(refresh=true){
  modal('设置','<div id="prefs"><h3>启动与记录</h3>'+
    '<section><div>登录 Windows 时启动<small id="loginInfo"></small></div>'+toggle('login','登录时启动',false)+'</section>'+
    '<section><div>屏幕文字索引<small>低频本机识别，关闭后保留已有索引</small></div>'+toggle('indexing','文字索引',state.ocr)+'</section>'+
-   '<section><div>桌面采集<small id="pathNote"></small></div><select id="backend" aria-label="采集方式"><option value="3">C · DDA 无黄边</option><option value="2">B · WGC 限频</option><option value="1">A · WGC 原速</option></select></section>'+
+   '<section><div>桌面采集<small id="pathNote"></small></div><select id="backend" aria-label="采集方式"><option value="0" disabled>尚未选择</option><option value="3">C · DDA 无黄边</option><option value="2">B · WGC 限频</option><option value="1">A · WGC 原速</option></select></section>'+
    '<section id="borderRow"><div>采集黄边<small>'+esc(state.diag['无边框授权']||'不可用')+'</small></div><button id="access" class="soft" '+(!b||b.pending?'disabled':'')+'>'+(b?.allowed?'恢复黄边':'申请无黄边')+'</button></section>'+
    '<h3>本地历史</h3><section><div>存储目录<small id="folder">'+esc(p.folder||'未连接')+'</small></div><button id="choose" class="soft" '+(!p.folder||moving?'disabled':'')+'>'+(moving?'迁移中…':'更改…')+'</button></section>'+
    '<div id="moveNote" class="sub" aria-live="polite"></div>'+
@@ -644,8 +646,8 @@ function preferences(refresh=true){
  $('indexing').onclick=()=>send('ocr');
  const backend=$('backend');
  backend.value=String(state.backend??1);backend.disabled=!b||b.pending||moving;
- $('pathNote').textContent=state.backend===3?'记录所有活动屏幕，托盘可随时暂停':'WGC 默认带黄边，按授权状态生效';
- $('borderRow').hidden=state.backend===3;
+ $('pathNote').textContent=state.backend===0?'恢复时确认记录方式':state.backend===3?'记录所有活动屏幕，托盘可随时暂停':'WGC 默认带黄边，按授权状态生效';
+ $('borderRow').hidden=state.backend===3||state.backend===0;
  backend.onchange=()=>send('backend',{path:+backend.value});
  $('access').onclick=()=>send(b.allowed?'keepBorder':'requestBorder');
  $('choose').onclick=()=>bridge.postMessage('chooseFolder');
@@ -662,7 +664,7 @@ function preferences(refresh=true){
 function diagnostics(){
  const machine=Object.entries(state.diag).map(([k,v])=>'<div class="machine"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
  const b=state.border;
- const action=state.backend===3?row('display','更改采集方式','prefs','DDA'):b?.pending?'<div class="noteLine">正在等待 Windows 授权</div>':b?.allowed?row('display','恢复系统黄边','keepBorder'):b?row('lock','申请无黄边采集','requestBorder'):'';
+ const action=state.backend===0?row('display','选择采集方式','prefs'):state.backend===3?row('display','更改采集方式','prefs','DDA'):b?.pending?'<div class="noteLine">正在等待 Windows 授权</div>':b?.allowed?row('display','恢复系统黄边','keepBorder'):b?row('lock','申请无黄边采集','requestBorder'):'';
  const note=state.backend===3?'':b?.partial?'部分屏幕未确认无黄边，请查看逐屏回读。':b?.hint?'便携版未获得权限。若系统要求包身份，可用同版 MSIX 测试。':b?.allowed?'回读显示本应用的请求。其他采集工具仍可能要求黄边。':'';
  showMenu('diag',$('more'),head('硬件诊断','LifeOS 0.4.2')+row('chip','双屏采集对比','lab','A / B / C')+(state.report?row('arrow','打开上次对比报告','labOpen'):'')+action+(note?'<div class="noteLine">'+note+'</div>':'')+(state.error?'<div class="noteLine danger">'+esc(state.error)+'</div>':'')+
  machine+'<hr>'+row('clock','随机定位自测','measure','20 次')+row('copy','复制诊断信息','copy'),'',436)

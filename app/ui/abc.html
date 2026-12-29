@@ -14,7 +14,7 @@ table{width:100%;border-collapse:collapse;min-width:640px;font-size:14px;table-l
 <div id="note"></div><div id="heads"></div><section id="tables"></section>
 <footer>
 <p>每组两屏同时工作，目标间隔 2 秒。复用会延续画面的覆盖时间，净视频量仅含编码载荷。测试期间关闭 OCR，使用相同的本地加密和临时数据库。顺序采集的三段桌面内容可能不同，比较存储量时请结合提交帧数。</p>
-<p>采集循环次数只统计 LifeOS 工作循环进入次数，包含等待超时和编码器轮询。GPU 引擎为进程的 Windows 性能计数器采样峰值。Copy 不涵盖所有 GPU 拷贝路径。缺测以 — 表示。放电功率限使用电池的整机。</p>
+<p>采集循环次数只统计 LifeOS 工作循环进入次数，包含等待超时和编码器轮询。等待返回按正超时等待的帧事件和定时返回计数，含编码轮询。操作系统线程调度次数另需 ETW 测量。GPU 引擎为进程的 Windows 性能计数器采样峰值。Copy 不涵盖所有 GPU 拷贝路径。缺测以 — 表示。放电功率限使用电池的整机。</p>
 <p>帧龄从系统提供的画面时间戳算到采样拷贝，排除无新帧的间隔。提交耗时含双屏取样和提交，编码器可异步返回。重建时间覆盖主动重新打开至双屏首对画面排空入库。锁屏、热插拔、访问丢失需要另行验证。</p>
 <p>仅限本机 · 报告无截图、窗口标题、应用清单或文字索引。可离线查看。</p></footer></main>
 <script>
@@ -23,19 +23,20 @@ const el=id=>document.getElementById(id), mk=(parent,tag,text,cls='')=>{const n=
 const rows=data.rows, names=['WGC 基线','WGC 限频','DXGI 桌面复制'];
 const fmt=(n,d=1,u='')=>Number.isFinite(n)&&n>=0?n.toFixed(d)+u:'—',ms=n=>fmt(n,2,' ms'),per=n=>fmt(n,2,'%'),mib=n=>fmt(n,2,' MiB');
 const good=rows.every(r=>!r.error&&r.samples===30&&r.rows===r.sent&&r.sent+r.reuse===60&&!r.rebuildError&&r.rebuild>0);
-const match=good&&rows.every(r=>['size','gpu','hevc'].every(k=>JSON.stringify(r[k])===JSON.stringify(rows[0][k])));
+const match=good&&rows.every(r=>['size','gpu','hevc','encoders'].every(k=>JSON.stringify(r[k])===JSON.stringify(rows[0][k])));
 el('meta').textContent='LifeOS '+data.version+'　/　Windows '+data.os+'　/　'+new Date(data.when).toLocaleString('zh-CN');
 const note=el('note');
 if(!match){note.className='warn';note.textContent=good?'三组配置有差异，请检查分辨率、适配器和编码器。':'部分采集或重建未通过，请查看分组详情。缺测项不参与比较。'}
 else{
  const a=rows[0],c=rows[2],rate=r=>r.loops/r.ms;
- note.textContent='三组双屏写入与重建通过。C 相比 A，每秒采集循环'+(rate(c)<=rate(a)?'减少 ':'增加 ')+per(Math.abs(rate(c)/rate(a)-1)*100)+'，进程平均 CPU '+(c.cpu<=a.cpu?'降低 ':'增加 ')+fmt(Math.abs(c.cpu-a.cpu),3,' 个百分点')+'。';
+ note.textContent='三组双屏写入与重建通过。C 相比 A，每秒采集循环'+(rate(c)<=rate(a)?'减少 ':'增加 ')+per(Math.abs(rate(c)/rate(a)-1)*100)+(Number.isFinite(a.cpu)&&Number.isFinite(c.cpu)?'，进程平均 CPU '+(c.cpu<=a.cpu?'降低 ':'增加 ')+fmt(Math.abs(c.cpu-a.cpu),3,' 个百分点'):'')+'。';
 }
 for(const [i,r] of rows.entries()){
  let card=mk(el('heads'),'article','');mk(card,'em','ABC'[i]);mk(card,'b',names[i]);
  if(r.error){mk(card,'p',r.error,'warn');continue}
  mk(card,'strong',fmt(r.cpu,3,'%'));mk(card,'small','进程 CPU 均值　·　'+r.rows+' 帧入库');
  mk(card,'p',r.size.map(s=>s.join(' × ')).join('　/　'));mk(card,'small',(r.hevc?'HEVC':'H.264')+'　CQ 82　·　'+r.gpu.filter(Boolean).join('　/　'));
+ mk(card,'small',[...new Set(r.encoders)].join('　/　'));
  if(r.rebuildError)mk(card,'p','重建失败　'+r.rebuildError,'warn');
 }
 function table(title,items){
@@ -47,7 +48,7 @@ function table(title,items){
  }
 }
 table('资源与写入',[
- ['实际时长',r=>fmt(r.ms/1000,2,' s')],['采集循环 / 秒',r=>fmt(r.loops*1000/r.ms,2)],['进程 CPU 均值',r=>fmt(r.cpu,3,'%')],
+ ['实际时长',r=>fmt(r.ms/1000,2,' s')],['采集循环 / 秒',r=>fmt(r.loops*1000/r.ms,2)],['采集等待返回 / 秒',r=>fmt((r.signals+r.timers)*1000/r.ms,2)],['帧事件 / 定时返回',r=>r.signals+' / '+r.timers],['进程 CPU 均值',r=>fmt(r.cpu,3,'%')],
  ['工作集采样峰值',r=>mib(r.peaks[0])],['本地显存采样峰值',r=>mib(r.peaks[1])],['GPU Copy 峰值',r=>per(r.copy)],['视频编码引擎峰值',r=>per(r.peaks[4])],['整机平均放电功率',r=>fmt(r.watts,1,' W')],
  ['双屏采样轮数',r=>r.samples],['提交 / 复用',r=>r.sent+' / '+r.reuse],['净视频量',r=>mib(r.bytes/1048576)],['平均每个提交帧',r=>fmt(r.bytes/1024/r.sent,1,' KiB')]
 ]);

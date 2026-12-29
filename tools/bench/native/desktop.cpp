@@ -151,16 +151,7 @@ struct Guards {
     }
 };
 
-struct Metrics {
-    uint64_t frames=0,copies=0,rects=0,moves=0,coalesced=0,pointer=0,missing=0,timeouts=0,
-        accumulated=0,age=0,interval=0,masked=0,system=0;
-    void timestamp(double seconds){
-        LARGE_INTEGER q{},hz{};QueryPerformanceCounter(&q);QueryPerformanceFrequency(&hz);
-        const double elapsed=(double(q.QuadPart)/hz.QuadPart-seconds)*1000.;
-        age=elapsed>=0?uint64_t(elapsed+.5)+1:0;
-    }
-};
-static_assert(sizeof(Metrics)==13*sizeof(uint64_t));
+using Metrics=lifeos::Metrics;
 #include "duplication.h"
 
 struct Stream {
@@ -331,6 +322,7 @@ struct Desktop {
     Stream streams[2];
     Duplicate duplicate[2];
     int backend=1;
+    uint64_t signals=0,timers=0;
     Clock::time_point last_check{},last_pump{};
 
     void open(void* raw,int ci,int* dims,bool borderless=false,int* states=nullptr,int path=1,void* second=nullptr) {
@@ -405,6 +397,7 @@ struct Desktop {
         const auto pause = Clock::now()-last_pump;
         DWORD status = WaitForSingleObject(wake->event,DWORD(std::clamp(wait_ms,0,250)));
         require(status==WAIT_OBJECT_0 || status==WAIT_TIMEOUT,"Frame wait failed");
+        if(wait_ms>0){if(status==WAIT_OBJECT_0)++signals;else ++timers;}
         check();
         for (int i=0;i<topology.count;++i) {
             screen_id = i+1;
@@ -432,6 +425,10 @@ extern "C" void* capture_open(void* dev,void* second,int single,int path,int* di
         p->open(dev,single,dims,granted==1,states,path,second);
         return p.release();
     } catch (...) {error(err,cap);return nullptr;}
+}
+extern "C" void capture_waits(void* h,uint64_t* out){
+    auto& p=*static_cast<Desktop*>(h);
+    out[0]=p.signals;out[1]=p.timers;
 }
 extern "C" void capture_metrics(void* h,int i,uint64_t* out){
     auto& p=*static_cast<Desktop*>(h);

@@ -187,6 +187,22 @@ impl State {
         }
         self.tray()
     }
+    fn waiting(&mut self) {
+        if self.started && self.record.is_none() {
+            let reason = if self.locked {
+                3
+            } else if self.paused {
+                2
+            } else if self.shown {
+                1
+            } else {
+                7
+            };
+            if let Err(e) = self.db.interruption(now(), reason) {
+                self.error = e;
+            }
+        }
+    }
     fn switch(&mut self, path: i32) -> Res<()> {
         if !(1..=3).contains(&path) || self.border.awaiting() {
             return Err("请选择可用的采集方式".into());
@@ -307,6 +323,7 @@ impl State {
         match cmd {
             "start" => {
                 self.started = true;
+                self.waiting();
                 if !self.paused && !self.locked {
                     self.request(false);
                 }
@@ -330,6 +347,7 @@ impl State {
                         "INSERT OR REPLACE INTO options VALUES(1,?)",
                         &[self.paused as _],
                     )?;
+                    self.waiting();
                     self.tray();
                     return self.timeline();
                 }
@@ -361,6 +379,7 @@ impl State {
             }
             "unlock" => {
                 self.locked = false;
+                self.waiting();
                 self.retry = Instant::now()
             }
             "hide" => {
@@ -374,6 +393,7 @@ impl State {
                 {
                     self.laboratory();
                 }
+                self.waiting();
                 self.retry = Instant::now()
             }
             "pause" => {
@@ -381,8 +401,8 @@ impl State {
                 self.paused = !self.paused;
                 if self.paused {
                     self.interrupt(2)
-                } else if self.shown {
-                    self.interrupt(1)
+                } else {
+                    self.waiting()
                 }
                 self.tray();
                 self.retry = Instant::now();
@@ -593,9 +613,7 @@ impl State {
                 Err(_) if active => {
                     if let Err(e) = self.work() {
                         if !cancelled() {
-                            self.error = e
-                        }
-                        if !cancelled() {
+                            self.error = e;
                             self.interrupt(4);
                         }
                         self.retry = Instant::now() + Duration::from_secs(4);
@@ -683,6 +701,8 @@ fn native_ui_roundtrip() {
     let worker = std::thread::spawn(move || {
         let mut s = State::new(":memory:".into()).unwrap();
         s.shown = true;
+        assert!(s.control(&json!({"cmd":"labRun"})).is_err());
+        assert!(!s.armed);
         s.replay = Some(Replay::new().unwrap());
         let a = now() - 4500;
         for (m, t, key, code) in [
@@ -704,6 +724,12 @@ fn native_ui_roundtrip() {
         s.db.annotate(0, a + 2000, "needle").unwrap();
         s.serve(rx);
         assert!(!s.started && s.record.is_none());
+        assert_eq!(
+            s.db.db
+                .one("SELECT v FROM options WHERE id=7", &[])
+                .unwrap(),
+            3
+        );
         assert_eq!(s.db.db.one("SELECT COUNT(*) FROM frames", &[]).unwrap(), 0);
         assert_eq!(
             s.db.db
@@ -748,4 +774,53 @@ fn opt_in_startup_round_trip_in_volatile_non_startup_key() {
         fn test_startup_entry() -> i32;
     }
     assert_eq!(unsafe { test_startup_entry() }, 0);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "WebView2 offline report layout, synthetic counters only"]
+fn abc_report_snapshot() {
+    let rows = (1..=3)
+        .map(|path| {
+            json!({"path":path,"size":[[1920,1080],[1920,1080]],"hevc":true,
+            "gpu":["QA · 测试设备",null],"encoders":["HW MFT / QA","HW MFT / QA"],
+            "ms":60000,"cpu":0.5,"loops":600,"signals":0,"timers":599,"samples":30,
+            "sent":50,"rows":50,"reuse":10,"bytes":1048576,"peaks":[96,120,-1,1,2,-1],"copy":-1,
+            "lanes":[vec![0;13],vec![0;13]],"p95":7,"age":15,"lag":3,"skew":1,
+            "init":130,"rebuild":220,"watts":null})
+        })
+        .collect::<Vec<_>>();
+    let page = lab::html(
+        &json!({"version":"QA · 合成数据，仅验证排版","when":now(),"os":native::build(),"rows":rows}),
+    );
+    let script = r#"const host=window.chrome.webview;
+        host.addEventListener('message',e=>{if(e.data.type==='saved')host.postMessage('done')});
+        if(document.querySelectorAll('table').length!==4||document.querySelectorAll('article').length!==3||
+           !note.textContent.includes('通过')||!document.querySelector('table').textContent.includes('—')||
+           /NaN|undefined/.test(document.body.innerText))host.postMessage('invalid report');
+        else{host.postMessage('painted');setTimeout(()=>host.postMessage('report'),650)}
+        </script>"#;
+    let html = CString::new(page.replace("</script>", script)).unwrap();
+    let dir = std::env::current_dir().unwrap().join("target/evidence");
+    std::fs::create_dir_all(&dir).unwrap();
+    let wide = |p: PathBuf| {
+        p.to_string_lossy()
+            .encode_utf16()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    extern "C" fn ignore(_: *const i8) {}
+    assert_eq!(
+        unsafe {
+            shell(
+                html.as_ptr(),
+                wide(dir.with_file_name("qa-report")).as_ptr(),
+                wide(dir).as_ptr(),
+                ignore,
+                None,
+                None,
+            )
+        },
+        0
+    );
 }

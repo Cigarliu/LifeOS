@@ -21,6 +21,7 @@ extern "C" {
     fn texture_free(t: P);
     fn shares_display(device: P, lane: i32) -> i32;
     fn gpu_copy(device: P) -> f64;
+    fn capture_waits(h: P, out: *mut u64);
     fn capture_metrics(h: P, i: i32, out: *mut u64);
     fn duplicate_take(h: P, i: i32, tex: P, e: *mut u8, cap: i32) -> i32;
     fn capture_open(
@@ -218,6 +219,11 @@ impl Desktop {
             s.pump(12)?;
         }
         Ok(s)
+    }
+    pub fn waits(&self) -> [u64; 2] {
+        let mut result = [0; 2];
+        unsafe { capture_waits(self.h.0, result.as_mut_ptr()) }
+        result
     }
     pub fn stats(&self, i: usize) -> [u64; 13] {
         let mut stats = [0; 13];
@@ -534,6 +540,16 @@ pub(crate) mod integration {
             fn test_dda_policy() -> i32;
         }
         assert_eq!(unsafe { test_dda_policy() }, 0)
+    }
+    #[test]
+    fn dda_copies_only_new_desktop_pixels_on_real_d3d11_textures() {
+        extern "C" {
+            fn test_dda_textures(dev: P, src: P, dst: P) -> i32;
+        }
+        let d = Device::open(true).unwrap();
+        let src = d.alloc((4, 4)).unwrap();
+        let dst = d.alloc((4, 4)).unwrap();
+        assert_eq!(unsafe { test_dda_textures(d.dev, src.ptr(), dst.ptr()) }, 0);
     }
     #[test]
     fn wgc_first_frame_then_reuse_on_ephemeral_runner() {
