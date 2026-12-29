@@ -96,9 +96,13 @@ pub(super) fn mount(
         return;
     }
     // Starting from the same tail as history() deliberately stops at the
-    // FIRST grant boundary. Never let a model select a branch or a file.
+    // first account boundary. Never let a model select a branch or a file.
     let index=prior.iter().rev().zip(v["context"].as_array().into_iter().flatten().rev()).enumerate()
         .map(|(i,(pair,row))|{
+            if pair.answer.is_empty() {
+                return json!({"back":i+1,"question":cut(&pair.question,400),
+                "supplements":pair.supplements.iter().map(|x|cut(x,160)).collect::<Vec<_>>(),"question_only":true});
+            }
             let mut focus=json!({});
             for key in ["goal","constraint","correction","pending"]{
                 if let Some(text)=row["working"][key].as_str().filter(|q|!q.is_empty()&&pair.question.contains(q)){

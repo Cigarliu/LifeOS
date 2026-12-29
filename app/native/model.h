@@ -456,7 +456,7 @@ void Model::update(const Json& j){
     }
     if(kind=="copied"&&j["return"].boolean()&&previewing()){send("close");return;}
     if(kind=="privacy")excludedCount=int(j["excluded"].size());
-    else if(kind=="ask"){readAsk(j);if(j["unsaved"].boolean())tell(L"回答未能保存到本机");return;}
+    else if(kind=="ask"){readAsk(j);return;}
     else if(kind=="chatStore"){if(!memoryMessage(j))readChatStore(j);return;}
     else if(kind=="askRejected"){rejectAskInput(j);return;}
     else if(kind=="keys"){

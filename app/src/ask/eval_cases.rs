@@ -268,7 +268,7 @@ pub(super) fn build(i: usize, now: i64) -> Case {
 // Four quadrants, each with up to four distinct white squares. Standard AVC
 // constrained-baseline 128x96 I_PCM as in the native decoder integration tests.
 // The correct count is not in OCR, the labels, or image metadata.
-fn board(counts: [u8; 4], offset: usize) -> Vec<u8> {
+pub(in crate::ask) fn board(counts: [u8; 4], offset: usize) -> Vec<u8> {
     let mut packet = vec![
         0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0xda, 0x08, 0x36, 0x40, 0, 0, 0, 1, 0x68, 0xce, 0x3c,
         0x80, 0, 0, 0, 1, 0x65, 0xb8, 0x4a,

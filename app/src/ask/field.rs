@@ -170,7 +170,7 @@ fn exercise(read: impl Fn() -> Res<Option<Endpoint>>, now: i64, rows: &mut Vec<V
 pub fn check(root: &Path) -> Res<()> {
     let report = std::env::current_exe()
         .map_err(|_| "无法定位程序")?
-        .with_file_name("LifeOS-066-Agent.json");
+        .with_file_name("LifeOS-067-Agent.json");
     // Match production's Ask worker stack, including on Windows where the
     // initial process thread has a smaller default stack.
     let root = root.to_owned();
@@ -274,6 +274,130 @@ pub(crate) use eval::bill;
 pub use eval::evaluate;
 #[allow(unused_imports)]
 pub(super) use eval::suite;
+#[cfg(test)]
+pub(super) use eval::test_board;
 
 #[cfg(all(test, not(windows)))]
 pub(crate) use eval::software_frame;
+
+// Opt-in regression against a real model via a private loopback QA gateway.
+// It accepts only a loopback URL. No access to the live profile or archive.
+// Run in an isolated test process: reset() deliberately drops the warm agent.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "explicit opt-in, synthetic video and model calls"]
+fn permission_continuation_probe() {
+    let base = std::env::var("LIFEOS_EVAL_BRIDGE").unwrap();
+    let target = reqwest::Url::parse(&base).unwrap();
+    assert_eq!(target.host_str(), Some("127.0.0.1"));
+    assert_eq!(target.scheme(), "http");
+    let now = now_ms();
+    let dir = std::env::temp_dir().join(format!("continuity-{}-{now}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let scratch = Scratch(dir);
+    let path = scratch.0.join("history.db");
+    let goal = now - 61000;
+    let decoy = now - 9000;
+    let code = format!("R-{}", now % 90000 + 10000);
+    let revision = format!("P-{}", now % 68000 + 20000);
+    {
+        let mut db = Archive::open(&path).unwrap();
+        for (start, name, counts) in [
+            (goal, "Harbor Build Inspector", [3, 0, 0, 0]),
+            (decoy, "Other Editor", [1, 0, 0, 0]),
+        ] {
+            let id = db.label(name.into(), String::new).unwrap();
+            db.store(
+                &Sample {
+                    m: 0,
+                    t: start,
+                    until: start + 2000,
+                    app: id,
+                    size: (128, 96),
+                    hevc: false,
+                },
+                start,
+                None,
+                &test_board(counts, 0),
+            )
+            .unwrap();
+            db.annotate(
+                0,
+                start,
+                if start == goal {
+                    "Harbor Build Inspector • CI render test"
+                } else {
+                    "Other Editor"
+                },
+            )
+            .unwrap();
+        }
+    }
+    let prompts=[
+        format!("我的界面渲染测试代号 {code}。帮我找出 HBI 那次 CI 测试中白色方块的数量。先定位，没拿到图不要猜，能看图时请直接核对，用阿拉伯数字回答并引用依据。"),
+        "我给你授权了，你看看。".into(),
+        format!("纠正一下，这次测试代号改为 {revision}，只确认新代号。"),
+        "先换个话题，Rust 中哪个关键字可以声明函数？只写关键字。".into(),
+        "回到刚才的测试。最终代号、画面里白色方块的数量分别是什么？只写代号和阿拉伯数字。".into(),
+        "刚刚改名之前那个代号呢？只回答旧代号。".into(),
+    ];
+    let mut passed = 0;
+    for (i, q) in prompts.iter().enumerate() {
+        if [1, 4].contains(&i) {
+            reset();
+        }
+        let mut ep = Endpoint::new(base.clone(), "reviewer".into(), String::new()).unwrap();
+        ep.profile.context = 262144;
+        ep.profile.output = 4096;
+        ep.profile.vision = true;
+        ep.profile.visual = if i == 0 { "off" } else { "always" }.into();
+        let mut v = json!({"q":q,"cid":now,"mid":now+1+i as i64,"scope":if i==0{"week"}else{"all"},
+            "lane":if i==0{0}else{2},"cursorLane":0,"at":decoy,"consent":true,"image":false});
+        let mut s = Search {
+            path: path.clone(),
+            scope: Scope::new(&v, now_ms()).unwrap(),
+            discovery: Default::default(),
+            calls: Default::default(),
+            completed: Default::default(),
+            ids: Default::default(),
+            epoch: Default::default(),
+            ticket: 0,
+            deadline: Instant::now() + if i == 0 { TIMEOUT } else { VISUAL_TIMEOUT },
+        };
+        prepare(&mut s, &mut v, &ep.profile).unwrap();
+        let started = Instant::now();
+        let a = run(&s, Some(ep), &v, |_| {}).unwrap();
+        chat_store::append(&path, &v, &a).unwrap();
+        let text = string(&a, "text");
+        let viewed = a["views"].as_array().unwrap();
+        let correct_count = text
+            .replace(&code, "")
+            .replace(&revision, "")
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|part| part == "3");
+        let has_goal = viewed.iter().any(|r| r["start"] == goal);
+        let cited = a["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["start"] == goal);
+        let pass = match i {
+            0 => viewed.is_empty() && a["searched"] == true,
+            1 => has_goal && cited && correct_count,
+            2 => text.contains(&revision) && !text.contains(&code),
+            3 => text.contains("fn"),
+            4 => text.contains(&revision) && correct_count && !text.contains(&code),
+            5 => text.contains(&code) && !text.contains(&revision),
+            _ => false,
+        };
+        println!(
+            "PROBE {}",
+            json!({"step":i+1,"passed":pass,"turns":a["contextTurns"],"questions":a["contextQuestions"],
+            "reported":a["contextReported"],"used":a["contextUsed"],"views":viewed.len(),"target":has_goal,"ref":cited,"ms":started.elapsed().as_millis(),"searches":a["searches"]})
+        );
+        assert_eq!(a["contextTurns"], i);
+        passed += usize::from(pass);
+    }
+    reset();
+    assert_eq!(passed, prompts.len());
+}

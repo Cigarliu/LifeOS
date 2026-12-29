@@ -56,6 +56,12 @@ fn writer(path: &Path) -> Res<Db> {
 
 pub fn verify_copy(source: &Db, copy: &Db) -> Res<()> {
     if ready(source)? {
+        if has_selection(source)? {
+            let sql = "SELECT cid FROM chat_selection WHERE id=1";
+            if source.one(sql, &[])? != copy.one(sql, &[])? {
+                return Err("当前对话已变化".into());
+            }
+        }
         for table in ["chat_threads", "chat_path", "chat_turns", "chat_notes"] {
             let sql = format!("SELECT count(*) FROM {table}");
             if source.one(&sql, &[])? != copy.one(&sql, &[])? {
@@ -66,7 +72,16 @@ pub fn verify_copy(source: &Db, copy: &Db) -> Res<()> {
     Ok(())
 }
 
+fn has_selection(db: &Db) -> Res<bool> {
+    Ok(db.one(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_selection'",
+        &[],
+    )? != 0)
+}
 fn clear(db: &Db) -> Res<()> {
+    if has_selection(db)? {
+        db.exec("DELETE FROM chat_selection", &[])?;
+    }
     db.exec("DELETE FROM chat_path", &[])?;
     db.exec("DELETE FROM chat_threads", &[])?;
     db.exec("DELETE FROM chat_turns", &[])
@@ -128,6 +143,22 @@ fn turn(v: &Value, out: &Value) -> Res<Value> {
         "tools":v["tools"]==true,"vision":v["vision"]==true,"textOnly":v["textOnly"]==true,
         "contextUsed":n(out,"contextUsed"),"contextMax":n(out,"contextMax"),"compacted":out["compacted"]==true,
         "image":out["image"]==true || v["image"]==true,"searches":n(out,"searches"),"searched":out["searched"]==true});
+    if matches!(s(v, "scope"), "today" | "week") && v["scopeFrom"].is_i64() {
+        row["scopeFrom"] = v["scopeFrom"].clone();
+    }
+    if row["image"] == true && v["attachmentStart"].is_i64() {
+        row["attachmentStart"] = v["attachmentStart"].clone();
+    }
+    if v["tools"] == true && v["oldCursor"].is_object() {
+        let c = &v["oldCursor"];
+        row["oldCursor"] = json!({"at":n(c,"at"),"lane":n(c,"lane"),"start":n(c,"start")});
+    }
+    if out["contextTurns"].is_u64() {
+        row["contextTurns"] = out["contextTurns"].clone();
+        row["contextQuestions"] = json!(n(out, "contextQuestions"));
+        row["contextReported"] = json!(out["contextReported"] == true);
+        row["contextNotice"] = json!(s(out, "contextNotice").chars().take(60).collect::<String>());
+    }
     for key in ["goal", "constraint", "correction", "pending"] {
         if let Some(q) = out["working"][key]
             .as_str()
@@ -245,7 +276,12 @@ fn ensure_thread(db: &Db, v: &Value, cid: i64, issued: i64) -> Res<()> {
             "INSERT INTO chat_threads(cid,issued) VALUES(?,?)",
             &[cid, time],
         )?;
+        if has_selection(db)? {
+            db.exec("DELETE FROM chat_selection", &[])?;
+        }
     }
+    // Creating a fresh conversation supersedes any explicitly selected thread.
+    // An existing thread's late save must never steal the foreground.
     // A draft typed while a branched answer is pending can create the new
     // thread before its first completed message.
     if n(v, "parentMid") != 0 && db.one("SELECT 1 FROM chat_path WHERE cid=? LIMIT 1", &[cid])? == 0
@@ -325,6 +361,9 @@ fn save_draft(db: &Db, v: &Value, cid: i64) -> Res<()> {
 }
 
 fn delete(db: &Db, cid: i64) -> Res<()> {
+    if has_selection(db)? {
+        db.exec("DELETE FROM chat_selection WHERE cid=?", &[cid])?;
+    }
     // Keep all turns reachable from other branches, including their citations.
     db.exec("DELETE FROM chat_turns WHERE mid IN (SELECT p.mid FROM chat_path p WHERE p.cid=?1 AND NOT EXISTS(SELECT 1 FROM chat_path x WHERE x.mid=p.mid AND x.cid<>?1))",&[cid])?;
     db.exec("DELETE FROM chat_path WHERE cid=?", &[cid])?;
@@ -332,14 +371,33 @@ fn delete(db: &Db, cid: i64) -> Res<()> {
 }
 
 fn check_sources(db: &Db, row: &mut Value) -> Res<()> {
+    let visible = |r: &Value, key: &str| -> Res<bool> {
+        match (r["lane"].as_i64(), r["at"].as_i64(), r[key].as_i64()) {
+            (Some(lane @ (0 | 1)), Some(at), Some(start)) if start > 0 && at >= start => {
+                Ok(db.one(
+                    "SELECT 1 FROM frames WHERE m=?1 AND t=?2 AND stop>?3
+                       AND t=(SELECT max(t) FROM frames WHERE m=?1 AND t<=?3)
+                       AND NOT EXISTS (SELECT 1 FROM breaks WHERE a=(SELECT max(a) FROM breaks
+                         WHERE a<=?3 AND (b IS NULL OR b>a)) AND (b IS NULL OR b>?2))",
+                    &[lane, start, at],
+                )? != 0)
+            }
+            _ => Ok(false),
+        }
+    };
+    if row["image"] == true && !visible(row, "attachmentStart")? {
+        row["expired"] = json!(true);
+        row["attachmentStart"] = Value::Null;
+    }
+    // A cursor only guides a later read; losing it need not erase a text answer.
+    if row["oldCursor"].is_object() && !visible(&row["oldCursor"], "start")? {
+        row["oldCursor"] = Value::Null;
+    }
     let mut positions = vec![];
     for key in ["refs", "views"] {
         let mut live = vec![];
         for r in items(&row[key]) {
-            let valid = db.one(
-                "SELECT 1 FROM frames WHERE m=?1 AND t=?2 AND t<=?3 AND stop>?3",
-                &[n(r, "lane"), n(r, "start"), n(r, "at")],
-            )? != 0;
+            let valid = visible(r, "start")?;
             if key == "refs" {
                 positions.push(valid.then_some(live.len()));
             }
@@ -381,9 +439,12 @@ fn read_turns(db: &Db, cid: i64, lower: i64, upper: i64, for_ui: bool) -> Res<Ve
             check_sources(db, &mut row)?;
             if for_ui {
                 let fields = row.as_object_mut().ok_or(BAD)?;
+                fields.remove("oldCursor");
                 fields.remove("working");
                 fields.remove("grant");
                 fields.remove("base");
+                fields.remove("scopeFrom");
+                fields.remove("attachmentStart");
             }
             rows.push(row);
             Ok(())
@@ -521,15 +582,33 @@ fn threads(db: &Db, v: &Value, out: &mut Value) -> Res<()> {
     Ok(())
 }
 
+fn latest(db: &Db) -> Res<i64> {
+    if has_selection(db)? {
+        let id = db.one(
+            "SELECT cid FROM chat_selection JOIN chat_threads USING(cid) WHERE id=1",
+            &[],
+        )?;
+        if id > 0 {
+            return Ok(id);
+        }
+    }
+    db.one(
+        "SELECT cid FROM chat_threads ORDER BY issued DESC,cid DESC LIMIT 1",
+        &[],
+    )
+}
+
+// A failed body decryption can still leave the thread identity readable.
+pub fn latest_thread(path: &Path) -> Res<i64> {
+    latest(&Db::reader(path)?)
+}
+
 fn load(db: &Db, v: &Value, out: &mut Value) -> Res<()> {
     let requested = n(v, "cid");
     let cid = if requested > 0 {
         requested
     } else {
-        db.one(
-            "SELECT cid FROM chat_threads ORDER BY issued DESC,cid DESC LIMIT 1",
-            &[],
-        )?
+        latest(db)?
     };
     out["cid"] = json!(cid);
     if cid == 0 {
@@ -659,6 +738,15 @@ pub fn handle(path: &Path, v: &Value) -> Res<Value> {
                 let mut page = json!({});
                 threads(&db, &json!({}), &mut page)?;
                 out["threads"] = page["threads"].take();
+                // A real UI selection, not pagination, lookup or a background
+                // read. Keep the draft watermark and the recent order intact.
+                if cid > 0 && n(v, "request") > 0 && exists(&db, cid)? {
+                    let selection = writer(path)?;
+                    selection.transaction(||{
+                        selection.exec("CREATE TABLE IF NOT EXISTS chat_selection(id INTEGER PRIMARY KEY CHECK(id=1),cid INTEGER NOT NULL)",&[])?;
+                        selection.exec("INSERT OR REPLACE INTO chat_selection SELECT 1,cid FROM chat_threads WHERE cid=?",&[cid])
+                    })?;
+                }
             }
         }
         "list" => threads(&db, v, &mut out)?,
@@ -827,6 +915,23 @@ mod tests {
         let newer = f.cmd(json!({"op":"load","cid":7,"after":10}));
         assert_eq!(newer["turns"][0]["mid"], 11);
         assert_eq!(newer["turns"][7]["mid"], 18);
+    }
+    #[test]
+    fn reopen_follows_explicit_selection_not_the_last_writer() {
+        let f = TestDb::new();
+        f.add(1, 10);
+        f.add(2, 20);
+        assert_eq!(f.cmd(json!({"op":"load"}))["cid"], 2);
+        f.cmd(json!({"op":"load","cid":1,"request":9}));
+        f.cmd(json!({"op":"load","cid":2,"before":20,"request":10}));
+        assert_eq!(f.cmd(json!({"op":"load"}))["cid"], 1);
+        f.add(3, 30);
+        assert_eq!(f.cmd(json!({"op":"load"}))["cid"], 3);
+        f.cmd(json!({"op":"load","cid":2,"request":11}));
+        f.cmd(json!({"op":"delete","cid":2}));
+        assert_eq!(f.cmd(json!({"op":"load"}))["cid"], 3);
+        f.cmd(json!({"op":"clear"}));
+        assert_eq!(f.cmd(json!({"op":"load"}))["cid"], 0);
     }
     #[test]
     fn memory_is_explicit_and_pending_turn_does_not_erase_newer_draft() {

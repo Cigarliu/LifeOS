@@ -9,9 +9,9 @@ if not exist ".\LifeOS-QA.exe" goto missing
 ".\LifeOS-QA.exe" --background
 set "result=%ERRORLEVEL%"
 if not "%result%"=="0" goto failed
-if not exist ".\LifeOS-066-background.html" goto noReport
-echo Saved LifeOS-066-background.html
-if /i not "%~1"=="--quiet" start "" ".\LifeOS-066-background.html"
+if not exist ".\LifeOS-067-background.html" goto noReport
+echo Saved LifeOS-067-background.html
+if /i not "%~1"=="--quiet" start "" ".\LifeOS-067-background.html"
 goto done
 
 :missing

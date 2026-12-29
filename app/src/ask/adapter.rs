@@ -180,6 +180,9 @@ fn restore(prior: Vec<runtime::Exchange>, model: &str) -> Vec<AgentMessage> {
                 Message::user(text).with_timestamp(turn.issued),
             ));
         }
+        if turn.answer.is_empty() {
+            continue;
+        }
         session.append(AgentMessage::Llm(
             Message::assistant(
                 vec![Content::Text { text: turn.answer }],
@@ -220,13 +223,12 @@ async fn agent_run(
         view.status = "读取选中的画面".into();
         view.publish(&progress);
         content.push(Content::Image {
-            data: selected_image(s, t)?,
+            data: selected_image(s, t, v["attachmentStart"].as_i64())?,
             mime_type: "image/jpeg".into(),
         });
     }
     let ep = ep.profile;
     let (cfg, effort) = configure_ep(&ep);
-    let prior = restore(prior, &ep.model);
     let mut context = yoagent::context::ContextConfig::from_context_window(ep.context);
     context.max_context_tokens = session::window(&ep) as usize;
     context.keep_first = if context.max_context_tokens >= 8192 {
@@ -241,11 +243,24 @@ async fn agent_run(
     };
     context.system_prompt_tokens =
         (if ep.tools { 2800 } else { 256 }).min(context.max_context_tokens / 2);
-    let metrics = yo_context::Metrics::default();
+    let prompt = AgentMessage::Llm(message);
+    let prompt_tokens = yoagent::context::message_tokens(&prompt);
+    const NO_ROOM: &str =
+        "上下文空间不足，无法完整发送本轮问题。请缩短问题、降低最大输出或增大上下文窗口。";
+    if prompt_tokens
+        > context
+            .max_context_tokens
+            .saturating_sub(context.system_prompt_tokens)
+    {
+        return Err(NO_ROOM.into());
+    }
+    let metrics =
+        yo_context::Metrics::new(&prior, context.system_prompt_tokens, eyes.image_reserve());
+    let prior = restore(prior, &ep.model);
     let before = yoagent::context::total_tokens(&prior);
     let mut cleanup = yo_context::ClearOnFailure(ep.summarize && v["cid"].is_number());
-    let prior = yo_context::compact(v, &ep, &cfg, prior, &context);
-    metrics.mark(&prior, before, context.system_prompt_tokens);
+    let prior = yo_context::compact(v, &ep, &cfg, prior, &context, prompt_tokens);
+    metrics.mark(&prior, before, prompt_tokens);
     let progress = |mut msg: Value| {
         metrics.attach(&mut msg, ep.context);
         progress(msg)
@@ -256,6 +271,7 @@ async fn agent_run(
         v["cid"],
         v["grant"],
         v["scope"],
+        v["scopeFrom"],
         v["lane"],
         v["textOnly"],
         if v["scope"] == "here" {
@@ -317,9 +333,7 @@ async fn agent_run(
     }
     view.status = "准备回答".into();
     view.publish(&progress);
-    let mut rx = agent
-        .prompt_messages(vec![AgentMessage::Llm(message)])
-        .await;
+    let mut rx = agent.prompt_messages(vec![prompt]).await;
     let mut result: Option<String> = None;
     let mut truncated = false;
     let mut timer = tokio::time::interval(STREAM_PERIOD);
@@ -332,6 +346,7 @@ async fn agent_run(
         tokio::select! {
             e=rx.recv()=>match e{
                 Some(AgentEvent::MessageStart{message:AgentMessage::Llm(Message::Assistant{..})})=>{
+                    metrics.start();
                     view.reset_text();
                     result=None;
                 }
@@ -346,30 +361,34 @@ async fn agent_run(
                 }
                 Some(AgentEvent::MessageEnd{message:AgentMessage::Llm(Message::User{content,timestamp})})=>{
                     if let Some(Content::Text{text})=content.first() {
+                        let Some(i)=injected.iter().position(|(id,q)|*id==timestamp && q==text) else {continue};
+                        injected.remove(i);
+                        let sample=metrics.sample();
                         let previous=result.take().map(|text|runtime::Answer{
                             text,activity:view.lines().into_iter().map(str::to_owned).collect(),truncated,
-                            used:metrics.used.load(Ordering::Relaxed),compacted:metrics.compressed.load(Ordering::Relaxed)
+                            used:sample.used,compacted:sample.compacted,reported:sample.reported,turns:sample.turns,questions:sample.questions
                         });
-                        if previous.is_some(){view=StreamView::default();truncated=false;}
-                        if let Some(i)=injected.iter().position(|id|*id==timestamp){
-                            injected.remove(i);
-                            if let Err(e)=boundary(timestamp,text,previous){
-                                slot.provider.bind(None); agent.abort(); return Err(e)
-                            }
-                            acknowledged.send_modify(|n|*n+=1);
+                        let answered=previous.is_some();
+                        if answered{view=StreamView::default();truncated=false;}
+                        if let Err(e)=boundary(timestamp,text,previous){
+                            slot.provider.bind(None); agent.abort(); return Err(e)
                         }
+                        acknowledged.send_modify(|position|position.advance(answered));
                     }
                 }
                 Some(AgentEvent::MessageEnd{message:AgentMessage::Llm(Message::Assistant{content,stop_reason,usage,..})})=>{
                     #[cfg(any(test,all(windows,feature="acceptance")))]
                     super::field::bill(usage.input as u64,usage.output as u64,usage.cache_read as u64,usage.cache_write as u64);
-                    let tokens=usage.input.saturating_add(usage.output).saturating_add(usage.cache_read).saturating_add(usage.cache_write);
-                    if tokens>0{metrics.used.store(tokens,Ordering::Relaxed);}
+                    let estimate=content.iter().map(|c|match c {
+                        Content::Text{text}=>yoagent::context::estimate_tokens(text),
+                        _=>0
+                    }).sum();
+                    metrics.complete(&usage,estimate);
                     // The final message replaces provisional text. A tool preamble
                     // never gets concatenated into a subsequent assistant round.
                     view.reset_text();
                     view.dirty=false;
-                    if matches!(stop_reason,StopReason::Stop|StopReason::Length) {
+                    if yo_context::is_answer(&stop_reason, &content) {
                         truncated=matches!(stop_reason,StopReason::Length);
                         result=Some(content.into_iter().filter_map(|c|match c{Content::Text{text}=>Some(text),_=>None}).collect::<String>());
                     }
@@ -380,8 +399,9 @@ async fn agent_run(
             _=timer.tick()=>{
                 for next in session::drain(v,s.ticket){
                     let id=next["inputId"].as_u64().unwrap();
-                    injected.push(id);
-                    let msg=AgentMessage::Llm(Message::user(string(&next,"q")).with_timestamp(id));
+                    let text=string(&next,"q");
+                    injected.push((id,text.clone()));
+                    let msg=AgentMessage::Llm(Message::user(text).with_timestamp(id));
                     if next["mode"]=="follow"{agent.follow_up(msg)}else{agent.steer(msg)}
                 }
                 if let Some(question) = eyes.question() {progress(question);}
@@ -390,6 +410,9 @@ async fn agent_run(
         }
     }
     agent.finish().await;
+    if slot.focus.lost_input() {
+        return Err(NO_ROOM.into());
+    }
     let answer = result.ok_or(if eyes.attempted() || at.is_some() {
         "模型没有完成回答。已尝试发送图片，请核对模型的视觉能力、上下文长度和服务状态。"
     } else {
@@ -403,12 +426,16 @@ async fn agent_run(
         yo_pool::park(slot);
         cleanup.0 = false;
     }
+    let sample = metrics.sample();
     Ok(runtime::Answer {
         text: answer,
         truncated,
         activity: view.lines().into_iter().map(str::to_owned).collect(),
-        used: metrics.used.load(Ordering::Relaxed),
-        compacted: metrics.compressed.load(Ordering::Relaxed),
+        used: sample.used,
+        compacted: sample.compacted,
+        reported: sample.reported,
+        turns: sample.turns,
+        questions: sample.questions,
     })
 }
 

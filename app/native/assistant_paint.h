@@ -153,11 +153,46 @@ AskEdit askEdit(){
     return edit;
 }
 bool askHasPin()const{return model.chatImage||(model.chatAttached&&model.historyTools);}
-void askComposer(float x,float bottom,bool active,const AskEdit& edit){
+wstring askCarry(const Model::AskTurn& row){
+    if(row.contextTurns<0)return {};
+    wstring value=L"前文  ·  "+std::to_wstring(row.contextTurns)+L" 轮问答";
+    if(row.contextQuestions>0)value+=L"  ·  "+std::to_wstring(row.contextQuestions)+L" 轮仅提问";
+    if(row.compacted)value+=L"  ·  已压缩";
+    return value;
+}
+void askUsage(float x,float y){
+    auto t=model.chatMeter();
+    if(!t)return;
+    // The ring is request occupancy, not a progress bar or a running bill.
+    // Pair it with the host's receipt rather than counting visible bubbles.
+    const bool previous=t!=model.turn();
+    const bool limited=!t->contextNotice.empty()||t->contextQuestions>0;
+    wstring caption;
+    if(previous)caption=model.chatEdit?L"分支前":L"上次";
+    else if(limited)caption=L"前文受限";
+    else if(t->contextTurns>0)caption=L"前文 "+std::to_wstring(t->contextTurns)+L" 轮";
+    else if(t->compacted)caption=L"已压缩";
+    const float width=std::min(76.f,measure(caption,11.5f,450));
+    auto ring=rect(x+319-width,y-14,73+width,28);
+    if(hover=="ask/context"||model.chatPop=="context"||model.focus=="ask/context")round(ring,10,0x4268de12);
+    if(!caption.empty())text(rect(ring.left+4,y-14,width+2,28),caption,11.5f,450,
+        limited&&!previous?0xab612aff:muted,2);
+    round(rect(x+333,y-6,12,12),6,0xdce4faff,2);
+    auto point=[&](float percent){
+        float theta=percent*.06283185f;
+        return D2D1::Point2F(x+339+6*std::sin(theta),y-6*std::cos(theta));
+    };
+    const auto used=float(t->percent());
+    for(float i=0;i<used;i+=4)
+        dc->DrawLine(point(i),point(std::min(i+4,used)),brush(used>=90?0xc2753aff:indigo),2);
+    text(rect(x+349,y-14,43,28),t->usageLabel(),11.5f,450,muted);
+    hit(ring,"ask/context",false);
+}
+void askComposer(float x,float bottom,float composerTop,const AskEdit& edit){
     bool confirm=model.chatState=="confirm"&&model.turn();
     bool pinned=askHasPin()&&!confirm;
-    const float extra=edit.extra+(pinned?35.f:0.f)+(model.chatEdit?31.f:0.f);
-    const auto box=rect(x+16,bottom-102-extra,426,86+extra);
+    const bool active=model.chatEditing();
+    const Rect box{x+16,composerTop,x+442,bottom-16};
     round(box,17,0xffffffff);
     round(box,17,active?0xadc2ffff:0xdce3f3ff,1);
     if(model.chatEdit){
@@ -166,7 +201,7 @@ void askComposer(float x,float bottom,bool active,const AskEdit& edit){
     }
     if(pinned){
         auto label=wstring(model.imageLane==2?L"双屏":model.imageLane?L"副屏":L"主屏")+
-            (model.chatImage?L"截图  ":model.chatNearbyText?L"文字  ":L"画面  ")+dayLabel(model.imageAt)+L"  "+wide(clockLabel(model.imageAt));
+            (model.chatImage?L"截图  ":model.chatNearbyText?L" · 仅文字  ":L"画面  ")+dayLabel(model.imageAt)+L"  "+wide(clockLabel(model.imageAt));
         const auto chip=rect(x+28,box.top+10+(model.chatEdit?31.f:0.f),measure(label,12,450)+55,27);
         const bool hot=hover=="ask/detach"||model.focus=="ask/detach";
         round(chip,10,hot?0xe4ecffff:0xeff3ffff);
@@ -174,6 +209,15 @@ void askComposer(float x,float bottom,bool active,const AskEdit& edit){
         text(rect(chip.left+29,chip.top,chip.right-chip.left-52,27),label,12,450,0x355798ff);
         askIcon(chip.right-13,chip.top+13.5f,"remove",hot?indigo:muted);
         hit(chip,"ask/detach",false);
+        if(model.canChangePinMode()){
+            const bool limited=model.chatNearbyText;
+            const auto action=!limited?L"改为仅文字":model.chatVisualPolicy=="always"?
+                L"同范围看图 · 可直接发送":L"同范围看图 · 每轮询问";
+            const auto width=measure(action,12.5f,500)+21;
+            askTag(rect(x+430-width,chip.top,width,27),limited?"pinVision":"pinText",action,limited);
+        }else if(!model.chatImage&&model.chatNearbyText&&!model.asking()&&model.visionEnabled&&model.chatVisualPolicy=="off"){
+            text({chip.right+8,chip.top,x+428,chip.bottom},L"已禁止自主查看画面",12,400,muted,2);
+        }
     }
     auto field=rect(x+31,bottom-99-edit.extra,398,41+edit.extra);
     if(!confirm)hit(field,"ask/input",false);
@@ -197,7 +241,9 @@ void askComposer(float x,float bottom,bool active,const AskEdit& edit){
         round(rect(field.left+edit.x,origin+edit.y+1,1.3f,19),.5f,indigo);
     dc->PopAxisAlignedClip();
     const float y=bottom-42;
-    if(confirm){
+    if(model.restoringChat()){
+        text(rect(x+31,y-15,260,30),model.chatLoad?L"正在恢复对话…":L"请先重新读取对话",12,450,muted);
+    }else if(confirm){
         const auto& pending=*model.turn();
         auto scope=wstring(model.scopeLabels[pending.scope])+
             (pending.lane==2?L"  ·  全部屏幕":pending.lane?L"  ·  副屏":L"  ·  主屏");
@@ -228,56 +274,48 @@ void askComposer(float x,float bottom,bool active,const AskEdit& edit){
     }else if(model.providerLoaded){
         text(rect(x+31,y-15,260,30),model.needsModel()?L"尚未启用模型":L"仅对话 · 历史检索与图片输入已关闭",12,400,muted);
     }
-    if(!confirm&&model.chatIndex>=0){
-        auto& current=model.chats[model.chatIndex];
-        auto it=std::find_if(current.rbegin(),current.rend(),[](const auto& row){return row.budget>0;});
-        if(it!=current.rend()){
-            const int used=int(std::min(100.,100.*it->used/it->budget));
-            auto ring=rect(x+331,y-14,61,28);
-            if(hover=="ask/context"||model.chatPop=="context")round(ring,10,0x4268de12);
-            round(rect(x+339,y-6,12,12),6,0xdce4faff,2);
-            auto point=[&](int i){
-                float theta=i*.06283185f;
-                return D2D1::Point2F(x+345+6*std::sin(theta),y-6*std::cos(theta));
-            };
-            for(int i=0;i<used;i+=4)
-                dc->DrawLine(point(i),point(std::min(i+4,used)),brush(used>=90?0xc2753aff:indigo),2);
-            text(rect(x+355,y-14,36,28),std::to_wstring(used)+L"%",11.5f,450,muted);
-            hit(ring,"ask/context",false);
-        }
-    }
+    askUsage(x,y);
     const bool stop=model.asking();
-    const bool ready=stop||(!model.needsModel()&&model.composition.empty()&&
+    const bool ready=stop||(!model.needsModel()&&!model.restoringChat()&&model.composition.empty()&&
         model.chatDraft.find_first_not_of(L" \n\r\t")!=wstring::npos);
     const string action=stop?"ask/stop":"ask/send";
     auto send=rect(x+398,y-16,32,32);
     round(send,16,ready?(hover==action?0x405de7ff:0x5b74faff):0xa5b4ffff);
     if(stop)round(rect(x+409,y-5,10,10),2,0xffffffff);
     else askIcon(x+414,y,"send",0xffffffff);
-    if(stop||!model.needsModel())hit(send,action,false);
+    if(stop||(!model.needsModel()&&!model.restoringChat()))hit(send,action,false);
 }
-void askMenu(float x,float y,float bottom){
+void askMenu(float x,float y,float bottom,float composerTop){
     auto& pop=model.chatPop;
     if(pop.empty())return;
     auto curtain=rect(x+1,y,456,bottom-y-1);
     hit(curtain,"ask/dismiss",false);
     if(pop=="context"||pop=="proposal"){
         bool proposal=pop=="proposal";
-        auto t=proposal?model.chatTurn(model.chatProposal):model.turn();
-        if(!proposal&&t)for(auto& row:model.chats[model.chatIndex])if(row.budget)t=&row;
-        if(!t)return;
-        const auto summary=proposal?t->proposal:
-            L"预计使用 "+std::to_wstring(t->used)+L" / "+std::to_wstring(t->budget)+L" tokens。"+
-            (t->compacted?L"本轮已压缩上下文。":L"接近上限时会整理较早的内容。");
+        auto t=proposal?model.chatTurn(model.chatProposal):model.chatMeter();
+        if(!t){pop.clear();return;}
+        wstring title=L"保存为模型偏好？",summary=t->proposal;
+        if(!proposal){
+            title=t!=model.turn()?(model.chatEdit?L"分支前的上下文":L"上次请求的上下文"):
+                model.asking()?L"本次请求的上下文":t->done?L"最近一次请求的上下文":L"未完成请求的上下文";
+            summary=t->contextReported?L"最近一次模型上报    ":t->contextTurns<0?L"历史记录    ":L"本机估算    ";
+            summary+=std::to_wstring(t->used)+L" / "+std::to_wstring(t->budget)+L" tokens";
+            if(t->contextTurns>=0)summary+=L"\n"+askCarry(*t);
+            else if(t->compacted)summary+=L"\n已压缩上下文";
+            if(!t->contextNotice.empty())summary+=L"\n"+t->contextNotice;
+            summary+=L"\n\n占比按单次请求计算，会随图片、工具结果和前文的长度变化。";
+        }
         auto note=layout(summary,13.5f,400,332,16384,true);
         note->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,21,16);
         DWRITE_TEXT_METRICS metrics{};note->GetMetrics(&metrics);
-        float size=std::min(252.f,metrics.height)+(proposal?124:79);
-        auto menu=rect(x+44,bottom-116-size,370,size);
+        // Leave the complete draft, branch banner and pinned scope visible.
+        const float edge=composerTop-14,chrome=proposal?124.f:79.f;
+        const float view=std::min({252.f,metrics.height,edge-y-12-chrome});
+        const float size=view+chrome;
+        auto menu=rect(x+44,edge-size,370,size);
         shadow(menu,15);round(menu,15,0xffffffff);round(menu,15,0xdce5faff,1);
         hit(menu,"ask/inert",false);
-        text(rect(menu.left+19,menu.top+13,326,28),proposal?L"保存为模型偏好？":L"上下文用量",15,600,ink);
-        float view=std::min(252.f,metrics.height);
+        text(rect(menu.left+19,menu.top+13,326,28),title,15,600,ink);
         model.chatMenuLimit=std::max(0,int(std::ceil(metrics.height-view)));
         model.chatMenuScroll=std::min(model.chatMenuScroll,model.chatMenuLimit);
         dc->PushAxisAlignedClip(rect(menu.left+18,menu.top+48,335,view),D2D1_ANTIALIAS_MODE_ALIASED);
@@ -432,6 +470,13 @@ void askBody(float x,float y,float end){
     const auto t=model.turn();
     model.chatThumbs.clear();
     if(!t){model.chatLimit=model.chatScroll=0;clearAskMarkdown();model.chatGlide=-999;}
+    if(model.restoringChat()){
+        auto a=(y+end)/2;
+        sparkle(x+229,a-40,33);
+        text(rect(x+10,a-10,438,30),model.chatLoad?L"正在恢复对话…":L"暂时无法读取对话",16,550,ink,1);
+        if(!model.chatLoad)button(rect(x+169,a+36,120,36),"ask/reload",L"重新读取",true);
+        return;
+    }
     if(model.needsModel()&&!t){
         auto a=y+(end-y-208)/2;
         sparkle(x+229,a+24,40);
@@ -621,6 +666,8 @@ void askRow(float x,float y,float end,float a,Model::AskTurn& row,bool measureOn
                 }
                 a+=info.height+8;
             };
+            if(t->contextTurns>0||t->contextQuestions>0)item(askCarry(*t));
+            if(!t->contextNotice.empty())item(t->contextNotice);
             if(t->searched||model.historyTools){
                 auto range=wstring(model.scopeLabels[t->scope])+(t->lane==2?L"  ·  全部屏幕":t->lane?L"  ·  副屏":L"  ·  主屏");
                 if(t->activity.empty()&&!t->keyword.empty())range+=L"  ·  "+t->keyword;
@@ -677,7 +724,8 @@ void askRow(float x,float y,float end,float a,Model::AskTurn& row,bool measureOn
         text(rect(l+27,a,358,24),confirm?(t->visualToken?L"允许查看历史画面？":L"发送前确认"):L"未能完成回答",14,550,indigo);
         a+=33;
         // Never interpret authentication targets and errors as Markdown.
-        auto note=layout(t->answer,14,400,412,4096,true);
+        const auto noteText=confirm&&!t->provider.empty()?L"模型  ·  "+t->provider+L"\n"+t->answer:t->answer;
+        auto note=layout(noteText,14,400,412,4096,true);
         note->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,23,17);
         note->GetMetrics(&metrics);
         dc->DrawTextLayout({l,a},note.Get(),brush(ink));a+=metrics.height+16;
@@ -732,6 +780,10 @@ void askRow(float x,float y,float end,float a,Model::AskTurn& row,bool measureOn
     }
     if(live)for(const auto& input:model.chatPending)userBubble(input.q,input.mode,true);
     if(!pending){
+        if(t->unsaved){
+            text(rect(l,a,418,24),L"未完整保存，下次可能缺少本轮内容。请先复制。",12.5f,500,0xb14134ff);
+            a+=28;
+        }
         askButton(l+10,a+17,"copy");
         if(!model.asking()){askButton(l+42,a+17,"retry");askButton(l+74,a+17,"edit");}
         if(t->issued>0)text(rect(l+96,a+2,130,30),dayLabel(t->issued)+L"  "+wide(clockLabel(t->issued,false)),11.5f,400,muted);
@@ -765,6 +817,7 @@ void askPane(){
     round(rect(x+404,y+20,1,16),0,0x4567a221);askButton(x+428,y+28,"toggle");
     round(rect(x+1,y+56,456,1),0,0x5472aa20);
     const auto edit=askEdit();
-    askBody(x,y+57,bottom-109-edit.extra-(model.chatEdit?31.f:0.f)-(askHasPin()&&model.chatState!="confirm"?35.f:0.f));
-    askComposer(x,bottom,model.chatEditing(),edit);askMenu(x,y+57,bottom);
+    const auto composerTop=bottom-102-edit.extra-(model.chatEdit?31.f:0.f)-(askHasPin()&&model.chatState!="confirm"?35.f:0.f);
+    askBody(x,y+57,composerTop-7);
+    askComposer(x,bottom,composerTop,edit);askMenu(x,y+57,bottom,composerTop);
 }

@@ -4,7 +4,7 @@ use std::sync::{atomic::AtomicBool, OnceLock};
 use yoagent::{
     context::{total_tokens, ContextConfig},
     provider::{ModelConfig, OpenAiCompatProvider},
-    AgentMessage, CompactionStrategy, LlmCompaction, RetryConfig,
+    AgentMessage, CompactionStrategy, Content, LlmCompaction, RetryConfig, StopReason,
 };
 
 pub(super) fn runtime() -> Res<&'static tokio::runtime::Runtime> {
@@ -32,19 +32,21 @@ pub(super) fn compact(
     cfg: &ModelConfig,
     prior: Vec<AgentMessage>,
     context: &ContextConfig,
+    prompt_tokens: usize,
 ) -> Vec<AgentMessage> {
     let mut c = context.clone();
-    c.max_context_tokens = c.max_context_tokens.saturating_sub(
-        (yoagent::context::estimate_tokens(&string(v, "q"))
-            + yoagent::context::estimate_tokens(&ep.soul)
-            + 64)
-            .min(c.max_context_tokens / 3),
-    );
+    // Reserve the actual native message, including any attachment and JSON
+    // escaping, before asking the framework to reduce the authorized history.
+    c.max_context_tokens = c.max_context_tokens.saturating_sub(prompt_tokens);
+    if c.max_context_tokens <= c.system_prompt_tokens {
+        return Vec::new();
+    }
     if ep.summarize && v["cid"].as_i64().unwrap_or_default() > 0 && !prior.is_empty() {
         let key = json!([
             v["cid"],
             v["grant"],
             v["scope"],
+            v["scopeFrom"],
             v["lane"],
             v["textOnly"],
             if v["scope"] == "here" {
@@ -75,31 +77,185 @@ pub(super) fn compact(
     yoagent::context::compact_messages(prior, &c)
 }
 
-#[derive(Clone, Default)]
+// A length-limited tool call still gets a tool result and another model
+// turn. Its preamble cannot close the question or rotate a visual grant.
+pub(super) fn is_answer(reason: &StopReason, content: &[Content]) -> bool {
+    matches!(reason, StopReason::Stop | StopReason::Length)
+        && !content
+            .iter()
+            .any(|c| matches!(c, Content::ToolCall { .. }))
+}
+
+// Count the prior answers actually left in the request after framework
+// compaction. Tool iterations and compacted summaries are not user turns.
+// Only retain a timestamp and local comparison hash for omitted replies.
+#[derive(Clone)]
 pub(super) struct Metrics {
-    pub used: Arc<AtomicU64>,
-    pub compressed: Arc<AtomicBool>,
+    reserve: usize,
+    images: sight::ImageReserve,
+    limited: Arc<Vec<(u64, u64)>>,
+    data: Arc<Mutex<Sample>>,
+    // The framework can compact request N+1 before the host sees the last
+    // event of request N. Publish each sample only on its own MessageStart.
+    staged: Arc<Mutex<std::collections::VecDeque<Sample>>>,
+}
+#[derive(Clone, Copy, Default)]
+pub(super) struct Sample {
+    pub used: u64,
+    pub reported: bool,
+    pub turns: usize,
+    pub questions: usize,
+    pub compacted: bool,
+    estimate: u64,
+}
+fn tag(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 impl Metrics {
-    pub fn mark(&self, prior: &[AgentMessage], tokens: usize, reserve: usize) {
-        let n = total_tokens(prior);
-        if n < tokens {
-            self.compressed.store(true, Ordering::Relaxed);
+    pub fn new(prior: &[runtime::Exchange], reserve: usize, images: sight::ImageReserve) -> Self {
+        let limited = prior
+            .iter()
+            .filter(|r| r.answer.is_empty())
+            .map(|r| (r.issued, tag(&r.question)))
+            .collect();
+        Self {
+            reserve,
+            images,
+            limited: Arc::new(limited),
+            data: Default::default(),
+            staged: Default::default(),
         }
-        self.used.store((n + reserve) as u64, Ordering::Relaxed);
+    }
+    pub fn mark(&self, prior: &[AgentMessage], tokens: usize, extra: usize) {
+        let sample = self.measure(prior, tokens, extra);
+        *self.data.lock().unwrap_or_else(|e| e.into_inner()) = sample;
+    }
+    fn measure(&self, prior: &[AgentMessage], tokens: usize, extra: usize) -> Sample {
+        use yoagent::Message;
+        let n = total_tokens(prior);
+        let mut sample = Sample::default();
+        sample.compacted = n < tokens;
+        // yoagent may zero its reserve after calibrating the *budget*.
+        // Display the last measured request until the current one completes.
+        sample.estimate = (n + self.reserve + extra) as u64;
+        sample.used = sample.estimate;
+        let mut turns = 0;
+        let mut questions = 0;
+        let mut user = false;
+        for msg in prior {
+            match msg {
+                AgentMessage::Llm(Message::User { content, timestamp }) => {
+                    user = true;
+                    if !self.limited.is_empty() {
+                        if let Some(Content::Text { text }) = content.first() {
+                            if self.limited.contains(&(*timestamp, tag(text))) {
+                                questions += 1;
+                            }
+                        }
+                    }
+                }
+                AgentMessage::Llm(Message::Assistant {
+                    stop_reason,
+                    content,
+                    ..
+                }) if user && is_answer(stop_reason, content) => {
+                    turns += 1;
+                    user = false;
+                }
+                _ => {}
+            }
+        }
+        sample.turns = turns;
+        sample.questions = questions.min(self.limited.len());
+        sample
+    }
+    pub fn start(&self) {
+        let Some(mut next) = self
+            .staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+        else {
+            return;
+        };
+        let mut current = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        next.compacted |= current.compacted;
+        if current.reported && next.turns == current.turns {
+            next.reported = true;
+            next.used = current.used;
+        }
+        *current = next;
+    }
+    pub fn complete(&self, usage: &yoagent::Usage, output: usize) {
+        let mut sample = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let input = usage
+            .input
+            .saturating_add(usage.cache_read)
+            .saturating_add(usage.cache_write);
+        sample.reported = usage.total_tokens > 0 || input > 0;
+        sample.used = if usage.total_tokens > 0 {
+            usage.total_tokens
+        } else if input > 0 {
+            input.saturating_add(usage.output)
+        } else {
+            sample.estimate.saturating_add(if usage.output > 0 {
+                usage.output
+            } else {
+                output as u64
+            })
+        };
+    }
+    pub fn sample(&self) -> Sample {
+        *self.data.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn attach(&self, out: &mut Value, window: u32) {
-        out["contextUsed"] = json!(self.used.load(Ordering::Relaxed));
+        let s = self.sample();
+        out["contextUsed"] = json!(s.used);
         out["contextMax"] = json!(window);
-        out["compacted"] = json!(self.compressed.load(Ordering::Relaxed));
+        out["contextReported"] = json!(s.reported);
+        out["contextTurns"] = json!(s.turns);
+        out["contextQuestions"] = json!(s.questions);
+        out["compacted"] = json!(s.compacted);
     }
 }
 impl CompactionStrategy for Metrics {
     fn compact(&self, messages: Vec<AgentMessage>, cfg: &ContextConfig) -> Vec<AgentMessage> {
         let before = total_tokens(&messages);
+        let images = self.images.tokens();
+        let mut bounded;
+        let cfg = if images > 0 {
+            bounded = cfg.clone();
+            bounded.max_context_tokens = bounded.max_context_tokens.saturating_sub(images);
+            &bounded
+        } else {
+            cfg
+        };
         let result = yoagent::context::compact_messages(messages, cfg);
-        self.mark(&result, before, cfg.system_prompt_tokens);
+        let next = self.measure(&result, before, images);
+        self.staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(next);
         result
+    }
+}
+
+// Indexes into yoagent's uncompressed run_prompts. A correction belongs to
+// the unresolved question. A completed answer starts a new question.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Position {
+    accepted: usize,
+    first: usize,
+}
+impl Position {
+    pub fn advance(&mut self, answered: bool) {
+        self.accepted += 1;
+        if answered {
+            self.first = self.accepted;
+        }
     }
 }
 // Do not rewrite the user's question or force tool selection. This note
@@ -109,14 +265,19 @@ impl CompactionStrategy for Metrics {
 // rotated any one-question grant, and acknowledged this user message.
 #[derive(Clone, Default)]
 pub(super) struct Focus {
-    ready: Arc<Mutex<Option<tokio::sync::watch::Receiver<usize>>>>,
+    ready: Arc<Mutex<Option<tokio::sync::watch::Receiver<Position>>>>,
+    lost_input: Arc<AtomicBool>,
     pub transport: yo_transport::Transport,
 }
 impl Focus {
-    pub fn begin(&self) -> tokio::sync::watch::Sender<usize> {
-        let (tx, rx) = tokio::sync::watch::channel(0);
+    pub fn begin(&self) -> tokio::sync::watch::Sender<Position> {
+        let (tx, rx) = tokio::sync::watch::channel(Position::default());
+        self.lost_input.store(false, Ordering::Release);
         *self.ready.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
         tx
+    }
+    pub fn lost_input(&self) -> bool {
+        self.lost_input.load(Ordering::Acquire)
     }
 }
 pub(super) struct ClearOnFailure(pub bool);
@@ -130,23 +291,38 @@ impl Drop for ClearOnFailure {
 #[async_trait::async_trait]
 impl yoagent::TurnHook for Focus {
     async fn before_turn(&self, ctx: &yoagent::TurnContext<'_>) -> Option<String> {
-        if ctx.run_prompts.len() <= 1 {
-            return None;
+        let mut first = 0;
+        if ctx.run_prompts.len() > 1 {
+            let mut gate = self
+                .ready
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()?;
+            let position = gate
+                .wait_for(|p| p.accepted >= ctx.run_prompts.len() - 1)
+                .await;
+            let Ok(position) = position else {
+                self.transport.bind(None);
+                return None;
+            };
+            first = position.first;
         }
-        let mut gate = self
-            .ready
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()?;
-        if gate
-            .wait_for(|n| *n >= ctx.run_prompts.len() - 1)
-            .await
-            .is_err()
+        // Under a hard budget yoagent may keep only the latest tool results
+        // or a compaction marker. Check the actual outbound messages before
+        // the transport can send anything, including one-shot images.
+        let mut sent = ctx.messages.iter();
+        if first >= ctx.run_prompts.len()
+            || !ctx.run_prompts[first..]
+                .iter()
+                .all(|ask| sent.any(|m| m == ask))
         {
+            self.lost_input.store(true, Ordering::Release);
             self.transport.bind(None);
             return None;
         }
-        Some("用户补充了消息，请结合前文按最新澄清修正理解。不要将已否定的线索当作事实。".into())
+        (ctx.run_prompts.len() > 1).then(|| {
+            "用户补充了消息，请结合前文按最新澄清修正理解。不要将已否定的线索当作事实。".into()
+        })
     }
 }
 

@@ -7,8 +7,17 @@ int64_t Model::nextChatKey(){
 static void chatStore(const string& op,const string& fields={}){
     send(modelCommand("chatStore","\"op\":"+quote(op)+(fields.empty()?"":","+fields)));
 }
-void Model::saveDraft(){
+void Model::saveDraft(bool leaving){
     if(chatDraft==chatLoadedDraft)return;
+    if(restoringChat()){
+        // A collapsed pane can wait for its load. If the entire view is
+        // going away, let the serial archive worker use that exact load's
+        // target, including an active answer with no persisted turns yet.
+        if(leaving&&chatRestoreRequest&&chatDraft.find_first_not_of(L" \t\r\n")!=wstring::npos)
+            chatStore("draft","\"restoreRequest\":"+std::to_string(chatRestoreRequest)+
+                ",\"issued\":"+std::to_string(nextChatKey())+",\"draft\":"+quote(utf(chatDraft)));
+        return;
+    }
     if(!chatCid)chatCid=nextChatKey();
     auto cid=chatCid;
     auto parent=chatParent;
@@ -28,7 +37,7 @@ void Model::saveDraft(){
 }
 void Model::resetChat(){
     chats.clear();chatPending.clear();chatIndex=-1;chatThumbs.clear();
-    chatEdit=chatEditCid=chatCid=chatSeek=chatLoad=chatProposal=0;chatParent.clear();
+    chatEdit=chatEditCid=chatCid=chatSeek=chatLoad=chatLoadCid=chatRestoreRequest=chatProposal=0;chatParent.clear();
     chatState.clear();chatPayload.clear();chatPop.clear();
     chatDebounce=chatImage=chatAttached=chatNewer=chatMore=false;
     chatScope=chatScroll=chatLimit=0;chatTail=true;chatGlide=-999;
@@ -38,12 +47,14 @@ void Model::suspendAsk(){
     // No text was sent pending this dialog. Restore as a draft, never
     // synthesize a consent payload when the overlay is opened again.
     if(asking()&&turn()&&!turn()->visualToken&&(chatState=="confirm"||turn()->awaitingConsent))cancelAsk();
-    saveDraft();resetChat();chatFind.clear();chatTitles.clear();chatList=chatRemove=0;
+    saveDraft(true);resetChat();chatFind.clear();chatTitles.clear();chatList=chatRemove=0;
     chatOpen=chatLoaded=false;provider.eraseKey();
 }
 void Model::chatFetch(int64_t cid,int64_t seek,int direction){
     if(direction&&(chatLoad||!turn()))return;
-    chatLoad=nextChatKey();chatSeek=seek;
+    chatLoad=nextChatKey();chatSeek=seek;chatLoadCid=cid;
+    if(!direction&&!turn())chatRestoreRequest=chatLoad;
+    if(chatState=="loadError")chatState.clear();
     string fields="\"request\":"+std::to_string(chatLoad)+",\"cid\":"+std::to_string(cid);
     if(direction<0)fields+=",\"before\":"+std::to_string(chats[chatIndex].front().mid);
     if(direction>0)fields+=",\"after\":"+std::to_string(turn()->mid);
@@ -125,6 +136,13 @@ void Model::readChatStore(const Json& j){
     if(op=="load")chatLoad=0;
     if(op=="list")chatList=0;
     auto cid=j["cid"].num();
+    if(op=="load"&&(!j["error"].str().empty()||(chatLoadCid&&cid!=chatLoadCid))){
+        if(!turn()){
+            if(!chatLoadCid&&cid>0)chatLoadCid=cid;
+            chatState="loadError";
+        }
+        tell(L"对话读取失败，请重试");repaint();return;
+    }
     if(!j["error"].str().empty()){
         tell(wide(j["error"].str()));repaint();return;
     }
@@ -150,11 +168,31 @@ void Model::readChatStore(const Json& j){
     if(older||newer){
         if(cid!=chatCid||!turn())return;
     }else{
-        // Do not replace text typed while local decryption was pending.
-        auto typed=std::move(chatDraft);
+        // The IME and caret belong to the active editor, which may now
+        // be searching history or editing a setting outside Ask.
+        const bool outside=chatFinding()||editingProvider()||editingSearch();
+        const bool initial=chatRestoreRequest!=0;
+        auto menu=std::move(chatPop),target=std::move(focus);
+        const bool debounce=chatDebounce;
+        auto typed=std::move(chatDraft),preedit=std::move(composition);
+        auto cursor=caret;
+        bool selected=selecting;
         resetChat();chatLoaded=true;chatCid=cid;
         chatLoadedDraft=wide(j["draft"].str());
-        setDraft(typed.empty()?chatLoadedDraft:std::move(typed));
+        chatDraft=chatLoadedDraft;
+        if(!typed.empty()||(!outside&&!preedit.empty())){
+            if(initial&&!chatLoadedDraft.empty()){
+                chatDraft+=L"\n";
+                if(!outside)cursor+=chatDraft.size();
+                chatDraft+=typed;
+            }else chatDraft=std::move(typed);
+        }else if(!outside)cursor=chatDraft.size();
+        if(outside){
+            chatPop=std::move(menu);focus=std::move(target);chatDebounce=debounce;
+        }
+        composition=std::move(preedit);selecting=selected;
+        caret=outside?cursor:std::min(cursor,chatDraft.size());
+        if(!chatOpen)saveDraft();
         if(cid<=0){repaint();return;}
         chats.emplace_back();chatIndex=0;
     }
@@ -193,10 +231,10 @@ void Model::readChatStore(const Json& j){
             }
         }
         auto active=j["active"];
-        if(active["id"].num()>0&&!chatTurn(active["mid"].num(active["id"].num()))){
+        if(active["cid"].num(cid)==cid&&active["id"].num()>0&&!chatTurn(active["mid"].num(active["id"].num()))){
             auto t=readChatRow(active,false);t.started=ms();
             if(active["state"].str()=="confirm"&&!active["visualToken"].num()){
-                if(chatDraft.empty())setDraft(t.q);
+                if(chatDraft.empty())restoreAskInput(t.q);
                 repaint();return;
             }
             chatId=active["id"].num();chatSerial=std::max(chatSerial,chatId);

@@ -109,10 +109,17 @@ impl runtime::Runtime for Rig {
             available -= n;
         }
         let mut history = Vec::new();
+        let mut turns = 0;
+        let mut questions = 0;
         for exchange in r.prior.into_iter().skip(first) {
             history.push(Message::user(exchange.question));
             history.extend(exchange.supplements.into_iter().map(Message::user));
-            history.push(Message::assistant(exchange.answer));
+            if exchange.answer.is_empty() {
+                questions += 1;
+            } else {
+                turns += 1;
+                history.push(Message::assistant(exchange.answer));
+            }
         }
         rt.block_on(async {
             let http = reqwest::Client::builder()
@@ -178,6 +185,11 @@ impl runtime::Runtime for Rig {
                 activity: activity.lock().map_err(|_| "rig activity")?.clone(),
                 used: last.and_then(|c| c.usage.total_tokens).unwrap_or(0),
                 compacted: first > 0,
+                reported: last
+                    .and_then(|c| c.usage.total_tokens)
+                    .is_some_and(|n| n > 0),
+                turns,
+                questions,
                 truncated: matches!(
                     last.and_then(|c| c.finish_reason.as_ref()),
                     Some(FinishReason::Length)

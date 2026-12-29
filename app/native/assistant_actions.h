@@ -6,7 +6,7 @@ static wstring renderedAskCode(const Model::AskTurn& turn,size_t index);
 vector<wstring> Model::suggestions(){
     // Examples only populate the composer. No prompt, shortcut or retry
     // selects a tool or manufactures a follow-up on the user's behalf.
-    if(turn()||!providerLoaded||needsModel()||!historyTools)return {};
+    if(turn()||restoringChat()||!providerLoaded||needsModel()||!historyTools)return {};
     vector<wstring> items={L"帮我找一下刚才看到的报错",L"我在哪看到过会议安排？"};
     if(!apps.empty())items.push_back(L"我在 "+wide(apps.front())+L" 看过什么？");
     items.push_back(L"找一下今天的待办");
@@ -22,7 +22,7 @@ void Model::restoreAskInput(const wstring& value){
     if(chatEditing()&&composition.empty()&&empty)caret=chatDraft.size();
 }
 void Model::rejectAskInput(const Json& j){
-    if(chatId!=j["id"].num())return;
+    if(chatId!=j["id"].num()||j["cid"].num(chatCid)!=chatCid)return;
     const auto key=j["inputId"].num();
     const auto q=wide(j["q"].str());
     auto it=std::find_if(chatPending.begin(),chatPending.end(),[&](const AskInput& input){
@@ -42,6 +42,7 @@ void Model::cancelAsk(){
     chatPending.clear();
     send(modelCommand("cancelAsk","\"id\":"+std::to_string(chatId)));
     chatId=nextChatKey();chatState.clear();chatPayload.clear();chatScroll=0;
+    if(chatPop=="context")chatPop.clear();
     if(turn())chats[chatIndex].pop_back();
 }
 void Model::forgetAsk(){
@@ -49,6 +50,11 @@ void Model::forgetAsk(){
 }
 void Model::sendAsk(bool retry){
     if(asking())return;
+    // A new key here would cancel the in-flight load and silently fork
+    // the user's follow-up into an empty conversation.
+    if(restoringChat()){
+        tell(chatLoad?L"正在恢复对话，输入已保留":L"请先重试读取对话或新建对话");return;
+    }
     if(chatNewer&&!chatEdit){tell(L"请先返回最新消息，再继续对话");return;}
     if(!composition.empty()){tell(L"请先完成输入法选字");return;}
     if(needsModel()){tell(L"请先在设置中启用模型");return;}
@@ -122,11 +128,11 @@ void Model::sendAsk(bool retry){
 }
 void Model::readAsk(const Json& j){
     auto t=turn();
-    if(!t||j["id"].num(-1)!=chatId)return;
+    if(!t||j["id"].num(-1)!=chatId||j["cid"].num(chatCid)!=chatCid)return;
     auto state=j["state"].str();
-    if(j["directText"].boolean())directTextEnabled=true;
     if(chatState!="working"&&!(chatState=="confirm"&&t->visualToken&&state=="error"))return;
     if(state!="working"&&state!="confirm"&&state!="error"&&state!="done"&&state!="setup")return;
+    if(j["directText"].boolean())directTextEnabled=true;
     auto mid=j["mid"].num(t->mid);
     if(mid>0&&mid!=t->mid){
         if(chatTurn(mid))return; // Late stream item from a finished subturn.
@@ -167,8 +173,11 @@ void Model::readAsk(const Json& j){
         tell(L"未完成的问题已放回输入框");
     }
     t->visualToken=state=="confirm"?std::max<int64_t>(0,j["visualToken"].num()):0;
+    if((state=="confirm"||state=="setup")&&chatFinding()){
+        chatList=0;composition.clear();selecting=false;caret=chatDraft.size();
+    }
     if(state=="setup"){
-        if(chatDraft.empty())setDraft(t->q);
+        if(chatDraft.empty())restoreAskInput(t->q);
         chats[chatIndex].pop_back();
         ++configRevision;providerLoaded=true;configuredBase.clear();configuredModel.clear();visionEnabled=historyTools=false;
         chatState="setup";chatPayload.clear();chatPop.clear();chatScroll=0;
@@ -183,10 +192,10 @@ void Model::readAsk(const Json& j){
             if(!row.empty())t->activity.push_back(std::move(row));
         }
     }
+    if(state=="working"||state=="confirm")t->readContext(j);
     if(state=="working"){
         // Snapshots replace the current assistant draft, including an empty
         // one when the model changes direction and requests another tool.
-        if(j["contextMax"].num()>0){t->used=j["contextUsed"].num();t->budget=j["contextMax"].num();t->compacted=j["compacted"].boolean();}
         t->status=wide(j["text"].str());
         if(j["partial"].ptr)t->answer=wide(j["partial"].str());
         repaint();return;
@@ -200,7 +209,9 @@ void Model::readAsk(const Json& j){
     // where they were, even if the last streaming update was near the end.
     chatPayload.clear();
     t->done=state=="done";
-    if(t->done&&!j["unsaved"].boolean())chatParent.clear();
+    t->unsaved=j["unsaved"].boolean();
+    if(t->unsaved)tell(L"部分内容未能保存到本机");
+    if(t->done&&!t->unsaved)chatParent.clear();
     // A continuation may need the same time range even after a citation
     // moves the playhead. This is a visible range chip, never an image.
     if(t->done&&t->scope==1&&historyTools&&!chatAttached&&!chatImage){
@@ -219,9 +230,7 @@ void Model::readAsk(const Json& j){
 }
 void Model::readEvidence(AskTurn& entry,const Json& j){
     auto t=&entry;
-    t->used=std::max<int64_t>(0,j["contextUsed"].num());
-    t->budget=std::max<int64_t>(0,j["contextMax"].num());
-    t->compacted=j["compacted"].boolean();
+    t->readContext(j);
     if(t->done)t->proposal=wide(j["proposal"].str());
     t->searched=t->done&&j["searched"].boolean();
     if(!t->searched)return;
@@ -282,11 +291,25 @@ void Model::askAction(string op){
         if(!chatOpen){saveDraft();chatImage=false;}
         else {
             chatStart=ms();caret=chatDraft.size();if(!providerLoaded)loadProvider();
-            if(!chatLoaded&&!chatLoad&&!turn())chatFetch();
+            if(chatState=="loadError")chatFetch(chatLoadCid,chatSeek);
+            else if(!chatLoaded&&!chatLoad&&!turn())chatFetch();
         }
         return;
     }
     if(!chatOpen||op=="inert"||op=="find")return;
+    if(op=="reload"){
+        if(chatState=="loadError"&&!chatLoad)chatFetch(chatLoadCid,chatSeek);
+        return;
+    }
+    if(op=="pinVision"||op=="pinText"){
+        // Only change the local text restriction. The host still checks
+        // visual policy and asks for any required consent on the next send.
+        if(canChangePinMode())chatNearbyText=op=="pinText";
+        return;
+    }
+    if(restoringChat()&&(op=="attach"||op.starts_with("image")||op.starts_with("here")||op=="scope"||op.starts_with("setScope"))){
+        tell(chatLoad?L"正在恢复对话":L"请先重试读取对话或新建对话");return;
+    }
     if(op=="clear"&&chatFinding()){
         if(asking()){tell(L"请先停止当前回答");return;}
         if(chatRemove!=-1){chatRemove=-1;return;}
@@ -368,7 +391,7 @@ void Model::askAction(string op){
         send(approvedAsk(chatPayload,op=="remember"));
     }else if(op=="new"){
         if(asking()){tell(L"请先停止当前回答，或等回答结束");return;}
-        saveDraft();resetChat();chatLoaded=true;
+        saveDraft(true);resetChat();chatLoaded=true;
     }else if(op=="scope"&&(chatImage||chatAttached||asking()||!historyTools)){
         return;
     }else if(op=="history"||op=="scope"||op=="tasks"||op=="help"||op=="context"){
@@ -384,7 +407,7 @@ void Model::askAction(string op){
         if(i<0||i>=int(chatTitles.size()))return;
         const auto item=chatTitles[i];
         if(asking()){tell(L"请先等当前回答结束或停止生成");return;}
-        saveDraft();resetChat();
+        saveDraft(true);resetChat();
         chatFetch(item.cid,op.starts_with("task/")||!chatFind.empty()?item.mid:0);
     }else if(op=="edit"&&t&&!asking()){
         if(!chatDraft.empty()){tell(L"请先处理正在编辑的草稿");return;}

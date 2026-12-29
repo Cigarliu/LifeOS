@@ -5,6 +5,8 @@ use super::*;
 use std::{cell::Cell, ops::RangeInclusive};
 #[path = "eval_cases.rs"]
 mod cases;
+#[cfg(test)]
+pub(in crate::ask) use cases::board as test_board;
 use cases::{Case, Goal, GROUPS};
 
 // The synchronous caller drives the provider event stream via block_on.
@@ -380,7 +382,7 @@ pub fn evaluate(root: &Path) -> Res<()> {
     }
     let file = std::env::current_exe()
         .map_err(|_| "无法定位程序")?
-        .with_file_name("LifeOS-066-Eval.json");
+        .with_file_name("LifeOS-067-Eval.json");
     let root = root.to_owned();
     let result = std::thread::Builder::new()
         .name("lifeos-agent-eval".into())
@@ -619,6 +621,13 @@ pub(crate) fn software_frame(
         left,
         top
     );
+    // Only the separate model smoke test uses a display-sized board.
+    // Keep exact source pixels in the default decoder and crop tests.
+    let crop = if std::env::var_os("LIFEOS_EVAL_BRIDGE").is_some() {
+        format!("{crop},scale={}:-2:flags=neighbor", edge.min(640))
+    } else {
+        crop
+    };
     let mut child = Command::new("/usr/bin/ffmpeg")
         .args([
             "-hide_banner",

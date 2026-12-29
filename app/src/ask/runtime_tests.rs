@@ -19,7 +19,7 @@ impl runtime::Runtime for Alternate {
             text: "没有证据【来源:99】".into(),
             activity: vec![],
             truncated: false,
-            used: 25,
+            used: 25, reported:true,turns:1,questions:0,
             compacted: false,
         })
     }
@@ -42,7 +42,7 @@ fn replacing_runtime_keeps_grants_context_and_citations_in_host() {
     };
     let mut v = json!({"q":"继续","scope":"all","lane":0,"context":[
         {"q":"expired","answer":"hidden","expired":true},
-        {"q":"最初的约束","answer":"确认","scope":"all","lane":0,"issued":3564,"base":"https://example.invalid","model":"alt","tools":true,"vision":false}
+        {"grant":session::grant(&ep().profile),"q":"最初的约束","answer":"确认","scope":"all","lane":0,"issued":3564,"base":"https://example.invalid","model":"alt","tools":true,"vision":false}
     ]});
     f.0.scope = Scope::new(&v, 3999).unwrap();
     let challenge = dispatch(&Alternate, &f.0, Some(ep()), &v, |_| panic!()).unwrap();
@@ -122,13 +122,16 @@ fn local_compaction_keeps_latest_and_does_not_call_a_summary_model() {
     ep.profile.output = 1024;
     let mut v = json!({"cid":19,"mid":100,"scope":"all","lane":0,"q":"它呢？","consent":true});
     let old=(1..=22).map(|n|json!({"q":format!("修订 {n}"),"answer":format!("{} RECENT-{n}","示例内容".repeat(170)),
-       "issued":2600+n,"scope":"all","lane":0,"base":ep.profile.base,"model":ep.profile.model,"tools":false,"vision":false})).collect::<Vec<_>>();
+       "grant":session::grant(&ep.profile),"issued":2600+n,"scope":"all","lane":0,"base":ep.profile.base,"model":ep.profile.model,"tools":false,"vision":false})).collect::<Vec<_>>();
     v["context"] = json!(old);
     f.0.scope = Scope::new(&v, 3999).unwrap();
     let done = run(&f.0, Some(ep), &v, |_| {}).unwrap();
     let req = server.join().unwrap();
     assert_eq!(req.len(), 1);
     assert_eq!(done["compacted"], true);
+    let visible=req[0]["messages"].as_array().unwrap().iter().filter(|m|m["role"]=="assistant").count();
+    assert!(visible>0 && visible<22);
+    assert_eq!(done["contextTurns"],visible);
     assert!(req[0]["messages"].to_string().contains("RECENT-22"));
     // Native compaction can shorten old turns without reducing the message count.
     let bytes = req[0]["messages"].to_string().len();
@@ -197,6 +200,9 @@ fn same_text_in_two_queued_questions_keeps_distinct_answers() {
             (&json!(43), &json!("third"))
         ]
     );
+    for (index,row) in turns.iter().enumerate(){
+        assert_eq!(row["contextTurns"],index);
+    }
     assert_eq!(server.join().unwrap().len(), 3);
     reset();
     f.close()
@@ -413,4 +419,57 @@ async fn authorized_branch_can_revisit_misses_but_not_raw_screen_or_provider_dat
         }
     }
     f.close()
+}
+
+#[test]
+fn retained_questions_survive_expired_links_midnight_and_screen_changes() {
+    let ep=Endpoint::new("https://example.invalid".into(),"m".into(),"A".into()).unwrap().profile;
+    let day=Local::day(1_785_000_000_000,0).unwrap();
+    let now=day+60_000;
+    let row=|when,which:&str,lane:i64|json!({
+        "base":ep.base,"model":ep.model,"grant":session::grant(&ep),"tools":true,"vision":false,
+        "issued":when,"scope":"today","scopeFrom":Local::day(when,0).unwrap(),"lane":lane,"q":format!("问题-{which}"),
+        "text":format!("回答-{which}"),"supplements":[{"q":format!("补充-{which}")}]
+    });
+    let mut expired=row(now-20,"B",0);
+    expired["expired"]=json!(true);
+    let prior=json!([row(day-60000,"A",1),expired,row(now-10,"C",1)]);
+    for (name,lane,answers) in [
+        ("all",2,[true,false,true]),
+        ("week",2,[true,false,true]),
+        ("today",2,[false,false,true]),
+        ("today",0,[false,false,false]),
+        ("all",0,[false,false,false]),
+        ("all",1,[true,false,true]),
+    ] {
+        let v=json!({"scope":name,"lane":lane,"context":prior});
+        let pairs=history(&v,&ep,&Scope::new(&v,now).unwrap());
+        assert_eq!(pairs.len(),3);
+        for ((pair,retained),label) in pairs.iter().zip(answers).zip(["A","B","C"]){
+            assert_eq!(pair.question,format!("问题-{label}"));
+            assert_eq!(pair.supplements,vec![format!("补充-{label}")]);
+            assert_eq!(!pair.answer.is_empty(),retained,"{name} {lane} {label}");
+        }
+    }
+    // Do not jump over an intervening account to resume the first one.
+    let mut v=json!({"scope":"all","lane":2,"context":prior});
+    v["context"][1]["grant"]=json!("unverified");
+    let pairs=history(&v,&ep,&Scope::new(&v,now).unwrap());
+    assert_eq!(pairs.len(),1);
+    assert_eq!(pairs[0].answer,"回答-C");
+}
+
+#[test]
+fn only_valid_view_locations_survive_without_a_citation() {
+    let ep=Endpoint::new("https://example.invalid".into(),"m".into(),"A".into()).unwrap().profile;
+    let v=json!({"scope":"all","lane":2,"context":[{
+        "q":"辨认前一张图","text":"需要进一步核对","scope":"all","lane":0,"issued":3000,
+        "base":ep.base,"model":ep.model,"grant":session::grant(&ep),"tools":true,"vision":false,
+        "views":[{"at":2400,"lane":0,"app":"private-app"},{"at":2400,"lane":0,"crop":true},
+            {"at":2450,"lane":1},{"at":3500,"lane":0}]
+    }]});
+    let pairs=history(&v,&ep,&Scope::new(&v,4000).unwrap());
+    let a=&pairs[0].answer;
+    assert_eq!(a.matches("2400").count(),1);
+    assert!(!a.contains("private-app")&&!a.contains("2450")&&!a.contains("3500"));
 }

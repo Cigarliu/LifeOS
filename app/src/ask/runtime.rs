@@ -8,6 +8,8 @@ pub(super) struct Exchange {
     pub supplements: Vec<String>,
     pub issued: u64,
     pub question: String,
+    // Empty when scope permits only the user's own words. Do not fabricate
+    // an assistant message or expose tool metadata for that exchange.
     pub answer: String,
 }
 
@@ -18,6 +20,9 @@ pub(super) struct Answer {
     pub activity: Vec<String>,
     pub truncated: bool,
     pub used: u64,
+    pub reported: bool,
+    pub turns: usize,
+    pub questions: usize,
     pub compacted: bool,
 }
 

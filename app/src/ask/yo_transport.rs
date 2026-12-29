@@ -59,6 +59,7 @@ impl StreamProvider for Transport {
                         _ => None,
                     });
                 let Some(content) = target else { return false };
+                // The compaction strategy has reserved this batch already.
                 content.push(Content::Image {
                     data: base64::engine::general_purpose::STANDARD.encode(jpeg),
                     mime_type: "image/jpeg".into(),

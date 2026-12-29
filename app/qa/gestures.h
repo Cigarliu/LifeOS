@@ -239,7 +239,12 @@ static void exerciseControls(){
         auto json="{"+x.chatPayload+"}";
         return OwnedMessage(view_parse(json.c_str()),view_drop);
     };
+    auto loadEmpty=[&](){
+        receiveTest("{\"type\":\"chatStore\",\"op\":\"load\",\"request\":"+to_string(x.chatLoad)+
+            R"(,"cid":0,"turns":[]})");
+    };
     act("ask/toggle");
+    loadEmpty();
     {
         auto failed=x;
         OwnedMessage p(view_parse(R"({"type":"modelError","error":"配置暂不可用"})"),view_drop);
@@ -284,6 +289,56 @@ static void exerciseControls(){
         test(!trial.asking()&&trial.chatDraft==L"你好","IME composition cannot send partial text");
         trial=x;trial.act("ask/attach");trial.act("ask/dismiss");
         test(trial.chatEditing()&&!trial.chatAttached&&!trial.chatImage&&trial.chatDraft==L"你好","dismiss preserves draft");
+    }
+    {
+        auto before=x;
+        act("view",1);act("seek",a);act("ask/attach");act("ask/pin");
+        act("ask/pinVision");
+        test(x.chatNearbyText&&!x.canChangePinMode(),"text pin cannot enable a disabled capability");
+        x.setDraft(L"能看清这个图案吗？");act("ask/send");
+        auto cid=x.chatCid;
+        test(x.turn()&&x.turn()->textOnly,"the original request is limited to nearby text");
+        askReply(x.chatId,R"("state":"done","text":"还需要查看图案。")");
+        act("prefs");act("cfg/open");
+        receiveTest(R"({"type":"modelConfig","enabled":true,"model":"test","base":"https://example.invalid/v1","vision":false,"tools":true,"visual":"ask"})");
+        act("cfg/vision");act("cfg/save");
+        receiveTest(R"({"type":"modelSaved","enabled":true,"model":"test","base":"https://example.invalid/v1","vision":true,"tools":true,"visual":"ask"})");
+        act("esc");act("view",0);act("seek",a+600000);
+        x.setDraft(L"授权了，请再看看");
+        test(x.canChangePinMode()&&x.chatNearbyText&&!x.asking(),"a saved profile never widens an existing text pin");
+        {
+            auto enabled=x;
+            act("ask/send");
+            test(x.turn()->textOnly&&!x.turn()->image,"the user's words cannot lift a text restriction");
+            act("ask/pinVision");
+            test(x.chatNearbyText,"a running question keeps its original restriction");
+            x=enabled;
+            receiveTest(R"({"type":"modelConfig","enabled":true,"model":"test","base":"https://example.invalid/v1","vision":true,"tools":true,"visual":"off"})");
+            act("ask/pinVision");
+            test(!x.canChangePinMode()&&x.chatNearbyText,"manual screenshot support alone does not enable viewing");
+            x=enabled;
+        }
+        act("ask/pinVision");
+        test(!x.chatNearbyText&&!x.chatImage&&x.chatAttached&&!x.asking()&&x.chatDraft==L"授权了，请再看看",
+            "explicit mode switch neither attaches pixels nor sends the draft");
+        act("ask/pinText");test(x.chatNearbyText&&x.imageLane==1&&x.imageAt==a,"restore the original text restriction in place");
+        act("ask/pinVision");act("ask/send");
+        auto data=payload();auto wire=Json{data.get()};
+        test(wire["cid"].num()==cid&&wire["scope"].str()=="here"&&wire["lane"].num()==1&&
+            wire["at"].num()==a&&!wire["textOnly"].boolean(true)&&!wire["image"].boolean(true)&&
+            x.turn()->awaitingConsent&&x.chats[0].front().textOnly,
+            "same screen, time and conversation despite a moved cursor, without bypassing consent");
+        x=before;x.suspendAsk();act("ask/toggle");
+        receiveTest(R"({"type":"modelConfig","enabled":true,"model":"test","base":"https://example.invalid/v1","vision":true,"tools":true,"visual":"always"})");
+        receiveTest("{\"type\":\"chatStore\",\"op\":\"load\",\"request\":"+to_string(x.chatLoad)+
+            ",\"cid\":"+to_string(cid)+",\"turns\":[{\"mid\":51,\"at\":"+s(0)+
+            R"(,"scope":"here","lane":1,"textOnly":true,"q":"问题","text":"答复"}]})");
+        test(x.canChangePinMode()&&x.chatNearbyText&&x.chatVisualPolicy=="always",
+             "restoring a text pin preserves its restriction even with automatic vision");
+        act("ask/pinVision");
+        test(!x.chatNearbyText&&x.chatAttached&&x.imageAt==a&&x.imageLane==1&&x.chatCid==cid&&!x.asking(),
+             "the restored pin can explicitly change modes without switching threads or moving the target");
+        x=before;
     }
     {
         auto before=x;
@@ -416,6 +471,35 @@ static void exerciseControls(){
         act("ask/toggle");
         test(x.chats[0].size()==7&&x.turn()->answer==L"答复"&&x.turn()->budget==8192&&x.turn()->used==1024&&x.turn()->compacted,
              "closed panel receives completion and context accounting");
+        {
+            auto saved=x;
+            auto priorId=x.turn()->mid;
+            test(x.chatMeter()==x.turn()&&x.turn()->contextTurns<0&&x.turn()->usageLabel()==L"≈12.5%",
+                "legacy usage has no fabricated history count or provider attribution");
+            x.setDraft(L"再看一下");act("ask/send");
+            test(x.chatMeter()==x.chatTurn(priorId)&&x.chatMeter()!=x.turn(),"pending request distinguishes previous usage");
+            askReply(x.chatId,R"("state":"working","contextUsed":3120,"contextMax":262144,"contextTurns":7,"contextReported":false)");
+            test(x.chatMeter()==x.turn()&&x.turn()->contextTurns==7&&x.turn()->usageLabel()==L"≈1.2%",
+                "large context estimate has decimal precision and confirmed transcript count");
+            askReply(x.chatId,R"("state":"working","contextUsed":0,"contextMax":262144,"activity":["检查历史"])");
+            askReply(x.chatId,R"("state":"working","cid":131,"contextUsed":400,"contextMax":262144,"contextTurns":0)");
+            test(x.turn()->used==3120&&x.turn()->contextTurns==7,"empty activity and foreign thread updates cannot clear usage");
+            askReply(x.chatId,R"("state":"confirm","visualToken":27,"contextUsed":65536,"contextMax":262144,"contextTurns":7,"contextReported":true)");
+            test(x.chatMeter()==x.turn()&&x.turn()->usageLabel()==L"25%","vision confirmation retains last measured usage");
+            act("ask/see");
+            askReply(x.chatId,R"("state":"error","text":"暂不可用")");
+            test(x.turn()->used==65536&&x.turn()->contextTurns==7&&x.turn()->contextReported,
+                "failed request keeps its own receipt instead of switching to an earlier turn");
+            x=saved;x.setDraft(L"按新范围继续");act("ask/send");
+            askReply(x.chatId,R"("state":"done","contextTurns":1,"contextQuestions":6,"contextUsed":10,"contextMax":262144,"contextNotice":"仅保留提问","text":"答复")");
+            test(x.turn()->contextNotice==L"仅保留提问"&&x.turn()->contextQuestions==6&&x.turn()->usageLabel()==L"<0.1%",
+                "restricted history distinguishes questions from answers and never rounds positive usage to zero");
+            act("ask/edit");
+            test(x.chatMeter()==x.chatTurn(priorId),"branch meter excludes replaced and future messages");
+            act("ask/editCancel");act("ask/new");
+            test(!x.chatMeter()&&!x.turn(),"new conversation does not reuse the last receipt");
+            x=saved;
+        }
         act("ask/at/"+to_string(running)+"/edit");
         test(x.chatDraft==L"下一问\n补充一下","editing the earlier turn includes all corrections, not the follow-up");
         act("ask/editCancel");
@@ -437,7 +521,7 @@ static void exerciseControls(){
     receiveTest(R"({"type":"modelSaved","base":"https://example.invalid/v1","model":"test","enabled":true,"tools":true})");
     act("esc");x.setDraft(L"继续");act("ask/send");
     test(!Json{payload().get()}["context"].ptr,"no UI-side replay after revision");
-    act("ask/stop");x.forgetAsk();act("ask/toggle");
+    act("ask/stop");x.forgetAsk();act("ask/toggle");loadEmpty();
     act("ask/suggest0");test(!x.turn()&&!x.chatDraft.empty(),"examples never auto-submit");
     x.setDraft(L"帮我找到「文档」");act("ask/send");
     auto first=x.chatId;
@@ -508,6 +592,60 @@ static void exerciseControls(){
         act("ask/toggle");auto ticket=x.chatLoad;
         store("load",ticket-1,R"("cid":600,"draft":"过时")");
         test(x.chatDraft.empty()&&x.chatLoad==ticket,"ignore late restoration from a previous page");
+        {
+            auto saved=x;
+            x.setDraft(L"接着问");act("ask/toggle");
+            test(!x.chatOpen&&x.restoringChat()&&!x.chatCid&&x.chatLoadedDraft.empty()&&x.chatDraft==L"接着问",
+                "collapsing a pane during restore cannot create a new thread");
+            store("load",ticket,R"("cid":80,"draft":"旧草稿","turns":[{"mid":89,"q":"前文","text":"答复"}])");
+            test(x.chatCid==80&&x.chatDraft==L"旧草稿\n接着问"&&x.chatLoadedDraft==x.chatDraft,
+                "a collapsed pane saves both draft parts to the restored thread");
+            act("ask/toggle");act("ask/send");
+            test(x.asking()&&Json{payload().get()}["cid"].num()==80&&x.chats[0].size()==2,
+                "reopening a collapsed pane continues the loaded dialogue");
+            x=saved;
+            x.setDraft(L"再问");act("ask/history");auto search=x.chatList;
+            x.chatFind=L"查找历史";x.composition=L"wen";x.caret=3;
+            store("load",ticket,R"("cid":80,"draft":"旧草稿","turns":[{"mid":89,"q":"前文","text":"答复"}])");
+            test(x.chatFinding()&&x.chatList==search&&x.editBuffer()==L"查找历史"&&x.composition==L"wen"&&
+                x.caret==3&&x.chatDraft==L"旧草稿\n再问","restore leaves the history editor and IME in their own buffer");
+            act("ask/dismiss");
+            test(x.chatEditing()&&x.composition.empty()&&x.caret==x.chatDraft.size()&&!x.asking(),
+                "history composition cannot become a question");
+            x=saved;
+            x.setDraft(L"问题");act("ask/history");x.composition=L"zi";x.caret=1;
+            store("load",ticket,R"("cid":80,"active":{"cid":80,"state":"confirm","id":81,"visualToken":44,"q":"上一问"})");
+            test(x.chatState=="confirm"&&!x.chatFinding()&&!x.chatList&&x.composition.empty()&&x.chatDraft==L"问题",
+                "a restored vision prompt closes history without carrying its unfinished IME text");
+            x=saved;
+            x.setDraft(L"保留在原对话");act("ask/history");
+            store("list",x.chatList,R"("threads":[{"cid":90,"title":"另一段对话"}])");
+            act("ask/history/0");auto selected=x.chatLoad;
+            store("load",ticket,R"("cid":80,"draft":"上一段草稿")");
+            test(x.restoringChat()&&x.chatLoad==selected&&x.chatDraft.empty()&&x.chatRestoreRequest==selected,
+                "choosing another thread detaches the unresolved draft from the new load");
+            store("load",selected,R"("cid":90,"draft":"当前草稿")");
+            test(x.chatCid==90&&x.chatDraft==L"当前草稿","late drafts do not follow the user into another dialogue");
+            x=saved;
+            x.setDraft(L"等一下");act("ask/send");
+            test(x.restoringChat()&&x.chatLoad==ticket&&!x.chatCid&&!x.asking()&&x.chatDraft==L"等一下",
+                "Enter during restore never opens an empty conversation");
+            store("load",ticket,R"("cid":80,"error":"失败")");
+            act("ask/send");
+            test(x.restoringChat()&&!x.asking()&&x.chatDraft==L"等一下","failed restore never sends without history");
+            act("ask/reload");x.composition=L"ne";x.caret=1;
+            test(x.chatLoadCid==80&&x.chatRestoreRequest==x.chatLoad&&ticket!=x.chatLoad,
+                "retry uses a fresh ticket for the same resolved conversation");
+            store("load",x.chatLoad,R"("cid":80,"turns":[{"mid":89,"q":"原问题","text":"原答复",
+                "contextTurns":4,"contextQuestions":1,"contextNotice":"授权已收窄","contextReported":true,"contextUsed":128,"contextMax":8192}])");
+            test(x.chatMeter()&&x.chatMeter()->contextTurns==4&&x.chatMeter()->contextQuestions==1&&
+                x.chatMeter()->contextNotice==L"授权已收窄"&&x.chatMeter()->contextReported&&x.chatDraft==L"等一下"&&
+                x.composition==L"ne"&&x.caret==1,"restoration keeps the receipt and in-progress IME");
+            x.composition.clear();act("ask/send");
+            test(x.asking()&&Json{payload().get()}["cid"].num()==80&&x.chats[0].size()==2,
+                "retried load continues the selected conversation");
+            x=saved;
+        }
         store("load",ticket,R"("cid":80,"draft":"还没发","turns":[{"mid":89,"q":"第一步","text":"你好","activity":["接收输入"]}],"more":true)");
         test(x.turn()&&x.turn()->mid==89&&x.chatDraft==L"还没发"&&x.turn()->activity.size()==1,
              "reopen restores draft and transcript without sending");
@@ -624,7 +762,7 @@ static void exerciseControls(){
     act("cfg/save");test(x.provider.saving,"save in flight");
     receiveTest(R"({"type":"modelSaved","model":"model-b","enabled":true,"vision":true})");
     test(x.sheet=="settings"&&x.visionEnabled&&x.configuredModel==L"model-b","save without returning a key");
-    act("esc");act("ask/toggle");act("view",2);act("ask/image");
+    act("esc");act("ask/toggle");loadEmpty();act("view",2);act("ask/image");
     test(!x.chatImage,"reject ambiguous image lane");
     {
         auto trial=x;trial.act("seek",a+260000);trial.act("ask/attach");trial.act("ask/image0");

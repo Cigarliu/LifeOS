@@ -74,6 +74,7 @@ struct Batch {
     call: String,
     name: String,
     photos: Vec<(Value, Vec<u8>)>,
+    tokens: usize,
 }
 #[derive(Default)]
 struct Ledger {
@@ -98,6 +99,20 @@ pub(super) struct Session {
 }
 #[derive(Clone)]
 pub(super) struct Eyes(Arc<Session>);
+
+// A parked compaction strategy must not keep the permission, archive or
+// pixels alive. Only the next model request needs room for queued images.
+#[derive(Clone, Default)]
+pub(super) struct ImageReserve(Weak<Session>);
+impl ImageReserve {
+    pub(super) fn tokens(&self) -> usize {
+        let Some(session) = self.0.upgrade() else {
+            return 0;
+        };
+        let ledger = session.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.queued.iter().map(|batch| batch.tokens).sum()
+    }
+}
 impl std::ops::Deref for Eyes {
     type Target = Session;
     fn deref(&self) -> &Session {
@@ -153,6 +168,9 @@ impl Eyes {
     pub(super) fn attempted(&self) -> bool {
         self.transmitting.load(Ordering::Acquire)
     }
+    pub(super) fn image_reserve(&self) -> ImageReserve {
+        ImageReserve(Arc::downgrade(&self.0))
+    }
     pub(super) fn enabled(&self) -> bool {
         self.access.load(Ordering::Acquire) != DENIED
     }
@@ -169,7 +187,7 @@ impl Eyes {
                 1 => "副屏 2",
                 _ => "双屏",
             };
-            instruction.push_str(&format!("本轮回溯光标在 {display}，{}（{t} 毫秒）。对“这、这里、之前”等指代，结合这个锚点和最近问答。",Local::label(t)));
+            instruction.push_str(&format!("本轮回溯光标在 {display}，{}（{t} 毫秒）。光标只是界面位置，只有用户指向当前画面或附近时才将其作为目标；不要用它替代前文的时刻和任务。",Local::label(t)));
         } else {
             instruction.push_str("本轮没有授权范围内的回溯光标，不要拿别的帧冒充当前画面。");
         }
@@ -517,10 +535,17 @@ impl Inspect {
         }
         l.bytes = MAX_DATA - remaining;
         l.tokens += cost;
+        // Keep the pixel estimate even for highly compressible screenshots.
+        // A large JPEG can also cost more by the framework's byte estimate.
+        let encoded_cost = photos
+            .iter()
+            .map(|(_, jpeg)| (jpeg.len() / 750).clamp(85, 16_000))
+            .sum();
         l.queued.push(Batch {
             call: ctx.tool_call_id,
             name: self.name().into(),
             photos,
+            tokens: cost.max(encoded_cost),
         });
         Ok(HostResult {
             text: json!({"image_order":meta,"note":"图像只随本次工具结果交付一次；请区分画面证据和推测。"}).to_string(),
@@ -623,6 +648,14 @@ impl Eyes {
 
 #[cfg(test)]
 impl Eyes {
+    pub(super) fn queue_for_test(&self, image: Value, tokens: usize) {
+        self.ledger.lock().unwrap().queued.push(Batch {
+            call: "view".into(),
+            name: "inspect_frames".into(),
+            photos: vec![(image, vec![1, 2, 3])],
+            tokens,
+        });
+    }
     pub(super) fn verify_one_shot_rotation(&self) {
         assert_eq!(self.initial, ASK);
         self.access.store(ALLOWED, Ordering::Release);

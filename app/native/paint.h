@@ -1058,7 +1058,7 @@ struct Surface {
       {"ask/help",L"检索与隐私"},{"ask/attach",L"添加画面或文字"},{"ask/detach",L"移除附件"},
       {"ask/scope",L"历史检索范围"},{"ask/stop",L"停止生成"},{"ask/copy",L"复制回答与时间"},
       {"ask/retry",L"从这里重新提问，保留原对话"},{"ask/edit",L"编辑问题并创建分支"},
-      {"ask/context",L"上下文用量估计"},{"ask/latest",L"返回最新消息"},
+      {"ask/context",L"查看前文与上下文用量"},{"ask/latest",L"返回最新消息"},
       {"ask/steer",L"补充当前问题 · Enter"},{"ask/queue",L"回答完成后继续 · Ctrl + Enter"},{"ask/send",L"发送问题 · Enter　换行 · Shift + Enter"},
       {"status",L"回溯期间暂停记录，返回桌面后继续"},{"screens",L"切换显示器 · Tab"},
       {"more",L"更多操作"},{"closeView",L"返回桌面 · Esc"},{"previous",L"上一段 · ←"},

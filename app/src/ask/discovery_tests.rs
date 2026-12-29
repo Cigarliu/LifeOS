@@ -41,7 +41,7 @@ fn follow_up_can_reject_a_false_lead_discover_an_alias_and_cite_fresh_evidence()
             reply("切换了图层【来源:1】"),
         ],
     );
-    let prior = json!({"q":"MA 里刚做了什么？","answer":"指游戏吗？","scope":"all","lane":0,"issued":3000,
+    let prior = json!({"grant":session::grant(&ep.profile),"q":"MA 里刚做了什么？","answer":"指游戏吗？","scope":"all","lane":0,"issued":3000,
         "base":ep.profile.base,"model":ep.profile.model,"tools":true,"vision":false,
         "refs":[{"at":3500,"lane":0,"text":"old-ocr"}]});
     let args = json!({"q":"不是游戏，是画图的那个","consent":true,"scope":"all","lane":0,"context":[prior]});

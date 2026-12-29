@@ -3,16 +3,60 @@
 use super::*;
 use crate::model_config::Config;
 pub(super) fn grant(ep: &Config) -> String {
+    grant_for(ep, ep.tools, ep.vision, &ep.visual, ep.memories)
+}
+fn grant_for(ep: &Config, tools: bool, vision: bool, visual: &str, memories: bool) -> String {
     use sha2::{Digest, Sha256};
-    // Only stored inside the user's protected turn. Account changes at the
-    // same URL and implicit capability downgrades invalidate old context too.
+    // Stable 0.6.5+ signature, kept inside the protected turn.
     let mut h = Sha256::new();
-    for part in [&ep.base, &ep.model, &ep.key, &ep.visual] {
+    for part in [ep.base.as_str(), &ep.model, &ep.key, visual] {
         h.update((part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
     }
-    h.update([ep.tools as u8, ep.vision as u8, ep.memories as u8]);
+    h.update([tools as u8, vision as u8, memories as u8]);
     h.finalize().iter().map(|x| format!("{x:02x}")).collect()
+}
+
+// A change of capabilities is not a change of account. Older rows stored
+// tools and vision but only bound the two other settings inside the grant.
+// Validate that record against the *current* endpoint, model and credential.
+// No alternate user identity or credential is ever accepted.
+pub(super) struct Grants<'a> {
+    profile: &'a Config,
+    verified: Vec<(String, bool, bool, &'a str, bool)>,
+}
+impl<'a> Grants<'a> {
+    pub fn new(p: &'a Config) -> Self {
+        Self {
+            profile: p,
+            verified: vec![(grant(p), p.tools, p.vision, &p.visual, p.memories)],
+        }
+    }
+    pub fn previous(&mut self, row: &Value) -> Option<(&'a str, bool)> {
+        if row["base"] != self.profile.base || row["model"] != self.profile.model {
+            return None;
+        }
+        let tools = row["tools"].as_bool()?;
+        let vision = row["vision"].as_bool()?;
+        let saved = row["grant"].as_str()?;
+        if let Some((_, _, _, visual, memories)) = self
+            .verified
+            .iter()
+            .find(|(id, t, v, _, _)| *t == tools && *v == vision && saved == id)
+        {
+            return Some((*visual, *memories));
+        }
+        for visual in ["off", "ask", "always"] {
+            for memories in [false, true] {
+                let id = grant_for(self.profile, tools, vision, visual, memories);
+                if id == saved {
+                    self.verified.push((id, tools, vision, visual, memories));
+                    return Some((visual, memories));
+                }
+            }
+        }
+        None
+    }
 }
 
 pub(super) fn window(ep: &Config) -> u32 {
@@ -76,10 +120,18 @@ pub(super) fn snapshot(ticket: u64, msg: &mut Value) {
         "text",
         "activity",
         "visualToken",
+        "model",
         "contextUsed",
         "contextMax",
+        "contextTurns",
+        "contextQuestions",
+        "contextReported",
+        "contextNotice",
         "compacted",
     ] {
+        if (key.starts_with("context") || key == "compacted") && msg[key].is_null() {
+            continue;
+        }
         live.state[key] = msg[key].clone();
     }
 }
@@ -244,6 +296,18 @@ pub(super) fn advance(s: &Search, v: &Value, item: Value, mut done: Option<Value
     push(state, "accepted", id.clone());
     if let Some(out) = done {
         push(state, "priorTurns", out);
+        // A new queued prompt does not own the preceding request's receipt.
+        for key in [
+            "contextUsed",
+            "contextMax",
+            "contextTurns",
+            "contextQuestions",
+            "contextNotice",
+            "contextReported",
+            "compacted",
+        ] {
+            state[key] = Value::Null;
+        }
         state["q"] = item["q"].clone();
         state["mid"] = id;
         state["mode"] = item["mode"].clone();

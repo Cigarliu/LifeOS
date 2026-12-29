@@ -10,7 +10,7 @@ use std::{
 };
 
 const SIZE: Size = (1920, 1080);
-const REPORT: &str = "LifeOS-066-HEVC.json";
+const REPORT: &str = "LifeOS-067-HEVC.json";
 extern "C" {
     fn trace_init() -> i32;
     fn trace_mark(stage: *const std::ffi::c_char, lane: i32, frame: i32);

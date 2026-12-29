@@ -90,3 +90,409 @@ fn warm_instance_is_clean_and_expires() {
         yo_pool::revoke()
     })
 }
+
+// Drive the shipping profile, launch, persistence and transport paths. The
+// loopback peer chooses actions and replies, but cannot supply the transcript.
+#[test]
+fn visual_permission_changes_preserve_authorized_dialogue_on_the_wire() {
+    let _guard = CONSENT_TEST.lock().unwrap();
+    const GOAL: &str = "请定位校样 J-418 并核查图案";
+    const WAITING: &str = "等允许看图后再核查 S-772";
+    const APPROVED: &str = "我给你授权了 你看看";
+    const OBSERVED: &str = "检查完成 V-906";
+    const WARM: &str = "这次看到了吗";
+    const SEEN: &str = "观察编号 W-367";
+    const MORE: &str = "继续刚才的目标";
+    // Test a change of visual permission alone, then enabling vision and
+    // expanding a text-only, single-screen selection to both displays.
+    for (before, expand) in [("off", false), ("ask", false), ("off", true)] {
+        let mut f = fixture();
+        let root = f.0.path.with_extension("profile");
+        std::fs::create_dir(&root).unwrap();
+        let app = f.1.label("Synthetic".into(), String::new).unwrap();
+        let sample = Sample {
+            m: 0,
+            t: 8100,
+            until: 10100,
+            app,
+            size: (128, 96),
+            hevc: false,
+        };
+        f.1.store(&sample, 8100, None, &field::test_board([1, 2, 3, 4], 0))
+            .unwrap();
+        // Require exactly one real image when a decoder is available.
+        // A missing Windows Server AVC decoder cannot skip the text checks.
+        #[cfg(windows)]
+        let decode = match crate::vision::inspect_source(&f.0.path, 0, 8600, 8100, 640, None) {
+            Ok(_) => true,
+            Err(err) => {
+                #[link(name = "shlwapi")]
+                extern "system" {
+                    fn IsOS(kind: u32) -> i32;
+                }
+                assert!(
+                    unsafe { IsOS(29) } != 0
+                        && (err.contains("0xC00D5212") || err.contains("0x80040154")),
+                    "{err}"
+                );
+                eprintln!("::warning::No AVC decoder on Windows Server. Testing dialogue only.");
+                false
+            }
+        };
+        #[cfg(not(windows))]
+        let decode = std::env::var("LIFEOS_EVAL_FFMPEG").as_deref() == Ok("1");
+        let (ep, server) = provider(
+            true,
+            vec![
+                call("old-lookup", "read_moment", json!({"screen":1, "at":2500})),
+                reply(&format!("{WAITING}【来源:1】")),
+                call("new-view", "inspect_frames", json!({"current":true})),
+                reply(OBSERVED),
+                reply(SEEN),
+                reply("已继续 R-623"),
+                call("limited", "conversation_memory", json!({"back":3})),
+                reply("限定范围内继续"),
+                call("rotated", "conversation_memory", json!({})),
+                reply("新账户"),
+            ],
+        );
+        let save = |vision: bool, visual: &str, key: &str| {
+            reset();
+            let (tx, rx) = std::sync::mpsc::channel();
+            crate::model_config::handle(
+                &root,
+                &json!({
+                    "cmd":"modelSave","enabled":true,"base":ep.profile.base,
+                    "model":ep.profile.model,"key":key,"tools":true,"vision":vision,
+                    "visual":visual,"alwaysChosen":visual=="always",
+                    "confirmText":false,"directTextChosen":true,"context":262144
+                }),
+                move |msg| tx.send(msg).unwrap(),
+            );
+            let saved = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(saved["type"], "modelSaved");
+            assert_eq!(saved["visual"], visual);
+            assert_eq!(saved["confirmText"], false);
+        };
+        let ask = |n: u64, q: &str, limited: bool| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let v = json!({"id":n,"cid":77,"mid":n,"q":q,"askRevision":n,
+                "scope":if limited {"here"} else {"all"},"lane":if limited {0} else {2},
+                "at":if limited {2500} else {8600},"cursorLane":0,
+                "textOnly":limited,"image":false,"consent":false});
+            launch(
+                root.clone(),
+                f.0.path.clone(),
+                v,
+                11000 + n as i64,
+                Arc::new(AtomicU64::new(n)),
+                move |v| {
+                    if v["state"] != "working" {
+                        let _ = tx.send(v);
+                    }
+                },
+            )
+            .unwrap();
+            let out = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(out["state"], "done", "{out}");
+            assert_ne!(out["unsaved"], true);
+            out
+        };
+        save(!expand, before, "key-a");
+        let first = ask(81, GOAL, expand);
+        assert_eq!(first["text"], WAITING);
+        assert_eq!(first["refs"][0]["at"], 2500);
+        save(true, "always", "key-a");
+        let second = ask(82, APPROVED, false);
+        let warm = ask(83, WARM, false);
+        reset(); // No live agent or warm cache survives a cold reopen.
+        let ui = crate::chat_store::handle(&f.0.path, &json!({"op":"load","cid":77})).unwrap();
+        assert_eq!(ui["turns"][0]["q"], GOAL);
+        assert_eq!(ui["turns"][1]["text"], OBSERVED);
+        assert_eq!(ui["turns"][2]["text"], SEEN);
+        let reopened = ask(84, MORE, false);
+        let limited = ask(85, "只用这个范围", true);
+        save(true, "always", "key-b");
+        let rotated = ask(86, "现在呢", false);
+        reset();
+        let calls = server.join().unwrap();
+        f.close();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(calls.len(), 10);
+        assert_eq!(
+            calls[0]["tools"].to_string().contains("inspect_frames"),
+            before == "ask"
+        );
+        assert!(calls[1]["messages"].to_string().contains("ZX42 visible"));
+        assert!(calls[2]["tools"].to_string().contains("inspect_frames"));
+        for (i, count) in [(0, 1), (2, 3), (4, 5), (5, 7)] {
+            let messages = calls[i]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] != "system")
+                .collect::<Vec<_>>();
+            assert_eq!(
+                messages.len(),
+                count,
+                "request {i}, before={before}, expanded={expand}"
+            );
+            for (m, (role, text)) in messages.iter().zip([
+                ("user", GOAL),
+                ("assistant", WAITING),
+                ("user", APPROVED),
+                ("assistant", OBSERVED),
+                ("user", WARM),
+                ("assistant", SEEN),
+                ("user", MORE),
+            ]) {
+                assert_eq!(m["role"], role);
+                assert!(m["content"].to_string().contains(text));
+            }
+            if count > 1 {
+                assert!(messages[1]["content"].to_string().contains("2500"));
+            }
+        }
+        for (i, req) in calls.iter().enumerate().skip(2) {
+            let body = req["messages"].to_string();
+            assert!(!body.contains("old-lookup") && !body.contains("ZX42 visible"));
+            if i != 3 {
+                assert!(!body.contains("image_url") && !body.contains("data:image/"));
+            }
+        }
+        if decode {
+            assert_eq!(second["views"][0]["at"], 8600);
+            assert_eq!(
+                calls[3]["messages"]
+                    .to_string()
+                    .matches("data:image/jpeg;base64,")
+                    .count(),
+                1
+            );
+        }
+        // The indicator and the transcript the provider received must agree.
+        // No usage data is supplied by this SSE fixture.
+        for (i, item) in [&first, &second, &warm, &reopened].iter().enumerate() {
+            assert_eq!(item["contextTurns"], i);
+            assert_eq!(item["contextQuestions"], 0);
+            assert_eq!(item["contextReported"], false);
+            assert_eq!(item["contextMax"], 262144);
+            assert!(item["contextUsed"].as_u64().unwrap() > 0);
+            if i < 3 {
+                assert_eq!(ui["turns"][i]["contextTurns"], i);
+                assert_eq!(ui["turns"][i]["contextUsed"], item["contextUsed"]);
+            }
+        }
+        assert_eq!(limited["contextQuestions"], if expand { 3 } else { 4 });
+        assert!(!string(&limited, "contextNotice").is_empty());
+        assert_eq!(rotated["contextTurns"], 0);
+        assert_eq!(rotated["contextQuestions"], 0);
+        assert!(!string(&rotated, "contextNotice").is_empty());
+        assert!(calls[7]["messages"].to_string().contains("question_only"));
+        for i in [6, 7] {
+            let narrowed = calls[i]["messages"].to_string();
+            assert!(narrowed.contains(GOAL) && narrowed.contains(APPROVED));
+            assert!(
+                !narrowed.contains(OBSERVED)
+                    && !narrowed.contains(SEEN)
+                    && !narrowed.contains("R-623")
+            );
+        }
+        let rotated = format!("{}{}", calls[8]["messages"], calls[9]["messages"]);
+        for old in [
+            GOAL,
+            WAITING,
+            APPROVED,
+            OBSERVED,
+            WARM,
+            SEEN,
+            MORE,
+            "只用这个范围",
+            "限定范围内继续",
+        ] {
+            assert!(!rotated.contains(old));
+        }
+    }
+}
+
+#[test]
+fn occupancy_does_not_fall_back_to_a_zero_reserve_during_tool_chains() {
+    use yoagent::{AgentMessage, CompactionStrategy, Message, Usage};
+    let metrics = yo_context::Metrics::new(&[], 2800, Default::default());
+    let mut cfg = yoagent::context::ContextConfig::from_context_window(262144);
+    cfg.system_prompt_tokens = 0;
+    let prompts = vec![AgentMessage::Llm(Message::user("核对这段对话"))];
+    metrics.mark(&prompts, 0, 0);
+    assert!(!metrics.sample().reported && metrics.sample().used > 2800);
+    metrics.complete(
+        &Usage {
+            input: 3000,
+            output: 100,
+            cache_read: 200,
+            cache_write: 20,
+            ..Default::default()
+        },
+        8,
+    );
+    let _ = metrics.compact(prompts, &cfg);
+    assert!(metrics.sample().reported);
+    assert_eq!(metrics.sample().used, 3320);
+    metrics.complete(
+        &Usage {
+            total_tokens: 1777,
+            ..Default::default()
+        },
+        0,
+    );
+    assert_eq!(metrics.sample().used, 1777);
+    metrics.complete(&Usage::default(), 33);
+    assert!(!metrics.sample().reported && metrics.sample().used >= 2833);
+}
+
+#[test]
+fn compaction_never_sends_a_request_without_the_current_question() {
+    let mut f = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut ep = Endpoint::new(
+        format!("http://{}/v1", listener.local_addr().unwrap()),
+        "small".into(),
+        String::new(),
+    )
+    .unwrap();
+    ep.profile.context = 4096;
+    ep.profile.output = 2048;
+    f.0.deadline = Instant::now() + Duration::from_secs(3);
+    let v = json!({"q":"问".repeat(1500),"consent":true});
+    let problem = run(&f.0, Some(ep), &v, |_| {}).unwrap_err();
+    assert!(problem.contains("上下文空间不足"), "{problem}");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    // The initial request fits. Native hard-budget eviction on the next
+    // turn would keep the tool result but drop this still-unanswered ask.
+    let (mut ep, server) = provider(
+        true,
+        vec![call("find", "search_history", json!({"keyword":"ZX42"}))],
+    );
+    ep.profile.context = 4096;
+    ep.profile.output = 2048;
+    let v = json!({"q":"核".repeat(1340),"consent":true});
+    let problem = run(&f.0, Some(ep), &v, |_| {}).unwrap_err();
+    assert!(problem.contains("上下文空间不足"), "{problem}");
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0]["messages"]
+        .to_string()
+        .contains(v["q"].as_str().unwrap()));
+    f.close();
+}
+
+#[test]
+fn compaction_reserves_only_images_for_the_next_request() {
+    use yoagent::{context::total_tokens, AgentMessage, CompactionStrategy, Message};
+    let f = fixture();
+    let mut ep = Endpoint::new(
+        "https://example.invalid".into(),
+        "vision".into(),
+        String::new(),
+    )
+    .unwrap();
+    ep.profile.vision = true;
+    ep.profile.visual = "always".into();
+    let eyes = sight::Eyes::new(&f.0, &ep, &json!({}));
+    let reserve = eyes.image_reserve();
+    let metrics = yo_context::Metrics::new(&[], 100, reserve.clone());
+    let mut cfg = yoagent::context::ContextConfig::from_context_window(4096);
+    cfg.max_context_tokens = 1000;
+    cfg.system_prompt_tokens = 100;
+    cfg.keep_first = 0;
+    cfg.keep_recent = 1;
+    let messages = vec![
+        AgentMessage::Llm(Message::user("old ".repeat(680))),
+        AgentMessage::Llm(Message::user("刚才的画面")),
+    ];
+    let frame = json!({"lane":0,"at":2500,"start":2000,"app":"Editor"});
+    eyes.queue_for_test(frame.clone(), 150);
+    eyes.queue_for_test(frame, 160);
+    assert_eq!(reserve.tokens(), 310);
+    let trimmed = metrics.compact(messages.clone(), &cfg);
+    metrics.start();
+    assert_eq!(trimmed.last(), messages.last());
+    assert!(total_tokens(&trimmed) + 310 + 100 <= cfg.max_context_tokens);
+    assert_eq!(
+        metrics.sample().used as usize,
+        total_tokens(&trimmed) + 310 + 100
+    );
+    assert_eq!(eyes.take_images(|_, _, _| true).unwrap().len(), 2);
+    assert_eq!(reserve.tokens(), 0);
+    assert_eq!(metrics.compact(messages.clone(), &cfg), messages);
+    metrics.start();
+    assert_eq!(
+        metrics.sample().used as usize,
+        total_tokens(&messages) + 100
+    );
+    f.close();
+}
+
+#[tokio::test]
+async fn compaction_protects_unanswered_prompts_and_their_corrections() {
+    use yoagent::{Message, TurnContext, TurnHook};
+    let prompts = [
+        Message::user("刚才那个").with_timestamp(7),
+        Message::user("更正为副屏").with_timestamp(8),
+        Message::user("继续").with_timestamp(9),
+    ];
+    for (answered, from, blocked) in [
+        (true, 1, false),
+        (true, 2, true),
+        (false, 1, true),
+        (false, 0, false),
+    ] {
+        let focus = yo_context::Focus::default();
+        let ack = focus.begin();
+        ack.send_modify(|p| {
+            p.advance(answered);
+            p.advance(false);
+        });
+        let ctx = TurnContext::new("", &prompts[from..], &[], "tiny").with_run_prompts(&prompts);
+        let _ = focus.before_turn(&ctx).await;
+        assert_eq!(focus.lost_input(), blocked);
+    }
+}
+
+#[test]
+fn length_limited_tool_preamble_does_not_finish_the_question_before_steering() {
+    let _guard = CONSENT_TEST.lock().unwrap();
+    let mut f = fixture();
+    let (mut tool, _) = call("read", "read_moment", json!({"at":2500}));
+    tool["content"] = json!("准备查找");
+    let (mut ep, server) = provider_when_started(
+        true,
+        vec![(json!([tool]), "length"), reply("更正后的答复")],
+        || {
+            assert!(interrupt(
+                &json!({"id":40,"inputId":41,"mode":"steer","q":"补充限定"}),
+                0
+            ))
+        },
+    );
+    ep.profile.confirm_text = false;
+    let mut v = json!({"cid":39,"mid":40,"id":40,"q":"先前任务","scope":"all","lane":0});
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+    session::begin(&v, 0, true);
+    let out = run(&f.0, Some(ep), &v, |_| {}).unwrap();
+    assert!(session::end(0, &mut v).is_empty());
+    let requests = server.join().unwrap();
+    let request = requests[1]["messages"].to_string();
+    assert!(request.contains("先前任务") && request.contains("补充限定"));
+    assert_eq!(v["q"], "先前任务");
+    assert_eq!(v["supplements"][0]["q"], "补充限定");
+    assert!(v["priorTurns"].is_null());
+    assert_eq!(out["contextTurns"], 0);
+    assert_eq!(out["text"], "更正后的答复");
+    reset();
+    f.close();
+}

@@ -5,7 +5,7 @@ echo Close LifeOS in the tray. Real dual desktop test, about 7 minutes. Esc to c
 start "" /wait "%~dp0LifeOS-QA.exe" --coverage
 set "result=%errorlevel%"
 if "%result%"=="0" (
-  start "" "%~dp0LifeOS-066-coverage.html"
+  start "" "%~dp0LifeOS-067-coverage.html"
 ) else (
   echo Test stopped with code %result%. Code 4 means LifeOS is still running.
   echo 5: need two displays. 6: canceled. 7: display error. 8: interrupted capture. 9: report failed.

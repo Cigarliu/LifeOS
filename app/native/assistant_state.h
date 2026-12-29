@@ -32,9 +32,36 @@ struct AskTurn {
     int startLane=0;
     int64_t startPosition=0;
     int64_t at=0,issued=0,revision=0;
-    int64_t used=0,budget=0;
+    // This describes the last request for this message. A count of -1
+    // identifies legacy replies without a transcript receipt.
+    int64_t used=0,budget=0,contextTurns=-1,contextQuestions=0;
+    bool contextReported=false;
+    wstring contextNotice;
+    void readContext(const Json& j){
+        auto window=j["contextMax"].num(),tokens=j["contextUsed"].num();
+        if(window>0&&tokens>0){
+            used=tokens;budget=window;
+            contextReported=j["contextReported"].boolean();
+        }
+        if(auto n=j["contextTurns"].num(-1);n>=0){
+            contextTurns=n;
+            contextQuestions=std::max<int64_t>(0,j["contextQuestions"].num());
+            contextNotice=wide(j["contextNotice"].str());
+        }
+        compacted=j["compacted"].boolean(compacted);
+    }
+    double percent()const{return budget>0?std::min(100.,100.*used/budget):0;}
+    wstring usageLabel()const{
+        const auto p=percent();
+        if(p<.1)return L"<0.1%";
+        auto tenth=int(std::round(p*10));
+        wstring label=contextReported?L"":L"≈";
+        label+=std::to_wstring(tenth/10);
+        if(tenth%10)label+=L"."+std::to_wstring(tenth%10);
+        return label+L"%";
+    }
     vector<Result> refs;
-    bool follow=false,done=false,image=false,searched=false,canRemember=false;
+    bool follow=false,done=false,image=false,searched=false,canRemember=false,unsaved=false;
     bool compacted=false,expanded=false,remeasure=true;
     float height=0;
 };
@@ -54,9 +81,11 @@ int64_t chatRemove=0,chatEdit=0,chatProposal=0;
 int imageLane=0;
 int64_t imageAt=0;
 bool chatNearbyText=false,chatImage=false,chatOpen=false,chatAttached=false;
+// Read back the saved policy, never the unsaved dropdown in settings.
+string chatVisualPolicy;
 int chatMenuScroll=0,chatMenuLimit=0;
 bool chatDebounce=false,chatTail=false,chatMore=false,chatListedMore=false,chatLoaded=false,chatNewer=false;
-int64_t chatBefore=0,chatResume=0,chatEditCid=0;
+int64_t chatBefore=0,chatResume=0,chatEditCid=0,chatLoadCid=0,chatRestoreRequest=0;
 string chatParent;
 string chatPop,chatState,chatPayload;
 wstring chatDraft,chatFind,chatLoadedDraft;
@@ -76,6 +105,30 @@ bool chatEditing() const{return chatOpen&&!large&&sheet=="-"&&chatPop.empty()&&c
 bool asking() const{return chatState=="working"||chatState=="confirm";}
 bool needsModel() const{return providerLoaded&&configuredModel.empty();}
 AskTurn* turn(){return chatIndex<0||chats[chatIndex].empty()?nullptr:&chats[chatIndex].back();}
+bool restoringChat() const{return chatState=="loadError"||(chatLoad&&(chatIndex<0||chats[chatIndex].empty()));}
+bool canChangePinMode() const{
+    return chatEditing()&&!asking()&&!restoringChat()&&chatAttached&&!chatImage&&
+        historyTools&&visionEnabled&&(chatVisualPolicy=="ask"||chatVisualPolicy=="always");
+}
+const AskTurn* chatMeter()const{
+    // Older pages may not contain the latest answer. Never present their
+    // numbers as current or show future turns when editing an earlier one.
+    if(chatIndex<0||(chatNewer&&!chatEdit))return nullptr;
+    const auto& rows=chats[chatIndex];
+    auto end=rows.end();
+    if(chatEdit){
+        end=std::find_if(rows.begin(),end,[&](const auto& row){return row.mid==chatEdit;});
+        if(end==rows.end())return nullptr;
+    }
+    // A pending first event may not have any usage data yet. The branch
+    // parent is the preceding completed answer, never a failed request.
+    while(end!=rows.begin()){
+        const auto& t=*--end;
+        if(t.budget>0&&(!chatEdit||t.done))return &t;
+        if(t.done)break;
+    }
+    return nullptr;
+}
 AskTurn* chatTurn(int64_t mid){
     if(chatIndex>=0)for(auto& t:chats[chatIndex])if(t.mid==mid)return &t;
     return nullptr;
@@ -90,7 +143,7 @@ void readEvidence(AskTurn& t,const Json& j);
 void readChatStore(const Json& j);
 void chatFetch(int64_t cid=0,int64_t seek=0,int direction=0);
 void chatBrowse(bool more=false);
-void saveDraft();
+void saveDraft(bool leaving=false);
 void resetChat();
 void suspendAsk();
 int64_t nextChatKey();

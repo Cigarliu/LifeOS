@@ -45,6 +45,7 @@ void Model::providerMessage(const Json& j){
             historyTools!=tools||visionEnabled!=vision||!providerLoaded)++configRevision;
         providerLoaded=true;providerReadFailed=false;
         visionEnabled=vision;historyTools=tools;directTextEnabled=enabled&&!j["confirmText"].boolean(true);
+        chatVisualPolicy=vision&&tools?j["visual"].str():string{};
         configuredBase=std::move(base);configuredModel=std::move(name);
         if(chatState=="setup"&&!needsModel())chatState.clear();
         if(!visionEnabled)chatImage=false;

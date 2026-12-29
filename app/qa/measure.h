@@ -296,13 +296,13 @@ struct Session {
         info("Video Decode 峰值",gpuPeak.decode,"%");info("Video Processing 峰值",gpuPeak.processing,"%");
         info("3D 峰值",gpuPeak.gpu3d,"%");info("Copy 峰值",gpuPeak.copy,"%");
         row("便携正式版体积",size,"B","≤ 10,485,760",size>0,size<=10*1024*1024,0);
-        std::ofstream file(stress?"LifeOS-066-stress.html":"LifeOS-066-results.html",std::ios::trunc|std::ios::binary);
+        std::ofstream file(stress?"LifeOS-067-stress.html":"LifeOS-067-results.html",std::ios::trunc|std::ios::binary);
         file<<R"HTML(<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LifeOS 0.6.6 · 双屏回放</title><style>
+<title>LifeOS 0.6.7 · 双屏回放</title><style>
 body{margin:0 auto;max-width:850px;padding:44px 4vw;background:#f2f5fa;color:#18273d;font:15px/1.7 "Segoe UI","Microsoft YaHei",sans-serif}
 h1{font-size:30px;letter-spacing:-.6px;margin:12px 0}small,p,details{color:#50647e}table{border-collapse:collapse;width:100%;background:white;border-radius:13px;overflow:hidden;font-variant-numeric:tabular-nums}
 td,th{padding:10px 14px;text-align:right;border-bottom:1px solid #e7edf5}th{background:#233655;color:#fff}td:first-child,th:first-child{text-align:left}.ok{color:#007658}.na{color:#935909}.bad{color:#c23924}summary{cursor:pointer;margin-top:22px}details{overflow-wrap:anywhere}
-</style><small>LifeOS 0.6.6　/　Windows 原生回放　/　只读实测</small><h1>双屏回放表现</h1>)HTML";
+</style><small>LifeOS 0.6.7　/　Windows 原生回放　/　只读实测</small><h1>双屏回放表现</h1>)HTML";
         file<<(stress?"<p>隔离压力测试 · 合成 1080p AVC 双轨，每屏 930 帧，重复短 GOP。未读取个人历史。</p>":"<p>个人历史 · 最长连续双屏片段，只读播放。</p>");
         file<<"<b>"<<reason<<" · "<<(fail?"存在未达标项":missing?"仍有指标待验证":"本页性能门槛已通过")
             <<"</b><p>"<<pass<<" 项通过　"<<fail<<" 项未通过　"<<missing<<" 项待验证</p>"

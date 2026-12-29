@@ -160,6 +160,10 @@ static void qaStep(){
             auto reply=[&](const string& data){
                 configuration("{\"type\":\"ask\",\"id\":"+std::to_string(model.chatId)+","+data+"}");
             };
+            surface.native();
+            ensure(model.restoringChat()&&!hasHit("ask/send"),"restoration blocks submission into an empty session");
+            configuration("{\"type\":\"chatStore\",\"op\":\"load\",\"request\":"+std::to_string(model.chatLoad)+
+                R"(,"cid":0,"turns":[]})");
             configuration(R"({"type":"modelConfig","enabled":false})");snap("ask-setup");
             ensure(hasHit("prefs")&&hasHit("ask/local")&&!hasHit("cfg/open")&&!hasHit("ask/send"),"setup links only to general settings and local search");
             configuration(R"({"type":"modelConfig","enabled":true,"base":"https://example.invalid/v1","model":"验收样例","tools":true})");
@@ -173,9 +177,17 @@ static void qaStep(){
             snap("ask-greeting");
             ensure(hasHit("ask/copy")&&!hasHit("ask/trace")&&!hasHit("ask/ref0")&&!hasHit("ask/suggest0"),"plain answer without search traces or suggestions");
             model.act("ask/new");model.setDraft(L"刚才在哪看到 needle？");model.act("ask/send");
-            reply(R"("state":"confirm","model":"验收样例","canRemember":true,"text":"将问题发往 https://example.invalid。模型可按需读取授权范围内最多 12 条应用和文字摘录。不发送截图。是否继续？")");
+            reply(R"("state":"confirm","model":"验收样例","canRemember":true,"text":"将问题发往 https://example.invalid。可查范围内的应用及最多 12 条记录。不发送截图。")");
             ensure(model.chatState=="confirm","Ask explicit permission");snap("ask-permission");
             ensure(hasHit("ask/remember")&&hasHit("ask/allow")&&hasHit("ask/stop"),"distinct choices for text");
+            {
+                auto& turn=*model.turn();
+                auto full=turn.height;
+                auto name=std::exchange(turn.provider,wstring{});
+                turn.remeasure=true;surface.native();
+                ensure(name==L"验收样例"&&full>=turn.height+23,"confirmation reserves a line for the receiving model");
+                turn.provider=std::move(name);turn.remeasure=true;
+            }
             model.act("ask/remember");
             reply(R"("state":"working","text":"正在查找历史","partial":"","activity":["检索文字   needle"] )");
             snap("ask-wait");
@@ -193,7 +205,8 @@ static void qaStep(){
                 model.act("ask/new");
                 auto respond=[&](const wchar_t* question,const string& answer){
                     model.setDraft(question);model.act("ask/send");
-                    reply("\"state\":\"done\",\"text\":"+quote(answer)+",\"contextUsed\":3850,\"contextMax\":16384");
+                    reply("\"state\":\"done\",\"text\":"+quote(answer)+",\"contextUsed\":3850,\"contextMax\":16384,\"contextReported\":true,\"contextTurns\":"+
+                        std::to_string(model.chats[0].size()-1));
                 };
                 respond(L"把记录整理成一句话","已从今天的讨论中找到**两项决定**。");
                 auto firstKey=std::to_string(model.turn()->mid);
@@ -201,6 +214,36 @@ static void qaStep(){
                 snap("ask-thread");
                 ensure(hasHit("ask/at/"+firstKey+"/copy")&&hasHit("ask/copy")&&hasHit("ask/context")&&
                     !hasHit("ask/prev")&&!hasHit("ask/next"),"two complete turns share one scrollable view");
+                model.act("ask/context");surface.native();
+                ensure(model.chatPop=="context"&&hasHit("ask/dismiss")&&model.chatMeter()->contextTurns==1&&
+                    model.chatMeter()->usageLabel()==L"23.5%","read the context receipt on a completed answer");
+                model.act("ask/dismiss");
+                {
+                    auto thread=model;
+                    model.setDraft(L"第二项呢？");model.act("ask/send");
+                    reply(R"("state":"done","text":"还需要核对原始记录。","contextUsed":3120,"contextMax":262144,"contextTurns":1,"contextQuestions":1,"contextNotice":"范围或权限收窄，部分轮次仅含提问")");
+                    model.act("ask/attach");model.act("ask/pin");
+                    model.setDraft(L"请结合附近文字，\n按时间列出相关决定。\n标注各自的出处，\n找不到的请注明。");
+                    model.act("ask/context");snap("ask-context");
+                    auto bounds=[](const string& id){
+                        auto it=std::find_if(surface.hits.begin(),surface.hits.end(),[&](const auto& h){return h.id==id;});
+                        ensure(it!=surface.hits.end(),"missing context control "+id);
+                        return it->r;
+                    };
+                    ensure(surface.askEdit().extra==63.f&&bounds("ask/inert").bottom<bounds("ask/detach").top&&
+                        bounds("ask/context").right<bounds("ask/send").left,"context clears multiline input and attachment");
+                    model.act("ask/dismiss");model.act("ask/send");
+                    model.toast.clear();
+                    reply(R"("state":"done","cid":999,"text":"其他对话","unsaved":true)");
+                    ensure(model.asking()&&model.toast.empty(),"foreign save failure leaves the active conversation alone");
+                    reply(R"("state":"done","text":"有一项待核对。","unsaved":true,"contextTurns":1,"contextNotice":"部分来源已过期，已省略对应答复")");
+                    ensure(model.turn()->unsaved&&model.turn()->contextNotice==L"部分来源已过期，已省略对应答复",
+                        "save failure preserves the scope notice");
+                    model.act("ask/edit");model.act("ask/attach");model.act("ask/pin");
+                    model.act("ask/context");surface.native();
+                    ensure(bounds("ask/inert").bottom<bounds("ask/editCancel").top,"context clears the branch banner");
+                    model=std::move(thread);
+                }
                 model.act("ask/at/"+firstKey+"/edit");snap("ask-branch");
                 ensure(hasHit("ask/editCancel")&&model.chatDraft==L"把记录整理成一句话","inline branch composer");
                 model.act("ask/editCancel");
@@ -217,13 +260,14 @@ static void qaStep(){
                 model.setDraft(L"按时间倒序排列");model.act("ask/steer");
                 ensure(model.chatPending.size()==1,"input visible immediately");
                 auto correction=std::to_string(model.chatPending.front().inputId);
-                reply("\"state\":\"working\",\"text\":\"正在整理回答\",\"accepted\":["+correction+
+                reply("\"state\":\"working\",\"contextUsed\":3120,\"contextMax\":262144,\"contextTurns\":14,\"text\":\"正在整理回答\",\"accepted\":["+correction+
                     "],\"supplements\":[{\"inputId\":"+correction+R"(,"mode":"steer","q":"按时间倒序排列"}],"partial":"稍晚的一项是保留原始资料。")");
                 model.setDraft(L"哪些内容还要确认？");model.act("ask/queue");
                 ensure(model.turn()->supplements.size()==1&&model.chatPending.size()==1&&
                     model.chatPending[0].mode=="follow","correction and queued follow-up remain distinct");
                 model.setDraft(L"请列出对应的时间");snap("ask-steer");
-                ensure(hasHit("ask/stop")&&hasHit("ask/steer")&&hasHit("ask/queue"),"generation controls coexist");
+                ensure(hasHit("ask/stop")&&hasHit("ask/steer")&&hasHit("ask/queue")&&hasHit("ask/context"),
+                    "generation controls and current context coexist");
                 model=std::move(prior);
             }
             model.act("ask/history");
@@ -273,13 +317,13 @@ static void qaStep(){
             auto lines=surface.askEdit();
             ensure(lines.extra==63.f&&lines.offset>=20,"multiline input scrolls beyond four lines");
             model.setDraft(L"帮我看一下这张图");model.act("ask/send");
-            reply(R"("state":"confirm","model":"验收样例","canRemember":false,"text":"将问题和所选屏幕的一张完整画面发往 https://example.invalid。多轮工具调用可能重发这张图。是否继续？")");
+            reply(R"("state":"confirm","model":"example-vision","canRemember":false,"text":"将问题发往 https://example.invalid。可查范围内的应用及最多 12 条记录。将发送屏幕 1 在 12月28日 15:10:00 的一张完整画面。多轮工具调用可能重发这张图。")");
             snap("ask-image-permission");
             ensure(!hasHit("ask/remember")&&hasHit("ask/allow")&&hasHit("ask/stop"),"image has no persistent approval");
             model.act("ask/stop");
             ensure(model.chatEditing()&&model.chatDraft==L"帮我看一下这张图","decline returns to editable draft");
             model.setDraft(L"这里是什么？");model.act("ask/send");
-            reply(R"("state":"confirm","visualToken":44,"text":"模型想查看主屏 12月28日 15:10:00 的画面。允许后，本轮可向 https://example.invalid 发送双屏范围内最多 6 张历史画面或局部。")");
+            reply(R"("state":"confirm","model":"example-vision","visualToken":44,"text":"模型想查看主屏 12月28日 15:10:00 的画面。允许后，本轮可向 https://example.invalid 发送双屏范围内最多 6 张历史画面或局部。")");
             snap("ask-visual-permission");
             ensure(hasHit("ask/see")&&hasHit("ask/skipVision")&&!hasHit("ask/allow")&&!hasHit("ask/remember"),"only this turn or text only");
             model.act("ask/skipVision");ensure(model.chatState=="working"&&!model.turn()->visualToken,"continue without pixels");model.act("ask/stop");

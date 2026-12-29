@@ -14,12 +14,13 @@ settings picker hotkey days warning search filter result text screens jump code 
 conflict typed welcome compatible diag privacy gap wide portrait hover highlight highlight-open scroll diag-bottom
 ask-setup ask-empty ask-greeting ask-permission ask-answer ask-history ask-desktop ask-settings model-editor model-direct model-list model-effort ask-image ask-image-permission
 ask-rich ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
-ask-thread ask-branch ask-scrolled ask-steer model-memory""".split()
+ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory""".split()
 
 # Region in the reference canvas, minimum pixels of high contrast foreground.
 # Labels, keycaps and dividers can shift a few pixels depending on installed fonts.
 INK = {
     "model-memory": (420, 130, 1017, 766, 1400),
+    "ask-context": (950, 160, 1350, 747, 550),
     "ask-thread": (950, 145, 1350, 599, 540),
     "ask-branch": (950, 603, 1350, 747, 340),
     "ask-scrolled": (950, 145, 1350, 599, 620),
@@ -190,6 +191,7 @@ def main(root):
         ("model-editor","model-visual",(423,500,708,715),560),
         ("model-editor","model-quality",(730,440,1017,715),620),
         ("model-editor", "model-memory", (423, 132, 1017, 640), 5000),
+        ("ask-thread", "ask-context", (950, 260, 1350, 747), 1600),
         ("ask-thread", "ask-branch", (950, 600, 1350, 746), 970),
         ("ask-thread", "ask-scrolled", (950, 170, 1350, 560), 1800),
         ("ask-scrolled", "ask-steer", (950, 614, 1350, 747), 860),
@@ -222,12 +224,12 @@ def main(root):
                 problems.append(f"{b}: no meaningful control change from {a}, {changed} pixels")
     data = {"screens": evidence, "changed_pixels": changes, "failures": problems}
     (root/"visual-checks.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
-    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.6.6 · Native QA</title>
+    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.6.7 · Native QA</title>
     <style>body{font:15px 'Segoe UI',sans-serif;margin:4%;color:#182744;background:#f5f8ff}
     main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:24px}
     a{color:inherit;text-decoration:none}img{display:block;width:100%;border-radius:12px;margin-bottom:8px}
     pre{color:#923d25;white-space:pre-wrap}</style>
-    <h1>LifeOS 0.6.6 · 原生回溯</h1>
+    <h1>LifeOS 0.6.7 · 原生回溯</h1>
     <p>使用两路 128 × 96 合成 AVC 录像，检查画面比例、双屏区分、文字对比度及控件状态变化。点击图片查看原图。</p>
     <p>这项检查不计算 SSIM。界面一致性、动态过渡与真实历史性能仍需单独验收。</p>"""
     html += "<pre>" + escape("\n".join(problems)) + "</pre><main>" + "".join(cards) + "</main>"
