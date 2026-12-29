@@ -165,6 +165,18 @@ struct Model {
     float hoverX=0;
     bool shortHistory() const{return last-first<600000;}
     bool haveFrames() const{return earlier||later||!runs[0].empty()||!runs[1].empty();}
+    enum class DayState { Empty, Unknown, Recorded };
+    DayState calendarDay(int64_t a,int64_t b)const{
+        if(a<0||b<=a||!haveFrames()||b<=first||a>last)return DayState::Empty;
+        for(const auto& line:runs){
+            auto j=std::lower_bound(line.begin(),line.end(),a,[](const Segment& v,int64_t t){return v.b<=t;});
+            if(j!=line.end()&&j->a<b)return DayState::Recorded;
+        }
+        // Only the current timeline window has been read. A day outside it
+        // is still navigable, but we must not claim it contains a recording.
+        if((earlier&&a<windowStart)||(later&&b>windowEnd))return DayState::Unknown;
+        return DayState::Empty;
+    }
     void clearSearch();
     void selectResult(int i);
     void copy(const wstring& text);

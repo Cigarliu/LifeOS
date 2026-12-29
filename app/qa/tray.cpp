@@ -95,6 +95,7 @@ extern "C" int test_shortcuts(){
     if(g.accept(0,15600,15600)||!g.accept(0,15900,15900))return 6;
     if(!g.accept(0,0x100000100ULL,0xFF))return 7;
     if(valid('A')||valid(0x37B)||valid(0x120)||valid(0x842))return 8;
+    if(valid(0x24A)||!valid(0x34A)||label(0x34A)!=L"Ctrl + Alt + J")return 25;
     if(!valid(0x77A)||label(0x77A)!=L"Ctrl + Alt + Shift + F11")return 9;
     for(UINT k=VK_F1;k<=VK_F24;++k)if(valid(0x300|k)!=(k!=VK_F12))return 20;
     for(UINT k=VK_NUMPAD0;k<=VK_DIVIDE;++k)if(!valid(0x300|k))return 21;

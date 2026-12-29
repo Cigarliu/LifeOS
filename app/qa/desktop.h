@@ -164,6 +164,10 @@ static void qaStep(){
             ensure(hasHit("prefs")&&hasHit("ask/local")&&!hasHit("cfg/open")&&!hasHit("ask/send"),"setup links only to general settings and local search");
             configuration(R"({"type":"modelConfig","enabled":true,"base":"https://example.invalid/v1","model":"验收样例","tools":true})");
             snap("ask-empty");ensure(!hasHit("cfg/open")&&hasHit("ask/send"),"configured conversation without editor shortcut");
+            ensure(hasHit("ask/attach")&&hasHit("ask/scope")&&!hasHit("ask/image"),"single entry for attachments");
+            model.act("ask/attach");surface.native();
+            ensure(hasHit("ask/pin")&&!hasHit("ask/image0")&&!hasHit("ask/image1"),"text profile has no image actions");
+            model.act("ask/dismiss");
             model.setDraft(L"你好");model.act("ask/send");
             reply(R"("state":"done","model":"验收样例","text":"你好！今天想聊点什么？","searched":false,"searches":0,"image":false)");
             snap("ask-greeting");
@@ -173,6 +177,14 @@ static void qaStep(){
             ensure(model.chatState=="confirm","Ask explicit permission");snap("ask-permission");
             ensure(hasHit("ask/remember")&&hasHit("ask/allow")&&hasHit("ask/stop"),"distinct choices for text");
             model.act("ask/remember");
+            reply(R"("state":"working","text":"正在查找历史","partial":"","activity":["检索文字   needle"] )");
+            snap("ask-wait");
+            ensure(model.askPulsing()==intro::motion&&hasHit("ask/trace")&&hasHit("ask/stop"),"visible stream indicator follows motion preferences");
+            model.act("ask/trace");
+            reply(R"("state":"working","text":"正在回答","partial":"**找到了**一条记录。","activity":["检索文字   needle  ·  1 个结果  ·  36 ms","读取画面文字  ·  8 ms"])");
+            snap("ask-stream");
+            ensure(model.chatTrace&&model.turn()->answer==L"**找到了**一条记录。","stream preserves disclosure");
+            model.act("ask/trace");
             reply("\"state\":\"done\",\"model\":\"验收样例\",\"text\":\"在记事本里找到了 needle。点击下方时刻可以回到原画面。\",\"searched\":true,\"searches\":2,\"keyword\":\"needle\",\"refs\":[{\"lane\":0,\"at\":"+std::to_string(model.pos)+",\"app\":\"notepad\",\"text\":\"验收记录 · needle\"}]");
             ensure(model.turn()&&model.turn()->refs.size()==1,"Ask source");snap("ask-answer");
             ensure(hasHit("ask/ref0")&&hasHit("ask/trace")&&!hasHit("cfg/open"),"clickable source after tool use");
@@ -183,14 +195,29 @@ static void qaStep(){
             configuration(R"({"type":"modelConfig","enabled":true,"base":"https://example.invalid/v1","model":"example-vision","hasKey":true,"tools":true,"vision":true,"thinking":true,"effort":"high","context":262144,"output":65536})");
             ensure(model.provider.input[1].empty(),"no saved key in screenshot");
             snap("model-editor");
-            ensure(hasHit("cfg/enabled")&&hasHit("cfg/confirmText"),"independent model and confirmation switches");
+            ensure(hasHit("cfg/soul"),"personal style in model settings");
+            model.act("cfg/soul");replaceQuery(L"用中文回答，先给结论和可信时间。\r\n\r\n我提出技术判断时，请直接指出问题。\n信息不足时，说明还缺哪些证据。");
+            ensure(model.provider.soulPage&&model.provider.input[5].find(L'\r')==wstring::npos,"multiline prompt normalization");
+            snap("model-soul");
+            ensure(hasHit("cfg/soulReset")&&hasHit("cfg/field5")&&!hasHit("cfg/test"),"no covered controls");
+            model.act("cfg/soulDone");model.act("cfg/soul");model.act("cfg/soulReset");
+            ensure(model.provider.input[5].empty(),"reset to empty");
+            model.act("esc");ensure(!model.provider.input[5].empty()&&!model.provider.soulPage,"cancel keeps prior style");
+            surface.native();ensure(hasHit("cfg/enabled")&&hasHit("cfg/confirmText"),"independent model and confirmation switches");
             model.act("cfg/confirmText");snap("model-direct");
             ensure(model.provider.enabled&&!model.provider.confirmText&&model.provider.directTextChosen,"text direct mode keeps Ask enabled");
             model.act("cfg/list");
             configuration("{\"type\":\"modelResult\",\"id\":"+std::to_string(model.providerId)+",\"ok\":true,\"models\":[\"example-local\",\"example-vision\",\"example-tools\"]}");
             snap("model-list");model.act("cfg/choice1");
             model.act("cfg/effort");snap("model-effort");model.act("esc");model.act("esc");model.act("esc");
-            model.act("ask/image");ensure(model.chatImage,"explicit attachment");snap("ask-image");
+            model.act("ask/attach");snap("ask-attachments");
+            ensure(hasHit("ask/image0")&&hasHit("ask/pin")&&!model.chatImage,"chooser requires explicit screen");
+            model.act("ask/image0");ensure(model.chatImage,"explicit attachment");snap("ask-image");
+            ensure(hasHit("ask/detach")&&!hasHit("ask/scope")&&!hasHit("ask/image"),"pinned scope with inline removal");
+            model.setDraft(L"帮我核对截图中的报错。\n先确认出错的模块，再列出建议的排查顺序。\n保留日志原文。\n如果无法确认，请指出还需要什么信息。\n请用中文回答。");
+            snap("ask-multiline");
+            auto lines=surface.askEdit();
+            ensure(lines.extra==63.f&&lines.offset>=20,"multiline input scrolls beyond four lines");
             model.setDraft(L"帮我看一下这张图");model.act("ask/send");
             reply(R"("state":"confirm","model":"验收样例","canRemember":false,"text":"将问题和所选屏幕的一张完整画面发往 https://example.invalid。多轮工具调用可能重发这张图。是否继续？")");
             snap("ask-image-permission");
@@ -202,6 +229,10 @@ static void qaStep(){
         }
         auto original=model;model.sheet="text";model.ocrText=L"needle";snap("text");
         model.sheet="welcome";snap("welcome");model.act("mode2");snap("compatible");
+        model.keys[0]=0x34a;model.failed[0]=false;model.failed[1]=true;
+        ensure(surface.customWelcomeKeys()&&surface.registeredChord(0)==L"Ctrl + Alt + J"&&
+               surface.registeredChord(1)==L"未注册","custom and unavailable chords on welcome");
+        surface.native();
         model=original;model.pos=model.last+5000;snap("gap");model=std::move(original);
         act("search");model.query=L"验收报告";model.caret=4;model.find(true);repaint();break;}
     case 10:{

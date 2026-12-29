@@ -1,6 +1,13 @@
 // Embedded in Model. The host returns hasKey, never the stored secret.
 struct ProviderEdit {
-    std::array<wstring,5> input{{L"",L"",L"",L"32768",L"2048"}};
+    std::array<wstring,6> input{{L"",L"",L"",L"32768",L"2048",L""}};
+    bool soulPage=false,soulEdited=false,soulFollow=true;
+    int soulScroll=0,soulLimit=0;
+    wstring originalSoul;
+    void resetSoul(){
+        if(!input[5].empty())note(L"目标已变更，原有灵魂设定不会发送给新模型。");
+        input[5].clear();originalSoul.clear();soulEdited=false;soulScroll=0;
+    }
     bool enabled=false,hasKey=false,clearKey=false,showKey=false;
     bool confirmText=true,directTextChosen=false;
     bool tools=true,vision=false,thinking=false,env=false;

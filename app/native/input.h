@@ -32,16 +32,30 @@ static void replaceQuery(wstring text){
     auto& s=model.editBuffer();
     if(model.editingProvider()){
         auto field=model.provider.field;
-        if(field>=3&&text.find_first_not_of(L"0123456789")!=wstring::npos)return;
+        if((field==3||field==4)&&text.find_first_not_of(L"0123456789")!=wstring::npos)return;
         if(field<3)while(!text.empty()&&text.back()<L' ')text.pop_back();
     }
     if(model.selecting){s.clear();model.selecting=false;model.caret=0;}
     auto begin=model.caret=std::min(model.caret,s.size());
-    size_t cap=model.editingProvider()?(model.provider.field>=3?7:4096):model.chatEditing()?400:256;
+    const bool multiline=model.chatEditing()||(model.editingProvider()&&model.provider.field==5);
+    if(multiline){
+        // Accept CRLF and LF from the clipboard as one visual line break.
+        size_t out=0;
+        for(size_t i=0;i<text.size();++i){
+            auto c=text[i];
+            if(c==L'\r'){
+                if(i+1<text.size()&&text[i+1]==L'\n')++i;
+                c=L'\n';
+            }
+            text[out++]=c;
+        }
+        text.resize(out);
+    }
+    size_t cap=model.editingProvider()?(model.provider.field==5?2000:model.provider.field>=3?7:4096):model.chatEditing()?400:256;
     size_t space=s.size()>=cap?0:cap-s.size();
     if(text.size()>space)text.resize(space);
     if(!text.empty()&&highUnit(text.back()))text.pop_back();
-    for(auto& c:text)if(c<L' ')c=L' ';
+    for(auto& c:text)if(c<L' '&&!(multiline&&c==L'\n'))c=L' ';
     s.insert(begin,text);model.caret+=text.size();
     model.composition.clear();model.appsOpen=false;
     if(model.editingProvider())model.providerChanged();else if(!model.chatEditing())model.find();
@@ -67,8 +81,16 @@ static void imePosition(HWND w){
         const auto k=model.editingProvider()?model.provider.field:-1;
         const float pad=k>=0?12.f:0.f;
         const float inset=k==1||k==2?46.f:15.f;
-        const float x=std::min(h.r.right-inset,h.r.left+pad+surface.measure(text,14));
-        POINT p{LONG((x-surface.left)*surface.scale),LONG((h.r.bottom-surface.top)*surface.scale)};
+        float x=k==5?0:std::min(h.r.right-inset,h.r.left+pad+surface.measure(text,14)),y=h.r.bottom;
+        if(k==5){
+            auto editor=surface.soulEdit();
+            x=editor.px+editor.x;y=editor.py+editor.y-model.provider.soulScroll+23;
+        }
+        if(model.chatEditing()){
+            const auto edit=surface.askEdit();
+            x=h.r.left+edit.x;y=model.chatBottom-99-edit.extra+31+edit.y-edit.offset;
+        }
+        POINT p{LONG((x-surface.left)*surface.scale),LONG((y-surface.top)*surface.scale)};
         if(auto im=ImmGetContext(w)){
             COMPOSITIONFORM f{};f.dwStyle=CFS_POINT;f.ptCurrentPos=p;
             ImmSetCompositionWindow(im,&f);
@@ -101,8 +123,21 @@ static bool queryIME(HWND w,UINT msg,LPARAM flags){
 }
 static void keyFocus(bool reverse){
     vector<string> options;
-    for(const auto& h:surface.hits)if(!h.id.empty()&&!h.id.starts_with("video"))options.push_back(h.id);
+    const bool chat=model.chatOpen&&!model.large&&model.sheet=="-";
+    bool overlay=chat&&!model.chatPop.empty();
+    for(const auto& h:surface.hits){
+        if(h.id.empty()||h.id=="ask/inert"||h.id.starts_with("video"))continue;
+        if(chat){
+            if(overlay){
+                if(h.id=="ask/dismiss")overlay=false;
+                continue;
+            }
+            if(!h.id.starts_with("ask/")&&h.id!="prefs")continue;
+        }
+        options.push_back(h.id);
+    }
     if(options.empty())return;
+    if(chat&&model.focus.empty()&&model.chatEditing())model.focus="ask/input";
     auto i=std::find(options.begin(),options.end(),model.focus);
     if(i==options.end())model.focus=reverse?options.back():options.front();
     else model.focus=options[(size_t(i-options.begin())+(reverse?options.size()-1:1))%options.size()];
@@ -110,6 +145,23 @@ static void keyFocus(bool reverse){
         const auto& f=model.focus;
         model.field=(f=="t0"||f=="t1"||f=="t2")?f[1]-'0':-1;
         model.digits=0;
+    }
+}
+static void scrollAsk(int delta){
+    if(model.chatPop.empty()){
+        model.chatScroll=std::clamp(model.chatScroll+delta,0,model.chatLimit);
+        model.chatTail=model.chatScroll>=model.chatLimit;
+    }else if(model.chatPop!="scope"&&model.chatPop!="attach")
+        model.chatMenuScroll=std::clamp(model.chatMenuScroll+delta,0,model.chatMenuLimit);
+}
+static void positionAskCaret(const Surface::AskEdit& edit,float x,float y){
+    auto& text=model.chatDraft;
+    model.selecting=false;
+    if(!edit.lines||text.empty()){model.caret=0;return;}
+    BOOL trailing=0,inside=0;DWRITE_HIT_TEST_METRICS hit{};
+    if(SUCCEEDED(edit.lines->HitTestPoint(std::max(0.f,x),y,&trailing,&inside,&hit))){
+        model.caret=std::min<size_t>(text.size(),hit.textPosition+(trailing?hit.length:0));
+        if(model.caret<text.size()&&model.caret&&lowUnit(text[model.caret]))--model.caret;
     }
 }
 // Keep drag updates and long jumps immediate. Mouse-wheel and segment
@@ -143,7 +195,10 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         model.composition.clear();return true;
     }
     if(wp==VK_PROCESSKEY||!model.composition.empty())return false;
-    if(wp==VK_ESCAPE){if(!repeat)model.act("esc");return true;}
+    if(wp==VK_ESCAPE){
+        if(!repeat)model.act(model.chatOpen&&model.sheet=="-"&&!model.large&&!model.chatPop.empty()?"ask/dismiss":"esc");
+        return true;
+    }
     if(model.picker!="-"){
         int count=model.picker=="backend"?3:model.picker=="range"?6:model.picker=="days"?model.dayCount:model.capacityCount;
         if(wp==VK_UP||wp==VK_DOWN)model.option=(model.option+count+(wp==VK_UP?-1:1))%count;
@@ -166,7 +221,7 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             else if(wp==VK_TAB)c.popup.clear();
             return true;
         }
-        if(ctrl&&wp==VK_RETURN){if(!repeat)model.act("cfg/save");return true;}
+        if(ctrl&&wp==VK_RETURN){if(!repeat)model.act(c.soulPage?"cfg/soulDone":"cfg/save");return true;}
         if(wp==VK_TAB){
             keyFocus(shift);
             if(model.focus.starts_with("cfg/field"))model.providerFocus(itemIndex(model.focus,9));
@@ -176,6 +231,15 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         if(!model.editingProvider()){
             if((wp==VK_RETURN||wp==VK_SPACE)&&!repeat&&!model.focus.empty())model.act(model.focus);
             return true;
+        }
+        if(c.soulPage){
+            c.soulFollow=true;
+            if(wp==VK_RETURN){if(!repeat)replaceQuery(L"\n");return true;}
+            if(wp==VK_UP||wp==VK_DOWN||wp==VK_PRIOR||wp==VK_NEXT){
+                const auto e=surface.soulEdit();
+                float dy=(wp==VK_PRIOR||wp==VK_NEXT)?336.f:24.f;
+                surface.placeSoulCaret(e.x,e.y+12+((wp==VK_PRIOR||wp==VK_UP)?-dy:dy));return true;
+            }
         }
         if(wp==VK_RETURN){if(!repeat)model.providerFocus((c.field+1)%5);return true;}
         if(wp==VK_DOWN||wp==VK_UP||wp==VK_PRIOR||wp==VK_NEXT){
@@ -187,21 +251,38 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     if(ctrl&&wp==VK_RETURN&&!repeat){
         if(model.previewing()){model.act("copyLine");return true;}
         if(model.editingSearch()){model.act("line/"+std::to_string(model.selected));return true;}
-        if(model.saved.valid&&model.sheet=="-"){model.act("previewLine");return true;}
+        if(model.saved.valid&&model.sheet=="-"&&!model.chatOpen){model.act("previewLine");return true;}
     }
     if(model.chatOpen&&!model.large&&model.sheet=="-"){
         if(ctrl&&wp=='K'){model.act("search");return true;}
+        const bool chooser=model.chatPop=="scope"||model.chatPop=="attach";
+        if(chooser&&(wp==VK_UP||wp==VK_DOWN)){keyFocus(wp==VK_UP);return true;}
         if(wp==VK_TAB){keyFocus(shift);return true;}
         if(wp==VK_RETURN&&!repeat&&!model.focus.empty()&&model.focus!="ask/input"){
-            model.act(model.focus);return true;
+            // Ignore stale keyboard focus after an async answer replaces its controls.
+            if(std::any_of(surface.hits.begin(),surface.hits.end(),[](auto& h){return h.id==model.focus;}))
+                model.act(model.focus);
+            else model.focus.clear();
+            return true;
         }
         if(wp==VK_PRIOR||wp==VK_NEXT){
-            model.chatScroll=std::clamp(model.chatScroll+(wp==VK_PRIOR?-220:220),0,model.chatLimit);
+            scrollAsk(wp==VK_PRIOR?-220:220);
             return true;
         }
         if(!model.chatEditing())return true;
         model.focus.clear();
-        if(wp==VK_RETURN){if(!repeat)model.act("ask/send");return true;}
+        if(wp==VK_RETURN){
+            if(!repeat){
+                if(shift){replaceQuery(L"\n");imePosition(w);}
+                else model.act("ask/send");
+            }
+            return true;
+        }
+        if(wp==VK_UP||wp==VK_DOWN){
+            const auto edit=surface.askEdit();
+            positionAskCaret(edit,edit.x,edit.y+(wp==VK_UP?-11.f:31.f));
+            imePosition(w);return true;
+        }
     }
     if(model.editingSearch()&&model.appsOpen){
         auto& t=model.appTerm;
@@ -309,7 +390,7 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     if(msg==WM_SETCURSOR&&LOWORD(lp)==HTCLIENT){
         if(model.dragging){SetCursor(LoadCursor(nullptr,IDC_SIZEWE));return true;}
         if(surface.hover=="query"||surface.hover=="appFilter"||surface.hover=="ask/input"||surface.hover.starts_with("cfg/field")){SetCursor(LoadCursor(nullptr,IDC_IBEAM));return true;}
-        if(!surface.hover.empty()&&surface.hover!="cfg/dismiss"&&!surface.hover.starts_with("video")){
+        if(!surface.hover.empty()&&surface.hover!="cfg/dismiss"&&surface.hover!="ask/inert"&&!surface.hover.starts_with("video")){
             SetCursor(LoadCursor(nullptr,IDC_HAND));return true;
         }
         return false;
@@ -350,14 +431,15 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         if(msg==WM_MOUSEHWHEEL)direction=-direction;
         if(model.sheet=="model"){
             auto& c=model.provider;
-            if(!c.popup.empty())c.browse(c.index+direction);
+            if(c.soulPage){c.soulScroll=std::clamp(c.soulScroll+direction*72,0,c.soulLimit);c.soulFollow=false;}
+            else if(!c.popup.empty())c.browse(c.index+direction);
             repaint();return true;
         }
         if(model.chatOpen&&model.sheet=="-"&&!model.large){
             POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};ScreenToClient(w,&p);
             auto pt=surface.point(p.x,p.y);
-            if(pt.x>=model.chatLeft&&pt.y>=model.chatTop&&pt.y<model.chatBottom){
-                model.chatScroll=std::clamp(model.chatScroll+direction*58,0,model.chatLimit);
+            if(pt.x>=model.chatLeft&&pt.x<model.chatLeft+458&&pt.y>=model.chatTop&&pt.y<model.chatBottom){
+                scrollAsk(direction*58);
                 repaint();return true;
             }
         }
@@ -458,7 +540,9 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             if(model.appsOpen)imePosition(w);
             if(model.editingProvider()&&id.starts_with("cfg/field")){
                 auto& data=model.editBuffer();
-                if(!data.empty()&&surface.dc&&model.provider.field!=1){
+                if(model.provider.field==5&&surface.dc){
+                    surface.placeSoulCaret(x-Surface::SoulLayout::px,y-Surface::SoulLayout::py+model.provider.soulScroll);
+                }else if(!data.empty()&&surface.dc&&model.provider.field!=1){
                     for(auto& h:surface.hits)if(h.id==id){
                         auto entry=surface.layout(data,14,400,131072,41);
                         FLOAT advance=0,dy=0;DWRITE_HIT_TEST_METRICS caret{};
@@ -472,8 +556,14 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
                 }
                 imePosition(w);
             }
-            if((model.editingSearch()&&id=="query")||(model.chatEditing()&&id=="ask/input")){
-                auto& value=model.chatEditing()?model.chatDraft:model.query;
+            if(model.chatEditing()&&id=="ask/input"&&surface.dc&&model.composition.empty()){
+                const auto edit=surface.askEdit();
+                for(const auto& h:surface.hits)if(h.id==id)
+                    positionAskCaret(edit,x-h.r.left,y-h.r.top-10+edit.offset);
+                imePosition(w);
+            }
+            if(model.editingSearch()&&id=="query"){
+                auto& value=model.query;
                 if(!value.empty()&&surface.dc){
                     size_t offset=0;
                     for(auto& h:surface.hits)if(h.id==id){

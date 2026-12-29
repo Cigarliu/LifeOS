@@ -3,13 +3,14 @@ void Model::loadProvider(){
     send(modelCommand("modelConfig"));
 }
 void Model::providerFocus(int field){
-    if(field<0||field>=5||!provider.loaded||provider.saving)return;
+    if(field<0||field>=6||(field==5)!=provider.soulPage||!provider.loaded||provider.saving)return;
     provider.field=field;provider.popup.clear();provider.showKey=false;
     caret=provider.input[field].size();selecting=false;pendingHigh=0;composition.clear();
     focus="cfg/field"+std::to_string(field);
 }
 void Model::providerChanged(){
     auto& c=provider;
+    if(c.soulPage){c.soulFollow=true;return;}
     // Never carry a saved direct-send preference to a different provider.
     if(c.field>=0&&c.field<=2)c.resetConfirmation();
     if(c.field==0){
@@ -23,6 +24,7 @@ void Model::providerChanged(){
         if(!c.input[1].empty())c.clearKey=false;
     }
     if(c.field!=0||!c.clearKey)c.note(L"");
+    if(c.field==0||c.field==2)c.resetSoul();
     if(!c.pending.empty()){++providerId;c.pending.clear();c.note(L"");}
 }
 void Model::providerMessage(const Json& j){
@@ -49,7 +51,7 @@ void Model::providerMessage(const Json& j){
         if(sheet!="model")return;
         if(kind=="modelConfig"&&c.loaded)return; // ignore duplicate load callbacks
         c.eraseKey();c=ProviderEdit{};c.loaded=true;
-        c.input[0]=wide(j["base"].str());c.input[2]=wide(j["model"].str());
+        c.input[0]=wide(j["base"].str());c.input[2]=wide(j["model"].str());c.input[5]=wide(j["soul"].str());
         c.input[3]=std::to_wstring(j["context"].num(32768));c.input[4]=std::to_wstring(j["output"].num(2048));
         c.hasKey=j["hasKey"].boolean();c.enabled=j["enabled"].boolean();
         c.confirmText=j["confirmText"].boolean(true);
@@ -91,6 +93,24 @@ void Model::providerAction(const string& action){
         return;
     }
     if(sheet!="model"||c.saving)return;
+    if(c.soulPage){
+        if(action=="field5"){providerFocus(5);return;}
+        if(action=="soulReset"){
+            c.input[5].clear();c.soulScroll=0;c.soulFollow=true;providerFocus(5);return;
+        }
+        if(action=="esc"||action=="cancel"||action=="soulBack")c.input[5]=c.originalSoul;
+        else if(action=="soulDone"){
+            c.soulEdited|=c.input[5]!=c.originalSoul;
+            c.note(L"灵魂设定已更新。点击保存后生效。");
+        }
+        else return;
+        c.originalSoul.clear();c.soulPage=false;c.field=-1;composition.clear();selecting=false;
+        focus="cfg/soul";pendingHigh=0;return;
+    }
+    if(action=="soul"&&c.loaded&&c.pending.empty()&&c.popup.empty()){
+        c.soulPage=true;c.originalSoul=c.input[5];c.soulScroll=0;c.soulFollow=true;
+        providerFocus(5);return;
+    }
     if(action=="esc"&&!c.popup.empty()){c.popup.clear();return;}
     if(action=="cancel"||action=="esc"){
         ++providerId;c.eraseKey();c=ProviderEdit{};sheet=configReturn;
@@ -110,7 +130,7 @@ void Model::providerAction(const string& action){
     if(action.starts_with("choice")){
         int n=itemIndex(action,6);
         if(popup=="models"&&n>=0&&n<int(c.models.size())){
-            if(c.input[2]!=c.models[n])c.resetConfirmation();
+            if(c.input[2]!=c.models[n]){c.resetConfirmation();c.resetSoul();}
             c.input[2]=c.models[n];providerFocus(2);
         }else if(popup=="effort"&&n>=0&&n<6)c.effort=n;
         else return;
@@ -145,6 +165,9 @@ void Model::providerAction(const string& action){
             ",\"vision\":"+tf(c.vision)+",\"thinking\":"+tf(c.thinking)+",\"effort\":"+quote(efforts[c.effort])+
             ",\"context\":"+std::to_string(context)+",\"output\":"+std::to_string(output)+
             ",\"key\":"+quote(utf(c.input[1]));
+        if(action=="save"){
+            args+=",\"soul\":"+quote(utf(c.input[5]))+",\"soulEdited\":"+tf(c.soulEdited);
+        }
         c.saving=action=="save";c.pending=c.saving?"":action;
         c.note(c.saving?L"正在保存…":action=="list"?L"正在获取模型列表…":L"正在测试连接…");
         send(modelCommand(c.saving?"modelSave":action=="list"?"modelList":"modelTest",args));

@@ -50,11 +50,59 @@ extern "C" int calendar_label(long long ms,char* out,size_t n) noexcept{
     return (int)std::strftime(out,n,"%Y-%m-%d %H:%M:%S",&d);
 }
 namespace {
+// Geometry is in 96-DPI units. Mouse hit tests and painting share the same
+// half-open bounds, including the gap between Cancel and Save.
+constexpr int addRule=0,cancelRules=1,saveRules=2,removeRule=3;
+struct RuleRect {int x,y,w,h;};
+constexpr RuleRect ruleBounds(int id,int offset){
+    if(id==addRule)return {24,384,147,42};
+    if(id==cancelRules)return {265,384,86,42};
+    if(id==saveRules)return {366,384,108,42};
+    return {388,125+(id-removeRule-offset)*42,80,42};
+}
+constexpr int ruleHit(int x,int y,int offset,int count,int dpi){
+    auto px=[=](int n){return (n*dpi+48)/96;};
+    for(int id=0;id<removeRule+count;++id){
+        if(id>=removeRule&&(id<removeRule+offset||id>=removeRule+offset+5))continue;
+        auto r=ruleBounds(id,offset);
+        if(px(r.x)<=x&&x<px(r.x+r.w)&&px(r.y)<=y&&y<px(r.y+r.h))return id;
+    }
+    return -1;
+}
+static_assert(ruleHit(350,400,0,0,96)==cancelRules&&ruleHit(351,400,0,0,96)==-1);
+static_assert(ruleHit(365,400,0,0,96)==-1&&ruleHit(366,400,0,0,96)==saveRules);
+static_assert(ruleHit(720,820,0,1,192)==-1&&ruleHit(640,200,5,6,144)==removeRule+5);
+static_assert(ruleHit(405,180,0,1,96)==-1&&ruleHit(405,330,0,5,96)==removeRule+4);
 struct Rules {
     std::vector<wstring> apps;
     int result=0,offset=0;
     int dpi=96;
+    int focus=-1,hot=-1,pressed=-1;
     int px(int v){return MulDiv(v,dpi,96);}
+    int at(LPARAM pos)const{return ruleHit(short(LOWORD(pos)),short(HIWORD(pos)),offset,int(apps.size()),dpi);}
+    void step(int delta){
+        const int n=removeRule+int(apps.size());
+        focus=focus<0?(delta<0?n-1:0):(focus+delta+n)%n;
+        if(focus>=removeRule){
+            int index=focus-removeRule;
+            offset=std::clamp(offset,index-4,index);
+        }
+        hot=pressed=-1;
+    }
+    void invoke(HWND w,int id){
+        if(id==saveRules||id==cancelRules){
+            result=id==saveRules;
+            DestroyWindow(w);return;
+        }
+        if(id==addRule)pick(w);
+        if(id>=removeRule&&id<removeRule+int(apps.size())){
+            apps.erase(apps.begin()+(id-removeRule));
+            offset=std::min(offset,std::max(0,int(apps.size())-5));
+            if(focus>=removeRule+int(apps.size()))focus=addRule;
+        }
+        hot=-1;
+        if(IsWindow(w))InvalidateRect(w,nullptr,FALSE);
+    }
     void pick(HWND w){
         Microsoft::WRL::ComPtr<IFileOpenDialog> d;
         if(FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&d))))return;
@@ -87,6 +135,18 @@ struct Rules {
             DrawTextW(dc,t.c_str(),-1,&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX|(center?DT_CENTER:0));
             SelectObject(dc,old);DeleteObject(font);
         };
+        auto button=[&](int id,const wchar_t* label){
+            auto r=ruleBounds(id,offset);
+            int a=r.x+r.w,b=r.y+r.h;
+            bool selected=id==hot||id==focus,save=id==saveRules;
+            const int inset=id>=removeRule?4:0;
+            if(id==focus)box(r.x-2,r.y+inset-2,a+2,b-inset+2,RGB(144,175,254));
+            if(save||selected||id==addRule){
+                auto fill=save?(selected?RGB(27,86,204):blue):selected?RGB(228,238,255):white;
+                box(r.x,r.y+inset,a,b-inset,fill);
+            }
+            line(r.x,r.y,r.w,r.h,label,id>=removeRule?13:14,save?white:id==cancelRules?sub:blue,true);
+        };
         box(-8,-8,506,468,RGB(245,248,255));
         line(26,16,330,40,L"排除应用",21,ink);
         line(26,60,450,24,L"列表中的程序运行时，双屏都会暂停记录，包括后台运行。",14,ink);
@@ -96,12 +156,12 @@ struct Rules {
         for(int i=0;i<5&&offset+i<int(apps.size());++i){
             int y=125+i*42;
             line(40,y,332,42,apps[i+offset],14,ink);
-            line(388,y,80,42,L"移除",13,blue,true);
+            button(removeRule+offset+i,L"移除");
         }
         line(26,340,445,27,apps.size()>5?L"滚动查看更多  ·  "+std::to_wstring(offset+1)+L" / "+std::to_wstring(apps.size()):L"按程序文件名匹配，最多可添加 64 个应用。",12,sub);
-        box(24,384,171,426,white);line(24,384,147,42,L"＋ 选择程序",14,blue,true);
-        line(265,384,86,42,L"取消",14,sub,true);
-        box(366,384,474,426,blue);line(366,384,108,42,L"保存",14,white,true);
+        button(addRule,L"＋ 选择程序");
+        button(cancelRules,L"取消");
+        button(saveRules,L"保存");
         EndPaint(w,&ps);
     }
 };
@@ -111,20 +171,42 @@ LRESULT CALLBACK policyWnd(HWND w,UINT m,WPARAM p,LPARAM l)noexcept{
     try{
         if(m==WM_TIMER){if(!IsWindowVisible(GetWindow(w,GW_OWNER)))DestroyWindow(w);return 0;}
         if(m==WM_PAINT){s->draw(w);return 0;}
-        if(m==WM_MOUSEWHEEL){s->offset=std::clamp(s->offset+(GET_WHEEL_DELTA_WPARAM(p)>0?-1:1),0,std::max(0,int(s->apps.size())-5));InvalidateRect(w,nullptr,FALSE);return 0;}
-        if(m==WM_KEYDOWN&&(p==VK_ESCAPE||p==VK_RETURN)){s->result=p==VK_RETURN;DestroyWindow(w);return 0;}
-        if(m==WM_LBUTTONUP){
-            int x=MulDiv(short(LOWORD(l)),96,s->dpi),y=MulDiv(short(HIWORD(l)),96,s->dpi);
-            if(y>=384&&y<426){
-                if(x>=24&&x<=171)s->pick(w);
-                if(x>=265&&x<=474){s->result=x>=366;DestroyWindow(w);return 0;}
-            }
-            if(x>=388&&x<470&&y>=125&&y<335){
-                int n=s->offset+(y-125)/42;
-                if(n<int(s->apps.size()))s->apps.erase(s->apps.begin()+n);
-                s->offset=std::min(s->offset,std::max(0,int(s->apps.size())-5));
-            }
+        if(m==WM_MOUSEWHEEL){
+            s->focus=s->hot=s->pressed=-1;
+            s->offset=std::clamp(s->offset+(GET_WHEEL_DELTA_WPARAM(p)>0?-1:1),0,std::max(0,int(s->apps.size())-5));
             InvalidateRect(w,nullptr,FALSE);return 0;
+        }
+        if(m==WM_KEYDOWN){
+            if(p==VK_TAB||p==VK_UP||p==VK_DOWN){
+                s->step(p==VK_UP||(p==VK_TAB&&(GetKeyState(VK_SHIFT)&0x8000))?-1:1);
+                InvalidateRect(w,nullptr,FALSE);return 0;
+            }
+            if(l&(1LL<<30))return 0;
+            if(p==VK_ESCAPE){s->invoke(w,cancelRules);return 0;}
+            if(p==VK_RETURN||(p==VK_SPACE&&s->focus>=0)){
+                s->invoke(w,s->focus<0?saveRules:s->focus);return 0;
+            }
+        }
+        if(m==WM_MOUSEMOVE||m==WM_MOUSELEAVE){
+            const int item=m==WM_MOUSEMOVE?s->at(l):-1;
+            if(item!=s->hot){
+                if(item>=0){TRACKMOUSEEVENT tr{sizeof(tr),TME_LEAVE,w,0};TrackMouseEvent(&tr);}
+                s->hot=item;InvalidateRect(w,nullptr,FALSE);
+            }
+            if(item>=0)SetCursor(LoadCursorW(nullptr,MAKEINTRESOURCEW(32649)));
+            return 0;
+        }
+        if(m==WM_CAPTURECHANGED||m==WM_CANCELMODE)s->pressed=-1;
+        if(m==WM_LBUTTONDOWN){
+            s->focus=-1;s->pressed=s->at(l);
+            if(s->pressed>=0)SetCapture(w);
+            InvalidateRect(w,nullptr,FALSE);return 0;
+        }
+        if(m==WM_LBUTTONUP){
+            int item=s->pressed;s->pressed=-1;
+            if(GetCapture()==w)ReleaseCapture();
+            if(item>=0&&item==s->at(l))s->invoke(w,item);
+            return 0;
         }
     }catch(...){s->result=-1;DestroyWindow(w);return 0;}
     return DefWindowProcW(w,m,p,l);

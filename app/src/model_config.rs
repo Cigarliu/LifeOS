@@ -25,6 +25,7 @@ pub struct Config {
     pub base: String,
     pub model: String,
     pub key: String,
+    pub soul: String,
     pub tools: bool,
     pub vision: bool,
     pub thinking: bool,
@@ -41,6 +42,7 @@ impl Default for Config {
             base: String::new(),
             model: String::new(),
             key: String::new(),
+            soul: String::new(),
             tools: true,
             vision: false,
             thinking: false,
@@ -88,7 +90,7 @@ fn valid_model(model: &str) -> bool {
 
 impl Config {
     fn fields(&self) -> Value {
-        json!({"base":self.base,"model":self.model,"tools":self.tools,"vision":self.vision,
+        json!({"base":self.base,"model":self.model,"soul":self.soul,"tools":self.tools,"vision":self.vision,
             "thinking":self.thinking,"effort":self.effort,"context":self.context,
             "output":self.output,"enabled":self.enabled,"confirmText":self.confirm_text})
     }
@@ -175,10 +177,35 @@ impl Config {
         {
             return Err("请检查服务地址与密钥格式。".into());
         }
+        // Style preferences belong to the profile sealed by DPAPI. Never send
+        // them to a test/list endpoint or copy old text to a different target.
+        let same_target = base == prior.base && model == prior.model;
+        let soul = if probe {
+            String::new()
+        } else if v.get("soul").is_none() && same_target {
+            prior.soul
+        } else {
+            let raw = field("soul")?;
+            if raw.encode_utf16().count() > 2000
+                || raw
+                    .chars()
+                    .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            {
+                return Err("灵魂设定最多 2000 个 UTF-16 字符，不能包含无效控制符。".into());
+            }
+            if raw.trim().is_empty()
+                || (!same_target && !prior.soul.is_empty() && !flag("soulEdited", false)?)
+            {
+                String::new()
+            } else {
+                raw.to_owned()
+            }
+        };
         Ok(Self {
             base,
             model,
             key,
+            soul,
             enabled,
             confirm_text: flag("confirmText", true)?,
             effort,
@@ -699,12 +726,54 @@ mod tests {
     }
 
     #[test]
+    fn soul_is_optional_bounded_multiline_and_scoped_to_the_saved_model() {
+        let temp = Temp::new();
+        let mut v = json!({"cmd":"modelSave","base":"https://example.invalid/v1","model":"demo","enabled":true});
+        assert_eq!(temp.dispatch(v.clone())["soul"], "");
+        let text = "先给结论。\r\n\t短句，保留原始名称。🌿";
+        v["soul"] = json!(text);
+        assert_eq!(temp.dispatch(v.clone())["soul"], text);
+        assert_eq!(read(&temp.0).unwrap().soul, text);
+        assert_eq!(temp.dispatch(json!({"cmd":"modelConfig"}))["soul"], text);
+        #[cfg(windows)]
+        {
+            let file = std::fs::read(temp.0.join("location.db")).unwrap();
+            assert!(!file.windows(text.len()).any(|w| w == text.as_bytes()));
+            assert!(!file
+                .windows("先给结论".len())
+                .any(|w| w == "先给结论".as_bytes()));
+        }
+        v["soul"] = json!("🌿".repeat(1000));
+        assert_eq!(temp.dispatch(v.clone())["type"], "modelSaved");
+        for bad in [json!("🌿".repeat(1001)), json!("bad\0format"), json!(false)] {
+            let mut invalid = v.clone();
+            invalid["soul"] = bad;
+            assert_eq!(temp.dispatch(invalid)["type"], "modelError");
+            assert_eq!(read(&temp.0).unwrap().soul.encode_utf16().count(), 2000);
+        }
+        v["base"] = json!("https://example.invalid/other");
+        assert_eq!(temp.dispatch(v.clone())["soul"], "");
+        v["soul"] = json!(text);
+        v["soulEdited"] = json!(true);
+        assert_eq!(temp.dispatch(v.clone())["soul"], text);
+        v["soulEdited"] = json!(false);
+        v["model"] = json!("other");
+        assert_eq!(temp.dispatch(v.clone())["soul"], "");
+        v["model"] = json!("demo");
+        v["soulEdited"] = json!(true);
+        assert_eq!(temp.dispatch(v.clone())["soul"], text);
+        v["soul"] = json!("");
+        assert_eq!(temp.dispatch(v)["soul"], "");
+        assert!(read(&temp.0).unwrap().soul.is_empty());
+    }
+    #[test]
     fn sealed_roundtrip_never_returns_or_retargets_a_key() {
         let tmp = Temp::new();
         let orig = Config {
             base: "http://localhost/v1".into(),
             model: "demo".into(),
             key: "fixture-credential".into(),
+            soul: String::new(),
             enabled: true,
             confirm_text: true,
             tools: false,
@@ -806,15 +875,17 @@ mod tests {
             ..Config::default()
         };
         save(&tmp.0, &cfg).unwrap();
-        let list = tmp.dispatch(json!({"cmd":"modelList","base":base,"id":99}));
+        let list = tmp
+            .dispatch(json!({"cmd":"modelList","base":base,"id":99,"soul":"soul-private-marker"}));
         assert_eq!(list["models"], json!(["demo", "zzz"]));
         assert_eq!(list["id"], 99);
         assert_eq!(list["ok"], true);
         let sent = worker.join().unwrap().to_lowercase();
         assert!(sent.starts_with("get /v1/models "));
+        assert!(!sent.contains("soul-private-marker"));
         assert!(sent.contains("authorization: bearer fixture-credential"));
         let (base, worker) = fixture("200 OK", r#"{"choices":[{"message":{"content":"OK"}}]}"#);
-        let test=tmp.dispatch(json!({"cmd":"modelTest","base":base,"model":"demo","id":100,"question":"private-marker"}));
+        let test=tmp.dispatch(json!({"cmd":"modelTest","base":base,"model":"demo","id":100,"question":"private-marker","soul":"soul-private-marker"}));
         assert_eq!(test["ok"], true);
         let sent = worker.join().unwrap().to_lowercase();
         assert!(sent.starts_with("post /v1/chat/completions "));

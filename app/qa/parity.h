@@ -87,6 +87,27 @@ static void parity(){
         turn.refs.back().app="WeChat";
         v.chats.push_back({turn});
         snap("ask-desktop");
+        auto t=v.turn();
+        t->answer=L"你看过两组**航拍资料**。\n\n- **《山脊之上》**拍摄于多洛米蒂山脉。"
+                  L"\n- 林川在群里发了**川西素材预览**。\n\n> 仅凭预览，无法确定原片保存在哪里。";
+        t->anchors={{t->answer.find(L"山脉。")+3,0},{t->answer.find(L"**。")+3,1}};
+        snap("ask-rich");
+        ensure(std::any_of(surface.hits.begin(),surface.hits.end(),[](auto& h){
+            return h.id=="ask/ref0"&&h.r.right-h.r.left<110;
+        }),"inline source resolved");
+        t->q=L"把刚才浏览器的画面调出来";t->reveal=0;
+        t->answer=L"已提交《**山脊之上**》的定位请求。";t->anchors.clear();
+        snap("ask-reveal");t->reveal=-1;
+        t->q=L"刚才看到的代码做了什么？";
+        t->answer=L"这段 `capture.rs` 在**避免重复回读**。\n\n```"
+            L"rust\nif !needs_readback {\n    return Ok(None);\n}\n```"
+            L"\n\n| 条件 | 本帧处理 |\n| --- | --- |\n| 无变化 | 跳过 |\n| 有变化 | 继续处理 |";
+        t->refs.clear();t->searched=false;
+        snap("ask-code");
+        ensure(std::any_of(surface.hits.begin(),surface.hits.end(),[](auto& h){return h.id.starts_with("ask/code/");}),"copyable code block");
+        auto duplicate=v.chats.front();v.chats.resize(10,duplicate);v.chatPop="history";v.chatMenuScroll=0;
+        surface.native();v.chatMenuScroll=v.chatMenuLimit;snap("ask-long-history");
+        ensure(std::any_of(surface.hits.begin(),surface.hits.end(),[](auto& h){return h.id=="ask/history/0";}),"earliest conversation reachable");
         v=std::move(save);
     }
     v.lane=1;shot("secondary");

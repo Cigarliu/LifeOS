@@ -15,12 +15,12 @@ void panelShell(Rect r,const wstring& title,const wstring& hint){
     text(rect(r.left+22,r.top+10,200,38),title,16,620);
     text(rect(r.right-208,r.top+10,154,38),hint,12,450,0x526783ff,2);
     auto close=rect(r.right-44,r.top+14,30,30);
-    hit(close,"esc");text(close,L"×",17,400,0x41557aff,1);
+    closeButton(close);
 }
 void diagnosticPanel(){
     constexpr float x=893,y=70,w=478,h=740;
     constexpr float px=x+14,pw=w-28;
-    panelShell(rect(x,y,w,h),L"硬件诊断",L"LifeOS  0.6.2");
+    panelShell(rect(x,y,w,h),L"硬件诊断",L"LifeOS  0.6.3");
     float at=y+56;
     panelAction(px,at,pw,"lab",L"双屏采集对比",L"A / B / C",0x155ecbff);
     at+=40;
@@ -63,16 +63,20 @@ void diagnosticPanel(){
             if(paint)text(rect(px+10,row+3,200,31),names[i],12,600,i?0x536989ff:0xb3422aff);
             row+=35;
             for(auto& [key,value]:sections[i]){
-                float label=std::clamp(measure(key,12)+4,117.f,170.f);
+                float label=std::clamp(measure(key,12)+4,120.f,167.f);
                 float right=pw-label-35;
-                auto p=layout(value,12.5f,500,right,4096,true);
+                auto p=layout(value,12.5f,450,right,4096,true);
+                p->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,20,15);
                 p->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
                 DWRITE_TEXT_METRICS m{};p->GetMetrics(&m);
-                float height=std::max(38.f,std::ceil(m.height)+21);
+                auto caption=layout(key,12,400,label,500,true);
+                caption->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,20,15);
+                DWRITE_TEXT_METRICS size{};caption->GetMetrics(&size);
+                float height=std::max(38.f,std::ceil(std::max(size.height,m.height))+18);
                 if(paint&&row<stop&&row+height>at){
                     round(rect(px+10,row,pw-20,.85f),0,0x364f821b);
-                    text(rect(px+10,row+8,label,21),key,12,400,0x5a6e88ff);
-                    dc->DrawTextLayout({px+pw-10-right,row+10},p.Get(),brush(i?0x243c5aff:0xb3422aff));
+                    dc->DrawTextLayout({px+10,row+9},caption.Get(),brush(0x536988ff));
+                    dc->DrawTextLayout({px+pw-10-right,row+9},p.Get(),brush(i?0x243c5aff:0xb3422aff));
                 }
                 row+=height;
             }

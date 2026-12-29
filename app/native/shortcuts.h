@@ -46,7 +46,7 @@ inline bool valid(DWORD v){
     const UINT mods=v>>8,key=v&255;
     if(mods>7||!(mods&(MOD_CONTROL|MOD_ALT)))return false;
     if((mods==MOD_ALT&&(key==VK_F4||key==VK_SPACE))||
-       (mods==MOD_CONTROL&&(key=='K'||key=='F')))return false;
+       (mods==MOD_CONTROL&&(key=='K'||key=='F'||key=='J')))return false;
     if(key==VK_F12||(key==VK_DELETE&&(mods&3)==3))return false;
     return (key>='0'&&key<='9')||(key>='A'&&key<='Z')||
            (key>=VK_NUMPAD0&&key<=VK_NUMPAD9)||(key>=VK_F1&&key<=VK_F24)||

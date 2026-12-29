@@ -138,7 +138,7 @@ void dispatch(const string& text){
 }
 void endListen(){listening=-1;KillTimer(host,KEYWAIT);}
 void keyState(int result=-1){
-    if(!open||welcoming)return;
+    if(!open||(welcoming&&!testDir.empty()))return;
     char data[256]{};
     sprintf_s(data,"{\"type\":\"keys\",\"values\":[%lu,%lu],\"active\":[%d,%d],\"result\":%d,\"ignored\":%u}",
         bindings.key[0],bindings.key[1],int(bindings.id[0]!=0),int(bindings.id[1]!=0),result,gate.ignored);
@@ -258,7 +258,7 @@ void send(const string& cmd){
     }
     if(cmd.starts_with("{\"cmd\":\"retention\"")){
         model.forgetAsk();model.saved={};
-        forgetFrames();surface.layouts.clear();surface.badges.clear();model.timelineReady=false;
+        forgetFrames();surface.layouts.clear();surface.clearAskMarkdown();surface.badges.clear();model.timelineReady=false;
     }
     receive(cmd.c_str());
 }
@@ -305,7 +305,7 @@ void launch(){
     if(!welcoming){
         send("{\"cmd\":\"show\",\"page\":"+std::to_string(gen)+"}");
         send("{\"cmd\":\"ready\"}");
-    }else model.sheet="welcome";
+    }else{model.sheet="welcome";keyState();}
     beginDevice();
     POINT pt{};GetCursorPos(&pt);
     MONITORINFO mi{sizeof(mi)};
@@ -356,7 +356,7 @@ void render(){
     if(!open||!gpu||dialogOpen)return;
     if(!welcoming&&!model.timelineReady)return;
     diagnostics();
-    if(model.scrolling()||model.askAnimating())repaint();
+    if(model.scrolling()||model.askAnimating()||(model.askPulsing()&&ms()-lastDraw>=50))repaint();
     if(model.moving()&&model.tick())repaint();
     model.checkWindow();
     if(coalesceUntil>=0&&ms()>=coalesceUntil)repaint();
@@ -656,6 +656,9 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
         if(animate()&&surface.pace)continue;
         DWORD delay=animate()?DWORD(std::max(1.,16.-(ms()-lastDraw))):
                     open&&model.moving()?45:open&&instrument?1000:INFINITE;
+        // The small waiting indicator does not drive a full-rate swap chain.
+        if(open&&entered&&!dialogOpen&&model.timelineReady&&model.askPulsing())
+            delay=std::min(delay,DWORD(std::max(1.,std::ceil(50.-(ms()-lastDraw)))));
         if(open&&!dialogOpen&&coalesceUntil>=0)
             delay=std::min(delay,DWORD(std::max(0.,std::ceil(coalesceUntil-ms()))));
         if(standby.expiry){

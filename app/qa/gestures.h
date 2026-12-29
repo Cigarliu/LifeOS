@@ -216,6 +216,22 @@ static void exerciseControls(){
     test(x.waitingWindow&&x.pos==a,"stale window ignored");
     receiveTest(timeline.substr(0,timeline.size()-1)+",\"windowId\":"+to_string(revision)+"}");
     test(!x.waitingWindow&&x.pos==a&&x.frameAt(0,a)==a,"recenter without jumping to end");
+    {
+        auto trial=x;
+        constexpr int64_t dayMs=86400000;
+        trial.first=a-60*dayMs;trial.last=a+60*dayMs;
+        trial.earlier=trial.later=true;trial.windowStart=a-dayMs;trial.windowEnd=a+2*dayMs;
+        using Day=Model::DayState;
+        test(trial.calendarDay(a,a+dayMs)==Day::Recorded,"loaded day marked recorded");
+        test(trial.calendarDay(a+dayMs,a+2*dayMs)==Day::Empty,"known empty interval disabled");
+        test(trial.calendarDay(trial.first,trial.first+dayMs)==Day::Unknown&&
+             trial.calendarDay(trial.last-dayMs,trial.last+1)==Day::Unknown,"both unloaded sides navigable");
+        test(trial.calendarDay(trial.first-dayMs,trial.first)==Day::Empty&&
+             trial.calendarDay(trial.last+1,trial.last+dayMs)==Day::Empty,"archive bounds respected");
+        trial.act("when");trial.act("monthPrev");trial.act("date15");trial.act("jumpGo");
+        trial.checkWindow();
+        test(trial.waitingWindow&&trial.requestedAt==asLocal(2024,1,15,15,0,0),"cross-month jump requests just the target window");
+    }
     auto askReply=[&](int64_t id,const string& body){
         receiveTest("{\"type\":\"ask\",\"id\":"+to_string(id)+","+body+"}");
     };
@@ -255,6 +271,20 @@ static void exerciseControls(){
     receiveTest(R"({"type":"modelSaved","base":"https://example.invalid/v1","model":"test","enabled":true,"tools":true,"confirmText":false})");
     act("esc");
     test(x.chatOpen&&!x.needsModel()&&x.chatDraft==L"你好"&&!x.turn(),"saving does not auto-send");
+    {
+        auto trial=x;trial.act("ask/attach");
+        test(trial.chatPop=="attach"&&!trial.chatImage&&!trial.chatAttached&&!trial.asking(),"plus only opens chooser");
+        trial.act("ask/image0");
+        test(!trial.chatImage&&!trial.asking()&&trial.chatDraft==L"你好","text-only profiles cannot attach a frame");
+        trial.act("view",1);trial.act("seek",a);trial.act("ask/attach");trial.act("ask/pin");
+        trial.act("view",0);trial.act("seek",a+100000);trial.act("ask/send");
+        test(trial.turn()&&!trial.turn()->image&&trial.turn()->scope==1&&trial.turn()->lane==1&&trial.turn()->at==a,
+             "nearby text stays anchored to selected time and display");
+        trial=x;trial.composition=L"ni";trial.act("ask/send");
+        test(!trial.asking()&&trial.chatDraft==L"你好","IME composition cannot send partial text");
+        trial=x;trial.act("ask/attach");trial.act("ask/dismiss");
+        test(trial.chatEditing()&&!trial.chatAttached&&!trial.chatImage&&trial.chatDraft==L"你好","dismiss preserves draft");
+    }
     auto originalPos=x.pos;
     act("ask/send");
     askReply(x.chatId,"\"state\":\"done\",\"text\":\"嗨 [1]\",\"searched\":false,\"refs\":[{\"lane\":0,\"at\":"+s(100000)+"}]");
@@ -334,6 +364,32 @@ static void exerciseControls(){
     test(x.asking()&&x.turn()->answer.empty(),"stale answer ignored");
     askReply(x.chatId,"\"state\":\"done\",\"text\":\"找到两个时刻\",\"searched\":true,\"searches\":1,\"refs\":[{\"lane\":0,\"at\":"+s(100000)+"},{\"lane\":2,\"at\":"+s(0)+"},{\"lane\":1,\"at\":"+s(600000)+"}]");
     test(x.turn()->refs.size()==2&&x.pos==originalPos&&x.turn()->answer==L"找到两个时刻","valid sources without implicit seek or injected citations");
+    {
+        auto original=x;
+        auto submit=[&](){
+            x.setDraft(L"把刚才的画面调出来");act("ask/send");
+            auto data=payload();auto context=Json{data.get()}["context"];
+            test(context.size()&&context[context.size()-1]["refs"].size()==2,"pointers for scoped follow-up");
+        };
+        submit();x.chatScroll=74;x.chatTrace=true;x.chatTail=false;
+        askReply(x.chatId,R"("state":"working","text":"正在回答","partial":"一段","activity":["查找历史"])");
+        askReply(x.chatId,R"("state":"working","text":"正在回答","partial":"一段文字","activity":["查找历史"])");
+        test(x.chatScroll==74&&x.chatTrace&&x.turn()->answer==L"一段文字"&&x.turn()->activity.size()==1,
+             "stream does not duplicate or steal scroll");
+        const auto done="\"state\":\"done\",\"text\":\"定位请求\",\"searched\":true,\"reveal\":1,"
+            "\"refs\":[{\"lane\":2,\"at\":"+s(0)+"},{\"lane\":1,\"at\":"+s(600000)+"}],"
+            "\"anchors\":[{\"offset\":1,\"ref\":0},{\"offset\":4,\"ref\":1},{\"offset\":500,\"ref\":1}]";
+        askReply(x.chatId,done);
+        test(x.turn()->anchors.size()==1&&x.turn()->anchors.front().second==0&&x.turn()->answer==L"定位请求",
+             "invalid citations cannot shift a valid source or duplicate text");
+        test(x.pos==a+600000&&x.lane==1&&x.turn()->reveal==0,"verified reveal seeks on the requested monitor");
+        x=original;submit();x.move(a+51000);
+        askReply(x.chatId,done);
+        test(x.pos==a+51000&&x.turn()->reveal==0,"manual seek outranks pending reveal");
+        x=original;submit();act("ask/stop");askReply(x.chatId-1,done);
+        test(x.pos==originalPos,"cancelled request cannot navigate");
+        x=original;
+    }
     act("ask/ref0");test(x.pos==a+100000,"explicit citation selection seeks");
     act("ask/ref1");test(x.lane==1&&x.pos==a+600000,"cross-display citation");
     act("ask/follow");act("ask/new");act("ask/task/0");
@@ -342,6 +398,16 @@ static void exerciseControls(){
     act("prefs");act("cfg/open");
     test(x.sheet=="model"&&!x.provider.loaded,"settings to provider");
     receiveTest(R"({"type":"modelConfig","base":"https://example.invalid/v1","model":"offline-sample","key":"must-not-hydrate","hasKey":true,"enabled":true,"vision":true,"context":262144,"output":65536,"effort":"high"})");
+    {
+        auto edit=x;edit.act("cfg/soul");
+        test(edit.provider.soulPage&&edit.editingProvider()&&edit.provider.field==5,"soul editor focus");
+        edit.editBuffer()=L"请先给结论\n再给依据";edit.providerChanged();edit.act("cfg/soulDone");
+        test(edit.provider.soulEdited&&!edit.provider.soulPage&&edit.provider.input[5].size()>0,"apply style locally");
+        edit.act("cfg/soul");edit.act("cfg/soulReset");edit.act("esc");
+        test(!edit.provider.input[5].empty()&&edit.sheet=="model","discard style reset");
+        edit.providerFocus(2);edit.providerChanged();
+        test(edit.provider.input[5].empty()&&!edit.provider.soulEdited,"never retarget previous style");
+    }
     test(x.provider.input[1].empty()&&x.provider.hasKey&&x.provider.effort==4,"never hydrate stored key");
     for(auto key:{"cfg/tools","cfg/vision","cfg/remove"}){
         auto trial=x;trial.act("cfg/confirmText");trial.act(key);
@@ -376,6 +442,18 @@ static void exerciseControls(){
     test(x.sheet=="settings"&&x.visionEnabled&&x.configuredModel==L"model-b","save without returning a key");
     act("esc");act("ask/toggle");act("view",2);act("ask/image");
     test(!x.chatImage,"reject ambiguous image lane");
+    {
+        auto trial=x;trial.act("seek",a+260000);trial.act("ask/attach");trial.act("ask/image0");
+        test(!trial.chatImage&&!trial.asking(),"missing frame cannot attach");
+        trial.act("ask/attach");trial.act("ask/image1");
+        test(trial.chatImage&&trial.imageLane==1&&trial.imageAt==a+260000&&!trial.asking(),"secondary attachment does not submit");
+        trial.act("ask/scope");trial.act("ask/setScope3");
+        test(trial.chatPop.empty()&&trial.chatImage&&trial.chatScope!=3,"scope cannot silently discard explicit attachment");
+        trial.act("ask/detach");trial.setDraft(L"保留原文\n下一行");trial.act("ask/send");
+        test(trial.turn()&&!trial.turn()->image&&trial.turn()->q==L"保留原文\n下一行","removed image excluded from multiline question");
+        trial=x;trial.act("ask/image0");
+        test(!trial.chatImage,"stale image choice ignored outside chooser");
+    }
     act("view",0);act("seek",a);act("ask/image");act("seek",a+100000);
     x.setDraft(L"图片内容");act("ask/send");
     test(x.turn()->image&&x.turn()->lane==0&&x.turn()->at==a&&!x.chatImage,"one-shot pinned frame");
