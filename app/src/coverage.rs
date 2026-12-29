@@ -16,15 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-extern "C" {
-    fn measurement_guard() -> i32;
-    fn qa_open() -> i32;
-    fn qa_draw(a: i32, b: i32, round: i32) -> i32;
-    fn qa_active() -> i32;
-    fn qa_foreground() -> i32;
-    fn qa_close();
-    fn qa_match(data: *const u8, w: i32, h: i32, code: i32) -> f64;
-}
+use crate::ui::shell::measurement_guard;
+use lifeos_win::coverage::{qa_active, qa_close, qa_draw, qa_foreground, qa_match, qa_open};
 const ROUNDS: i32 = 50;
 fn code(n: i32) -> i32 {
     12_375_493 + (n as i64 * 7_925_609 % 86_500_000) as i32
@@ -338,9 +331,7 @@ pub fn run() -> i32 {
 }
 #[test]
 fn coverage_reference() {
-    extern "C" {
-        fn qa_reference_test() -> i32;
-    }
+    use lifeos_win::coverage::qa_reference_test;
     assert_eq!(unsafe { qa_reference_test() }, 1);
     assert_eq!(
         (0..100)
@@ -354,9 +345,7 @@ fn coverage_reference() {
 #[test]
 fn coverage_reference_offscreen_ocr_search() {
     use crate::{archive::Sample, ocr::Scanner};
-    extern "C" {
-        fn qa_fixture(frame: *mut u8, code: i32) -> i32;
-    }
+    use lifeos_win::coverage::qa_fixture;
     let mut db = Archive::open(Path::new(":memory:")).unwrap();
     let app = db.label("Synthetic".into(), String::new).unwrap();
     let mut scanner = Scanner::default();

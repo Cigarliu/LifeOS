@@ -6,8 +6,9 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: native-${{ github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'workflow_dispatch' && github.run_id || format('native-{0}', github.ref) }}
+  # Supersede obsolete branch checks, preserving manual reruns.
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 jobs:
   windows:
     runs-on: windows-2025

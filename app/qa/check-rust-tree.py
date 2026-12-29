@@ -8,6 +8,10 @@ tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).decode().
 source = {".h", ".hh", ".hpp", ".hxx", ".c", ".cc", ".cpp", ".cxx", ".ixx", ".c++",
           ".h++", ".inl", ".ipp", ".tpp", ".m", ".mm", ".vcxproj", ".vcproj", ".pdb",
           ".obj", ".lib", ".dll", ".exe", ".a", ".o", ".so", ".dylib"}
+# The coverage runner is only linked in the opt-in executable. Avoid
+# reintroducing a hand-declared external symbol hidden from normal tests.
+if re.search(r'extern\s+"C"\s*\{', (root / 'app/src/coverage.rs').read_text(encoding="utf8")):
+    raise SystemExit("Import Rust coverage functions directly")
 for entry in filter(None, tracked):
     path = root / entry
     if path.suffix.lower() in source or path.name.lower() == "cmakelists.txt":
