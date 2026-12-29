@@ -56,10 +56,10 @@ steps=[
  ('screens','screens'),('view','-',0),('when','-'),('jumptime','jump'),
  ('seek','-',600),('search','-'),('code','code'),('result','-'),('seek','-',600),
  ('more','-'),('prefs','-'),('gib','gib'),('picknext','-'),('hot0','-'),('bind','-'),
- ('hot1','-'),('bind','-'),('hot0','-'),('chord','-',186),
+ ('hot1','-'),('bind','conflict'),('hot0','-'),('chord','-',186),
  ('hot1','-'),('chord','-',107),('hot0','-'),('chord','-',37),
  ('hot1','-'),('chord','-',123),('chord','-',8),
- ('resetKey0','-'),('resetKey1','-'),('esc','-'),
+ ('resetKey0','-'),('resetKey1','-'),('dismissNotice','-'),('esc','-'),
  ('search','-'),('typed','typed'),('result','-'),('seek','-',600),('backtab','-')]
 # End with consent UI after the performance run. No real preferences or grants.
 end=[('welcome','welcome'),('wgc','compatible')]
@@ -167,6 +167,12 @@ with sync_playwright() as p:
                 op('code')
             if shot in ['welcome','compatible']:widget(shot,'#welcome')
             if shot=='enlarged':widget('large','#stage .canvasBox')
+            if name=='picknext':widget('expanded','#help')
+            if name=='resetKey1':widget('saved','#toast')
+            if shot=='conflict':
+                assert '不能使用同一' in page.locator('#toast').inner_text()
+                widget('duplicate','#toast')
+            if name=='chord' and arg==123:widget('reserved','#toast')
             if shot=='settings':
                 for k,j in [('hot1','hotkey1'),('gib','gib')]:
                     op(k);widget(j,'#choice' if j=='gib' else '#help');op('esc')

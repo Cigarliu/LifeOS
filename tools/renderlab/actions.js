@@ -73,6 +73,14 @@ async function operate(op,n=0){
  case 'code':document.querySelector('[data-scope="app/code"]').click();break;
  case 'view':document.querySelector('[data-act="@'+n+'"]').click();break;
  case 'bind':keyLab('F9',{code:'F9',ctrlKey:true,altKey:true});break;
+ case 'dismissNotice':{
+   const until=performance.now()+3500;
+   while(!$('toast').hidden){
+     if(performance.now()>until)throw Error('Shortcut feedback still visible');
+     await waitMs(30)
+   }
+   break
+ }
  case 'chord':{
     const code=({37:'ArrowLeft',107:'NumpadAdd',186:'Semicolon',123:'F12',8:'Backspace'})[n];
     keyLab(code,{code,ctrlKey:true,altKey:true});break

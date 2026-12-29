@@ -17,6 +17,9 @@ struct Model {
  bool large=false,login=false,ocr=true,watch=false,wgc=false,playing=false;
  int hot=0,bookmark=-1,markedLane=-1;
  int keys[2]={0x320,0x350},gib=2,backend=3,option=0;
+ string toast;
+ double expiry=0;
+ void notice(string id){toast=id;expiry=ms()+1850;}
  int entered[3]={15,10,0},field=-1,digits=0;
  string app;
  wstring query;
@@ -32,8 +35,10 @@ struct Model {
  vector<Slot> results;
  string sheet="-",picker="-";
  void bindKey(int k){
-   if(!watch||!shortcuts::valid(k))return;
-   if(keys[1-hot]!=k)keys[hot]=k;
+   if(!watch)return;
+   if(!shortcuts::valid(k)){notice("reserved");return;}
+   if(keys[1-hot]==k)notice("duplicate");
+   else{keys[hot]=k;notice("saved");}
    watch=false;
  }
  void choose(int i){
@@ -100,7 +105,10 @@ struct Model {
   }
   else if(op=="picknext")choose(option+1);
   else if(op=="select")choose(n);
-  else if(op=="resetKey0"||op=="resetKey1"){int k=op.back()-'0';keys[k]=k?0x350:0x320;}
+  else if(op=="resetKey0"||op=="resetKey1"){
+    hot=op.back()-'0';watch=true;bindKey(shortcuts::defaults[hot]);
+  }
+  else if(op=="dismissNotice")toast.clear();
   else if(op=="hot0"||op=="hot1"){watch=true;hot=op.back()-'0';}
   else if(op=="login")login=!login;
   else if(op=="indexing")ocr=!ocr;
@@ -323,9 +331,9 @@ struct Surface {
        int i=a.id[1]-'0';if(i==model.field)round(r,7,0x176affff,1.5f);
        r.left+=11;t=std::to_wstring(100+model.entered[i]).substr(1);
      }
-     if(name=="settings"||name=="warning"||name.starts_with("hotkey")){
+     if(name=="settings"||name=="expanded"||name=="warning"||name.starts_with("hotkey")){
        if(t==L"7 天"||t==L"3 天")t=std::to_wstring(model.days)+L" 天";
-       if(t==L"2 GiB")t=std::to_wstring(model.gib)+L" GiB";
+       if(t==L"2 GiB"||t==L"4 GiB")t=std::to_wstring(model.gib)+L" GiB";
        if(t==L"DDA · 桌面复制"&&model.backend!=3)t=model.backend==2?L"WGC · 限频":L"WGC · 原速";
        if(a.id=="hot0"||a.id=="hot1"){
          int id=a.id.back()-'0';
@@ -407,7 +415,7 @@ struct Surface {
        else if(s=="help")widget("keys");
        else if(s=="time")widget("calendar");
        else if(s=="settings"){
-         widget(model.watch?(model.hot?"hotkey1":"hotkey"):model.days==3?"warning":"settings");
+         widget(model.watch?(model.hot?"hotkey1":"hotkey"):model.days<7||model.gib<2?"warning":model.days>7||model.gib>2?"expanded":"settings");
          for(const auto& h:hits)if(h.id=="login"||h.id=="indexing"){
            bool v=h.id=="login"?model.login:model.ocr;
            round(h.r,12,v?0x2176f7ff:0xaebbd0ff);round(rect(h.r.left+(v?19:3),h.r.top+3,18,18),9,0xffffffff);
@@ -420,6 +428,7 @@ struct Surface {
        dc->SetTransform(D2D1::Matrix3x2F::Identity());
      }
    }
+   if(!model.toast.empty()&&ms()<model.expiry)widget(model.toast);
    finish();
  }
  Bytes read(){

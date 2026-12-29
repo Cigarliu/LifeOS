@@ -10,8 +10,8 @@ assert d['ok'] and d['ci'] and d['base']=='7369798'
 assert d['build']==os.environ.get('GITHUB_SHA',d['build'])
 cases=[line.split() for line in (root.parent/'actions.txt').read_text().splitlines()]
 shots=[x[2] for x in cases if x[2]!='-']
-assert len(set(shots))==len(shots)>=26 and len(d['screens'])==len(shots)
-assert len(cases)>=81
+assert len(set(shots))==len(shots)>=27 and len(d['screens'])==len(shots)
+assert len(cases)>=82 and 'conflict' in shots
 for i,g in enumerate('ABC'):
     row=d['rows'][i]
     assert row['valid'] and not row.get('error') and not row['mismatch']
@@ -29,6 +29,10 @@ for i,g in enumerate('ABC'):
         with Image.open(root/g/(shot+'.png')) as p:
             assert p.size==(1440,900)
             assert any(hi-lo>=64 for lo,hi in p.convert('RGB').getextrema())
+            if shot in ['conflict','typed']:
+                # The rejection must be readable, then disappear before search.
+                bar=p.convert('L').crop((615,804,825,827))
+                assert (sum(bar.histogram()[:96])>1600)==(shot=='conflict')
     assert not list((root/g).glob('*.raw'))
 with sync_playwright() as p:
     browser=p.chromium.launch(**({'channel':'msedge'} if os.name=='nt' else {'executable_path':'/tmp/chromium'}))

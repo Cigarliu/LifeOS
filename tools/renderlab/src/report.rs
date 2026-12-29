@@ -53,6 +53,7 @@ fn similarity(a: &[u8], b: &[u8], (x, y, w, h): Area) -> Value {
 fn roi(name: &str) -> Area {
     match name {
         "welcome" | "compatible" => (470, 166, 500, 570),
+        "conflict" => (560, 777, 320, 76),
         "settings" | "hotkey" | "warning" | "picker" | "days" | "gib" => (430, 44, 580, 812),
         "keys" | "text" => (480, 120, 480, 660),
         "calendar" => (553, 312, 334, 460),

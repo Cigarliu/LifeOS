@@ -62,7 +62,7 @@ summary{cursor:pointer;font-weight:600}summary span{font-weight:400;margin-left:
 const data=__LAB_DATA__,images=__LAB_IMAGES__;
 const $=id=>document.getElementById(id),rows=data.rows,views=data.screens;
 const names=['WebView2','混合合成','全原生绘制'],letters=['A','B','C'],colors=['#4972da','#8258d8','#0a9880'];
-const labels={typed:'键入搜索',screens:'显示器菜单',jump:'指定时刻',code:'VS Code 筛选',gib:'容量选项',single:'主屏',secondary:'副屏',dual:'双屏',star:'收藏',zoom:'时间轴缩放',drag:'拖动',enlarged:'放大',calendar:'日期跳转',menu:'更多菜单',keys:'快捷键',settings:'设置',picker:'采集方式',hotkey:'录入热键',days:'保留天数',warning:'缩小范围',search:'搜索',filter:'应用筛选',result:'命中跳转',text:'提取文字',welcome:'首次启动',compatible:'兼容采集'};
+const labels={conflict:'快捷键冲突',typed:'键入搜索',screens:'显示器菜单',jump:'指定时刻',code:'VS Code 筛选',gib:'容量选项',single:'主屏',secondary:'副屏',dual:'双屏',star:'收藏',zoom:'时间轴缩放',drag:'拖动',enlarged:'放大',calendar:'日期跳转',menu:'更多菜单',keys:'快捷键',settings:'设置',picker:'采集方式',hotkey:'录入热键',days:'保留天数',warning:'缩小范围',search:'搜索',filter:'应用筛选',result:'命中跳转',text:'提取文字',welcome:'首次启动',compatible:'兼容采集'};
 const f=(x,d=1)=>x==null||!Number.isFinite(x)||x<0?'—':x.toFixed(d),pct=(a,p)=>[...a].sort((a,b)=>a-b)[Math.ceil(a.length*p)-1];
 const issues=i=>views.filter(v=>!v.scores[i].pass||v.scores[i].marker===false);
 const safe=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;');

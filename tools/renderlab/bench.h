@@ -76,7 +76,7 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
    if(model.watch&&wp!=VK_ESCAPE){
      auto mod=(GetKeyState(VK_CONTROL)<0?2:0)|(GetKeyState(VK_MENU)<0?1:0)|(GetKeyState(VK_SHIFT)<0?4:0);
      if(wp==VK_TAB&&!(mod&3))act("esc");
-     else if(wp<256&&shortcuts::valid((mod<<8)|int(wp))){
+     else if(wp<256&&(mod&3)&&wp!=VK_CONTROL&&wp!=VK_MENU&&wp!=VK_SHIFT&&wp!=VK_RWIN&&wp!=VK_LWIN){
        model.bindKey((mod<<8)|int(wp));dirtyUI=true;
      }
      return 0;
@@ -210,6 +210,7 @@ struct Lab {
    string panel=model.panel();
    while(!quitting){
     events();
+    if(!model.toast.empty()&&ms()>=model.expiry){model.toast.clear();dirtyUI=true;}
     if(panel!=model.panel()){
       panel=model.panel();reveal=intro::motion&&panel!="-"?ms():-1000;
     }
