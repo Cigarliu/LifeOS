@@ -1,7 +1,7 @@
-name: LifeOS Native 0.6.7
+name: LifeOS Rust migration • native parity
 on:
   push:
-    branches: [feature/lifeos-060]
+    branches: [feature/lifeos-rust]
   workflow_dispatch:
 permissions:
   contents: read
@@ -120,15 +120,30 @@ jobs:
           path: app/target/ci-*.html
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.6.7-Windows-x64
+          name: LifeOS-Rust-Preview-Windows-x64
           path: app/release/*
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.6.7-Hardware-QA
+          name: LifeOS-Rust-Preview-Hardware-QA
           path: app/target/hardware/*
           if-no-files-found: error
 
+  platform:
+    name: Native Rust contracts and bench
+    runs-on: windows-2025
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: win
+      - name: Platform tests including D3D and COM
+        run: cargo test --manifest-path win/Cargo.toml --locked --all-features
+      - name: Link both benchmark binaries
+        run: cargo build --manifest-path tools/bench/Cargo.toml --locked --bins --target-dir win/target
   runtime:
     name: Rig integration and framework boundary
     runs-on: ubuntu-24.04

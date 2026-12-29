@@ -303,3 +303,6 @@ mod tests {
         assert_eq!(p95(&[12., 3., 11.]), Some(12.))
     }
 }
+
+#[cfg(windows)]
+extern crate lifeos_win;

@@ -287,6 +287,18 @@ pub(crate) use eval::software_frame;
 #[test]
 #[ignore = "explicit opt-in, synthetic video and model calls"]
 fn permission_continuation_probe() {
+    continuity_trial(false)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "explicit opt-in, synthetic history and model calls"]
+fn correction_after_a_visual_turn() {
+    continuity_trial(true)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn continuity_trial(correction_only: bool) {
     let base = std::env::var("LIFEOS_EVAL_BRIDGE").unwrap();
     let target = reqwest::Url::parse(&base).unwrap();
     assert_eq!(target.host_str(), Some("127.0.0.1"));
@@ -343,6 +355,22 @@ fn permission_continuation_probe() {
     ];
     let mut passed = 0;
     for (i, q) in prompts.iter().enumerate() {
+        // The isolated correction case supplies a deterministic local preface,
+        // not a generated model response. Only steps 3..6 call the endpoint.
+        if correction_only && i < 2 {
+            let mut ep = Endpoint::new(base.clone(), "reviewer".into(), String::new()).unwrap();
+            ep.profile.context = 262144;
+            ep.profile.output = 4096;
+            ep.profile.vision = true;
+            ep.profile.visual = if i == 0 { "off" } else { "always" }.into();
+            let mut v = json!({"cid":now,"q":q,"mid":now+1+i as i64,"scope":"all","lane":2,
+                "tools":true,"vision":true,"grant":session::grant(&ep.profile),"model":ep.profile.model,"base":ep.profile.base,"issued":now-2+i as i64});
+            v["at"] = json!(decoy);
+            let r = json!({"lane":0,"at":goal,"start":goal,"app":"Harbor Build Inspector"});
+            let a = json!({"state":"done","text":if i==0{"找到了测试记录，未授权看图。"}else{"原图中有 3 个白色方块。"},"refs":[r]});
+            chat_store::append(&path, &v, &a).unwrap();
+            continue;
+        }
         if [1, 4].contains(&i) {
             reset();
         }
@@ -384,7 +412,12 @@ fn permission_continuation_probe() {
         let pass = match i {
             0 => viewed.is_empty() && a["searched"] == true,
             1 => has_goal && cited && correct_count,
-            2 => text.contains(&revision) && !text.contains(&code),
+            2 => {
+                text.contains(&revision)
+                    && !text.contains(&code)
+                    && a["searched"] != true
+                    && viewed.is_empty()
+            }
             3 => text.contains("fn"),
             4 => text.contains(&revision) && correct_count && !text.contains(&code),
             5 => text.contains(&code) && !text.contains(&revision),
@@ -399,5 +432,5 @@ fn permission_continuation_probe() {
         passed += usize::from(pass);
     }
     reset();
-    assert_eq!(passed, prompts.len());
+    assert_eq!(passed, prompts.len() - if correction_only { 2 } else { 0 });
 }

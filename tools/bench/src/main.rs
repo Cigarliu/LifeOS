@@ -192,3 +192,6 @@ mod tests {
         assert!(!page.contains("/*PAYLOAD*/"));
     }
 }
+
+#[cfg(windows)]
+extern crate lifeos_win;

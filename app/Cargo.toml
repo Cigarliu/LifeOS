@@ -15,6 +15,12 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 qppocr = { version = "=0.5.0", default-features = false, features = ["std"] }
 qppocr-core = { version = "=0.5.0", default-features = false }
 qppocr-kernels = { version = "=0.5.0", default-features = false }
+[target.'cfg(windows)'.dependencies]
+lifeos-win = {path="../win", features=["playback"]}
+
+[target.'cfg(windows)'.dev-dependencies]
+lifeos-win = {path="../win", features=["playback","qa"]}
+
 [build-dependencies]
 cc = "1"
 [profile.release]
@@ -27,7 +33,7 @@ codegen-units = 1
 debug=0
 
 [features]
-acceptance = []
+acceptance = ["lifeos-win/acceptance"]
 
 [patch.crates-io]
 qppocr-kernels = { path = "vendor/qppocr-kernels" }

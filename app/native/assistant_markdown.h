@@ -9,9 +9,7 @@ struct AskMarkdown {
         wstring value;
         vector<Span> spans;
         float x=0,w=0;
-#ifndef LIFEOS_MARKDOWN_TEST
         ComPtr<IDWriteTextLayout> run;
-#endif
     };
     struct Block {
         Kind kind=Body;
@@ -24,181 +22,31 @@ struct AskMarkdown {
     float width=0,height=0;
     vector<Block> blocks;
 
-    // These non-characters are reserved only in the private parsing copy.
-    static constexpr wchar_t firstRef=0xfdd0;
-    static bool marker(wchar_t c){return c>=firstRef&&c<firstRef+8;}
-    static wstring anchored(wstring input,Anchors anchors){
-        // Transport order is not part of the ID. Preserve grouped inline
-        // citations at a shared offset, even if separate offsets arrive late.
-        std::stable_sort(anchors.begin(),anchors.end(),[](const auto& a,const auto& b){return a.first<b.first;});
-        for(auto& c:input)if(marker(c))c=0xfffd;
-        size_t last=input.size();
-        for(auto it=anchors.rbegin();it!=anchors.rend();++it){
-            if(it->first>last||it->second<0||it->second>=8)continue;
-            last=it->first;
-            if(last&&last<input.size()&&input[last-1]>=0xd800&&input[last-1]<0xdc00)continue;
-            input.insert(last,1,wchar_t(firstRef+it->second));
+    static vector<Block> parse(const wstring& input,const Anchors& anchors){
+        vector<Block> out;
+        vector<int> pins;
+        for(auto [offset,id]:anchors)if(offset<=input.size()){
+            pins.push_back(int(offset));pins.push_back(id);
         }
-        return input;
-    }
-    static wstring trim(const wstring& s){
-        auto a=s.find_first_not_of(L" \t\r");
-        return a==wstring::npos?L"":s.substr(a,s.find_last_not_of(L" \t\r")-a+1);
-    }
-    static bool space(wchar_t c){return c==L' '||c==L'\t';}
-    static void rich(Cell& cell,const wstring& s,unsigned depth=0){
-        auto& out=cell.value;
-        const auto lastClose=s.rfind(L')');
-        for(size_t i=0;i<s.size();){
-            auto c=s[i];
-            unsigned at=unsigned(out.size());
-            if(marker(c)){
-                cell.spans.push_back({Source,at,1,int(c-firstRef)});
-                out+=wchar_t(0xfffc);++i;continue;
-            }
-            if(c==L'\\'&&i+1<s.size()&&wstring(L"*`_|[]~").find(s[i+1])!=wstring::npos){
-                out+=s[i+1];i+=2;continue;
-            }
-            if(depth<3&&(c==L'`'||c==L'*'||(c==L'~'&&i+1<s.size()&&s[i+1]==L'~')||(c==L'_'&&(i==0||space(s[i-1]))))){
-                size_t n=1;
-                while(n<3&&i+n<s.size()&&s[i+n]==c)++n;
-                auto end=s.find(wstring(n,c),i+n);
-                // Suppress a partial delimiter during streaming. Do not eat
-                // literal arithmetic or an identifier such as self.avoided_1.
-                if((c==L'`'||n>1||end!=wstring::npos)&&
-                   (c==L'`'||i+n==s.size()||!space(s[i+n]))){
-                    size_t stop=end==wstring::npos?s.size():end;
-                    if(c==L'`'){
-                        for(size_t j=i+n;j<stop;++j){
-                            if(marker(s[j]))cell.spans.push_back({Source,unsigned(out.size()),1,int(s[j]-firstRef)});
-                            out+=marker(s[j])?wchar_t(0xfffc):s[j];
-                        }
-                    }else rich(cell,s.substr(i+n,stop-i-n),depth+1);
-                    if(out.size()>at)cell.spans.push_back({c==L'`'?Mono:c==L'~'?Strike:n==1?Emphasis:Strong,at,unsigned(out.size()-at)});
-                    i=end==wstring::npos?stop:end+n;continue;
+        auto append=[](void* ctx,int kind,const wchar_t* value,size_t len,const wchar_t* label,size_t count,unsigned gap,unsigned indent,const int* spans,size_t n)->bool{
+            try{
+                auto& blocks=*static_cast<vector<Block>*>(ctx);
+                if(kind>=0){
+                    auto& b=blocks.emplace_back();
+                    b.kind=Kind(kind);b.gap=float(gap);b.indent=float(indent);
+                    b.key.assign(value,len);b.label.assign(label,count);
+                }else{
+                    auto& c=blocks.back().cells.emplace_back();
+                    c.value.assign(value,len);
+                    for(size_t i=0;i<n;i++,spans+=4)c.spans.push_back({Style(spans[0]),unsigned(spans[1]),unsigned(spans[2]),spans[3]});
                 }
-            }
-            // Keep both label and destination as inert text.
-            if(c==L'['&&depth<3&&lastClose!=wstring::npos&&i<lastClose){
-                size_t sep=i+1;
-                while(sep<lastClose&&s[sep]!=L']'&&s[sep]!=L'[')++sep;
-                if(sep+1<lastClose&&s[sep]==L']'&&s[sep+1]==L'('){
-                    auto end=s.find(L')',sep+2);
-                    rich(cell,s.substr(i+1,sep-i-1),depth+1);
-                    out+=L" (";rich(cell,s.substr(sep+2,end-sep-2),3);out+=L")";
-                    i=end+1;continue;
-                }
-            }
-            out+=c;++i;
-        }
-    }
-    static vector<wstring> split(const wstring& line){
-        vector<wstring> cells;
-        bool code=false;
-        size_t start=0;
-        for(size_t i=0;i<line.size();++i){
-            if(line[i]==L'\\'){++i;continue;}
-            if(line[i]==L'`')code=!code;
-            if(line[i]==L'|'&&!code){
-                if(i)cells.push_back(trim(line.substr(start,i-start)));
-                start=i+1;
-            }
-        }
-        if(start<line.size())cells.push_back(trim(line.substr(start)));
-        return cells;
-    }
-    static size_t columns(const wstring& divider){
-        if(divider.find(L'|')==wstring::npos)return 0;
-        auto parts=split(divider);
-        for(const auto& c:parts){
-            if(c.find_first_not_of(L":-")!=wstring::npos||c.find(L"--")==wstring::npos)return 0;
-        }
-        return parts.size()>1?parts.size():0;
-    }
-    static vector<Block> parse(const wstring& input){
-        vector<wstring> lines;
-        size_t a=0;
-        while(a<input.size()){
-            auto b=input.find(L'\n',a);
-            auto line=input.substr(a,b-a);
-            if(!line.empty()&&line.back()==L'\r')line.pop_back();
-            lines.push_back(std::move(line));
-            if(b==wstring::npos)break;
-            a=b+1;
-        }
-        vector<Block> result;
-        bool blank=false;
-        auto add=[&](Kind kind,const wstring& key)->Block&{
-            auto& b=result.emplace_back();b.key=key;b.kind=kind;
-            b.gap=result.size()==1?0:kind==Row?0:kind==Heading?12:blank?9:kind==Bullet?5:4;
-            blank=false;return b;
+                return true;
+            }catch(...){return false;}
         };
-        for(size_t i=0;i<lines.size();++i){
-            auto s=trim(lines[i]);
-            if(s.empty()){blank=true;continue;}
-            if(s.starts_with(L"```")||s.starts_with(L"~~~")){
-                auto fence=s.substr(0,3);
-                auto& b=add(Code,L"");b.label=trim(s.substr(3));
-                wstring refs;
-                bool first=true;
-                while(i+1<lines.size()){
-                    const auto& line=lines[++i];
-                    bool last=trim(line).starts_with(fence);
-                    if(!first&&!last)b.key+=L'\n';
-                    for(auto c:line){
-                        if(marker(c))refs+=c;else if(!last)b.key+=c;
-                    }
-                    if(last)break;
-                    first=false;
-                }
-                b.cells.emplace_back().value=b.key;
-                if(!refs.empty())rich(add(Body,refs).cells.emplace_back(),refs);
-                continue;
-            }
-            if(s.find(L'|')!=wstring::npos&&i+1<lines.size()){
-                auto n=columns(trim(lines[i+1]));
-                if(n&&split(s).size()==n){
-                    auto row=[&](Kind kind,const wstring& key){
-                        auto& b=add(kind,key);
-                        auto items=split(key);
-                        size_t cols=std::min<size_t>(5,n);
-                        if(items.size()<cols)items.resize(cols);
-                        // A narrow pane cannot show spreadsheet-width columns.
-                        // Fold overflow cells into the final wrapping column.
-                        for(size_t k=cols;k<items.size();++k)items[cols-1]+=L" · "+items[k];
-                        for(size_t k=0;k<cols;++k)rich(b.cells.emplace_back(),items[k]);
-                    };
-                    row(Head,s);++i;
-                    while(i+1<lines.size()&&lines[i+1].find(L'|')!=wstring::npos)
-                        row(Row,trim(lines[++i]));
-                    continue;
-                }
-            }
-            if(s==L"---"||s==L"***"||s==L"___"){add(Rule,s);continue;}
-            Kind kind=Body;
-            wstring label;
-            size_t prefix=0;
-            if(s[0]==L'#'){
-                auto hashes=s.find_first_not_of(L'#');
-                if(hashes<=6&&space(s[hashes])){kind=Heading;prefix=hashes+1;}
-            }else if(s[0]==L'>'){kind=Quote;prefix=1;}
-            else if(s.size()>1&&(s[0]==L'-'||s[0]==L'+'||s[0]==L'*')&&space(s[1])){
-                kind=Bullet;prefix=2;
-            }else{
-                auto n=s.find_first_not_of(L"0123456789");
-                if(n&&n<8&&n+1<s.size()&&(s[n]==L'.'||s[n]==L')')&&space(s[n+1])){
-                    kind=Bullet;label=s.substr(0,n+1);prefix=n+2;
-                }
-            }
-            auto& b=add(kind,s);
-            b.label=std::move(label);
-            if(kind==Bullet)b.indent=std::min(3.f,float(lines[i].find_first_not_of(L" \t")/2))*13.f;
-            rich(b.cells.emplace_back(),trim(s.substr(prefix)));
-        }
-        return result;
+        ensure(rich_read(input.c_str(),input.size(),pins.data(),pins.size()/2,&out,append),"Markdown");
+        return out;
     }
 };
-#ifndef LIFEOS_MARKDOWN_TEST
 // DirectWrite reserves an indivisible advance even when the anchor lands
 // beside CJK punctuation or at a wrap boundary. Surface paints it separately.
 struct AskToken final:IDWriteInlineObject {
@@ -234,7 +82,7 @@ std::map<int64_t,AskMarkdown> visibleMarkdown;
 Model::AskTurn* drawingTurn=nullptr;
 void clearAskMarkdown(){md=AskMarkdown{};visibleMarkdown.clear();drawingTurn=nullptr;}
 wstring askCodeText(const Model::AskTurn& t,size_t index) const{
-    auto blocks=AskMarkdown::parse(AskMarkdown::anchored(t.answer,t.anchors));
+    auto blocks=AskMarkdown::parse(t.answer,t.anchors);
     if(index>=blocks.size()||blocks[index].kind!=AskMarkdown::Code)return {};
     return blocks[index].key;
 }
@@ -280,7 +128,7 @@ float askMarkdownHeight(const wstring& answer,float width){
     auto t=drawingTurn;
     const auto& pins=t?t->anchors:empty;
     if(md.source==answer&&md.anchors==pins&&md.width==width)return md.height;
-    auto blocks=M::parse(M::anchored(answer,pins));
+    auto blocks=M::parse(answer,pins);
     float y=0;
     size_t keep=0;
     for(size_t i=0;i<blocks.size();++i){
@@ -389,4 +237,3 @@ float askMarkdown(const wstring& answer,float x,float y,float width,float viewTo
     }
     return height;
 }
-#endif

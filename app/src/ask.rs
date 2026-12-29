@@ -601,7 +601,7 @@ fn instruction(
     if ep.tools {
         instruction.push_str("sample_timeline 可按时段向前、向后探索，无需文字命中。先根据问题决定是否需要历史。区分观测时刻与当前时刻、抽样与完整记录。判断首次出现时向更早的记录复查，并缩小相邻样本间的时间范围。有采样间隔或较早记录未核实时，只能说明最早查见的时刻。");
         discovery::describe(&mut instruction);
-        instruction.push_str("需要复原较早的目标、纠正和话题时，可按需查 conversation_memory。用户刚提供或更正的内容是对话事实，无须从屏幕找证明；仅当用户要核对历史记录时，才区分记录与自述。只需用上文就能回答的问题直接回答。新近指示优先于旧摘录。");
+        instruction.push_str("需要复原较早的目标、纠正和话题时，可按需查 conversation_memory。区分对话约定和历史核查。用户在对话中给出的定义、更正或命名以用户为准，不能用旧画面质疑。若只需确认、复述或整理用户刚说的内容，直接按要求回答，不要检索屏幕或查看图片，不追加旧值、解释或来源。需要核实实际画面时才查询对应记录。新近指示优先于旧摘录。");
         if !eyes.enabled() {
             instruction.push_str(if at.is_some(){
                 "本次只有用户附上的图片，没有进一步看图工具。"

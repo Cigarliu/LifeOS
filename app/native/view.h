@@ -1,5 +1,7 @@
 #pragma once
 extern "C" {
+    bool rich_read(const wchar_t*,size_t,const int*,size_t,void*,
+        bool(*)(void*,int,const wchar_t*,size_t,const wchar_t*,size_t,unsigned,unsigned,const int*,size_t));
     void view_drop(void*);
     void* view_parse(const char*);
     const void* view_child(const void*,const char*,size_t);

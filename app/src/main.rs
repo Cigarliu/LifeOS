@@ -32,6 +32,8 @@ mod platform;
 mod privacy;
 #[cfg(windows)]
 mod resident;
+#[cfg(any(test, windows))]
+mod rich_text;
 #[cfg(any(windows, test))]
 mod storage;
 #[cfg(windows)]

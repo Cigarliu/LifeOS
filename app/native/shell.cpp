@@ -55,7 +55,7 @@ using std::vector;
 using Bytes=vector<BYTE>;
 using Complete=void(*)(unsigned,int);
 using Picked=void(*)(const wchar_t*,size_t);
-bool choose_history(HWND,Picked);
+extern "C" bool choose_history(HWND,Picked);
 extern "C" void border_dialog(unsigned request,Complete complete) noexcept;
 #include "view.h"
 namespace {
@@ -111,6 +111,11 @@ int generation=0,lab=0;
 constexpr UINT CLOSEPAGE=WM_APP+13, KEYWAIT=84;
 shortcuts::Bindings bindings;
 shortcuts::Gate gate;
+wstring shortcut_text(unsigned i){
+    wchar_t text[128]{};
+    bindings_text(&bindings,i,text,128);
+    return text;
+}
 int listening=-1;
 ComPtr<ID3D11Device> gpu;
 int rebuilds=0;
@@ -145,7 +150,7 @@ void keyState(int result=-1){
     dispatch(data);
 }
 std::wstring labTip(){
-    return bindings.id[0]?L"按 "+bindings.text(0)+L" 可中止。":L"打开托盘菜单可中止。";
+    return bindings.id[0]?L"按 "+shortcut_text(0)+L" 可中止。":L"打开托盘菜单可中止。";
 }
 UINT taskbar=0;
 HICON glyph(bool idle) {
@@ -170,7 +175,7 @@ void tray(bool add=false,const wchar_t* balloon=nullptr){
     else if(failed)tip=L"LifeOS · 采集异常，请打开硬件诊断";
     else if(paused)tip=L"LifeOS · 已暂停";
     else if(open||locked)tip=L"LifeOS · 暂停采集";
-    else tip=L"LifeOS · 自动记录中 · "+(bindings.id[0]?bindings.text(0):L"单击打开回溯");
+    else tip=L"LifeOS · 自动记录中 · "+(bindings.id[0]?shortcut_text(0):L"单击打开回溯");
     wcscpy_s(icon.szTip,tip.c_str());
     if(balloon){
         icon.uFlags|=NIF_INFO;
@@ -192,11 +197,11 @@ void startSession(){
 }
 void changeKey(int slot,DWORD value){
     endListen();
-    auto result=bindings.change(slot,value,testDir==L"bridge");
+    auto result=bindings_change(&bindings,slot,value,testDir==L"bridge");
     const auto now=GetTickCount64();
-    gate.hold(0,now);gate.hold(1,now);
+    gate_hold(&gate,0,now);gate_hold(&gate,1,now);
     keyState(result);
-    if(result==shortcuts::OK)tray();
+    if(result==0)tray();
 }
 bool keyCommand(const wchar_t* p){
     if(!open||!entered||locked||dialogOpen||welcoming||(!testDir.empty()&&testDir!=L"bridge"))return false;
@@ -269,7 +274,7 @@ void dismiss(int choice=0,bool reuse=true){
     if(locked)model.forgetAsk();else model.suspendAsk();
     const bool retain=reuse&&entered&&!initial&&!locked&&!rebuilds&&model.timelineReady&&!changingArchive;
     welcoming=false;open=false;entered=false;changingArchive=false;++generation;
-    endListen();gate.settle(GetTickCount64());
+    endListen();gate_settle(&gate,GetTickCount64());
     KillTimer(host,WATCHDOG);
     if(GetCapture()==host)ReleaseCapture();
     intro::finish();wantSettings=false;
@@ -288,7 +293,7 @@ void fault(const char* error){
     else tray(false,L"回溯界面已安全收回。请再次呼出，或检查图形设备。");
 }
 void present(){
-    entered=true;KillTimer(host,WATCHDOG);gate.settle(GetTickCount64());
+    entered=true;KillTimer(host,WATCHDOG);gate_settle(&gate,GetTickCount64());
     keyState();
     intro::enter();SetFocus(host);
     if(!welcoming)dispatch("{\"type\":\"enter\",\"feedback\":"+std::to_string(intro::feedback)+",\"ready\":"+std::to_string(intro::ready)+",\"settings\":"+std::to_string(int(wantSettings))+"}");
@@ -300,7 +305,7 @@ void launch(){
     intro::triggered=std::chrono::steady_clock::now();
     opening=OpenTiming{};
     auto at=GetTickCount64();entered=false;
-    open=true;gate.start();int gen=++generation;rebuilds=0;reveal=-1000;
+    open=true;gate_start(&gate);int gen=++generation;rebuilds=0;reveal=-1000;
     model=Model{};
     if(!welcoming){
         send("{\"cmd\":\"show\",\"page\":"+std::to_string(gen)+"}");
@@ -405,8 +410,8 @@ void pause(){receive("{\"cmd\":\"pause\"}");}
 void menu(){
     const auto status=lab?L"双屏对比中":authorizing?L"等待确认":failed?L"采集异常":
         paused?L"已暂停":locked||open?L"暂停采集":L"正在记录";
-    const auto toggleKey=bindings.text(0),pauseKey=bindings.text(1);
-    const int choice=flyout::show(host,paused,welcoming,status,toggleKey.c_str(),pauseKey.c_str());
+    const auto toggleKey=shortcut_text(0),pauseKey=shortcut_text(1);
+    const int choice=tray_show(host,paused,welcoming,status,toggleKey.c_str(),pauseKey.c_str());
     if(welcoming){if(choice==2)dismiss();if(choice==3)PostQuitMessage(0);return;}
     if(choice==4){
         if(open&&entered)dispatch("{\"type\":\"settings\"}");
@@ -428,8 +433,8 @@ LRESULT handle(HWND w,UINT msg,WPARAM a,LPARAM b){
             auto r=mi.rcMonitor;SetWindowPos(w,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
         }
     }return 0;
-    case WM_MEASUREITEM: if(flyout::measure(reinterpret_cast<MEASUREITEMSTRUCT*>(b)))return TRUE;break;
-    case WM_DRAWITEM: if(flyout::draw(reinterpret_cast<DRAWITEMSTRUCT*>(b)))return TRUE;break;
+    case WM_MEASUREITEM: if(tray_measure(reinterpret_cast<MEASUREITEMSTRUCT*>(b)))return TRUE;break;
+    case WM_DRAWITEM: if(tray_draw(reinterpret_cast<DRAWITEMSTRUCT*>(b)))return TRUE;break;
     case FIRST:
         if(welcoming&&open&&int(a)==generation)dismiss(int(b));
         return 0;
@@ -480,12 +485,12 @@ LRESULT handle(HWND w,UINT msg,WPARAM a,LPARAM b){
     case WM_KEYDOWN: if(a==VK_ESCAPE)dismiss();return 0;
     case CLOSEPAGE: if(open&&int(a)==generation)dismiss();return 0;
     case WM_HOTKEY: case TOGGLE:{
-        const int action=msg==TOGGLE?0:bindings.lookup(a,b);
+        const int action=msg==TOGGLE?0:bindings_lookup(&bindings,a,b);
         if(action<0||locked||dialogOpen)return 0;
         if(listening>=0&&open&&entered){
             changeKey(listening,bindings.key[action]);return 0;
         }
-        if(!gate.accept(action,GetTickCount64(),DWORD(GetMessageTime())))return 0;
+        if(!gate_accept(&gate,action,GetTickCount64(),DWORD(GetMessageTime())))return 0;
         if(action==1){if(welcoming)dismiss();else pause();}
         else if(open)dismiss();else launch();
         return 0;
@@ -609,13 +614,13 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
         HKEY reg{};
         RegCreateKeyExW(HKEY_CURRENT_USER,L"Software\\LifeOS\\Rewind",0,nullptr,0,
             KEY_QUERY_VALUE|KEY_SET_VALUE,nullptr,&reg,nullptr);
-        bindings.init(host,reg);
+        bindings_init(&bindings,host,reg);
         authorizing=true;
         tray(true,bindings.id[0]&&bindings.id[1]?nullptr:L"快捷键被占用。请从托盘打开设置，更换快捷键。");
         startSession();
         if(!sessionReady)tray(false,L"正在等待 Windows 会话服务，未开始记录。");
     }else{
-        if(testDir==L"bridge")bindings.init(host,nullptr);
+        if(testDir==L"bridge")bindings_init(&bindings,host,nullptr);
 #ifdef LIFEOS_ACCEPTANCE
         if(testDir==L"bridge")exerciseStandby();
 #endif
@@ -675,7 +680,7 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
     dismiss(0,false);finishDevice(true);
     if(testDir.empty()){Shell_NotifyIconW(NIM_DELETE,&icon);WTSUnRegisterSessionNotification(host);}
     if(testDir==L"measure")WTSUnRegisterSessionNotification(host);
-    bindings.stop();
+    bindings_stop(&bindings);
     if(bindings.root)RegCloseKey(bindings.root);
     int result=int(msg.wParam);
     // Stop new Rust-owned messages before draining and destroying the HWND.
@@ -695,8 +700,4 @@ extern "C" int measurement_guard(){
     HANDLE guard=CreateMutexW(nullptr,FALSE,L"Local\\LifeOS.Rewind.4");
     return guard&&GetLastError()!=ERROR_ALREADY_EXISTS;
 }
-#endif
-
-#ifdef LIFEOS_ACCEPTANCE
-#include "../qa/background.h"
 #endif

@@ -1,4 +1,7 @@
 //! Stateless boundaries shared by capture, playback and the Windows smoke tests.
+#[cfg(windows)]
+extern crate lifeos_win;
+
 pub type Res<T> = Result<T, String>;
 pub fn is_idr(data: &[u8], hevc: bool) -> bool {
     data.windows(4).any(|n| {

@@ -42,6 +42,14 @@ def overlay(temp, runtime):
         shutil.copytree(ROOT / folder, temp / folder)
     for file in ("build.rs", "Cargo.toml", "Cargo.lock"):
         shutil.copy2(ROOT / file, temp / file)
+    # Keep the real platform crate in Cargo's locked graph. The isolated
+    # workspace does not share a parent directory with the application.
+    platform = temp / "win"
+    platform.mkdir()
+    shutil.copy2(ROOT.parent / "win" / "Cargo.toml", platform / "Cargo.toml")
+    shutil.copytree(ROOT.parent / "win" / "src", platform / "src")
+    manifest = temp / "Cargo.toml"
+    manifest.write_text(manifest.read_text().replace('path="../win"', 'path="win"'))
     ask = temp / "src" / "ask"
     if runtime == "rig":
         shutil.copy2(RIG / "Cargo.lock", temp / "Cargo.lock")
