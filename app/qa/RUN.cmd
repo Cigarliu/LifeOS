@@ -6,7 +6,7 @@ echo Keep both displays connected. Press Esc to cancel. No screenshots or upload
 start "" /wait "%~dp0LifeOS-QA.exe" --measure
 set "result=%errorlevel%"
 if "%result%"=="0" (
-  start "" "%~dp0LifeOS-053-results.html"
+  start "" "%~dp0LifeOS-060-results.html"
 ) else (
   echo Test stopped with code %result%. Code 4 means LifeOS is still running.
   pause

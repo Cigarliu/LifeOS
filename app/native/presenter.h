@@ -25,7 +25,7 @@ struct ThumbnailWindow {
         ThumbnailWindow next;
         auto include=[&](int lane,int64_t t){
             if(lane<0||lane>1||next.count>=next.keys.size())return;
-            ThumbKey key{lane,model.frameAt(lane,t)};
+            ThumbKey key{lane,model.thumbAt(lane,t)};
             if(key.second<0)return;
             for(size_t i=0;i<next.count;i++)if(next.keys[i]==key)return;
             next.keys[next.count++]=key;
@@ -36,7 +36,11 @@ struct ThumbnailWindow {
             for(int i=start;i<end;i++){
                 const auto& r=model.results[i];include(r.thumbLane,r.t);
             }
-        }else if(model.hoverTime>=0)include(model.hoverLane,model.hoverTime);
+        }else{
+            if(model.hoverTime>=0)include(model.hoverLane,model.hoverTime);
+            if(model.chatOpen&&!model.large&&model.sheet=="-"&&model.turn())
+                for(auto& ref:model.turn()->refs)include(ref.lane,ref.t);
+        }
         if(count==next.count&&keys==next.keys)return;
         *this=next;
         playback::pruneThumbnails(keys.data(),count);

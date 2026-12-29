@@ -20,7 +20,7 @@ void panelShell(Rect r,const wstring& title,const wstring& hint){
 void diagnosticPanel(){
     constexpr float x=893,y=70,w=478,h=740;
     constexpr float px=x+14,pw=w-28;
-    panelShell(rect(x,y,w,h),L"硬件诊断",L"LifeOS  0.5.3");
+    panelShell(rect(x,y,w,h),L"硬件诊断",L"LifeOS  0.6.0");
     float at=y+56;
     panelAction(px,at,pw,"lab",L"双屏采集对比",L"A / B / C",0x155ecbff);
     at+=40;

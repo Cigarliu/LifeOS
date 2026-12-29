@@ -434,6 +434,11 @@ extern "C" void capture_metrics(void* h,int i,uint64_t* out){
     auto& p=*static_cast<Desktop*>(h);
     if(i>=0&&i<p.topology.count)std::memcpy(out,&p.streams[i].metrics,sizeof(Metrics));
 }
+extern "C" unsigned duplicate_damage(void* h,int i){
+    auto* p=static_cast<Desktop*>(h);
+    if(!p||p->backend!=3||i<0||i>=p->topology.count)return 0;
+    return p->duplicate[i].damage();
+}
 extern "C" int duplicate_take(void* h,int i,void* tex,char* err,int cap){
     screen_id=i+1;
     try {

@@ -12,7 +12,7 @@ pub fn is_idr(data: &[u8], hevc: bool) -> bool {
 }
 
 #[cfg(windows)]
-struct LocalBlob {
+pub struct LocalBlob {
     data: *mut u8,
     len: usize,
 }
@@ -65,15 +65,39 @@ fn local_blob(src: &[u8], seal: bool) -> Res<LocalBlob> {
     blob.len = n as usize;
     Ok(blob)
 }
+/// Each backend owns the allocation returned by its OS. An unavailable
+/// user key is a hard failure, never an implicit switch to plaintext.
+pub trait UserVault {
+    type Blob: std::ops::Deref<Target = [u8]>;
+    fn seal(data: &[u8]) -> Res<Self::Blob>;
+    fn unseal(data: &[u8]) -> Res<Self::Blob>;
+}
+#[cfg(windows)]
+pub struct WindowsVault;
+#[cfg(windows)]
+impl UserVault for WindowsVault {
+    type Blob = LocalBlob;
+    fn seal(data: &[u8]) -> Res<Self::Blob> {
+        local_blob(data, true)
+    }
+    fn unseal(data: &[u8]) -> Res<Self::Blob> {
+        local_blob(data, false)
+    }
+}
 // The synchronous archive write can borrow the sealed packet directly.
 // Decrypted playback packets retain their normal Vec ownership.
 #[cfg(windows)]
 pub fn encrypted_packet(src: &[u8]) -> Res<impl std::ops::Deref<Target = [u8]>> {
-    local_blob(src, true)
+    WindowsVault::seal(src)
 }
 #[cfg(windows)]
 pub fn crypt(src: &[u8], seal: bool) -> Res<Vec<u8>> {
-    Ok(local_blob(src, seal)?.to_vec())
+    Ok(if seal {
+        WindowsVault::seal(src)
+    } else {
+        WindowsVault::unseal(src)
+    }?
+    .to_vec())
 }
 #[cfg(test)]
 mod tests {

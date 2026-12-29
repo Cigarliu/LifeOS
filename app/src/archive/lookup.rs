@@ -1,0 +1,345 @@
+//! Both interfaces resolve the live source frame at read time. Candidate
+//! filters never supply text, frame positions, process names or permissions.
+use super::evidence::{Cursor, Scope};
+use super::*;
+
+impl Archive {
+    // A static screen can be on screen at the left edge of a time filter.
+    // Only the immediately preceding interval can cross it.
+    pub(super) fn lower(&self, m: i64, from: i64) -> Res<i64> {
+        if from <= 0 {
+            return Ok(0);
+        }
+        self.db.one("SELECT COALESCE((SELECT t FROM frames INDEXED BY moments WHERE m=?1 AND t<=?2 ORDER BY t DESC LIMIT 1),?2)",&[m,from])
+    }
+    fn app_name(&self, app: i64) -> &str {
+        self.apps.get(&app).map_or("", |s| s.0.as_str())
+    }
+    pub fn moment(&self, m: i64, t: i64) -> Res<Value> {
+        if !(0..=1).contains(&m) || t < 0 {
+            return Err("时间或屏幕无效".into());
+        }
+        let mut out = None;
+        self.db.query("SELECT f.t,f.stop,f.app,w.body FROM frames f INDEXED BY moments
+            LEFT JOIN words w ON w.m=f.m AND w.t=f.t WHERE f.m=? AND f.t<=? ORDER BY f.t DESC LIMIT 1",&[m,t],|r|{
+                let at=r.n(0);
+                if t>=r.n(1) {return Ok(());}
+                let bytes=r.bytes(3);
+                let text=if bytes.is_empty(){String::new()}else{
+                    let body=crypt(bytes,false)?;
+                    let plain=body.split(|b|*b==255).next().unwrap_or_default();
+                    std::str::from_utf8(plain).unwrap_or_default().chars().take(256).collect::<String>()
+                };
+                out=Some(json!({"id":format!("{m}:{at}"),"m":m,"t":at,"stop":r.n(1),"app":self.app_name(r.n(2)),"text":text,"marks":[],"count":1,"oldest":at}));
+                Ok(())
+            })?;
+        out.ok_or_else(|| "该来源已删除、过期或不在记录范围".into())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn ask(
+        &self,
+        q: &str,
+        app: &str,
+        lane: i64,
+        from: i64,
+        until: i64,
+        before: Option<[i64; 2]>,
+        limit: usize,
+        cancel: impl Fn() -> bool,
+    ) -> Res<Value> {
+        if !(-1..=1).contains(&lane)
+            || from < 0
+            || until <= from
+            || limit == 0
+            || q.len() > 4096
+            || app.len() > 512
+        {
+            return Err("无效的检索范围".into());
+        }
+        let limit = limit.min(60);
+        let term = q.trim().to_lowercase();
+        let app = app.trim().to_lowercase();
+        let apps = self
+            .apps
+            .iter()
+            .filter(|(_, pair)| pair.0.to_lowercase().contains(&app))
+            .map(|(&id, _)| (id, false))
+            .collect::<HashMap<_, _>>();
+        let empty = || json!({"items":[],"next":null});
+        if apps.is_empty() || cancel() {
+            return Ok(empty());
+        }
+        if term.is_empty() {
+            let mut keys = vec![];
+            let mut more = false;
+            let mut cursor = before.unwrap_or([until; 2]);
+            let lo = [self.lower(0, from)?, self.lower(1, from)?];
+            loop {
+                let mut n = 0;
+                let up = |m: usize| {
+                    if lane < 0 || lane == m as i64 {
+                        cursor[m].min(until)
+                    } else {
+                        0
+                    }
+                };
+                self.db.query("SELECT m,t,app,stop FROM frames INDEXED BY moments WHERE m=0 AND t<?1 AND t>=?3
+                    UNION ALL SELECT m,t,app,stop FROM frames INDEXED BY moments WHERE m=1 AND t<?2 AND t>=?4
+                    ORDER BY 2 DESC,1 DESC LIMIT 128",&[up(0),up(1),lo[0],lo[1]],|r|{
+                    if more||cancel(){return Ok(());}
+                    n+=1;
+                    let m=r.n(0);
+                    if apps.contains_key(&r.n(2))&&r.n(3)>from{if keys.len()==limit{more=true;return Ok(());}keys.push((m,r.n(1)));}
+                    cursor[m as usize]=r.n(1);
+                    Ok(())
+                })?;
+                if cancel() {
+                    return Ok(empty());
+                }
+                if more || n < 128 {
+                    break;
+                }
+            }
+            let mut items = vec![];
+            for (m, t) in keys {
+                if cancel() {
+                    return Ok(empty());
+                }
+                if let Ok(item) = self.moment(m, t) {
+                    if item["t"] == t {
+                        items.push(item);
+                    }
+                }
+            }
+            let next = more.then_some(cursor);
+            return Ok(json!({"items":items,"next":next}));
+        }
+        let scope = Scope {
+            lane,
+            from,
+            until,
+            before: before.map(Cursor),
+        };
+        let (hits, more) = self.evidence(scope, &term, &apps, limit, &cancel)?;
+        if cancel() {
+            return Ok(empty());
+        }
+        let items = hits
+            .into_iter()
+            .map(|r| {
+                let (m, t) = (r.key.lane, r.key.at);
+                json!({"id":format!("{m}:{t}"),"m":m,"t":t,"stop":r.stop,"app":self.app_name(r.app),
+                "text":r.hit.0,"marks":r.hit.1,"count":r.count,"oldest":r.oldest})
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"items":items,"next":more.map(|v|v.0)}))
+    }
+    pub fn find(
+        &self,
+        q: &str,
+        filter: &str,
+        aliases: &Value,
+        selected: &str,
+        cancel: impl Fn() -> bool,
+    ) -> Res<Value> {
+        self.find_range(q, filter, aliases, selected, 0, i64::MAX, cancel)
+    }
+    pub fn find_range(
+        &self,
+        q: &str,
+        filter: &str,
+        aliases: &Value,
+        selected: &str,
+        from: i64,
+        until: i64,
+        cancel: impl Fn() -> bool,
+    ) -> Res<Value> {
+        let mut page = self.find_page(q, filter, aliases, selected, from, until, None, cancel)?;
+        let mut rows = page["rows"].take();
+        for row in rows.as_array_mut().unwrap() {
+            row.as_array_mut().unwrap().truncate(5);
+        }
+        Ok(rows)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_page(
+        &self,
+        q: &str,
+        filter: &str,
+        aliases: &Value,
+        selected: &str,
+        from: i64,
+        until: i64,
+        before: Option<[i64; 2]>,
+        cancel: impl Fn() -> bool,
+    ) -> Res<Value> {
+        let empty = || json!({"rows":[],"next":null});
+        if until <= from || cancel() {
+            return Ok(empty());
+        }
+        let text_only = filter.starts_with("text") && !q.is_empty();
+        let filter = filter.strip_prefix("text").unwrap_or(filter);
+        let star = filter.starts_with("star");
+        let filter = filter.strip_prefix("star").unwrap_or(filter);
+        let q = q.to_lowercase();
+        let selected = selected.to_lowercase();
+        let fold = q.chars().any(char::is_lowercase);
+        let candidates = self
+            .apps
+            .iter()
+            .filter_map(|(&id, (name, _))| {
+                let lower = name.to_lowercase();
+                if !selected.is_empty() && selected != lower {
+                    return None;
+                }
+                let named = lower.contains(&q)
+                    || aliases.as_array().is_some_and(|list| {
+                        list.iter()
+                            .any(|a| a.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name)))
+                    });
+                Some((id, named && !text_only))
+            })
+            .collect::<HashMap<_, _>>();
+        if candidates.is_empty() {
+            return Ok(empty());
+        }
+        let lane = filter.parse::<i64>().unwrap_or(-1);
+        let mut rows = vec![];
+
+        if !star && !candidates.values().any(|&named| named) {
+            let scope = Scope {
+                lane,
+                from,
+                until,
+                before: before.map(Cursor),
+            };
+            let (hits, more) = self.evidence(scope, &q, &candidates, 60, &cancel)?;
+            for r in hits {
+                let m = r.key.lane;
+                rows.push(json!([
+                    m,
+                    r.key.at,
+                    r.hit.0,
+                    m,
+                    r.hit.1,
+                    r.line,
+                    r.count,
+                    r.oldest,
+                    self.app_name(r.app)
+                ]));
+            }
+            return Ok(json!({"rows":rows,"next":more.map(|v|v.0)}));
+        }
+        // For date, application and bookmark expansions the continuation is a
+        // lexicographic (timestamp, screen) cursor, including dual bookmarks.
+        let mut current = before.unwrap_or([until, 3]);
+        let mut next = None;
+        let mut last = [i64::MAX; 2];
+        let matched = |m: i64, t: i64, app: i64| -> Res<Option<(String, Vec<Mark>, String)>> {
+            match candidates.get(&app) {
+                None => Ok(None),
+                Some(true) => Ok(Some((String::new(), vec![], String::new()))),
+                Some(false) => {
+                    let mut row = None;
+                    self.db
+                        .query("SELECT body FROM words WHERE m=? AND t=?", &[m, t], |r| {
+                            let plain = crypt(r.bytes(0), false)?;
+                            row = locate(&plain, m, &q, fold).map(|(text, marks)| {
+                                (
+                                    text,
+                                    marks,
+                                    super::evidence::unique_line(&plain, &q, fold)
+                                        .unwrap_or_default(),
+                                )
+                            });
+                            Ok(())
+                        })?;
+                    Ok(row)
+                }
+            }
+        };
+        let lo = [self.lower(0, from)?, self.lower(1, from)?];
+        let sql = if star {
+            "SELECT m,t,0 FROM stars WHERE (t,m)<(?1,?2) AND t>=?3 AND t<?4 ORDER BY t DESC,m DESC LIMIT 128"
+        } else {
+            // Seek per screen so a long interval on one display never causes
+            // an unbounded scan on the other before the requested date.
+            "SELECT m,t,app FROM frames INDEXED BY moments WHERE m=0 AND (t,m)<(?1,?2)
+             AND t>=?5 AND t<?4 AND stop>?3 AND ?7 IN (-1,0)
+             UNION ALL SELECT m,t,app FROM frames INDEXED BY moments WHERE m=1 AND (t,m)<(?1,?2)
+             AND t>=?6 AND t<?4 AND stop>?3 AND ?7 IN (-1,1)
+             ORDER BY 2 DESC,1 DESC LIMIT 128"
+        };
+        loop {
+            let mut scanned = 0;
+            let args = [current[0], current[1], from, until, lo[0], lo[1], lane];
+            self.db.query(sql, &args[..if star { 4 } else { 7 }], |r| {
+                if next.is_some() || cancel() {
+                    return Ok(());
+                }
+                scanned += 1;
+                let (m, t) = (r.n(0), r.n(1));
+                let prior = current;
+                current = [t, m];
+                let mut best = None;
+                let mut marks = vec![];
+                for which in 0..2 {
+                    if (which != m && !(star && m == 2)) || (lane >= 0 && lane != which) {
+                        continue;
+                    }
+                    let (at, app) = if star {
+                        let Ok(c) = self.clip(which, t) else {
+                            continue;
+                        };
+                        (
+                            c.t,
+                            self.db.one(
+                                "SELECT app FROM frames INDEXED BY moments WHERE m=? AND t=?",
+                                &[which, c.t],
+                            )?,
+                        )
+                    } else {
+                        if q.is_empty() && last[m as usize].saturating_sub(t) < 10000 {
+                            continue;
+                        }
+                        (t, r.n(2))
+                    };
+                    if let Some((text, found, line)) = matched(which, at, app)? {
+                        if best.is_none() || (marks.is_empty() && !found.is_empty()) {
+                            best = Some((text, which, line, app));
+                        }
+                        marks.extend(found);
+                    }
+                }
+                if let Some((text, which, line, app)) = best {
+                    if rows.len() == 60 {
+                        next = Some(prior);
+                        return Ok(());
+                    }
+                    if !star {
+                        last[m as usize] = t;
+                    }
+                    rows.push(json!([
+                        m,
+                        t,
+                        text,
+                        which,
+                        marks,
+                        line,
+                        1,
+                        t,
+                        self.app_name(app)
+                    ]));
+                }
+                Ok(())
+            })?;
+            if cancel() {
+                return Ok(empty());
+            }
+            if next.is_some() || scanned < 128 {
+                break;
+            }
+        }
+        Ok(json!({"rows":rows,"next":next}))
+    }
+}

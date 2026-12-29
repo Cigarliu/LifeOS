@@ -11,11 +11,16 @@ from PIL import Image, ImageChops
 
 SCENES = """single secondary dual star zoom drag enlarged calendar menu keys
 settings picker hotkey days warning search filter result text screens jump code gib
-conflict typed welcome compatible diag privacy gap wide portrait hover highlight highlight-open scroll diag-bottom""".split()
+conflict typed welcome compatible diag privacy gap wide portrait hover highlight highlight-open scroll diag-bottom
+ask-empty ask-permission ask-answer ask-history""".split()
 
 # Region in the reference canvas, minimum pixels of high contrast foreground.
 # Labels, keycaps and dividers can shift a few pixels depending on installed fonts.
 INK = {
+    "ask-empty": (952, 220, 1370, 605, 380),
+    "ask-permission": (952, 146, 1370, 595, 330),
+    "ask-answer": (952, 146, 1370, 595, 430),
+    "ask-history": (952, 146, 1370, 595, 240),
     "calendar": (573, 364, 868, 427, 110),
     "menu": (1086, 89, 1343, 475, 700),
     "keys": (512, 184, 709, 710, 1050),
@@ -153,6 +158,8 @@ def main(root):
     for a, b, rect, minimum in (
         ("welcome", "compatible", (510, 436, 930, 595), 2000),
         ("diag", "diag-bottom", (908, 222, 1355, 702), 3000),
+        ("ask-empty", "ask-answer", (952, 145, 1370, 599), 2000),
+        ("ask-answer", "ask-permission", (952, 145, 1370, 599), 1500),
         ("settings", "picker", (662, 389, 950, 569), 1000),
         ("settings", "hotkey", (770, 436, 922, 496), 110),
         ("settings", "days", (745, 456, 853, 650), 500),
@@ -169,12 +176,12 @@ def main(root):
                 problems.append(f"{b}: no meaningful control change from {a}, {changed} pixels")
     data = {"screens": evidence, "changed_pixels": changes, "failures": problems}
     (root/"visual-checks.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
-    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.5.3 · Native QA</title>
+    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.6.0 · Native QA</title>
     <style>body{font:15px 'Segoe UI',sans-serif;margin:4%;color:#182744;background:#f5f8ff}
     main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:24px}
     a{color:inherit;text-decoration:none}img{display:block;width:100%;border-radius:12px;margin-bottom:8px}
     pre{color:#923d25;white-space:pre-wrap}</style>
-    <h1>LifeOS 0.5.3 · 原生回溯</h1>
+    <h1>LifeOS 0.6.0 · 原生回溯</h1>
     <p>使用两路 128 × 96 合成 AVC 录像，检查画面比例、双屏区分、文字对比度及控件状态变化。点击图片查看原图。</p>
     <p>这项检查不计算 SSIM。界面一致性、动态过渡与真实历史性能仍需单独验收。</p>"""
     html += "<pre>" + escape("\n".join(problems)) + "</pre><main>" + "".join(cards) + "</main>"

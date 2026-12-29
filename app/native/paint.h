@@ -403,7 +403,7 @@ struct Surface {
    dc->PopAxisAlignedClip();
  }
  Rect video(Rect area,int lane,int64_t moment,float radius,bool thumb=false,const Result* item=nullptr){
-   auto at=model.frameAt(lane,moment);
+   auto at=thumb?model.thumbAt(lane,moment):model.frameAt(lane,moment);
    auto tex=at>=0?picture(lane,at,thumb):Picture{};
    auto r=area;
    if(tex){
@@ -413,11 +413,11 @@ struct Surface {
    }
    auto snap=[&](float v){return std::round(v*scale)/scale;};
    r={snap(r.left),snap(r.top),snap(r.right),snap(r.bottom)};
-   if(radius>0&&thumb){
+   if(radius>0&&thumb&&radius>=10){
      // Small cards share the soft search shadow. Never do this overdraw
      // on full-resolution video during playback.
      for(float i=45;i>0;i-=3)round({r.left-i,r.top-i*.7f+10,r.right+i,r.bottom+1.35f*i},radius+i,0x192a5302);
-   }else if(radius>0){
+   }else if(radius>0&&!thumb){
      // Stroke the penumbra only. Overdrawing entire display-sized rectangles
      // repeatedly is surprisingly expensive on integrated adapters.
      for(int n=0;n<8;++n){
@@ -468,8 +468,8 @@ struct Surface {
      const auto& error=model.frameError[lane];
      auto title=!model.timelineReady?L"正在打开回溯…":at<0?model.gap(lane,moment):
        thumb||error.empty()?L"正在载入画面…":error;
-     text(rect(r.left+12,y-32,r.right-r.left-24,32),title,thumb?13:18,550,0x233659ff,1);
-     if(!thumb&&at<0&&model.timelineReady){
+     if(!thumb||radius>=10)text(rect(r.left+12,y-32,r.right-r.left-24,32),title,thumb?13:18,550,0x233659ff,1);
+     if(!thumb&&at<0&&model.timelineReady&&!model.outside(moment)){
        auto& line=model.runs[lane];
        auto next=std::upper_bound(line.begin(),line.end(),moment,[](int64_t t,const Segment& s){return t<s.a;});
        auto stamp=[](int64_t t){return dayLabel(t)+L" "+wide(clockLabel(t));};
@@ -486,6 +486,7 @@ struct Surface {
    if(radius>0)round({r.left-.5f,r.top-.5f,r.right+.5f,r.bottom+.5f},radius,0xffffffff,1);
    return r;
  }
+ #include "assistant_paint.h"
  void monitors(){
    if(model.large){
      auto r=viewport();
@@ -498,6 +499,7 @@ struct Surface {
      }
      return;
    }
+   if(model.chatOpen){askMonitors();return;}
    if(model.lane!=2){video({left+35,top+84,W-left-35,H-top-142},model.lane,model.pos,14.4f);return;}
    bool stacked=height>width;
    for(int i=0;i<2;i++){
@@ -571,8 +573,8 @@ struct Surface {
        if(measure(t,12)>365&&t.size()>32)t=t.substr(0,7)+L"…"+t.substr(t.size()-25);
      }
      if(t.find(L"MiB")!=wstring::npos||id=="history"){r.left=620;align=2;t=model.history;}
-     if(id=="days"||t.ends_with(L" 天")){t=std::to_wstring(model.days)+L" 天";r.right=r.left+40;}
-     if(id=="gib"||t.ends_with(L" GiB")){t=std::to_wstring(model.gib)+L" GiB";r.right=r.left+52;}
+     if(id=="days"||t.ends_with(L" 天")){t=std::to_wstring(model.days)+L" 天";r.right=r.left+53;}
+     if(id=="gib"||t.ends_with(L" GiB")){t=std::to_wstring(model.gib)+L" GiB";r.right=r.left+60;}
      if(id=="backend"||t.starts_with(L"DDA")){
         t=model.backend==3?L"DDA · 桌面复制":model.backend==2?L"WGC · 限频":L"WGC · 原速";
         r.right=r.left+105;
@@ -694,6 +696,8 @@ struct Surface {
      if(h.id=="backend")y=h.r.top;
      if(h.id=="esc")header=h.r.top;
    }
+   auto exclusions=L"排除应用"+(model.excludedCount?L" · "+std::to_wstring(model.excludedCount):wstring{})+L"  ›";
+   button(rect(571,header,107,30),"excludeApps",exclusions);
    text(rect(705,header,83,30),L"桌面透出",12,450,0x536784ff,2);
    round(rect(799,header,106,30),15,0xffffffb0);
    text(rect(826,header,52,30),std::to_wstring(model.transparency)+L"%",13,500,0x243752ff,1);
@@ -706,7 +710,21 @@ struct Surface {
    if(model.backend!=3)button(rect(678,y,116,31),"access",model.border=="allowed"?L"恢复黄边":model.border=="pending"?L"正在申请":L"申请无黄边");
    if(model.busy){text(rect(550,201,338,35),L"正在迁移本地历史…",13,500,0x1767e7ff,1);}
    if(model.picker!="-"){
-     hits.clear();widget(model.picker=="backend"?"picker":model.picker);
+     hits.clear();
+     if(model.picker=="backend")widget("picker");
+     else{
+       bool day=model.picker=="days";
+       int count=day?model.dayCount:model.capacityCount;
+       auto menu=rect(day?743.f:839.f,y+297-36*count-12,110,36*count+12);
+       shadow(menu,15);round(menu,15,0xf8faffff);round(menu,15,0xffffffef,1);
+       for(int i=0;i<count;++i){
+         auto id="opt"+std::to_string(i);
+         auto row=rect(menu.left+5,menu.top+6+i*36,100,35);
+         auto label=std::to_wstring(day?model.dayOptions[i]:1<<i)+(day?L" 天":L" GiB");
+         if(hover==id||i==model.option)round(row,10,i==model.option?0xdceaffff:0x2374ec13);
+         text(row,label,13,500,i==model.option?0x215cbfff:ink,1);hit(row,id,false);
+       }
+     }
    }
  }
  void rail(){
@@ -766,15 +784,22 @@ struct Surface {
  void search(){
    widget("search");
    static const wchar_t* labels[]={L"全部",L"主屏",L"副屏",L"收藏"};
-   int active=model.filter=="0"?1:model.filter=="1"?2:model.filter.empty()?0:3;
-   for(int n=0;n<4;n++){
-     Rect r=rect(170.f+62*n,90,54,34);
-     round(r,17,active==n?0x22304cff:0xffffff69);
-     text(r,labels[n],13,400,active==n?0xffffffff:0x192338ff,1);
-     hit(r,"filter"+std::to_string(n));
-   }
+   int active=model.filter.ends_with("0")?1:model.filter.ends_with("1")?2:0;
+   auto toggle=[&](float x,float w,const string& id,const wstring& label,bool active){
+     Rect r=rect(x,90,w,34);
+     round(r,17,active?0x22304cff:0xffffff69);
+     text(r,label,13,400,active?0xffffffff:0x192338ff,1);
+     hit(r,id);
+   };
+   for(int n=0;n<3;++n)toggle(170.f+62*n,54,"filter"+std::to_string(n),labels[n],active==n);
+   toggle(356,54,"favoriteFilter",labels[3],model.filter.starts_with("star"));
+   toggle(418,83,"textOnly",L"仅查文字",model.textOnly);
+   wstring scope=model.rangeLabel.empty()?model.periods[model.period]:model.rangeLabel;
+   auto w=std::min(200.f,measure(scope,13)+47);
+   toggle(509,w,"timeSearch",scope+L"  ⌄",model.period||!model.rangeLabel.empty());
+   if(model.literal||!model.rangeLabel.empty())toggle(517+w,95,"literal",model.literal?L"按时间解析":L"整串搜索",model.literal);
    int count=int(model.results.size());
-   text(rect(1010,90,260,34),model.searching?L"正在搜索…":std::to_wstring(count)+L" 个时刻",13,400,0x505c77ff,2);
+   text(rect(1010,90,260,34),model.searching?L"正在搜索…":std::to_wstring(count)+(model.nextPage.empty()?L" 个时刻":L"+ 个时刻"),13,400,0x505c77ff,2);
    auto chip=[&](float x,const wstring& label,const string& name,int index){
       float w=std::min(182.f,measure(label,13,500)+(index<0?53.f:54.f));
       Rect r=rect(x,147.14f,w,38);
@@ -804,12 +829,15 @@ struct Surface {
    model.cols=3;model.visibleApps=8;
    float listTop=model.clipTop,listBottom=model.clipBottom;
    dc->PushAxisAlignedClip({127,listTop,1313,listBottom},D2D1_ANTIALIAS_MODE_ALIASED);
-   if(count==0&&!model.searching)text(rect(250,390,940,40),L"没有找到匹配的时刻",17,500,0x40567bff,1);
+   if(count==0&&!model.searching){
+       text(rect(250,390,940,40),model.searchError.empty()?L"可检索的记录中没有匹配的时刻":model.searchError,17,500,0x40567bff,1);
+       if(model.searchError.empty())text(rect(250,431,940,31),model.ocr?L"尚未完成文字识别的画面可能未显示。可回到原画面右键识别。":L"文字索引已暂停，仍可搜索已有文字。",13,400,muted,1);
+   }
    for(int j=0;j<model.visibleResults&&model.resultOffset+j<count;++j){
      int i=model.resultOffset+j;
      auto& item=model.results[i];int lane=item.thumbLane;
      auto seg=model.segment(lane,item.t);
-     string app=seg?seg->app:"";
+     string app=seg?seg->app:item.app;
      float xx=170+373.f*(j%3),y=model.firstRow+model.rowPitch*(i/3)-model.scrollY;
      Rect r=rect(xx,y,354,249);
      string id="hit"+std::to_string(i);
@@ -819,11 +847,23 @@ struct Surface {
      auto view=video(rect(xx,y,354,199.125f),lane,item.t,12,true,&item);
      if(hover==id)round(view,12,0xffffffef,3);
      else if(model.selected==i&&model.focus=="results")round(view,12,0x2779f6cf,2.5f);
+     if(item.count>1){
+        auto label=wide(clockLabel(item.oldest))+L" – "+wide(clockLabel(item.t))+L"  ·  "+std::to_wstring(item.count)+L" 帧";
+        auto group=rect(xx+10,y+10,207,26);round(group,12,0x1e3158d9);text(group,label,12,500,0xffffffff,1);
+     }
+     if(!item.line.empty()){
+        Rect c=rect(xx+267,y+161,77,28);
+        auto key="line/"+std::to_string(i);
+        round(c,13,hover==key?0x456bfeff:0x243a60df);
+        text(c,L"复制此行",12,500,0xffffffff,1);
+        c.top=std::max(c.top,listTop);c.bottom=std::min(c.bottom,listBottom);
+        if(c.bottom>c.top)hit(c,key,false);
+     }
      icon(rect(xx+1,y+209,18,18),app);
      text(rect(xx+27,y+210.13f,192,17),model.title(app),13,550);
      text(rect(xx+219,y+210.63f,134,16),dayLabel(item.t)+L" "+wide(clockLabel(item.t)),12,500,0x3b4c67ff,2);
      snippet(rect(xx+27,y+232.13f,314,16),item.lane==0?L"主屏 · ":item.lane==1?L"副屏 · ":L"双屏 · ",
-          item.text.empty()?wide(app):item.text.substr(0,120));
+          item.text.empty()?L"应用名称 · "+wide(app):item.text.substr(0,120));
    }
    dc->PopAxisAlignedClip();
    if(model.maxScroll()>0){
@@ -868,6 +908,29 @@ struct Surface {
       }
    }
  }
+ void searchPeriod(){
+   hits.clear();
+   Rect menu=rect(509,131,185,228);
+   shadow(menu,15);round(menu,15,0xf8faffff);round(menu,15,0xffffffef,1);
+   for(int i=0;i<6;++i){
+     auto id="opt"+std::to_string(i);
+     Rect row=rect(514,137+36*i,175,35);
+     if(hover==id||model.option==i)round(row,10,0x297bf721);
+     text(rect(row.left+14,row.top,145,35),model.periods[i],13,500,i==model.period?indigo:ink);
+     if(model.period==i)askIcon(row.right-15,row.top+18,"check",indigo);
+     hit(row,id,false);
+   }
+ }
+ void searchReturn(){
+    if(!model.saved.valid||model.saved.selected>=int(model.saved.results.size()))return;
+    const auto& item=model.saved.results[model.saved.selected];
+    button(rect(198,24,112,36),"esc",L"‹  返回结果");
+    if(item.count>1&&model.pos>=item.oldest&&model.pos<=item.t){
+        button(rect(316,24,72,36),"groupBack",L"‹  上一帧");
+        button(rect(394,24,72,36),"groupForward",L"下一帧  ›");
+    }
+    if(!item.line.empty()&&model.pos==item.t)button(rect(958,24,96,36),"previewLine",L"复制此行");
+ }
  void paragraph(Rect r,const wstring& body,float size=14,bool scroll=true){
    if(body.empty())return;
    auto p=layout(body,size,400,r.right-r.left-9,800000,true);
@@ -896,7 +959,13 @@ struct Surface {
  }
  #include "diagnosis.h"
  void dialog(){
-   if(model.sheet=="diag"){
+   if(model.previewing()){
+     card(rect(425,247,590,406),L"命中行");
+     paragraph(rect(453,328,532,204),model.fullLine,15);
+     text(rect(453,548,510,23),L"仅复制上方完整文字，成功后返回桌面。",12,400,muted);
+     button(rect(700,591,106,36),"esc",L"取消");
+     button(rect(819,591,165,36),"copyLine",L"复制此行  Ctrl + Enter",true);
+   }else if(model.sheet=="diag"){
      diagnosticPanel();
    }else if(model.sheet=="privacy"){
      privacyPanel();
@@ -932,6 +1001,9 @@ struct Surface {
  }
  void tooltip(){
    static const std::map<string,wstring> tips={
+      {"ask/toggle",L"Ask LifeOS · Ctrl + J"},{"ask/history",L"对话与跟进"},{"ask/new",L"新对话"},
+      {"ask/help",L"模型配置与隐私"},{"ask/attach",L"限定到当前画面附近"},{"ask/stop",L"停止"},
+      {"ask/copy",L"复制回答与时间"},{"ask/retry",L"重新提问"},{"ask/send",L"发送问题 · Enter"},
       {"status",L"回溯期间暂停记录，返回桌面后继续"},{"screens",L"切换显示器 · Tab"},
       {"more",L"更多操作"},{"closeView",L"返回桌面 · Esc"},{"previous",L"上一段 · ←"},
       {"play",L"播放回溯 · 空格"},{"next",L"下一段 · →"},{"speed",L"每秒回放的历史时间"},
@@ -991,6 +1063,7 @@ struct Surface {
    }
    if(s=="welcome"){
      widget(model.wgc?"compatible":"welcome");
+     button(rect(501,199,115,30),"excludeApps",model.excludedCount?L"排除应用 · "+std::to_wstring(model.excludedCount):L"排除应用  ›");
      hit(rect(511,607,166,44),"cancel");
      hit(rect(687,607,242,44),"start");
    }else{
@@ -1000,12 +1073,13 @@ struct Surface {
      if(!model.onSearch()&&!model.large){
        offsetY=top;
        dc->SetTransform(Mat::Translation(0,offsetY)*base);
-       widget("head"+lane);
+       widget("head"+lane);askLaunch();searchReturn();
        offsetY=-top;
        dc->SetTransform(Mat::Translation(0,offsetY)*base);
        widget("controls");widget(model.starred()?"marked":"star");widget(model.playing?"pause":"play");
-       offsetY=0;dc->SetTransform(base);rail();
+       offsetY=0;dc->SetTransform(base);if(model.chatOpen)askPane();rail();
      }
+     if(model.picker=="range"&&model.editingSearch())searchPeriod();
      if(s!="-"&&!model.editingSearch()){
        if(model.modal()&&s!="diag")blur();
        hits.clear();

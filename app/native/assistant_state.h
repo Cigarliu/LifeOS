@@ -1,0 +1,31 @@
+// Members of Model. Conversations have the lifetime of the open overlay.
+// No prompt, citation or task is serialized into the user's history.
+struct AskTurn {
+    wstring q,answer,provider,keyword;
+    int scope=0,lane=2,pick=-1;
+    int64_t at=0;
+    vector<Result> refs;
+    bool follow=false,done=false;
+};
+using Conversation=vector<AskTurn>;
+vector<Conversation> chats;
+int chatCursor=-1,chatIndex=-1,chatScroll=0,chatLimit=0,chatScope=0;
+int64_t chatId=0;
+bool chatOpen=false,chatTrace=false,chatAttached=false;
+string chatPop,chatState,chatPayload;
+wstring chatDraft;
+float chatLeft=0,chatTop=0,chatBottom=0;
+double chatStart=-999;
+static constexpr const wchar_t* scopeLabels[]={L"今天",L"前后 15 分钟",L"近 7 天",L"所有记录"};
+static constexpr const char* scopes[]={"today","here","week","all"};
+bool askAnimating() const{return chatOpen&&intro::motion&&ms()-chatStart<185;}
+bool chatEditing() const{return chatOpen&&!large&&sheet=="-"&&chatPop.empty()&&chatState!="confirm";}
+bool asking() const{return chatState=="working"||chatState=="confirm";}
+AskTurn* turn(){return chatIndex<0||chats[chatIndex].empty()?nullptr:chatCursor<0?&chats[chatIndex].back():&chats[chatIndex][chatCursor];}
+void readAsk(const Json& j);
+void askAction(string op);
+void cancelAsk();
+void forgetAsk();
+void sendAsk(bool retry=false);
+void setDraft(wstring value){chatDraft=std::move(value);caret=chatDraft.size();selecting=false;composition.clear();}
+vector<wstring> suggestions();

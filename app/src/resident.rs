@@ -31,12 +31,17 @@ extern "C" {
     fn unique_instance() -> i32;
     fn post_json(text: *mut std::ffi::c_void, page: u32);
     fn update_tray(paused: i32, failure: i32);
-    fn copy_text(text: *const i8);
+    fn copy_text(text: *const i8) -> i32;
 }
 static TX: OnceLock<Sender<Value>> = OnceLock::new();
 // Only the serial history worker advances the active page. Native drops replies
 // from previous windows, even when a slow seek finishes after Esc and reopen.
 static PAGE: AtomicU64 = AtomicU64::new(0);
+fn ask_epoch() -> &'static std::sync::Arc<AtomicU64> {
+    static EPOCH: OnceLock<std::sync::Arc<AtomicU64>> = OnceLock::new();
+    EPOCH.get_or_init(Default::default)
+}
+static WINDOW: AtomicU64 = AtomicU64::new(0);
 static SEARCH: AtomicU64 = AtomicU64::new(0);
 static VIEW_EPOCH: AtomicU64 = AtomicU64::new(0);
 static DESIRED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -51,12 +56,10 @@ pub fn now() -> i64 {
         .as_millis() as i64
 }
 fn post(v: Value) {
-    unsafe {
-        post_json(
-            Box::into_raw(Box::new(v)).cast(),
-            PAGE.load(Ordering::Acquire) as u32,
-        )
-    }
+    post_to(v, PAGE.load(Ordering::Acquire) as u32)
+}
+fn post_to(v: Value, page: u32) {
+    unsafe { post_json(Box::into_raw(Box::new(v)).cast(), page) }
 }
 pub fn ocr_ready() {
     if let Some(tx) = TX.get() {
@@ -93,7 +96,52 @@ extern "C" fn message(ptr: *const i8) {
         }
         if matches!(
             v["cmd"].as_str(),
-            Some("find" | "cancelFind" | "hide" | "lock" | "exit" | "erase")
+            Some(
+                "ask"
+                    | "cancelAsk"
+                    | "show"
+                    | "hide"
+                    | "lock"
+                    | "exit"
+                    | "erase"
+                    | "moveApproved"
+                    | "retention"
+                    | "privacy"
+            )
+        ) {
+            let generation = ask_epoch().fetch_add(1, Ordering::AcqRel) + 1;
+            if v["cmd"] == "cancelAsk" {
+                return;
+            }
+            v["askRevision"] = json!(generation);
+        }
+        if matches!(
+            v["cmd"].as_str(),
+            Some(
+                "window"
+                    | "show"
+                    | "hide"
+                    | "lock"
+                    | "exit"
+                    | "erase"
+                    | "moveApproved"
+                    | "retention"
+            )
+        ) {
+            v["windowRevision"] = json!(WINDOW.fetch_add(1, Ordering::AcqRel) + 1);
+        }
+        if matches!(
+            v["cmd"].as_str(),
+            Some(
+                "find"
+                    | "cancelFind"
+                    | "hide"
+                    | "lock"
+                    | "exit"
+                    | "erase"
+                    | "moveApproved"
+                    | "retention"
+            )
         ) {
             let n = SEARCH.fetch_add(1, Ordering::AcqRel) + 1;
             if v["cmd"] == "cancelFind" {
@@ -156,6 +204,7 @@ impl State {
         let path = if path.to_str() == Some(":memory:") {
             path
         } else {
+            crate::privacy::init(&root);
             storage::resolve(&root)?
         };
         let mut db = Archive::open(&path)?;
@@ -211,6 +260,9 @@ impl State {
             self.idx.reset();
         }
         let at = now();
+        if reason == 8 {
+            self.record = None;
+        }
         if let Some(mut session) = self.record.take() {
             if let Err(e) = session.finish(&self.db, &mut self.diag) {
                 // A partial round also fails the final count check. Preserve
@@ -326,6 +378,9 @@ impl State {
         Ok(())
     }
     fn read_timeline(&mut self) -> Res<Value> {
+        self.read_window(None)
+    }
+    fn read_window(&mut self, center: Option<i64>) -> Res<Value> {
         let started = Instant::now();
         self.idx.collect(&self.db)?;
         self.diag["本地识别"] = json!(if self.idx.enabled {
@@ -333,7 +388,18 @@ impl State {
         } else {
             "已关闭"
         });
-        let mut v = self.db.timeline()?;
+        let mut v = if let Some(t) = center {
+            self.db.timeline_at(t)?
+        } else {
+            self.db.timeline()?
+        };
+        v["excluded"] = json!(crate::privacy::rules().unwrap_or_default());
+        self.diag["记忆索引"] = json!(match self.db.memory_state() {
+            Ok(m) if m["enabled"] == true && m["pending"] == true =>
+                "增量构建中 · 未覆盖部分仍可查",
+            Ok(m) if m["enabled"] == true => "本地密钥过滤 · 原文核对",
+            _ => "候选加速不可用 · 原文检索",
+        });
         let frames: usize = v["times"]
             .as_array()
             .into_iter()
@@ -342,7 +408,7 @@ impl State {
             .map(Vec::len)
             .sum();
         self.diag["历史库"] = json!(format!(
-            "{:.1} MiB · {} 帧",
+            "{:.1} MiB · 当前窗口 {} 帧",
             self.db.bytes()? as f64 / 1048576.,
             frames
         ));
@@ -500,7 +566,41 @@ impl State {
                     post(json!({"message":if self.paused{"已暂停记录"}else{"返回桌面后继续记录"}}))
                 }
             }
+            "privacy"
+                if !self.locked
+                    && (!self.started || self.shown)
+                    && self.record.is_none()
+                    && self.path.to_str() != Some(":memory:") =>
+            {
+                if crate::privacy::edit(&self.root)? {
+                    self.idx.reset();
+                    self.opening = None;
+                    post(json!({"type":"privacy","excluded":crate::privacy::rules()?}));
+                }
+            }
             _ if !self.shown || self.locked => {}
+            "ask" => {
+                let page = PAGE.load(Ordering::Acquire) as u32;
+                if let Err(e) = crate::ask::launch(
+                    self.path.clone(),
+                    v.clone(),
+                    now(),
+                    ask_epoch().clone(),
+                    move |r| post_to(r, page),
+                ) {
+                    post(json!({"type":"ask","state":"error","id":id,"text":e}));
+                }
+            }
+            "window" => {
+                let valid = || v["windowRevision"].as_u64() == Some(WINDOW.load(Ordering::Acquire));
+                if valid() {
+                    let mut reply = self.read_window(Some(v["at"].as_i64().ok_or("时间无效")?))?;
+                    reply["windowId"] = json!(id);
+                    if valid() {
+                        post(reply);
+                    }
+                }
+            }
             "ready" if self.shown && !self.locked => {
                 if let Some(v) = self.opening.take() {
                     post(v)
@@ -629,8 +729,14 @@ impl State {
             "clip" => {
                 let c =
                     CString::new(v["text"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-                unsafe { copy_text(c.as_ptr()) };
-                post(json!({"message":"已复制到剪贴板"}))
+                if unsafe { copy_text(c.as_ptr()) } != 1 {
+                    return Err("剪贴板暂时不可用，请重试".into());
+                }
+                if v["return"] == true {
+                    post(json!({"type":"copied","return":true}))
+                } else {
+                    post(json!({"message":"已复制到剪贴板"}))
+                }
             }
             "star" => {
                 self.db.star(m, t, v["add"].as_bool().unwrap_or(false))?;
@@ -641,15 +747,21 @@ impl State {
                 if cancelled() {
                     return Ok(());
                 }
-                let rows = self.db.find(
+                let rows = self.db.find_page(
                     v["q"].as_str().unwrap_or(""),
                     v["filter"].as_str().unwrap_or(""),
                     &v["aliases"],
                     v["app"].as_str().unwrap_or(""),
+                    v["from"].as_i64().unwrap_or(0),
+                    v["until"].as_i64().unwrap_or(i64::MAX),
+                    serde_json::from_value(v["before"].clone()).ok(),
                     cancelled,
-                )?;
+                );
                 if !cancelled() {
-                    post(json!({"type":"hits","rows":rows,"id":id}))
+                    let mut reply = rows.unwrap_or_else(|err| json!({"rows":[],"error":err}));
+                    reply["type"] = json!("hits");
+                    reply["id"] = json!(id);
+                    post(reply)
                 }
             }
             "frame"
@@ -685,6 +797,7 @@ impl State {
             session.cycle(&mut self.db, &mut self.idx, &mut self.diag, false)
         } else {
             INTERRUPT.store(false, Ordering::Release);
+            crate::privacy::check().map_err(|_| crate::privacy::BLOCKED.to_string())?;
             let granted = self.border.granted();
             let result = Recorder::open(&mut self.diag, &mut self.border, self.backend);
             if granted && !self.border.granted() {
@@ -698,6 +811,7 @@ impl State {
         }
     }
     fn serve(&mut self, rx: Receiver<Value>) {
+        let mut next_index = Instant::now() + Duration::from_secs(3);
         loop {
             let ready = self.started && !self.shown && !self.paused && !self.locked;
             if ready && self.record.is_none() {
@@ -732,11 +846,23 @@ impl State {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(_) if active => {
                     if let Err(e) = self.work() {
-                        if !cancelled() {
+                        if e == crate::privacy::BLOCKED {
+                            self.error = e;
+                            self.interrupt(8);
+                        } else if !cancelled() {
                             self.error = e;
                             self.interrupt(4);
                         }
                         self.retry = Instant::now() + Duration::from_secs(4);
+                    } else if !cancelled() && self.idx.enabled && Instant::now() >= next_index {
+                        // The transaction holds at most eight OCR records and never
+                        // runs when paused, locked, viewing history or benchmarking.
+                        let wait = match self.db.backfill(8) {
+                            Ok(0) => 30000,
+                            Ok(_) => 500,
+                            Err(_) => 60000,
+                        };
+                        next_index = Instant::now() + Duration::from_millis(wait);
                     }
                 }
                 _ => {}
@@ -790,6 +916,7 @@ pub fn run() -> i32 {
     INTERRUPT.store(true, Ordering::Release);
     lab::wake();
     SEARCH.fetch_add(1, Ordering::AcqRel);
+    ask_epoch().fetch_add(1, Ordering::AcqRel);
     let _ = tx.send(json!({"cmd":"exit"}));
     if worker.join().is_err() {
         return 1;

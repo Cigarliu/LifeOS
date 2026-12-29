@@ -144,6 +144,29 @@ static void qaStep(){
     case 9:{
         ensure(model.lane==0&&displays[0].frontAt==model.first+2000,"result seek");
         snap("result");
+        // The overlay reads only the isolated synthetic seek fixture here.
+        // No provider is contacted, even if one is configured on the host.
+        {
+            Model restore=model;auto restoreDisplay=displays[0];
+            bool previousIsolated=std::exchange(isolated,true);
+            parityRendering=true;displays[0].next=displays[0].front;
+            model.act("ask/toggle");model.chatStart=-999;snap("ask-empty");
+            model.setDraft(L"刚才在哪看到「needle」？");model.act("ask/send");
+            const auto id=std::to_string(model.chatId);
+            auto reply=[&](const string& data){
+                auto json="{\"type\":\"ask\",\"id\":"+id+","+data+"}";
+                OwnedMessage obj(view_parse(json.c_str()),view_drop);model.update(Json{obj.get()});
+            };
+            reply(R"("state":"confirm","model":"验收样例","text":"发送给 example.invalid 的内容包括问题、最近三个问题和检索到的文字。不会发送截图。是否继续？")");
+            ensure(model.chatState=="confirm","Ask explicit permission");snap("ask-permission");
+            model.act("ask/allow");
+            reply("\"state\":\"done\",\"model\":\"验收样例\",\"text\":\"在记事本里找到了 needle。点击下方时刻可以回到原画面。\",\"keyword\":\"needle\",\"refs\":[{\"lane\":0,\"at\":"+std::to_string(model.pos)+",\"app\":\"notepad\",\"text\":\"验收记录 · needle\"}]");
+            ensure(model.turn()&&model.turn()->refs.size()==1,"Ask source");snap("ask-answer");
+            ensure(std::any_of(surface.hits.begin(),surface.hits.end(),[](auto& h){return h.id=="ask/ref0";}),"clickable Ask source");
+            model.act("ask/history");snap("ask-history");
+            model=std::move(restore);displays[0]=restoreDisplay;
+            parityRendering=false;isolated=previousIsolated;
+        }
         auto original=model;model.sheet="text";model.ocrText=L"needle";snap("text");
         model.sheet="welcome";snap("welcome");model.act("mode2");snap("compatible");
         model=original;model.pos=model.last+5000;snap("gap");model=std::move(original);

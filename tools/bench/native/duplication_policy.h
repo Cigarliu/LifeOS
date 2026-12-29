@@ -12,9 +12,26 @@ namespace lifeos {
     constexpr int frame_action(bool seeded,bool presented){
         return presented?1:(seeded?0:2);
     }
+    // Conservative lower bound: the largest valid rectangle. Never sum
+    // overlapping boxes or count a bounding rectangle across disjoint dirt.
+    // Unknown / protected / merged invalidations must not reduce quality.
+    inline unsigned damage_floor(const RECT* boxes,UINT count,UINT w,UINT h) {
+        if(!boxes||!count||!w||!h)return 0;
+        uint64_t largest=0;
+        for(UINT i=0;i<count;++i){
+            const auto& r=boxes[i];
+            if(r.left<0||r.top<0||r.right<=r.left||r.bottom<=r.top||
+                UINT(r.right)>w||UINT(r.bottom)>h)return 0;
+            const uint64_t area=uint64_t(r.right-r.left)*(r.bottom-r.top);
+            if(area>largest)largest=area;
+        }
+        return unsigned(largest*1000/(uint64_t(w)*h));
+    }
     template<class Api,class Stats>
     void regions(Api& api,const DXGI_OUTDUPL_FRAME_INFO& info,Stats& stats,
-                 std::vector<DXGI_OUTDUPL_MOVE_RECT>& moves,std::vector<RECT>& dirty){
+                 std::vector<DXGI_OUTDUPL_MOVE_RECT>& moves,std::vector<RECT>& dirty,
+                 unsigned* damage=nullptr,UINT w=0,UINT h=0){
+        if(damage)*damage=0;
         // The surface is complete. Incomplete metadata can never justify
         // skipping a desktop update. No block diff or CPU image readback.
         UINT size=info.TotalMetadataBufferSize;
@@ -42,6 +59,8 @@ namespace lifeos {
             if(hr==DXGI_ERROR_ACCESS_LOST)winrt::check_hresult(hr);
             if(FAILED(hr)||n>size-m||n%sizeof(RECT)){++stats.missing;return;}
             stats.rects+=n/sizeof(RECT);
+            if(damage&&!info.RectsCoalesced&&!info.ProtectedContentMaskedOut)
+                *damage=damage_floor(dirty.data(),n/sizeof(RECT),w,h);
         }
         if(!m&&!n)++stats.missing;
     }
@@ -64,6 +83,7 @@ class DdaSession final {
     std::vector<DXGI_OUTDUPL_MOVE_RECT> moves;
     std::vector<RECT> dirty;
     bool held=false, seeded=false;
+    unsigned recentDamage=0;
     UINT width=0,height=0;
     void validate(const char* which,UINT w,UINT h,DXGI_FORMAT format) const {
         if(w==width && h==height && format==DXGI_FORMAT_B8G8R8A8_UNORM)return;
@@ -73,6 +93,7 @@ class DdaSession final {
         throw std::runtime_error(detail);
     }
 public:
+    unsigned damage()const{return recentDamage;}
     DdaSession()=default;
     DdaSession(const DdaSession&)=delete;
     DdaSession& operator=(const DdaSession&)=delete;
@@ -95,6 +116,7 @@ public:
     int take(ID3D11Texture2D* target,Metrics& stats,const char*& step){
         if(!api||!context)throw std::runtime_error("DDA session not bound");
         auto& source=*api.get();
+        recentDamage=0;
         // Keep ownership between samples per IDXGIOutputDuplication::ReleaseFrame.
         // There is no remaining texture reference past the release.
         if(held){
@@ -115,7 +137,7 @@ public:
         stats.coalesced+=!!info.RectsCoalesced;
         stats.masked+=!!info.ProtectedContentMaskedOut;
         step="DDA / update metadata";
-        lifeos::regions(source,info,stats,moves,dirty);
+        lifeos::regions(source,info,stats,moves,dirty,seeded?&recentDamage:nullptr,width,height);
         step="DDA / validate surface";
         if(!raw||!target)throw std::runtime_error("Missing DDA texture");
         auto frame=raw.as<ID3D11Texture2D>();

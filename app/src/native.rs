@@ -155,6 +155,14 @@ impl Device {
 }
 pub struct Texture(Handle);
 impl Texture {
+    #[cfg(feature = "acceptance")]
+    pub fn test_upload(&self, device: &Device, pixels: &[u8], w: i32) {
+        extern "C" {
+            fn texture_upload(p: P, t: P, src: *const u8, w: i32);
+        }
+        assert_eq!((w, pixels.len()), (1920, 1920 * 1080 * 4));
+        unsafe { texture_upload(device.p.0, self.ptr(), pixels.as_ptr(), w) }
+    }
     fn ptr(&self) -> P {
         (self.0).0
     }
@@ -239,7 +247,11 @@ impl Desktop {
             Err(msg(&e))
         }
     }
+    #[cfg(test)]
     pub fn take(&self, index: usize, tex: Rc<Texture>) -> Res<bool> {
+        self.take_motion(index, tex).map(|r| r.0)
+    }
+    pub fn take_motion(&self, index: usize, tex: Rc<Texture>) -> Res<(bool, Option<u32>)> {
         if self.path == 3 {
             let mut e = [0; 1024];
             let start = Instant::now();
@@ -247,8 +259,16 @@ impl Desktop {
                 match unsafe {
                     duplicate_take(self.h.0, index as _, tex.ptr(), e.as_mut_ptr(), 1024)
                 } {
-                    0 => return Ok(false),
-                    1 => return Ok(true),
+                    0 => return Ok((false, None)),
+                    1 => {
+                        extern "C" {
+                            fn duplicate_damage(h: P, i: i32) -> u32;
+                        }
+                        return Ok((
+                            true,
+                            Some(unsafe { duplicate_damage(self.h.0, index as _) }),
+                        ));
+                    }
                     2 if super::cancelled() => return Err("已暂停".into()),
                     2 if start.elapsed() < Duration::from_secs(4) => continue,
                     2 => return Err("DDA 首帧超时，请检查显示器或选用 WGC".into()),
@@ -278,7 +298,8 @@ impl Desktop {
         if c[4] as usize != mask.iter().filter(|&&x| x != 0).count() {
             return Err("WGC tile count mismatch".into());
         }
-        Ok(c[0] > 0 || c[4] > 0)
+        let area = (c[3] == 0 && c[1] > 0).then(|| (c[4] as usize * 1000 / mask.len()) as u32);
+        Ok((c[0] > 0 || c[4] > 0, area))
     }
 }
 // One progressive BGRA -> NV12 blit target per device and size. The engine
@@ -314,6 +335,12 @@ impl Drop for Packet<'_> {
     }
 }
 impl Codec {
+    pub fn quality(&mut self, q: u32) -> i32 {
+        extern "C" {
+            fn enc_quality(h: P, q: u32) -> i32;
+        }
+        unsafe { enc_quality(self.enc.0, q) }
+    }
     pub fn force_key(&mut self) {
         extern "C" {
             fn enc_force(h: P);

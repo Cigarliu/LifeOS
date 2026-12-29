@@ -10,7 +10,6 @@ type P = *mut c_void;
 #[cfg_attr(not(windows), link(name = "sqlite3"))]
 extern "C" {
     fn sqlite3_open(path: *const c_char, db: *mut P) -> i32;
-    #[cfg(any(test, feature = "acceptance"))]
     fn sqlite3_open_v2(path: *const c_char, db: *mut P, flags: i32, vfs: *const c_char) -> i32;
     fn sqlite3_close(db: P) -> i32;
     fn sqlite3_errmsg(db: P) -> *const c_char;
@@ -58,7 +57,6 @@ impl Row {
     }
 }
 impl Db {
-    #[cfg(any(test, feature = "acceptance"))]
     pub fn reader(path: &Path) -> Res<Self> {
         let name = CString::new(path.to_str().ok_or("无效路径")?).map_err(|e| e.to_string())?;
         let mut ptr = null_mut();

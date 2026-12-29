@@ -7,12 +7,23 @@ extern "C" int test_dda_policy(){
     static_assert(lifeos::frame_action(true,false)==0);
     static_assert(lifeos::frame_action(false,true)==1);
     static_assert(lifeos::frame_action(true,true)==1);
+    {
+        const RECT overlapping[]={{0,0,40,60},{0,0,40,60},{90,90,100,100}};
+        if(lifeos::damage_floor(overlapping,3,100,100)!=240)return 11;
+        const RECT invalid[]={{0,0,80,60},{90,90,101,100}};
+        if(lifeos::damage_floor(invalid,2,100,100)!=0)return 12;
+        if(lifeos::damage_floor(nullptr,0,100,100)!=0)return 13;
+    }
     struct Counter{unsigned moves=0,rects=0,missing=0;};
     struct Source{
         UINT move=0,rect=0,capacity=0;
         HRESULT code=S_OK;
         HRESULT GetFrameMoveRects(UINT,DXGI_OUTDUPL_MOVE_RECT*,UINT* used){*used=move;return S_OK;}
-        HRESULT GetFrameDirtyRects(UINT n,RECT*,UINT* used){capacity=n;*used=rect;return code;}
+        HRESULT GetFrameDirtyRects(UINT n,RECT* out,UINT* used){
+            capacity=n;*used=rect;
+            if(code==S_OK&&rect==sizeof(RECT)&&n>=rect)*out={0,0,80,70};
+            return code;
+        }
     } source;
     std::vector<DXGI_OUTDUPL_MOVE_RECT> move;
     std::vector<RECT> dirty;
@@ -45,6 +56,23 @@ extern "C" int test_dda_policy(){
     source.rect=sizeof(RECT);
     info.TotalMetadataBufferSize=source.move+source.rect;
     if(run().rects!=1||!move.capacity()||!dirty.capacity())return 10;
+    auto damage=[&](){
+        Counter result;
+        unsigned value=999;
+        lifeos::regions(source,info,result,move,dirty,&value,100,100);
+        return value;
+    };
+    if(damage()!=560)return 14;
+    info.RectsCoalesced=TRUE;
+    if(damage()!=0)return 15;
+    info.RectsCoalesced=FALSE;
+    info.ProtectedContentMaskedOut=TRUE;
+    if(damage()!=0)return 16;
+    info.ProtectedContentMaskedOut=FALSE;
+    source.code=DXGI_ERROR_MORE_DATA;
+    if(damage()!=0)return 17;
+    info.TotalMetadataBufferSize=0;
+    if(damage()!=0)return 18;
     return 0;
 }
 

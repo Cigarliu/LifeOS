@@ -143,9 +143,23 @@ struct Headers {
     }
 };
 
+// Per-thread, consumed by the isolated hardware acceptance probe. Never
+// keep references to a retired transform or a packet in the diagnostics.
+thread_local unsigned closedCount=0,confirmedCount=0,timeoutCount=0;
+bool confirms(ICodecAPI* c,const GUID& key,ULONG expected) noexcept {
+    if(!c)return false;
+    VARIANT result{};
+    const HRESULT hr=c->GetValue(&key,&result);
+    const bool matched=SUCCEEDED(hr)&&
+        ((result.vt==VT_UI4&&result.ulVal==expected)||
+         (result.vt==VT_I4&&ULONG(result.lVal)==expected));
+    VariantClear(&result);
+    return matched;
+}
 struct Encoder {
     ComPtr<IMFActivate> activation;
     ComPtr<IMFTransform> mft;
+    ComPtr<IMFShutdown> shutdown;
     ComPtr<IMFMediaEventGenerator> events;
     ComPtr<ICodecAPI> codec;
     ComPtr<ID3D11Device> device;
@@ -168,9 +182,30 @@ struct Encoder {
             if (!drained) mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH,0);
             mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING,0);
         }
-        if (manager && mft) mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,0);
-        events.Reset(); codec.Reset(); mft.Reset();
+        // DrainComplete only covers samples. Keep the MFT, event generator,
+        // device manager and context alive while async shutdown is pending.
+        // ShutdownObject removes the activation cache's own MFT reference.
         if (activation) activation->ShutdownObject();
+        if (shutdown) {
+            MFSHUTDOWN_STATUS state=MFSHUTDOWN_INITIATED;
+            HRESULT hr=shutdown->GetShutdownStatus(&state);
+            if (hr==MF_E_INVALIDREQUEST) {
+                shutdown->Shutdown();
+                hr=shutdown->GetShutdownStatus(&state);
+            }
+            const ULONGLONG end=GetTickCount64()+1500;
+            while (hr==S_OK && state==MFSHUTDOWN_INITIATED && GetTickCount64()<end) {
+                Sleep(2);
+                hr=shutdown->GetShutdownStatus(&state);
+            }
+            if (streaming && hr==S_OK) {
+                if (state==MFSHUTDOWN_COMPLETED) ++confirmedCount;
+                else ++timeoutCount;
+            }
+        }
+        if (streaming) ++closedCount;
+        events.Reset(); codec.Reset(); shutdown.Reset(); mft.Reset();
+        activation.Reset(); manager.Reset();
     }
 
     void readHeader() {
@@ -189,6 +224,7 @@ struct Encoder {
         w=width; h=height; hevc=isHevc;
         activation=a;
         check(a->ActivateObject(IID_PPV_ARGS(&mft)),"activate hardware MFT");
+        mft.As(&shutdown);
         ComPtr<IMFAttributes> attrs;
         check(mft->GetAttributes(&attrs),"MFT attributes");
         if (!MFGetAttributeUINT32(attrs.Get(),MF_TRANSFORM_ASYNC,FALSE))
@@ -286,11 +322,14 @@ struct Encoder {
             D3D11_MAPPED_SUBRESOURCE map{};
             check(dc->Map(staging.Get(),0,D3D11_MAP_READ,0,&map),"read NV12");
             BYTE* data=nullptr;
-            HRESULT locked=buf->Lock(&data,nullptr,nullptr);
+            DWORD capacity=0;
+            HRESULT locked=buf->Lock(&data,&capacity,nullptr);
             if (SUCCEEDED(locked)) {
-                for (UINT y=0;y<h*3/2;++y)
+                if (!data || !map.pData || capacity<length || map.RowPitch<w) locked=E_UNEXPECTED;
+                else for (size_t y=0;y<h*3/2;++y)
                     std::memcpy(data+y*w,static_cast<BYTE*>(map.pData)+y*map.RowPitch,w);
-                buf->Unlock();
+                HRESULT unlocked=buf->Unlock();
+                if (SUCCEEDED(locked)) locked=unlocked;
             }
             dc->Unmap(staging.Get(),0);
             check(locked,"lock NV12 memory");
@@ -339,9 +378,14 @@ struct Encoder {
         if (!n || n>128u*1024*1024) throw std::runtime_error("Invalid hardware packet length");
         Bytes bytes(n);
         BYTE* data=nullptr;
-        check(b->Lock(&data,nullptr,nullptr),"lock encoded bytes");
+        DWORD capacity=0,actual=0;
+        check(b->Lock(&data,&capacity,&actual),"lock encoded bytes");
+        if(!data||actual!=n||actual>capacity){
+            b->Unlock();
+            throw std::runtime_error("Invalid encoded sample extent");
+        }
         std::memcpy(bytes.data(),data,n);
-        b->Unlock();
+        check(b->Unlock(),"unlock encoded bytes");
         if (bytes.size()<4 || bytes[0] || bytes[1] || (bytes[2]!=1 && (bytes[2] || bytes[3]!=1)))
             throw std::runtime_error("Hardware MFT did not produce an Annex B stream");
         if (!received) readHeader();
@@ -467,3 +511,29 @@ extern "C" void enc_close(void* h) { delete static_cast<Encoder*>(h); }
 extern "C" void enc_release_packet(void* h) noexcept {
     if(h) Bytes{}.swap(static_cast<Encoder*>(h)->packet);
 }
+
+// A rejected control is not sufficient proof that the driver kept its old
+// quality. Return -1 if we cannot positively restore Q82. The owner drains
+// and restarts the encoder before it can submit another frame in this case.
+extern "C" int enc_quality(void* h,unsigned q) noexcept {
+    auto* enc=static_cast<Encoder*>(h);
+    if(!enc || !enc->hevc || enc->draining || (q!=70 && q!=82))return -1;
+    auto* codec=enc->codec.Get();
+    const auto& key=CODECAPI_AVEncCommonQuality;
+    const auto& rc=CODECAPI_AVEncCommonRateControlMode;
+    auto verified=[&](ULONG v) {
+        return confirms(codec,rc,eAVEncCommonRateControlMode_Quality)&&confirms(codec,key,v);
+    };
+    if(!codec || !verified(q==70?82:70) || codec->IsModifiable(&key)!=S_OK)
+        return q==70?0:-1;
+    if(control(codec,key,q) && verified(q)
+       && control(codec,CODECAPI_AVEncVideoForceKeyFrame,1))return 1;
+    if(q==70 && (verified(82) || (control(codec,key,82)&&verified(82))))return 0;
+    return -1;
+}
+extern "C" void enc_shutdown_stats(unsigned* out) noexcept {
+    out[0]=closedCount;out[1]=confirmedCount;out[2]=timeoutCount;
+}
+#ifdef LIFEOS_ACCEPTANCE
+#include "../../../app/native/hevc_trace.h"
+#endif

@@ -60,6 +60,7 @@ fn main() {
         .file("native/bridge.cpp")
         .file("native/consent.cpp")
         .file("native/settings.cpp")
+        .file("native/protection.cpp")
         .file("qa/border.cpp")
         .file("qa/dda.cpp")
         .file("qa/tray.cpp")

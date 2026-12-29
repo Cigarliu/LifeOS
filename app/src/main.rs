@@ -3,6 +3,8 @@
 #[cfg(any(windows, test))]
 mod archive;
 #[cfg(any(windows, test))]
+mod ask;
+#[cfg(any(windows, test))]
 mod border;
 #[cfg(any(windows, test))]
 mod budget;
@@ -20,6 +22,10 @@ mod lab;
 #[cfg(windows)]
 mod native;
 mod ocr;
+#[cfg(any(windows, test))]
+mod platform;
+#[cfg(any(windows, test))]
+mod privacy;
 #[cfg(windows)]
 mod resident;
 #[cfg(any(windows, test))]
@@ -65,6 +71,10 @@ fn main() {
         std::process::exit(resident::measure(true));
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--coverage")) {
         std::process::exit(coverage::run());
+    } else if mode.as_deref() == Some(std::ffi::OsStr::new("--hevc-check")) {
+        std::process::exit(capture::hevc_check());
+    } else if mode.as_deref() == Some(std::ffi::OsStr::new("--hevc-child")) {
+        std::process::exit(capture::hevc_child());
     } else {
         std::process::exit(2);
     }

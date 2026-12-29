@@ -220,7 +220,8 @@ void resetMonitor();
 void send(const string& cmd){
     if(isolated||!open||locked)return;
     if(welcoming){
-        if(cmd=="close")PostMessageW(host,FIRST,generation,0);
+        if(cmd==R"({"cmd":"privacy"})")receive(cmd.c_str());
+        else if(cmd=="close")PostMessageW(host,FIRST,generation,0);
         else if(entered&&(cmd=="startDDA"||cmd=="startWGC"))PostMessageW(host,FIRST,generation,cmd=="startDDA"?3:2);
         return;
     }
@@ -234,6 +235,7 @@ void send(const string& cmd){
     if(cmd.empty()||cmd[0]!='{')return;
     const bool moving=cmd.starts_with("{\"cmd\":\"moveApproved\"");
     if(moving||cmd.starts_with("{\"cmd\":\"erase\"")){
+        model.forgetAsk();
         // Don't leave the outgoing archive in a swap chain while migrating or
         // deleting it. Cover the transition with artwork, never a screen grab.
         changingArchive=true;
@@ -255,6 +257,7 @@ void send(const string& cmd){
         beginDevice();return;
     }
     if(cmd.starts_with("{\"cmd\":\"retention\"")){
+        model.forgetAsk();model.saved={};
         forgetFrames();surface.layouts.clear();surface.badges.clear();model.timelineReady=false;
     }
     receive(cmd.c_str());
@@ -263,6 +266,7 @@ void send(const string& cmd){
 void dismiss(int choice=0,bool reuse=true){
     if(!open){if(!reuse)releaseGraphics();return;}
     const bool initial=welcoming;
+    model.forgetAsk();
     const bool retain=reuse&&entered&&!initial&&!locked&&!rebuilds&&model.timelineReady&&!changingArchive;
     welcoming=false;open=false;entered=false;changingArchive=false;++generation;
     endListen();gate.settle(GetTickCount64());
@@ -341,7 +345,7 @@ static void diagnostics(){
     repaint();
 }
 double lastDraw=-1000;
-bool animate(){return open&&entered&&!dialogOpen&&model.timelineReady&&(model.playing||model.gliding||model.scrolling()||ms()-reveal<145);}
+bool animate(){return open&&entered&&!dialogOpen&&model.timelineReady&&(model.playing||model.gliding||model.scrolling()||model.askAnimating()||ms()-reveal<145);}
 static void recoverDevice(const char* reason){
     if(++rebuilds>1)throw std::runtime_error(reason);
     fprintf(stderr,"Recreate composition device: %s\n",reason);
@@ -352,14 +356,16 @@ void render(){
     if(!open||!gpu||dialogOpen)return;
     if(!welcoming&&!model.timelineReady)return;
     diagnostics();
-    if(model.scrolling())repaint();
+    if(model.scrolling()||model.askAnimating())repaint();
     if(model.moving()&&model.tick())repaint();
+    model.checkWindow();
     if(coalesceUntil>=0&&ms()>=coalesceUntil)repaint();
     if(!dirty&&ms()-reveal>=145)return;
     dirty=false;
     if(model.onSearch()){
         model.clipBottom=std::clamp(surface.viewport().bottom-18.f,model.clipTop+320.f,model.clipTop+model.rowPitch*3);
         model.advanceScroll();
+        model.moreResults();
     }
     scheduleFrames();
     try{
@@ -512,8 +518,9 @@ LRESULT handle(HWND w,UINT msg,WPARAM a,LPARAM b){
         tray(false,notify?L"采集未就绪。请打开回溯，查看右上角的硬件诊断。":nullptr);return 0;}
     case SEND:{
         OwnedMessage p(reinterpret_cast<void*>(b),view_drop);
-        if(!open||welcoming||locked||(a&&a!=WPARAM(generation)))return 0;
+        if(!open||locked||(a&&a!=WPARAM(generation)))return 0;
         Json j{p.get()};
+        if(welcoming&&j["type"].str()!="privacy")return 0;
         if(j["type"].str()=="frame"){if(!model.measured(j))acceptFrame(j);}
         else {
             if(j["type"].str()=="timeline"&&instrument){instrument=false;telemetry::stop();}
@@ -569,14 +576,16 @@ extern "C" void post_json(void* json, unsigned page){
     ReleaseSRWLockShared(&delivery);
 }
 extern "C" void update_tray(int stopped,int error){PostMessageW(host,STATUS,stopped,error);}
-extern "C" void copy_text(const char* text){
+extern "C" HWND privacy_owner(){return host;}
+extern "C" int copy_text(const char* text){
     auto w=wide(text);
     size_t n=(w.size()+1)*sizeof(wchar_t);
-    HGLOBAL h=GlobalAlloc(GMEM_MOVEABLE,n); if(!h)return;
-    void* p=GlobalLock(h);if(!p){GlobalFree(h);return;}
+    HGLOBAL h=GlobalAlloc(GMEM_MOVEABLE,n); if(!h)return 0;
+    void* p=GlobalLock(h);if(!p){GlobalFree(h);return 0;}
     memcpy(p,w.c_str(),n);GlobalUnlock(h);
-    if(OpenClipboard(host)){EmptyClipboard();if(SetClipboardData(CF_UNICODETEXT,h))h=nullptr;CloseClipboard();}
+    if(OpenClipboard(host)){if(EmptyClipboard()&&SetClipboardData(CF_UNICODETEXT,h))h=nullptr;CloseClipboard();}
     if(h)GlobalFree(h);
+    return h==nullptr;
 }
 extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Picked pick){
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

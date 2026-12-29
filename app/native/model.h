@@ -29,8 +29,46 @@ static string dateLabel(int64_t t){
 struct Segment { int64_t a,b; string app; };
 struct Gap { int64_t a,b; int reason; };
 struct Mark { int lane; int64_t at; float x,y,right,bottom; };
-struct Result { int lane; int64_t t; wstring text; int thumbLane; vector<Mark> marks{}; };
+struct Result { int lane; int64_t t; wstring text; int thumbLane; vector<Mark> marks{};
+    wstring line; int count=1; int64_t oldest=0; string app;
+};
+struct SavedSearch {
+    bool valid=false;
+    wstring query;
+    string filter,app,next;
+    int selected=0;
+    float y=0;
+    vector<Result> results;
+    size_t caret=0;
+    int period=0;
+    bool literal=false,textOnly=false;
+    wstring label;
+    int64_t a=0,b=0;
+};
 struct Model {
+    #include "assistant_state.h"
+    int excludedCount=0;
+    static constexpr int dayOptions[]={1,3,7,14,30,90,365,1095};
+    static constexpr int dayCount=8,capacityCount=10;
+    int64_t windowStart=0,windowEnd=0,windowId=0,requestedAt=0;
+    double windowRequested=0;
+    bool earlier=false,later=false,waitingWindow=false,appending=false;
+    string nextPage;
+    SavedSearch saved;
+    int period=0;
+    static constexpr const wchar_t* periods[]={L"全部时间",L"今天",L"昨天",L"当前时刻 ±15 分钟",L"当前日期",L"近 7 天"};
+    bool literal=false,textOnly=false;
+    int64_t from=0,until=0;
+    wstring rangeLabel,searchError,fullLine;
+    void groupMove(int dir);
+    void previewLine(int i);
+    bool previewing() const{return sheet=="line";}
+
+    void checkWindow();
+    void moreResults();
+    bool outside(int64_t t) const{return (earlier&&t<windowStart)||(later&&t>=windowEnd);}
+    int64_t thumbAt(int m,int64_t t) const{return outside(t)?t:frameAt(m,t);}
+
     uint64_t playRun=0;
     int lane=0,zoom=1,rate=30,days=7,hot=0;
     int64_t pos=0,first=0,last=0;
@@ -107,7 +145,7 @@ struct Model {
     int hoverLane=0;
     float hoverX=0;
     bool shortHistory() const{return last-first<600000;}
-    bool haveFrames() const{return !runs[0].empty()||!runs[1].empty();}
+    bool haveFrames() const{return earlier||later||!runs[0].empty()||!runs[1].empty();}
     void clearSearch();
     void selectResult(int i);
     void copy(const wstring& text);
@@ -130,7 +168,7 @@ struct Model {
     bool statusLeft=false;
     string menuReturn="-";
     bool editingSearch() const{return sheet=="search"||sheet=="filter";}
-    bool onSearch() const{return editingSearch()||(sheet=="main"&&menuReturn!="-");}
+    bool onSearch() const{return editingSearch()||(sheet=="main"&&menuReturn!="-")||(previewing()&&previousSheet!="-");}
     bool monthAllowed(int step) const{
         auto t=clockParts(step<0?first:last);
         int edge=(t.tm_year+1900)*12+t.tm_mon;
@@ -154,7 +192,7 @@ struct Model {
         entered[field]=(entered[field]+delta+count)%count;
         digits=0;
     }
-    bool modal() const{return sheet=="settings"||sheet=="help"||sheet=="text"||sheet=="confirm"||sheet=="diag";}
+    bool modal() const{return previewing()||sheet=="settings"||sheet=="help"||sheet=="text"||sheet=="confirm"||sheet=="diag";}
     bool moving() const{return measuring||gliding||playing||findDue!=0||!toast.empty();}
     bool starred() const;
     bool tick();
@@ -245,6 +283,7 @@ static bool parseDate(wstring s,int64_t cursor,int64_t& a,int64_t& b){
     a=asLocal(y,m,d,hh,mm,ss);b=a+(exact?1000:60000);return a>=0;
 }
 
+#include "search_time.h"
 int64_t Model::span() const{
     static constexpr int64_t narrow[]={30000,120000,300000,600000};
     static constexpr int64_t wideSpan[]={600000,1800000,3600000};
@@ -264,7 +303,7 @@ int64_t Model::frameAt(int m,int64_t t) const{
     const auto& line=times[m];
     auto i=std::upper_bound(line.begin(),line.end(),t);
     if(i==line.begin())return -1;
-    --i;return *i>=s->a?*i:-1;
+    --i;return *i>=s->a||(earlier&&s->a==windowStart&&*i<windowStart)?*i:-1;
 }
 wstring Model::gap(int m,int64_t t) const{
     if(m<0||m>1)return L"屏幕不可用";
@@ -272,17 +311,18 @@ wstring Model::gap(int m,int64_t t) const{
         if(!error.empty())return L"记录未就绪 · 请查看硬件诊断";
         return paused?L"已暂停记录":L"还没有记录 · 返回桌面后自动开始";
     }
+    if(outside(t))return L"正在定位…";
     if(segment(m,t))return frameError[m];
     auto i=std::upper_bound(gaps.begin(),gaps.end(),t,[](int64_t v,const Gap& g){return v<g.a;});
     if(i!=gaps.begin()){
         --i;
         static const wchar_t* causes[]={L"",L"当时正在查看回溯",L"当时已暂停记录",L"当时已锁屏或断开会话",
-            L"当时采集中断，正在重连",L"当时 LifeOS 已退出",L"当时正在进行采集对比",L"当时在等待采集就绪"};
-        if((i->b==0||t<i->b)&&i->reason>0&&i->reason<8)return causes[i->reason];
+            L"当时采集中断，正在重连",L"当时 LifeOS 已退出",L"当时正在进行采集对比",L"当时在等待采集就绪",L"隐私保护 · 已排除应用正在运行",L"此时段记录不完整"};
+        if((i->b==0||t<i->b)&&i->reason>0&&i->reason<10)return causes[i->reason];
     }
     if(runs[m].empty())return L"此屏幕没有保留记录";
-    if(t<runs[m].front().a)return L"早于本屏首条记录";
-    if(t>=runs[m].back().b)return L"晚于本屏最后一条记录";
+    if(!earlier&&t<runs[m].front().a)return L"早于本屏首条记录";
+    if(!later&&t>=runs[m].back().b)return L"晚于本屏最后一条记录";
     return L"此时段没有保留画面";
 }
 void Model::glide(int64_t target,bool animated){
@@ -310,23 +350,31 @@ void Model::tell(const wstring& body){
 }
 void Model::readTimeline(const Json& j){
     if(measuring)stopProbe(L"历史已更新，自测已停止");
+    const bool window=j["windowId"].num()>0;
     const bool reset=!timelineReady||!haveFrames();
-    if(onSearch()){clearSearch();sheet="-";}
-    paused=j["paused"].boolean();ocr=j["ocr"].boolean(true);report=j["report"].boolean();
-    backend=int(j["backend"].num(3));
-    border=j["border"]["pending"].boolean()?"pending":j["border"]["allowed"].boolean()?"allowed":"";
-    folder=wide(j["prefs"]["folder"].str());
-    transparency=int(std::clamp<int64_t>(j["prefs"]["transparency"].num(),0,35));
-    originalDays=days=int(j["prefs"]["days"].num(7));
-    originalGib=gib=int(j["prefs"]["gib"].num(2));
-    error=wide(j["error"].str());
-    history=wide(j["diag"]["历史库"].str());
-    diag=j["diag"].dump();diagnostics.clear();
-    for(const auto& [k,v]:j["diag"].items()){
-        auto value=v.str();if(value.empty())value=v.dump();
-        diagnostics+=wide(k+"    "+value)+L"\n";
+    waitingWindow=false;
+    earlier=j["hasEarlier"].boolean();later=j["hasLater"].boolean();
+    windowStart=j["windowStart"].num();windowEnd=j["windowEnd"].num();
+    if(!window){
+        ++windowId; saved={};
+        excludedCount=int(j["excluded"].size());
+        if(onSearch()){clearSearch();sheet="-";}
+        paused=j["paused"].boolean();ocr=j["ocr"].boolean(true);report=j["report"].boolean();
+        backend=int(j["backend"].num(3));
+        border=j["border"]["pending"].boolean()?"pending":j["border"]["allowed"].boolean()?"allowed":"";
+        folder=wide(j["prefs"]["folder"].str());
+        transparency=int(std::clamp<int64_t>(j["prefs"]["transparency"].num(),0,35));
+        originalDays=days=int(j["prefs"]["days"].num(7));
+        originalGib=gib=int(j["prefs"]["gib"].num(2));
+        error=wide(j["error"].str());
+        history=wide(j["diag"]["历史库"].str());
+        diag=j["diag"].dump();diagnostics.clear();
+        for(const auto& [k,v]:j["diag"].items()){
+            auto value=v.str();if(value.empty())value=v.dump();
+            diagnostics+=wide(k+"    "+value)+L"\n";
+        }
+        if(!error.empty())diagnostics+=L"异常    "+error+L"\n";
     }
-    if(!error.empty())diagnostics+=L"异常    "+error+L"\n";
     for(int m=0;m<2;m++){
         runs[m].clear();times[m].clear();frameError[m].clear();
         const auto& line=j["times"][m].list();times[m].reserve(line.size());
@@ -343,25 +391,37 @@ void Model::readTimeline(const Json& j){
         latest[name]=std::max(latest[name],b);
         first=std::min(first,a);last=std::max<int64_t>(last,b-1);
     }
+    if(j["maxTime"].num()>j["minTime"].num()){
+        first=j["minTime"].num();last=j["maxTime"].num()-1;
+    }
     if(!haveFrames())first=last=int64_t(std::time(nullptr))*1000;
     for(const auto& row:j["gaps"].list())gaps.push_back({row[0].num(),row[1].num(),int(row[2].num())});
+    for(const auto& [name,v]:j["icons"].items())latest.try_emplace(name,0);
     for(const auto& [name,ts]:latest){
         apps.push_back(name);
         if(auto icon=j["icons"][name].str();!icon.empty())icons.emplace(name,std::move(icon));
     }
     std::stable_sort(apps.begin(),apps.end(),[&](const auto& a,const auto& b){return latest.at(a)>latest.at(b);});
+    if(window){
+        if(appsOpen)matchApps();
+        return;
+    }
     if(reset){
         zoom=shortHistory()?0:1;
         lane=frameAt(0,last)<0&&frameAt(1,last)>=0?1:0;
     }
-    if(runs[1].empty())lane=0;
+    if(!earlier&&!later&&runs[1].empty())lane=0;
     move(reset?last:pos);
     timelineReady=true;
     if(!error.empty())tell(L"记录未就绪 · 请查看硬件诊断");
 }
 void Model::update(const Json& j){
     string kind=j["type"].str();
-    if(kind=="keys"){
+    if(kind=="timeline"&&j["windowId"].num()>0&&(j["windowId"].num()!=windowId||!waitingWindow))return;
+    if(kind=="copied"&&j["return"].boolean()&&previewing()){send("close");return;}
+    if(kind=="privacy")excludedCount=int(j["excluded"].size());
+    else if(kind=="ask"){readAsk(j);return;}
+    else if(kind=="keys"){
         for(int m=0;m<2;m++){
             keys[m]=int(j["values"][m].num(keys[m]));
             failed[m]=!j["active"][m].boolean(j["active"][m].num(1)!=0);
@@ -385,17 +445,21 @@ void Model::update(const Json& j){
     else if(kind=="beginLab")send("close");
     else if(kind=="hits"){
         if(!onSearch()||j["id"].num()!=findId)return;
-        results.clear();searching=false;
+        searchError=wide(j["error"].str());
+        if(!appending)results.clear();
+        appending=searching=false;
+        nextPage=j["next"].size()==2?j["next"].dump():string{};
         for(const auto& v:j["rows"].list()){
             int m=int(v[0].num(-1)),thumb=int(v[3].num(m==2?0:m));
             int64_t t=v[1].num(-1);
             if(thumb<0||thumb>1||m<0||m>2||t<first||t>last)continue;
             Result item{m,t,wide(v[2].str()),thumb};
+            item.line=wide(v[5].str());item.count=int(v[6].num(1));item.oldest=v[7].num();item.app=v[8].str();
             for(auto u:v[4].list()){
                 if(u.size()!=5||item.marks.size()>=32)break;
                 auto k=u[0].num(-1),x=u[1].num(-1),y=u[2].num(-1),r=u[3].num(-1),b=u[4].num(-1);
                 if(k<0||k>1||(m!=2&&k!=m)||x<0||y<0||r>10000||b>10000||r<=x||b<=y)continue;
-                auto time=frameAt(int(k),t);
+                auto time=thumbAt(int(k),t);
                 if(time<0)continue;
                 item.marks.push_back({int(k),time,float(x)/10000,float(y)/10000,float(r)/10000,float(b)/10000});
             }
@@ -415,7 +479,7 @@ void Model::update(const Json& j){
         else if(startup==4)tell(L"启动项指向其他位置，可关闭后重新开启");
     }else if(kind=="move")busy=j["busy"].boolean();
     else if(kind=="target")ask(L"迁移本地历史、文字索引和收藏，校验通过后移除原库。请使用个人本地目录。\n"+wide(j["path"].str()),"moveApproved");
-    if(kind=="timeline"||kind=="stars"){
+    if((kind=="timeline"&&j["stars"].ptr)||kind=="stars"){
         stars.clear();
         for(const auto& pair:j["stars"].list())stars.emplace_back(int(pair[0].num()),pair[1].num());
         std::sort(stars.begin(),stars.end(),[](const auto& a,const auto& b){return a.second>b.second;});
@@ -450,8 +514,8 @@ void Model::matchApps(){
     if(!appMatches.empty())focus="app/"+std::to_string(appMatches.front());
 }
 void Model::clearSearch(){
-    menuReturn="-";
-    ++findId;findDue=0;searching=false;
+    menuReturn="-";period=0;literal=textOnly=false;rangeLabel.clear();searchError.clear();fullLine.clear();
+    ++findId;findDue=0;searching=appending=false;nextPage.clear();
     query.clear();composition.clear();pendingHigh=0;caret=0;selecting=false;filter.clear();app.clear();
     appMatches.clear();appTerm.clear();appSelected=false;
     scrollY=scrollTarget=0;slidingBar=false;results.clear();appsOpen=false;resultOffset=appOffset=selected=0;
@@ -465,7 +529,7 @@ void Model::selectResult(int i){
 }
 void Model::find(bool immediate){
     pinned.clear();scrollY=scrollTarget=0;slidingBar=false;
-    ++findId;results.clear();resultOffset=selected=0;searching=true;focus.clear();
+    ++findId;results.clear();searchError.clear();appending=false;nextPage.clear();resultOffset=selected=0;searching=true;focus.clear();
     send(modelCommand("cancelFind"));
     findDue=ms()+130;
     if(immediate)schedule();
@@ -477,7 +541,9 @@ void Model::schedule(){
     const auto begin=term.find_first_not_of(L" \t\n\r");
     term=begin==wstring::npos?L"":term.substr(begin,term.find_last_not_of(L" \t\n\r")-begin+1);
     int64_t a=0,b=0;
-    if(parseDate(term,pos,a,b)){
+    const bool date=searchTime(term,pos,period,literal,rangeLabel,a,b);
+    if(appending){a=from;b=until;}else{from=a;until=b;}
+    if(date&&!earlier&&!later&&!windowEnd){
         if(filter=="star"){
             for(const auto& [m,t]:stars){
                 if(t<a||t>=b)continue;
@@ -507,6 +573,8 @@ void Model::schedule(){
         searching=false;return;
     }
     const string needle=folded(utf(term));
+    string extra=date?",\"from\":"+std::to_string(a)+",\"until\":"+std::to_string(b):"";
+    if(appending)extra+=",\"before\":"+nextPage;
     string aliases;
     if(!needle.empty())for(const auto& name:apps){
         if(folded(utf(title(name))).find(needle)==string::npos)continue;
@@ -514,7 +582,38 @@ void Model::schedule(){
         aliases+=quote(name);
     }
     send(modelCommand("find","\"id\":"+std::to_string(findId)+",\"q\":"+quote(needle)
-        +",\"filter\":"+quote(filter)+",\"app\":"+quote(folded(app))+",\"aliases\":["+aliases+"]"));
+        +",\"filter\":"+quote((textOnly?string("text"):string{})+filter)+",\"app\":"+quote(folded(app))+",\"aliases\":["+aliases+"]"+extra));
+}
+void Model::previewLine(int i){
+    auto& rows=editingSearch()?results:saved.results;
+    if(i<0||i>=int(rows.size())||rows[i].line.empty()){tell(L"无法确定唯一命中行，请查看原画面");return;}
+    fullLine=rows[i].line;previousSheet=sheet;
+    sheet="line";focus="copyLine";scroll=0;playing=gliding=false;
+}
+void Model::groupMove(int dir){
+    if(!saved.valid||saved.selected>=int(saved.results.size()))return;
+    const auto& r=saved.results[saved.selected];
+    if(r.count<=1||r.oldest>r.t||outside(pos))return;
+    auto& list=times[r.thumbLane];
+    auto it=std::lower_bound(list.begin(),list.end(),pos);
+    if(dir<0){if(it==list.begin())return;--it;}
+    else if(it!=list.end()&&*it==pos)++it;
+    if(it==list.end()||*it<r.oldest||*it>r.t)return;
+    lane=r.lane;move(*it);
+    if(pos==r.t)pinned=r.marks;
+}
+void Model::moreResults(){
+    if(nextPage.empty()||searching||findDue||!editingSearch()||scrollTarget+rowPitch<maxScroll())return;
+    appending=searching=true;++findId;schedule();
+}
+void Model::checkWindow(){
+    if(!timelineReady||(!earlier&&!later)||measuring||onSearch())return;
+    if(waitingWindow&&ms()-windowRequested<5000)return;
+    const auto margin=std::clamp<int64_t>((windowEnd-windowStart)/8,0,90000);
+    if(!outside(pos)&&!(earlier&&pos<windowStart+margin)&&!(later&&pos>=windowEnd-margin))return;
+    if(waitingWindow&&requestedAt==pos)return;
+    waitingWindow=true;requestedAt=pos;windowRequested=ms();
+    send(modelCommand("window","\"id\":"+std::to_string(++windowId)+",\"at\":"+std::to_string(pos)));
 }
 // One outstanding decode at a time, stratified over the full local archive.
 // Only the elapsed intervals are kept. The measured range ends when the
@@ -598,10 +697,11 @@ void Model::bindKey(int k){
 }
 void Model::choose(int i){
     auto id=picker;picker="-";
-    if(id=="days"){
-        static constexpr int values[]={1,3,7,14,30};
-        days=values[std::clamp(i,0,4)];
-    }else if(id=="gib")gib=1<<std::clamp(i,0,6);
+    if(id=="range"){
+        period=std::clamp(i,0,5);literal=false;find(true);
+    }else if(id=="days"){
+        days=dayOptions[std::clamp(i,0,dayCount-1)];
+    }else if(id=="gib")gib=1<<std::clamp(i,0,capacityCount-1);
     else if(id=="backend")send(modelCommand("backend","\"path\":"+std::to_string(3-std::clamp(i,0,2))));
 }
 void Model::changeMonth(int n){
@@ -639,6 +739,7 @@ void Model::act(string op,int64_t n){
         if(op=="esc"||op=="status"||op=="more")return;
     }
     if(measuring&&op!="measure"&&op!="diagCopy"&&op!="copy")stopProbe(L"已停止自测");
+    if(op=="excludeApps"&&(sheet=="settings"||sheet=="welcome")){cancelAsk();send(modelCommand("privacy"));return;}
     if(sheet=="welcome"){
         if(op=="mode2"||op=="wgc")wgc=true;
         if(op=="mode3")wgc=false;
@@ -654,6 +755,12 @@ void Model::act(string op,int64_t n){
         else if(action=="moveApproved")send(modelCommand("moveCancel"));
         return;
     }
+    if(op.starts_with("ask/")&&(sheet=="-"||editingSearch())){askAction(op.substr(4));return;}
+    if(previewing()){
+        if(op=="esc"){sheet=previousSheet;fullLine.clear();scroll=0;}
+        else if(op=="copyLine"&&!fullLine.empty())send(modelCommand("clip","\"return\":true,\"text\":"+quote(utf(fullLine))));
+        return;
+    }
     if(op=="esc"){
         if(watch){watch=false;send("keyCancel");}
         else if(picker!="-")picker="-";
@@ -663,6 +770,15 @@ void Model::act(string op,int64_t n){
             if(sheet=="settings"){days=originalDays;gib=originalGib;}
             sheet="-";field=-1;scroll=0;
         }else if(large)large=false;
+        else if(saved.valid){
+            sheet=saved.app.empty()?"search":"filter";
+            query=std::move(saved.query);caret=std::min(saved.caret,query.size());
+            period=saved.period;literal=saved.literal;textOnly=saved.textOnly;
+            rangeLabel=std::move(saved.label);from=saved.a;until=saved.b;
+            filter=std::move(saved.filter);app=std::move(saved.app);
+            nextPage=std::move(saved.next);selected=saved.selected;results=std::move(saved.results);
+            scrollTo(saved.y,false);focus="results";saved={};
+        }else if(chatOpen)askAction(chatPop.empty()?"toggle":"dismiss");
         else send("close");
         return;
     }
@@ -693,7 +809,7 @@ void Model::act(string op,int64_t n){
     else if(op=="next"||op=="previous"||op.starts_with("gap")){
         bool forward=op=="next"||op.starts_with("gapNext");
         int pick=op.starts_with("gap")?op.back()-'0':lane;
-        auto target=forward?last:first;
+        auto target=forward?(later?windowEnd:last):(earlier?windowStart-1:first);
         for(int i=0;i<2;i++)if(i==pick||pick==2){
             const auto& list=runs[i];
             if(forward){
@@ -771,8 +887,8 @@ void Model::act(string op,int64_t n){
     else if(op=="diagCopy"||op=="copy")copy(probeNote.empty()?diagnostics:diagnostics+L"\n"+probeNote);
     else if(op=="backend"||op=="days"||op=="gib"){
         picker=op;
-        option=op=="days"?(days==1?0:days==3?1:days==7?2:days==14?3:4):
-            op=="gib"?std::clamp(int(std::log2(std::max(gib,1))),0,6):std::clamp(3-backend,0,2);
+        option=op=="days"?std::min(dayCount-1,int(std::lower_bound(dayOptions,dayOptions+dayCount,days)-dayOptions)):
+            op=="gib"?std::clamp(int(std::log2(std::max(gib,1))),0,capacityCount-1):std::clamp(3-backend,0,2);
     }else if(op=="resetKey0"||op=="resetKey1"){
         hot=op.back()-'0';watch=true;bindKey(shortcuts::defaults[hot]);
     }else if(op=="hot0"||op=="hot1"){
@@ -780,7 +896,7 @@ void Model::act(string op,int64_t n){
     }else if(op=="dismissNotice")toast.clear();
     else if(op=="query"&&onSearch()){appsOpen=false;focus.clear();}
     else if(op=="search"||op=="query"||op=="stars"){
-        playing=large=false;sheet="search";app.clear();query.clear();caret=0;selecting=false;
+        saved={};period=0;literal=textOnly=false;rangeLabel.clear();composition.clear();playing=large=false;sheet="search";app.clear();query.clear();caret=0;selecting=false;
         filter=op=="stars"?"star":"";find(true);
     }else if(op=="appSelect"){
         appsOpen=!appsOpen;appOffset=0;appTerm.clear();composition.clear();appSelected=selecting=false;
@@ -790,16 +906,33 @@ void Model::act(string op,int64_t n){
         int i=itemIndex(op,4);
         auto choice=i>=0&&i<int(apps.size())?apps[i]:"";
         app=app==choice?"":choice;appsOpen=false;composition.clear();sheet=app.empty()?"search":"filter";find(true);
+    }else if(op=="timeSearch"){
+        picker="range";option=period;
+    }else if(op=="literal"){
+        literal=!literal;period=0;find(true);
+    }else if(op=="textOnly"){
+        textOnly=!textOnly;find(true);
+    }else if(op=="favoriteFilter"){
+        filter=filter.starts_with("star")?filter.substr(4):"star"+filter;find(true);
     }else if(op.starts_with("filter")){
         int i=itemIndex(op,6);
-        filter=i==1?"0":i==2?"1":i==3?"star":"";
+        if(i==3)filter="star";
+        else filter=string(filter.starts_with("star")?"star":"")+(i==1?"0":i==2?"1":"");
         find(true);
     }else if(op=="nextPage"||op=="prevPage"){
         scrollBy((op=="nextPage"?1.f:-1.f)*rowPitch*2,intro::motion);
+    }else if(op.starts_with("line/")){
+        previewLine(itemIndex(op,5));
+    }else if(op=="previewLine"&&saved.valid){
+        previewLine(saved.selected);
+    }else if(op=="groupBack"||op=="groupForward"){
+        groupMove(op=="groupBack"?-1:1);
     }else if(op=="result"||op.starts_with("hit")){
         int i=op=="result"?int(n):itemIndex(op,3);
         if(i<0||i>=int(results.size()))return;
-        lane=results[i].lane;move(results[i].t);pinned=results[i].marks;clearSearch();sheet="-";
+        lane=results[i].lane;move(results[i].t);pinned=results[i].marks;
+        saved={true,query,filter,app,nextPage,i,scrollY,std::move(results),caret,period,literal,textOnly,rangeLabel,from,until};
+        clearSearch();sheet="-";
     }else if(op=="ocrtext"){
         int m=lane==2?int(n):lane;
         const auto t=frameAt(m,pos);if(t<0){tell(L"此刻没有可识别的画面");return;}
@@ -807,3 +940,5 @@ void Model::act(string op,int64_t n){
         send(modelCommand("text","\"m\":"+to_string(m)+",\"t\":"+to_string(t)+",\"id\":"+to_string(++textId)));
     }else if(op=="copyText"||op=="textCopy")copy(ocrText);
 }
+
+#include "assistant_actions.h"

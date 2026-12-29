@@ -193,6 +193,45 @@ static void exerciseControls(){
     test(x.sheet=="confirm"&&x.confirmation.find(L"history.db")!=wstring::npos,"folder approval");
     act("esc");test(x.sheet=="settings","cancel migration");
     act("esc");
+    // Bounded metadata and off-window hit routing. This test must never
+    // dispatch a frame, a network request, or a consent dialog.
+    act("search");x.query=L"昨天下午 验收报告";x.caret=5;x.find(true);
+    test(x.rangeLabel==L"昨天下午"&&clockParts(x.from).tm_hour==12&&clockParts(x.until).tm_hour==18,"local interval + keyword");
+    act("literal");test(x.literal&&x.rangeLabel.empty(),"undo inferred time");
+    act("textOnly");act("filter1");act("favoriteFilter");test(x.textOnly&&x.filter=="star0","intersect favorite screen and text");
+    act("timeSearch");act("opt3");test(x.period==3&&x.from==x.pos-900000,"manual range");
+    auto page=[&](int offset,bool more){
+        receiveTest("{\"type\":\"hits\",\"id\":"+to_string(x.findId)+",\"rows\":[[0,"+s(offset)+",\"摘要\",0,[],\"完整命中行\",1,"+s(offset)+",\"notepad\"]],\"next\":"+(more?"[99,98]":"null")+"}");
+    };
+    page(600000,true);x.moreResults();test(x.appending,"request another page");
+    page(300000,false);test(x.results.size()==2&&x.nextPage.empty(),"append verified rows");
+    act("hit1");act("previewLine");test(x.previewing()&&x.fullLine==L"完整命中行","preview full line");
+    act("esc");act("esc");
+    test(x.selected==1&&x.caret==5&&x.filter=="star0"&&x.results.size()==2&&x.period==3,"restore cursor, filters and hit");
+    act("esc");act("prefs");act("days");act("opt7");test(x.days==1095,"long history");act("gib");act("opt9");test(x.gib==512,"large capacity");act("esc");
+    x.earlier=true;x.windowStart=a+300000;x.windowEnd=x.last+1;
+    x.move(a);x.checkWindow();auto revision=x.windowId;
+    test(x.waitingWindow&&x.thumbAt(0,a)==a,"off-window thumbnail key");
+    receiveTest("{\"type\":\"timeline\",\"windowId\":"+to_string(revision+1)+"}");
+    test(x.waitingWindow&&x.pos==a,"stale window ignored");
+    receiveTest(timeline.substr(0,timeline.size()-1)+",\"windowId\":"+to_string(revision)+"}");
+    test(!x.waitingWindow&&x.pos==a&&x.frameAt(0,a)==a,"recenter without jumping to end");
+    act("ask/toggle");x.setDraft(L"帮我找到「文档」");act("ask/send");
+    auto first=x.chatId;
+    auto askReply=[&](int64_t id,const string& body){
+        receiveTest("{\"type\":\"ask\",\"id\":"+to_string(id)+","+body+"}");
+    };
+    askReply(first,R"("state":"confirm","text":"仅在确认后发送")");
+    test(x.chatState=="confirm"&&!x.chatEditing(),"per-turn consent");
+    act("ask/stop");test(!x.turn()&&x.chatDraft==L"帮我找到「文档」","cancel restores draft");
+    act("ask/send");askReply(first,R"("state":"done","text":"过期结果")");
+    test(x.asking()&&x.turn()->answer.empty(),"stale answer ignored");
+    askReply(x.chatId,"\"state\":\"done\",\"text\":\"找到两个时刻\",\"refs\":[{\"lane\":0,\"at\":"+s(100000)+"},{\"lane\":2,\"at\":"+s(0)+"},{\"lane\":1,\"at\":"+s(600000)+"}]");
+    test(x.turn()->refs.size()==2&&x.pos==a+100000,"reject invalid source and route answer");
+    act("ask/ref1");test(x.lane==1&&x.pos==a+600000,"cross-display citation");
+    act("ask/follow");act("ask/new");act("ask/task/0");
+    test(x.turn()&&x.turn()->follow,"reopen followed answer");
+    x.forgetAsk();test(x.chats.empty()&&x.chatDraft.empty(),"clear private session");
     receiveTest(R"({"type":"timeline","times":[[],[]],"runs":[],"stars":[],"paused":true})");
     test(!x.haveFrames()&&x.gap(0,x.pos)==L"已暂停记录","empty paused history");
     act("play");test(!x.playing&&x.shortHistory(),"disable empty playback");

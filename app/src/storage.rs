@@ -14,7 +14,9 @@ pub struct Retention {
 }
 impl Retention {
     pub fn new(days: i64, gib: i64) -> Res<Self> {
-        if ![1, 3, 7, 14, 30].contains(&days) || ![1, 2, 4, 8, 16, 32, 64].contains(&gib) {
+        if ![1, 3, 7, 14, 30, 90, 365, 1095].contains(&days)
+            || ![1, 2, 4, 8, 16, 32, 64, 128, 256, 512].contains(&gib)
+        {
             return Err("无效的保留范围".into());
         }
         Ok(Self { days, gib })

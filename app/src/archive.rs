@@ -1,4 +1,9 @@
 mod evidence;
+mod lookup;
+mod memory;
+#[cfg(test)]
+mod qa;
+mod window;
 use crate::db::Db;
 #[cfg(windows)]
 use lifeos::crypt;
@@ -286,13 +291,15 @@ impl Drop for PacketWindow {
 }
 pub struct Archive {
     pub db: Db,
+    memory: Option<memory::Key>,
     pub apps: HashMap<i64, (String, String)>,
 }
 impl Archive {
-    #[cfg(any(test, feature = "acceptance"))]
     pub fn reader(path: &Path) -> Res<Self> {
+        let db = Db::reader(path)?;
         let mut a = Self {
-            db: Db::reader(path)?,
+            memory: memory::read_key(&db).ok().flatten(),
+            db,
             apps: HashMap::new(),
         };
         a.reload()?;
@@ -310,11 +317,13 @@ impl Archive {
         "CREATE TABLE IF NOT EXISTS apps(id INTEGER PRIMARY KEY,body BLOB NOT NULL)",
         "CREATE TABLE IF NOT EXISTS words(m INTEGER,t INTEGER,body BLOB NOT NULL,PRIMARY KEY(m,t))",
         "CREATE TABLE IF NOT EXISTS stars(m INTEGER,t INTEGER,PRIMARY KEY(m,t))",
+        "CREATE INDEX IF NOT EXISTS stars_by_time ON stars(t DESC,m DESC)",
         "CREATE TABLE IF NOT EXISTS breaks(a INTEGER PRIMARY KEY,b INTEGER,reason INTEGER NOT NULL)",
         "CREATE INDEX IF NOT EXISTS open_break ON breaks(b)",
         "CREATE TABLE IF NOT EXISTS options(id INTEGER PRIMARY KEY,v INTEGER)"
     ]{db.exec(sql,&[])?}
         let mut s = Self {
+            memory: memory::prepare(&db).ok(),
             db,
             apps: HashMap::new(),
         };
@@ -450,7 +459,12 @@ impl Archive {
         } else {
             "INSERT OR IGNORE INTO words SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM frames WHERE m=?1 AND t=?2)"
         };
-        self.db.put(sql, &[m, t], &crypt(plain, true)?)
+        self.db.put(sql, &[m, t], &crypt(plain, true)?)?;
+        if self.memory.is_some() && self.db.one("SELECT changes()", &[])? != 0 {
+            // Triggers keep an unfiltered candidate on failure. Never lose source OCR.
+            let _ = self.index_text(m, t, plain);
+        }
+        Ok(())
     }
     pub fn clip(&self, m: i64, t: i64) -> Res<Clip> {
         #[cfg(all(windows, feature = "acceptance"))]
@@ -544,188 +558,9 @@ impl Archive {
             self.db.exec("DELETE FROM stars WHERE m=? AND t=?", &[m, t])
         }
     }
-    pub fn timeline(&self) -> Res<Value> {
-        let mut runs: Vec<(i64, i64, i64, String)> = vec![];
-        let mut times: [Vec<i64>; 2] = [vec![], vec![]];
-        self.db
-            .query("SELECT m,t,stop,app FROM frames ORDER BY m,t", &[], |r| {
-                let (m, t, end) = (r.n(0), r.n(1), r.n(2));
-                let name = &self.apps.get(&r.n(3)).ok_or("应用索引损坏")?.0;
-                times.get_mut(m as usize).ok_or("无效屏幕")?.push(t);
-                if let Some(last) = runs.last_mut() {
-                    if last.2 == m && last.1 == t && last.3 == *name {
-                        last.1 = end;
-                        return Ok(());
-                    }
-                }
-                runs.push((t, end, m, name.clone()));
-                Ok(())
-            })?;
-        let icons: HashMap<_, _> = self.apps.values().map(|(s, i)| (s, i)).collect();
-        let mut gaps = Vec::new();
-        self.db.query(
-            "SELECT a,COALESCE(b,0),reason FROM breaks WHERE b IS NULL OR b>a ORDER BY a",
-            &[],
-            |r| {
-                gaps.push([r.n(0), r.n(1), r.n(2)]);
-                Ok(())
-            },
-        )?;
-        Ok(
-            json!({"type":"timeline","gaps":gaps,"icons":icons,"runs":runs,"times":times,"stars":self.stars()?}),
-        )
-    }
     #[cfg(test)]
     fn search(&self, q: &str, filter: &str, aliases: &Value) -> Res<Value> {
         self.find(q, filter, aliases, "", || false)
-    }
-    pub fn find(
-        &self,
-        q: &str,
-        filter: &str,
-        aliases: &Value,
-        selected: &str,
-        cancel: impl Fn() -> bool,
-    ) -> Res<Value> {
-        let mut rows = vec![];
-        let query = q.to_lowercase();
-        let q = query.as_str();
-        let fold = q.chars().any(char::is_lowercase);
-        // Filter the real process identity before OCR or the 60-result limit.
-        // Precompute case folding only once per app, never per captured frame.
-        let candidates: HashMap<_, _> = self
-            .apps
-            .iter()
-            .filter_map(|(&id, (name, _))| {
-                let lower = name.to_lowercase();
-                if !selected.is_empty() && selected != lower {
-                    return None;
-                }
-                let named = lower.contains(q)
-                    || aliases.as_array().is_some_and(|list| {
-                        list.iter()
-                            .any(|a| a.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name)))
-                    });
-                Some((id, named))
-            })
-            .collect();
-        if candidates.is_empty() {
-            return Ok(json!([]));
-        }
-        // The common "browse recent frames" and application-only paths
-        // should not page in any encrypted text or position data.
-        let app_only = candidates.values().all(|&named| named);
-        let excerpt = |r: &crate::db::Row, col, lane| -> Res<Option<Hit>> {
-            match candidates.get(&r.n(col)) {
-                None => Ok(None),
-                Some(true) => Ok(Some((String::new(), Vec::new()))),
-                Some(false) => {
-                    let bytes = r.bytes(col + 1);
-                    if bytes.is_empty() {
-                        return Ok(None);
-                    }
-                    let decoded = crypt(bytes, false)?;
-                    Ok(locate(&decoded, lane, q, fold))
-                }
-            }
-        };
-        if filter == "star" {
-            let sql = if app_only {
-                "SELECT app FROM frames WHERE m=? AND t=?"
-            } else {
-                "SELECT f.app,w.body FROM frames f LEFT JOIN words w ON f.m=w.m AND f.t=w.t WHERE f.m=? AND f.t=?"
-            };
-            for (m, t) in self.stars()? {
-                if cancel() {
-                    return Ok(json!([]));
-                }
-                // A dual bookmark matches either monitor. Keep all actual line
-                // hits, preferring a located result for the preview and text.
-                let mut best = None;
-                let mut marks = vec![];
-                for lane in 0..2 {
-                    if m != 2 && m != lane {
-                        continue;
-                    }
-                    let Ok(c) = self.clip(lane, t) else { continue };
-                    let mut matched = None;
-                    self.db.query(sql, &[lane, c.t], |r| {
-                        matched = excerpt(r, 0, lane)?;
-                        Ok(())
-                    })?;
-                    if let Some((text, found)) = matched {
-                        if best.is_none() || (marks.is_empty() && !found.is_empty()) {
-                            best = Some((text, lane));
-                        }
-                        marks.extend(found);
-                        if app_only {
-                            break;
-                        }
-                    }
-                }
-                if let Some((text, lane)) = best {
-                    rows.push((m, t, text, lane, marks));
-                }
-                if rows.len() == 60 {
-                    break;
-                }
-            }
-        } else if !candidates.values().any(|&named| named) {
-            let scope = evidence::Scope::recent(filter.parse::<i64>().unwrap_or(-1));
-            let (hits, _) = self.evidence(scope, q, &candidates, 60, &cancel)?;
-            for hit in hits {
-                let m = hit.key.lane;
-                debug_assert!(hit.stop > hit.key.at);
-                rows.push((m, hit.key.at, hit.hit.0, m, hit.hit.1));
-            }
-        } else {
-            let lane = filter.parse::<i64>().unwrap_or(-1);
-            let mut last = [i64::MAX; 2];
-            // Bounded result count. Decrypt only sampled OCR when a term is supplied.
-            let sql = if app_only {
-                "SELECT m,t,app FROM frames INDEXED BY recent_idx
-                 WHERE (t,m)<(?2,?3) AND (?1=-1 OR m=?1)
-                 ORDER BY t DESC,m DESC LIMIT 128"
-            } else {
-                "SELECT f.m,f.t,f.app,w.body FROM frames f INDEXED BY recent_idx
-                LEFT JOIN words w ON f.m=w.m AND f.t=w.t
-                WHERE (f.t,f.m)<(?2,?3) AND (?1=-1 OR f.m=?1)
-                ORDER BY f.t DESC, f.m DESC LIMIT 128"
-            };
-            let (mut cursor, mut screen) = (i64::MAX, 2);
-            while rows.len() < 60 {
-                let mut count = 0;
-                if cancel() {
-                    return Ok(json!([]));
-                }
-                self.db.query(sql, &[lane, cursor, screen], |r| {
-                    count += 1;
-                    let (m, t) = (r.n(0), r.n(1));
-                    cursor = t;
-                    screen = m;
-                    if !(0..=1).contains(&m)
-                        || rows.len() >= 60
-                        || (candidates.get(&r.n(2)) == Some(&true)
-                            && last[m as usize].saturating_sub(t) < 10000)
-                        || cancel()
-                    {
-                        return Ok(());
-                    }
-                    if let Some((text, marks)) = excerpt(r, 2, m)? {
-                        last[m as usize] = t;
-                        rows.push((m, t, text, m, marks));
-                    }
-                    Ok(())
-                })?;
-                if count < 128 {
-                    break;
-                }
-            }
-        }
-        if cancel() {
-            return Ok(json!([]));
-        }
-        Ok(json!(rows))
     }
     pub fn bytes(&self) -> Res<i64> {
         self.db.one("SELECT (page_count-(SELECT freelist_count FROM pragma_freelist_count))*(SELECT page_size FROM pragma_page_size) FROM pragma_page_count",&[])
@@ -759,16 +594,20 @@ impl Archive {
         let mut excess = self.bytes()? - limit;
         if excess <= 0
             && self.db.one(
-                "SELECT EXISTS(SELECT 1 FROM frames WHERE stop<?)",
+                "SELECT EXISTS(SELECT 1 FROM frames INDEXED BY groups_idx WHERE m IN (0,1) AND g<?1 AND stop<?1)",
                 &[cutoff],
             )? == 0
         {
             return Ok(());
         }
         let mut remove = vec![];
+        // Normal age-based pruning should never sweep a retained year to
+        // find expired groups. A group eligible for removal starts before cutoff.
+        let max_start = if excess > 0 { now - 65000 } else { cutoff };
         self.db.query(
-            "SELECT m,g,MAX(stop),SUM(n) FROM frames GROUP BY m,g ORDER BY MAX(stop)",
-            &[],
+            "SELECT m,g,MAX(stop),SUM(n) FROM frames INDEXED BY groups_idx
+             WHERE m IN (0,1) AND g<? GROUP BY m,g ORDER BY MAX(stop)",
+            &[max_start],
             |r| {
                 let (m, g, end) = (r.n(0), r.n(1), r.n(2));
                 if end >= now - 65000 || end >= cutoff && excess <= 0 {
@@ -803,7 +642,7 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn db() -> Archive {
+    pub(super) fn db() -> Archive {
         Archive::open(Path::new(":memory:")).unwrap()
     }
     fn sample(db: &mut Archive, m: i64, t: i64) -> Sample {
@@ -816,7 +655,7 @@ mod tests {
             hevc: false,
         }
     }
-    fn frame(db: &mut Archive, m: i64, t: i64, key: i64, previous: Option<i64>) {
+    pub(super) fn frame(db: &mut Archive, m: i64, t: i64, key: i64, previous: Option<i64>) {
         let s = sample(db, m, t);
         db.store(
             &s,
@@ -826,7 +665,7 @@ mod tests {
         )
         .unwrap()
     }
-    fn recognized(text: &str, boxes: Vec<[u16; 4]>) -> crate::ocr::Output {
+    pub(super) fn recognized(text: &str, boxes: Vec<[u16; 4]>) -> crate::ocr::Output {
         crate::ocr::Output {
             chars: vec![],
             text: text.into(),

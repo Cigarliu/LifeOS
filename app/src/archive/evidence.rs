@@ -9,7 +9,7 @@ pub(super) struct FrameKey {
 }
 // Exclusive per-display timestamps, with no text or positions retained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Cursor([i64; 2]);
+pub(super) struct Cursor(pub(super) [i64; 2]);
 #[derive(Clone, Copy)]
 pub(super) struct Scope {
     pub lane: i64,
@@ -34,10 +34,12 @@ pub(super) struct Evidence {
     pub hit: Hit,
     pub oldest: i64,
     pub count: usize,
+    pub line: String,
+    pub app: i64,
 }
 // Exact comparison is deliberately conservative. Never merge different
 // amounts, codes or punctuation, multiline hits or snippets cut to UI width.
-fn unique_line(plain: &[u8], q: &str, fold: bool) -> Option<String> {
+pub(super) fn unique_line(plain: &[u8], q: &str, fold: bool) -> Option<String> {
     if q.is_empty() || q.contains('\n') {
         return None;
     }
@@ -82,21 +84,36 @@ impl Archive {
         let mut last: [Option<(i64, String, usize)>; 2] = [None, None];
         let mut blocked = [false; 2];
         let mut finished = false;
-        // Merge two descending, covering index scans. Reading stop from
-        // moments avoids a seek into the video table on every frame.
+        // Merge candidate keys per display. Legacy rows below the committed
+        // watermark come directly from the OCR primary key, with no filter.
+        // Read the frame's covering metadata and OCR only on candidate hits.
         // Each display advances only through consumed rows. At the page
         // limit a distinct hit blocks its display, while the other display
         // may still extend a group already returned on this page.
-        const SQL: &str = "SELECT f.m,f.t,f.app,f.stop,w.body
-            FROM frames f INDEXED BY moments
-            LEFT JOIN words w ON f.m=w.m AND f.t=w.t
-            WHERE f.m=0 AND f.t<?1 AND f.stop>?3
-            UNION ALL
-            SELECT f.m,f.t,f.app,f.stop,w.body
-            FROM frames f INDEXED BY moments
-            LEFT JOIN words w ON f.m=w.m AND f.t=w.t
-            WHERE f.m=1 AND f.t<?2 AND f.stop>?3
-            ORDER BY 2 DESC,1 DESC LIMIT 128";
+        let codes = self.codes(q);
+        let lower = [self.lower(0, scope.from)?, self.lower(1, scope.from)?];
+        let floors = self.floors()?;
+        let mut sql = String::new();
+        for m in 0..2 {
+            let mut push = |source: &str, field: &str, extra: &str| {
+                if !sql.is_empty() {
+                    sql.push_str(" UNION ALL ");
+                }
+                sql.push_str(&format!(
+                    "SELECT m,t,{field} FROM {source} WHERE m={m} AND t<?{} AND t>=?{} {extra}",
+                    m + 1,
+                    m + 3
+                ));
+            };
+            let checkpoint = floors[m];
+            if self.memory.is_some() {
+                push("memory_v1", "bits", &format!("AND t>={checkpoint}"));
+            }
+            if checkpoint > lower[m] {
+                push("words", "NULL", &format!("AND t<{checkpoint}"));
+            }
+        }
+        sql.push_str(" ORDER BY 2 DESC,1 DESC LIMIT 1024");
         const GAP: &str = "SELECT EXISTS(SELECT 1 FROM breaks
             WHERE a<=?2 AND (b IS NULL OR (b>?1 AND b>a)))";
         loop {
@@ -105,8 +122,8 @@ impl Archive {
             }
             let mut scanned = 0;
             let before = |m: usize| if blocked[m] { i64::MIN } else { cursor.0[m] };
-            let params = [before(0), before(1), scope.from];
-            self.db.query(SQL, &params, |r| {
+            let params = [before(0), before(1), lower[0], lower[1]];
+            self.db.query(&sql, &params, |r| {
                 if blocked.contains(&true) && last.iter().all(Option::is_none) {
                     finished = true;
                 }
@@ -126,16 +143,26 @@ impl Archive {
                 // Missing OCR, a different application, an interruption,
                 // or a non-match terminates the group on this display only.
                 let prior = last[m].take();
-                let app = r.n(2);
-                let stop = r.n(3);
-                if !apps.contains_key(&app) || stop <= key.at {
+                if !memory::possible(r.bytes(2), &codes) {
                     return Ok(());
                 }
-                let bytes = r.bytes(4);
-                if bytes.is_empty() {
+                let mut source = None;
+                self.db.query(
+                    "SELECT f.app,f.stop,w.body FROM frames f INDEXED BY moments
+                 JOIN words w ON f.m=w.m AND f.t=w.t WHERE f.m=? AND f.t=?",
+                    &[key.lane, key.at],
+                    |row| {
+                        let app = row.n(0);
+                        let stop = row.n(1);
+                        if apps.contains_key(&app) && stop > key.at && stop > scope.from {
+                            source = Some((app, stop, crypt(row.bytes(2), false)?));
+                        }
+                        Ok(())
+                    },
+                )?;
+                let Some((app, stop, decoded)) = source else {
                     return Ok(());
-                }
-                let decoded = crypt(bytes, false)?;
+                };
                 let Some(hit) = locate(&decoded, key.lane, q, fold) else {
                     return Ok(());
                 };
@@ -158,6 +185,7 @@ impl Archive {
                     cursor.0[m] = previous;
                     blocked[m] = true;
                 } else {
+                    let copy = line.clone().unwrap_or_default();
                     last[m] = line.map(|s| (app, s, hits.len()));
                     hits.push(Evidence {
                         key,
@@ -165,6 +193,8 @@ impl Archive {
                         hit,
                         oldest: key.at,
                         count: 1,
+                        line: copy,
+                        app,
                     });
                 }
                 Ok(())
@@ -172,7 +202,7 @@ impl Archive {
             if cancel() {
                 return Ok((vec![], None));
             }
-            if scanned < 128 || finished {
+            if scanned < 1024 || finished {
                 break;
             }
         }

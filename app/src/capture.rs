@@ -1,10 +1,20 @@
 //! A live DXGI/WGC session and its independent E pipelines. Capture textures stay on the engine thread.
+#[cfg(feature = "acceptance")]
+use crate::native::Decoder;
+#[path = "adaptive.rs"]
+mod adaptive;
+#[cfg(feature = "acceptance")]
+#[path = "hevc_check.rs"]
+mod hevc_check;
 use crate::{
     archive::{Archive, Sample, Size},
     border::Border,
-    native::{self, Codec, Decoder, Desktop, Device, Texture},
+    native::{self, Codec, Desktop, Device, Texture},
     now,
+    platform::{self, Format, Media, System},
 };
+#[cfg(feature = "acceptance")]
+pub use hevc_check::{hevc_check, hevc_child};
 use lifeos::{is_idr, Res};
 use serde_json::{json, Value};
 use std::{
@@ -29,6 +39,7 @@ struct Stream {
     size: Size,
     hevc: bool,
     idr_request: i64,
+    adaptive: adaptive::Adaptive,
     stored: Stored,
 }
 // The FIFO stays separate from the MFT so that we can borrow an encoded
@@ -185,13 +196,22 @@ fn independent_pending_frames_roundtrip_after_input_release() {
 impl Stream {
     fn new(device: &Device, size: Size, hevc: bool, peer: Option<&Self>) -> Res<Self> {
         // A machine must have a Windows decoder for the codec it will record.
-        drop(Decoder::open(device, size, hevc)?);
+
         Ok(Self {
-            codec: Codec::open(device, size, hevc, peer.map(|s| &s.codec))?,
-            tex: device.alloc(size)?,
+            codec: platform::pipeline::<System>(
+                device,
+                size,
+                Format::from_hevc(hevc),
+                peer.map(|s| &s.codec),
+            )?,
+            tex: System::surface(device, size)?,
             size,
             hevc,
             idr_request: 0,
+            adaptive: adaptive::Adaptive::new(
+                hevc && std::env::var_os("LIFEOS_ADAPTIVE_HEVC").as_deref()
+                    == Some(std::ffi::OsStr::new("1")),
+            ),
             stored: Stored::default(),
         })
     }
@@ -222,13 +242,13 @@ impl Stream {
     fn tick(
         &mut self,
         device: &Device,
-        desktop: &Desktop,
+        (active, damage): (bool, Option<u32>),
         db: &mut Archive,
         i: usize,
         t: i64,
     ) -> Res<bool> {
-        let active = desktop.take(i, self.tex.clone())?;
         if !active && self.idr_request != 0 {
+            self.adaptive.observe(None, false, false);
             if let Some(s) = self.stored.pending.back_mut() {
                 s.until = t + 2000
             } else if let Some(p) = self.stored.previous {
@@ -236,6 +256,12 @@ impl Stream {
             }
             return Ok(false);
         }
+        self.prepare(device, db, damage, t)?;
+        let app = native::app(db, i)?;
+        self.submit(db, i, t, app)?;
+        Ok(true)
+    }
+    fn prepare(&mut self, device: &Device, db: &Archive, damage: Option<u32>, t: i64) -> Res<()> {
         // If a driver ignores the key request, begin a new encoder stream rather than allow an unbounded chain.
         if self
             .stored
@@ -246,10 +272,40 @@ impl Stream {
             // Drain is terminal, even if the requested IDR arrived during
             // the drain. Never try to submit to a drained hardware MFT.
             self.codec.restart(device, self.hevc)?;
+            self.adaptive.reset(true);
             self.stored.key = None;
             self.idr_request = t;
         }
-        if self.idr_request != 0 && t - self.idr_request >= 60000 {
+        let due = self.idr_request != 0 && t - self.idr_request >= 60_000;
+        if let Some(q) = self
+            .adaptive
+            .observe(damage, due, self.stored.pending.is_empty())
+        {
+            // A successful change includes the force-key request. Never rely on
+            // a driver's SetValue response alone or discard delayed output.
+            let result = if self.stored.pending.is_empty() {
+                self.codec.quality(q)
+            } else {
+                -1
+            };
+            match result {
+                1 => {
+                    self.adaptive.changed(q);
+                    self.idr_request = t;
+                }
+                0 => {
+                    self.adaptive.reset(true);
+                }
+                _ => {
+                    self.pump(db, true)?;
+                    self.codec.restart(device, self.hevc)?;
+                    self.adaptive.reset(true);
+                    self.stored.key = None;
+                    self.idr_request = t;
+                }
+            }
+        }
+        if due && self.idr_request != t {
             self.codec.force_key();
             self.idr_request = t;
         }
@@ -259,7 +315,9 @@ impl Stream {
         if self.stored.pending.len() > 32 {
             return Err("硬件编码队列未返回数据".into());
         }
-        let app = native::app(db, i)?;
+        Ok(())
+    }
+    fn submit(&mut self, db: &Archive, i: usize, t: i64, app: i64) -> Res<()> {
         self.stored.pending.push_back(Sample {
             m: i as _,
             t,
@@ -268,13 +326,34 @@ impl Stream {
             size: self.size,
             hevc: self.hevc,
         });
-        if let Some(pkt) = self.codec.submit(&self.tex)? {
+        if let Some(pkt) = System::submit(&mut self.codec, &self.tex)? {
             self.stored.packet(db, pkt.bytes())?
         }
-        Ok(true)
+        if self.adaptive.quality == adaptive::MOTION {
+            self.adaptive.at_motion += 1;
+        }
+        Ok(())
     }
 }
+fn guard_state() -> Res<u64> {
+    crate::privacy::check().map_err(|_| crate::privacy::BLOCKED.to_owned())
+}
+fn verify_state(before: u64, after: Res<u64>) -> Res<()> {
+    if after.ok() == Some(before) {
+        Ok(())
+    } else {
+        Err(crate::privacy::BLOCKED.to_owned())
+    }
+}
+#[test]
+fn guard_rejects_mutation_or_unknown_identity() {
+    assert!(verify_state(42, Ok(42)).is_ok());
+    assert!(verify_state(42, Ok(43)).is_err());
+    assert!(verify_state(42, Err("unavailable".into())).is_err());
+}
 pub struct Recorder {
+    guarded: bool,
+    wgc_owner: u64,
     streams: Vec<Stream>,
     desktop: Desktop,
     device: Device,
@@ -355,13 +434,14 @@ impl Recorder {
         if path != 3 {
             border.recheck(|| unsafe { check_border_access() });
         }
-        let desktop = Desktop::open(
+        let owner = guard_state()?;
+        let desktop = System::display(
             &device,
             second.as_ref(),
-            path,
-            border.granted(),
+            (path, border.granted()),
             &mut border.screens,
         )?;
+        verify_state(owner, guard_state())?;
         let pick = |i| {
             if i == 1 {
                 second.as_ref().unwrap_or(&device)
@@ -377,18 +457,14 @@ impl Recorder {
             }
             Ok::<_, String>(streams)
         };
-        let streams = match build(true) {
-            Ok(s) => {
-                diag["编码格式"] = json!("HEVC · CQ 82");
-                diag.as_object_mut().unwrap().remove("HEVC 不可用");
-                s
-            }
-            Err(e) => {
-                diag["HEVC 不可用"] = json!(e);
-                diag["编码格式"] = json!("H.264 · CQ 82");
-                build(false).map_err(|e| format!("Windows 硬编或解码器不可用 · {e}"))?
-            }
-        };
+        let (streams, fallback) = platform::negotiate(|f| build(f.hevc()))?;
+        if let Some(e) = fallback {
+            diag["HEVC 不可用"] = json!(e);
+            diag["编码格式"] = json!("H.264 · CQ 82");
+        } else {
+            diag["编码格式"] = json!("HEVC · CQ 82");
+            diag.as_object_mut().unwrap().remove("HEVC 不可用");
+        }
         let method = match path {
             1 => "A · WGC ReportOnly",
             2 => "B · WGC 限频",
@@ -411,6 +487,8 @@ impl Recorder {
         });
         let start = Instant::now();
         Ok(Self {
+            guarded: true,
+            wgc_owner: owner,
             streams,
             warm: desktop.waits(),
             desktop,
@@ -480,17 +558,50 @@ impl Recorder {
             self.cpu_mark = cpu;
             self.cpu_at = at;
         }
+        // Treat the pair as one privacy decision. No texture from a failed
+        // pair is offered to the encoder, the OCR queue or static extension.
+        let mut scope = None;
         if self.desktop.path != 3 {
-            self.desktop.pump(
+            self.guarded = false;
+            let before = guard_state()?;
+            if before != self.wgc_owner {
+                return Err(crate::privacy::BLOCKED.to_owned());
+            }
+            let pumped = self.desktop.pump(
                 self.next
                     .saturating_duration_since(Instant::now())
                     .as_nanos()
                     .div_ceil(1_000_000)
                     .min(35) as i32,
-            )?;
+            );
+            verify_state(before, guard_state())?;
+            scope = Some(before);
+            self.guarded = true;
+            pumped?;
         }
         if super::cancelled() {
             return Ok(());
+        }
+        let capture = self.due() && (!lab || self.samples < 30);
+        let before = Instant::now();
+        let cpu0 = crate::budget::thread_ms();
+        let mut frames = [(false, None); 2];
+        if capture {
+            self.guarded = false;
+            let identity = match scope {
+                Some(value) => value,
+                None => guard_state()?,
+            };
+            let taken = self.streams.iter().enumerate().try_for_each(|(i, s)| {
+                frames[i] = System::take(&self.desktop, i, s.tex.clone())?;
+                Ok::<(), String>(())
+            });
+            verify_state(identity, guard_state())?;
+            self.guarded = true;
+            taken?;
+            if super::cancelled() {
+                return Ok(());
+            }
         }
         if self.last_poll.elapsed() >= Duration::from_millis(60) {
             self.last_poll = Instant::now();
@@ -504,11 +615,10 @@ impl Recorder {
                 std::array::from_fn(|m| self.streams.get(m).and_then(|s| s.stored.previous)),
             )?;
         }
-        if !self.due() || (lab && self.samples >= 30) {
+        if !capture {
             return Ok(());
         }
         let t = now();
-        let before = Instant::now();
         if self.previous > 0 && (!(1..5000).contains(&(t - self.previous))) {
             return Err("采样时钟中断，重新连接".into());
         }
@@ -517,7 +627,6 @@ impl Recorder {
             .lag
             .max(before.saturating_duration_since(self.next).as_secs_f64() * 1000.);
         self.next = before + Duration::from_secs(2);
-        let cpu0 = crate::budget::thread_ms();
         let mut changed = [false; 2];
         for (i, s) in self.streams.iter_mut().enumerate() {
             let device = if i == 1 {
@@ -525,7 +634,7 @@ impl Recorder {
             } else {
                 &self.device
             };
-            changed[i] = s.tick(device, &self.desktop, db, i, t)?;
+            changed[i] = s.tick(device, frames[i], db, i, t)?;
             let age = self.desktop.stats(i)[9];
             if age > 0 {
                 self.ages.push_back((age - 1) as f64);
@@ -611,6 +720,30 @@ impl Recorder {
             report(self.memory[1]),
             report(footprint())
         ));
+        diag["HEVC 自适应"] = json!(self
+            .streams
+            .iter()
+            .enumerate()
+            .map(|(index, s)| {
+                let a = &s.adaptive;
+                let state = if a.blocked {
+                    "已回退"
+                } else if !a.enabled {
+                    "关闭"
+                } else {
+                    "在线"
+                };
+                format!(
+                    "屏 {} {} · Q{} / 切换 {} 次 / Q70 提交 {} 帧",
+                    index + 1,
+                    state,
+                    a.quality,
+                    a.switches,
+                    a.at_motion
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("　"));
         let (stored, pending) = self.counts();
         diag["采集核对"] = json!(format!(
             "{} 轮 × {} 屏 · 提交 {} · 入库 {stored} · 待写 {pending} · 复用 {} · 最大晚到 {:.0} ms",
@@ -699,6 +832,9 @@ impl Recorder {
             "lag":self.lag,"skew":self.skew,"watts":(n>0).then(||watts/n as f64)})
     }
     pub fn finish(&mut self, db: &Archive, diag: &mut Value) -> Res<()> {
+        if !self.guarded {
+            return Err(crate::privacy::BLOCKED.to_owned());
+        }
         let end = now();
         let mut result = Ok(());
         for (m, s) in self.streams.iter_mut().enumerate() {

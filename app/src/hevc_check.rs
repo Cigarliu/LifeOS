@@ -1,0 +1,261 @@
+//! Isolated hardware field test. Exercise the actual encoder, DPAPI archive
+//! and decoder without opening a real desktop capture or user history.
+use super::*;
+use std::{
+    ffi::CStr,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+};
+
+const SIZE: Size = (1920, 1080);
+const REPORT: &str = "LifeOS-060-HEVC.json";
+extern "C" {
+    fn trace_init() -> i32;
+    fn trace_mark(stage: *const std::ffi::c_char, lane: i32, frame: i32);
+    fn enc_shutdown_stats(out: *mut u32);
+}
+fn mark(stage: &CStr, lane: usize, frame: i32) {
+    unsafe { trace_mark(stage.as_ptr(), lane as i32 + 1, frame + 1) }
+}
+fn time(n: i32) -> i64 {
+    1000 + 2000 * i64::from(n)
+}
+// Bright/dark markers allow checking lane identity and frame order after a
+// random seek. The rest of the pattern is deterministic in both profiles.
+fn marker(lane: usize, n: i32, bit: usize) -> u8 {
+    if ((lane << 6) | n as usize) & (1 << bit) == 0 {
+        224
+    } else {
+        32
+    }
+}
+fn paint(frame: &mut [u8], lane: usize, n: i32) {
+    let phase = if lane == 0 { n.min(59) as usize } else { 0 };
+    for (y, row) in frame.chunks_exact_mut(1920 * 4).enumerate() {
+        for (x, run) in row.chunks_exact_mut(16 * 4).enumerate() {
+            let tone = if x < 14 && y < 128 {
+                marker(lane, n, x / 2)
+            } else {
+                32 + (((x * 17 + y / 8 + phase * 11) ^ (x * y / 128 + phase * 7)) % 192) as u8
+            };
+            for pixel in run.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[tone, tone, tone, 255]);
+            }
+        }
+    }
+}
+fn probe(frames: i32) -> Res<Value> {
+    mark(c"device", 0, 0);
+    let device = Device::open(false)?;
+    let mut db = Archive::open(Path::new(":memory:"))?;
+    let label = db.label("synthetic".into(), String::new)?;
+    let mut streams = Vec::with_capacity(2);
+    for lane in 0..2 {
+        mark(c"create", lane, 0);
+        streams.push(Stream::new(&device, SIZE, true, streams.first())?);
+    }
+    let mut pixels = vec![0u8; 1920 * 1080 * 4];
+    for n in 0..frames {
+        for (lane, s) in streams.iter_mut().enumerate() {
+            mark(c"upload", lane, n);
+            paint(&mut pixels, lane, n);
+            s.tex.test_upload(&device, &pixels, SIZE.0);
+            mark(c"poll", lane, n);
+            let start = Instant::now();
+            while !s.stored.pending.is_empty() {
+                s.pump(&db, false)?;
+                // Allow hardware to catch up before a possible switch, but
+                // preserve production's refusal to adapt with queued data.
+                if !matches!(n, 30 | 60)
+                    || s.stored.pending.is_empty()
+                    || start.elapsed() >= Duration::from_millis(120)
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            mark(c"prepare", lane, n);
+            let damage = if lane == 0 && n < 60 { 920 } else { 12 };
+            s.prepare(&device, &db, Some(damage), time(n))?;
+            if (lane == 1 || n < 30 || n == 60) && s.adaptive.quality != adaptive::NORMAL {
+                return Err("Unexpected quality outside sustained motion".into());
+            }
+            mark(c"submit+seal", lane, n);
+            s.submit(&db, lane, time(n), label)?;
+        }
+    }
+    let mut lanes = Vec::new();
+    for (lane, s) in streams.iter_mut().enumerate() {
+        mark(c"drain", lane, frames - 1);
+        s.pump(&db, true)?;
+        s.stored.close(&db, lane as i64, time(frames))?;
+        if s.stored.committed != frames as u64 || !s.stored.pending.is_empty() {
+            return Err("Incomplete capture".into());
+        }
+        let a = &s.adaptive;
+        lanes.push(json!({"encoder":s.codec.info,"frames":s.stored.committed,
+            "bytes":s.stored.video_bytes,"adaptive":a.enabled,"q70Submitted":a.at_motion,
+            "switches":a.switches,"blocked":a.blocked,"finalQuality":a.quality}));
+    }
+    // Keep this close to the failure window seen in the independent probe.
+    // Allocation sizes are stress inputs, not a statement of root cause.
+    mark(c"shutdown", 0, frames - 1);
+    drop(streams);
+    for n in 0..4 {
+        mark(c"post-shutdown-DPAPI", 0, n);
+        let source = vec![0x5Au8; if n % 2 == 0 { 459_639 } else { 2_826_878 }];
+        let cipher = lifeos::crypt(&source, true)?;
+        if lifeos::crypt(&cipher, false)? != source {
+            return Err("DPAPI mismatch".into());
+        }
+    }
+    let mut shutdown = [0u32; 3];
+    unsafe { enc_shutdown_stats(shutdown.as_mut_ptr()) }
+    let mut probes = Vec::new();
+    for lane in 0..2 {
+        for n in [0, 29, 30, 59, 60].into_iter().filter(|n| *n < frames) {
+            mark(c"decode", lane, n);
+            let c = db.clip(lane as i64, time(n))?;
+            if c.t != time(n) || !c.hevc || c.t - c.key > 64_000 {
+                return Err("Invalid seek boundary".into());
+            }
+            let mut decoder = Decoder::open(&device, SIZE, true)?;
+            let out = decoder.read(&db, lane as i64, &c)?;
+            for bit in 0..7 {
+                let actual = out[(64 * 1920 + bit * 32 + 16) * 4];
+                if marker(lane, n, bit).abs_diff(actual) > 36 {
+                    return Err("Decoded marker mismatch".into());
+                }
+            }
+            paint(&mut pixels, lane, n);
+            let error = pixels
+                .chunks_exact(4)
+                .zip(out.chunks_exact(4))
+                .map(|(a, b)| u64::from(a[1].abs_diff(b[1])).pow(2))
+                .sum::<u64>();
+            let mse = error as f64 / (1920. * 1080.);
+            let psnr = (mse > 0.).then(|| 10. * (255. * 255. / mse).log10());
+            probes.push(json!({"lane":lane,"frame":n,"idrDistance":(c.t-c.key)/2000,
+                "grayMse":mse,"grayPsnrDb":psnr}));
+        }
+    }
+    mark(c"device-close", 0, frames - 1);
+    let gpu = device.name.clone();
+    drop(device);
+    Ok(json!({"ok":shutdown[0]>=2 && shutdown[2]==0,"gpu":gpu,
+        "mftClosed":shutdown[0],"mftConfirmed":shutdown[1],"mftTimeouts":shutdown[2],
+        "mftUnverified":shutdown[0]-shutdown[1]-shutdown[2],
+        "dpapiRounds":4,"randomSeeks":probes.len(),"probes":probes,"lanes":lanes}))
+}
+
+pub fn hevc_child() -> i32 {
+    // Parent creates an empty, unique working directory for each attempt.
+    let frames = match std::env::var("LIFEOS_QA_FRAMES").as_deref() {
+        Ok("30") => 30,
+        Ok("61") => 61,
+        _ => return 3,
+    };
+    if unsafe { trace_init() } != 1 {
+        return 3;
+    }
+    let result = probe(frames).unwrap_or_else(|e| json!({"ok":false,"error":e}));
+    if fs::File::create_new("result.json")
+        .and_then(|mut file| std::io::Write::write_all(&mut file, result.to_string().as_bytes()))
+        .is_err()
+    {
+        return 4;
+    }
+    if result["ok"] == true {
+        mark(c"exit", 0, frames - 1);
+        0
+    } else {
+        2
+    }
+}
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for name in ["result.json", "last-stage.txt"] {
+            let _ = fs::remove_file(self.0.join(name));
+        }
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+fn attempt(index: usize, frames: i32, enabled: bool) -> std::io::Result<Value> {
+    let dir = std::env::temp_dir().join(format!(
+        "LifeOS-HEVC-{}-{}-{index}",
+        std::process::id(),
+        now()
+    ));
+    fs::create_dir(&dir)?;
+    let scratch = Scratch(dir);
+    let start = Instant::now();
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg("--hevc-child")
+        .current_dir(&scratch.0)
+        .env("LIFEOS_ADAPTIVE_HEVC", if enabled { "1" } else { "0" })
+        .env("LIFEOS_QA_FRAMES", frames.to_string())
+        .spawn()?;
+    let mut timeout = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < Duration::from_secs(90) => {
+                thread::sleep(Duration::from_millis(50))
+            }
+            other => {
+                let _ = child.kill();
+                let status = child.wait()?;
+                other?;
+                timeout = true;
+                break status;
+            }
+        }
+    };
+    let result = fs::read(scratch.0.join("result.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .unwrap_or(Value::Null);
+    let stage = fs::read_to_string(scratch.0.join("last-stage.txt")).unwrap_or_default();
+    let trace = stage
+        .trim_end_matches('\0')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(json!({"ok":status.success()&&!timeout&&result["ok"]==true,
+        "framesPerLane":frames,"adaptiveRequested":enabled,"timeout":timeout,
+        "exit":status.code().map(|code|format!("0x{code:08X}")),
+        "milliseconds":start.elapsed().as_millis() as u64,"trace":trace,"result":result}))
+}
+pub fn hevc_check() -> i32 {
+    let mut runs = Vec::new();
+    for (index, (frames, enabled)) in [(30, false), (61, false), (61, true), (30, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let row = attempt(index, frames, enabled)
+            .unwrap_or_else(|e| json!({"ok":false,"io":e.raw_os_error()}));
+        runs.push(row);
+    }
+    let stable = runs.iter().all(|run| run["ok"] == true);
+    let motion = &runs[2]["result"]["lanes"][0];
+    let switched = motion["q70Submitted"].as_u64().unwrap_or_default() > 0
+        && motion["finalQuality"] == 82
+        && motion["blocked"] == false;
+    let report = json!({"build":env!("BUILD_ID"),"version":env!("CARGO_PKG_VERSION"),
+        "test":"Synthetic dual 1080p / hardware MFT / in-memory archive / no desktop",
+        "stabilityPass":stable,"adaptiveSwitchObserved":switched,
+        "note":"Switches require control readback. Grayscale probes are synthetic. No OCR or real-world storage gate inferred.",
+        "runs":runs});
+    if fs::write(REPORT, serde_json::to_vec_pretty(&report).unwrap()).is_err() {
+        return 3;
+    }
+    if stable {
+        0
+    } else {
+        2
+    }
+}
