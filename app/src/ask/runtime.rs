@@ -3,7 +3,9 @@
 //! callback, or provider type crosses this API. No dynamic loading required.
 use super::{sight::Eyes, tools::HostTool, Endpoint, Res, Search, Value};
 
+#[derive(Clone)]
 pub(super) struct Exchange {
+    pub supplements: Vec<String>,
     pub issued: u64,
     pub question: String,
     pub answer: String,
@@ -27,6 +29,9 @@ pub(super) struct Request<'a> {
     pub tools: Vec<Box<dyn HostTool>>,
     pub eyes: Eyes,
     pub attachment: Option<i64>,
+    // Called at a native user-message boundary, after the previous public
+    // answer has finished. The host validates input identity and sources.
+    pub boundary: &'a dyn Fn(u64, &str, Option<Answer>) -> Res<()>,
 }
 
 pub(super) trait Runtime: Send + Sync {

@@ -170,7 +170,7 @@ fn exercise(read: impl Fn() -> Res<Option<Endpoint>>, now: i64, rows: &mut Vec<V
 pub fn check(root: &Path) -> Res<()> {
     let report = std::env::current_exe()
         .map_err(|_| "无法定位程序")?
-        .with_file_name("LifeOS-065-Agent.json");
+        .with_file_name("LifeOS-066-Agent.json");
     // Match production's Ask worker stack, including on Windows where the
     // initial process thread has a smaller default stack.
     let root = root.to_owned();
@@ -266,3 +266,14 @@ fn field_protocol_replays_granted_context_and_never_reads_user_data() {
     let report = serde_json::to_string(&rows).unwrap();
     assert!(!report.contains(&code) && !report.contains(&ep.profile.base));
 }
+
+#[path = "eval.rs"]
+mod eval;
+pub(crate) use eval::bill;
+#[cfg(all(windows, feature = "acceptance"))]
+pub use eval::evaluate;
+#[allow(unused_imports)]
+pub(super) use eval::suite;
+
+#[cfg(all(test, not(windows)))]
+pub(crate) use eval::software_frame;

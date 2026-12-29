@@ -1,4 +1,4 @@
-name: LifeOS Native 0.6.5
+name: LifeOS Native 0.6.6
 on:
   push:
     branches: [feature/lifeos-060]
@@ -83,7 +83,7 @@ jobs:
           if (!$exe.Contains('DCompositionCreateDevice') -or !$exe.Contains('DWriteCreateFactory')) {throw 'Missing native imports'}
           $n=$bytes.Length
           Write-Host "Native LifeOS binary bytes = $n"
-          "Portable x64 $n bytes. 0.6.5 budget 10485760 bytes" >> $env:GITHUB_STEP_SUMMARY
+          "Portable x64 $n bytes. 0.6.6 budget 10485760 bytes" >> $env:GITHUB_STEP_SUMMARY
           if ($n -gt 10485760) {throw 'Preview exceeds portable size budget'}
           Copy-Item README.md,GATES.md,model/NOTICE.txt,model/LICENSE.txt release/
           "$env:GITHUB_SHA" | Set-Content -Encoding ascii release/COMMIT
@@ -106,9 +106,9 @@ jobs:
           if ($LASTEXITCODE) {exit 1}
       - name: Gate production size and assemble hardware acceptance kit
         run: |
-          if ((Get-Item release/LifeOS.exe).Length -gt 10485760) {throw '0.6.5 size ceiling exceeded'}
+          if ((Get-Item release/LifeOS.exe).Length -gt 10485760) {throw '0.6.6 size ceiling exceeded'}
           New-Item -ItemType Directory -Force target/hardware | Out-Null
-          Copy-Item release/LifeOS.exe,release/COMMIT,release/README.md,release/GATES.md,qa/RUN.cmd,qa/STRESS.cmd,qa/BACKGROUND.cmd,qa/COVERAGE.cmd,qa/OFFICE.cmd,qa/HEVC.cmd,qa/AGENT.cmd,model/NOTICE.txt,model/LICENSE.txt target/hardware/
+          Copy-Item release/LifeOS.exe,release/COMMIT,release/README.md,release/GATES.md,qa/RUN.cmd,qa/STRESS.cmd,qa/BACKGROUND.cmd,qa/COVERAGE.cmd,qa/OFFICE.cmd,qa/HEVC.cmd,qa/AGENT.cmd,qa/EVALUATE.cmd,model/NOTICE.txt,model/LICENSE.txt target/hardware/
           Copy-Item target/release/lifeos.exe target/hardware/LifeOS-QA.exe
           Get-ChildItem target/hardware -File | ForEach-Object { "$((Get-FileHash $_).Hash.ToLowerInvariant())  $($_.Name)" } | Set-Content -Encoding ascii target/hardware/SHA256SUMS.txt
       - name: Verify read-only measurement on an isolated dual-track archive
@@ -120,15 +120,31 @@ jobs:
           path: app/target/ci-*.html
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.6.5-Windows-x64
+          name: LifeOS-0.6.6-Windows-x64
           path: app/release/*
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.6.5-Hardware-QA
+          name: LifeOS-0.6.6-Hardware-QA
           path: app/target/hardware/*
           if-no-files-found: error
 
+  runtime:
+    name: Rig integration and framework boundary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app"
+          key: rig-integration
+      - working-directory: app
+        run: |
+          python3 qa/check-boundary.py
+          python3 qa/check-rig.py
   core:
     name: Rust core on Linux and Apple Silicon type check
     runs-on: ubuntu-24.04
@@ -142,7 +158,9 @@ jobs:
           workspaces: "app"
       - name: Media policy, SQLite migration, scoped retrieval and protocol tests
         working-directory: app
-        run: cargo test --locked --lib --bin lifeos
+        run: |
+          cargo test --locked --lib --bin lifeos
+          cargo test --locked --bin lifeos warm_instance_is_clean_and_expires -- --ignored
 
       - name: Check Darwin ARM64 test and core targets
         working-directory: app

@@ -213,9 +213,16 @@ static void qaStep(){
                     "wheel detaches and offers jump to latest");
                 model.act("ask/latest");surface.native();
                 ensure(model.chatTail&&model.chatScroll==model.chatLimit&&!hasHit("ask/latest"),"resume tail");
-                model.directTextEnabled=true;model.setDraft(L"继续");model.act("ask/send");
-                reply(R"("state":"working","text":"正在整理回答","partial":"我会按时间顺序整理。")");
-                model.setDraft(L"补充一下，按时间倒序排列");snap("ask-steer");
+                model.directTextEnabled=true;model.setDraft(L"再整理一下这两项决定");model.act("ask/send");
+                model.setDraft(L"按时间倒序排列");model.act("ask/steer");
+                ensure(model.chatPending.size()==1,"input visible immediately");
+                auto correction=std::to_string(model.chatPending.front().inputId);
+                reply("\"state\":\"working\",\"text\":\"正在整理回答\",\"accepted\":["+correction+
+                    "],\"supplements\":[{\"inputId\":"+correction+R"(,"mode":"steer","q":"按时间倒序排列"}],"partial":"稍晚的一项是保留原始资料。")");
+                model.setDraft(L"哪些内容还要确认？");model.act("ask/queue");
+                ensure(model.turn()->supplements.size()==1&&model.chatPending.size()==1&&
+                    model.chatPending[0].mode=="follow","correction and queued follow-up remain distinct");
+                model.setDraft(L"请列出对应的时间");snap("ask-steer");
                 ensure(hasHit("ask/stop")&&hasHit("ask/steer")&&hasHit("ask/queue"),"generation controls coexist");
                 model=std::move(prior);
             }

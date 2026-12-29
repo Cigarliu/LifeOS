@@ -56,18 +56,22 @@ fn main() {
         std::process::exit(if ok { 0 } else { 2 });
     }
     #[cfg(all(windows, feature = "acceptance"))]
-    if mode.as_deref() == Some(std::ffi::OsStr::new("--agent-check")) {
+    if matches!(
+        mode.as_ref().and_then(|m| m.to_str()),
+        Some("--agent-check" | "--agent-eval")
+    ) {
         let Some(local) = std::env::var_os("LOCALAPPDATA") else {
             std::process::exit(2)
         };
         let root = std::path::PathBuf::from(local)
             .join("LifeOS")
             .join("Rewind");
-        std::process::exit(if ask::field::check(&root).is_ok() {
-            0
+        let result = if mode.as_deref() == Some(std::ffi::OsStr::new("--agent-eval")) {
+            ask::field::evaluate(&root)
         } else {
-            2
-        });
+            ask::field::check(&root)
+        };
+        std::process::exit(if result.is_ok() { 0 } else { 2 });
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--measure")) {
         std::process::exit(resident::measure(false));
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--background")) {

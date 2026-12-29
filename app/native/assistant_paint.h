@@ -550,20 +550,33 @@ void askRow(float x,float y,float end,float a,Model::AskTurn& row,bool measureOn
     drawingTurn=t;
     std::swap(md,visibleMarkdown[t->mid]);
     DWRITE_TEXT_METRICS metrics{};
-    wstring prompt;
-    for(auto c:t->q){
-        if(c==L'\r'||(c==L'\n'&&prompt.ends_with(L"\n\n")))continue;
-        prompt+=c;
-    }
-    float w=std::min(360.f,measure(prompt,14,450)+30);
-    auto question=layout(prompt,14,450,std::max(20.f,w-24),12000,true);
-    question->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,23,17);
-    question->GetMetrics(&metrics);
-    auto bubble=rect(r-w,a,w,metrics.height+18);
-    round(bubble,16,0xe5ebffff);
-    round(rect(r-16,bubble.bottom-15,16,15),4,0xe5ebffff);
-    dc->DrawTextLayout({bubble.left+13,a+9},question.Get(),brush(0x213767ff));
-    a=bubble.bottom+14;
+    auto userBubble=[&](const wstring& value,const string& mode,bool waiting){
+        wstring prompt;
+        for(auto c:value){
+            if(c==L'\r'||(c==L'\n'&&prompt.ends_with(L"\n\n")))continue;
+            prompt+=waiting&&c==L'\n'?L' ':c;
+        }
+        // A queue of long messages must not cover the streaming answer.
+        // The full text replaces this preview once the input is consumed.
+        if(waiting)prompt=fitLabel(prompt,328,14,450);
+        float w=std::min(360.f,measure(prompt,14,450)+30);
+        auto question=layout(prompt,14,450,std::max(20.f,w-24),36000,true);
+        question->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,23,17);
+        question->GetMetrics(&metrics);
+        auto bubble=rect(r-w,a,w,metrics.height+18);
+        const UINT fill=waiting?0xeef2ffff:0xe5ebffff;
+        round(bubble,16,fill);
+        round(rect(r-16,bubble.bottom-15,16,15),4,fill);
+        dc->DrawTextLayout({bubble.left+13,a+9},question.Get(),brush(waiting?0x425e9eff:0x213767ff));
+        a=bubble.bottom+14;
+        if(mode=="steer"||mode=="follow"){
+            const wstring label=mode=="follow"?(waiting?L"等待上一条回答":L"追问"):(waiting?L"等待补充":L"补充");
+            if(waiting)askIcon(r-13-measure(label,11.5f,450),a-1,"clock",muted);
+            text(rect(r-166,a-11,164,20),label,11.5f,450,muted,2);a+=18;
+        }
+    };
+    userBubble(t->q,t->mode,false);
+    for(const auto& input:t->supplements)userBubble(input.q,input.mode,false);
     if(t->image){
         auto label=(t->lane?wstring(L"附图 · 副屏   "):wstring(L"附图 · 主屏   "))+dayLabel(t->at)+L"  "+wide(clockLabel(t->at));
         text(rect(l,a-6,418,24),label,12,450,indigo,2);a+=24;
@@ -717,6 +730,7 @@ void askRow(float x,float y,float end,float a,Model::AskTurn& row,bool measureOn
             a+=66;
         }
     }
+    if(live)for(const auto& input:model.chatPending)userBubble(input.q,input.mode,true);
     if(!pending){
         askButton(l+10,a+17,"copy");
         if(!model.asking()){askButton(l+42,a+17,"retry");askButton(l+74,a+17,"edit");}

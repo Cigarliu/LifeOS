@@ -370,15 +370,55 @@ static void exerciseControls(){
         x.directTextEnabled=false;x.setDraft(L"补充一下");act("ask/steer");act("ask/queue");
         test(x.chatDraft==L"补充一下"&&x.chatId==running&&x.asking(),"additional input respects text consent and retains draft");
         x.directTextEnabled=true;act("ask/steer");
-        askReply(running,R"("state":"working","q":"下一问\n补充一下","partial":"一段")");
-        test(x.chatDraft.empty()&&x.turn()->q==L"下一问\n补充一下"&&x.chatId==running,"accepted correction stays in the ongoing answer");
+        test(x.chatPending.size()==1&&x.chatPending[0].mode=="steer"&&x.chatPending[0].q==L"补充一下",
+             "submission is visible immediately");
+        auto correction=to_string(x.chatPending.front().inputId);
+        auto additions="\"supplements\":[{\"inputId\":"+correction+R"(,"q":"补充一下","mode":"steer"}])";
+        askReply(running,"\"state\":\"working\",\"q\":\"下一问\",\"partial\":\"一段\",\"accepted\":["+correction+"],"+additions);
+        test(x.chatPending.empty()&&x.chatDraft.empty()&&x.turn()->q==L"下一问"&&x.chatId==running&&
+             x.turn()->supplements.size()==1&&x.turn()->supplements[0].q==L"补充一下",
+             "accepted correction remains distinct before the first answer");
         x.setDraft(L"还有一点");act("ask/queue");
-        test(x.asking()&&x.chatId==running&&x.chatDraft.empty(),"follow-up does not spawn a second foreground generation");
+        test(x.asking()&&x.chatId==running&&x.chatDraft.empty()&&x.chatPending.size()==1&&x.chatPending[0].mode=="follow",
+             "follow-up does not spawn a second foreground generation");
+        auto followId=x.chatPending[0].inputId;
+        {
+            auto saved=x;
+            x.setDraft(L"新草稿");x.composition=L"pi";x.caret=1;
+            auto refused="{\"type\":\"askRejected\",\"id\":"+to_string(running)+",\"inputId\":"+to_string(followId)+"}";
+            receiveTest(refused);receiveTest(refused);
+            test(x.chatDraft==L"新草稿\n还有一点"&&x.chatPending.empty()&&x.caret==1&&x.composition==L"pi",
+                "a rejection restores once without disrupting the active input method");
+            x=saved;act("ask/stop");
+            test(x.chatPending.empty()&&x.chatDraft==L"下一问\n补充一下\n还有一点","cancel recovers all unfinished questions");
+            x=saved;
+            x.setDraft(L"另一条");act("ask/queue");
+            x.setDraft(L"另一条");act("ask/queue");
+            auto repeated=x.chatPending.back().inputId;
+            auto rejected="{\"type\":\"askRejected\",\"id\":"+to_string(running)+",\"inputId\":"+to_string(repeated)+",\"q\":\"另一条\"}";
+            receiveTest(rejected);
+            test(x.chatDraft==L"另一条"&&x.chatPending.size()==2&&x.chatPending.back().inputId!=repeated,"repeated identical text distinguished by input id");
+            askReply(running,R"("state":"error","text":"失败")");
+            test(x.chatPending.empty()&&x.chatDraft==L"另一条\n还有一点\n另一条","late rejection after error cannot consume the draft");
+            x=saved;
+        }
+        auto next="\"mid\":"+to_string(followId)+",\"q\":\"还有一点\",\"mode\":\"follow\",\"priorTurns\":[{\"mid\":"+
+            to_string(running)+",\"q\":\"下一问\",\"text\":\"第一份答复\","+additions+"}],\"accepted\":["+correction+","+to_string(followId)+"]";
+        x.chatTail=false;x.chatScroll=10;
+        askReply(running,next+R"(,"state":"working","partial":"新内容")");
+        test(x.turn()->mid==followId&&x.turn()->answer==L"新内容"&&x.chatPending.empty()&&x.chatTurn(running)&&
+            x.chatTurn(running)->answer==L"第一份答复"&&x.chatTurn(running)->supplements.size()==1,
+            "follow-up has its own question and leaves finished reply intact");
+        askReply(running,"\"mid\":"+to_string(running)+R"(,"state":"working","partial":"迟到")");
+        test(x.turn()->answer==L"新内容"&&!x.chatTail&&x.chatScroll==10,"late subturn delta does not clobber answer or scroll");
         act("ask/toggle");test(!x.chatOpen&&x.asking(),"hiding the panel leaves the response running");
-        askReply(running,R"("state":"done","text":"答复","contextUsed":1024,"contextMax":8192,"compacted":true,"proposal":"优先简短回答")");
+        askReply(running,next+R"(,"state":"done","text":"答复","contextUsed":1024,"contextMax":8192,"compacted":true,"proposal":"优先简短回答")");
         act("ask/toggle");
-        test(x.turn()->answer==L"答复"&&x.turn()->budget==8192&&x.turn()->used==1024&&x.turn()->compacted,
+        test(x.chats[0].size()==7&&x.turn()->answer==L"答复"&&x.turn()->budget==8192&&x.turn()->used==1024&&x.turn()->compacted,
              "closed panel receives completion and context accounting");
+        act("ask/at/"+to_string(running)+"/edit");
+        test(x.chatDraft==L"下一问\n补充一下","editing the earlier turn includes all corrections, not the follow-up");
+        act("ask/editCancel");
         act("ask/saveProposal");test(!x.turn()->proposal.empty(),"no preference write before explicit review");
         act("ask/proposal");act("ask/dismiss");test(!x.turn()->proposal.empty(),"dismiss does not accept proposal");
         act("ask/proposal");act("ask/saveProposal");test(x.turn()->proposal.empty(),"reviewed preference consumed once");
@@ -497,6 +537,35 @@ static void exerciseControls(){
         test(x.asking()&&x.turn()&&x.turn()->answer==L"正在处理","reattach an in-flight turn after reopening");
         askReply(100,R"("state":"done","text":"已完成")");
         test(x.turn()->done&&x.turn()->answer==L"已完成","resume accepts completion without duplicates");
+        {
+            auto saved=x;
+            x.suspendAsk();act("ask/toggle");
+            store("load",x.chatLoad,R"("cid":99,"turns":[
+                {"mid":100,"q":"最初","text":"第一次答复","supplements":[{"inputId":101,"mode":"steer","q":"补充"}]},
+                {"mid":104,"q":"临时纠正","text":"第二次答复","mode":"steer"}],
+                "active":{"state":"working","id":100,"mid":102,"q":"排在后面的追问","mode":"follow",
+                "priorTurns":[{"mid":100,"q":"最初","text":"第一次答复"},{"mid":104,"q":"临时纠正","text":"第二次答复"}],
+                "accepted":[101,102,104],"pending":[{"inputId":103,"q":"待答","mode":"follow"}],"partial":"第三次"})");
+            test(x.asking()&&x.chatId==100&&x.turn()->mid==102&&x.turn()->mode=="follow"&&x.chats[0].size()==3&&
+                 x.chatTurn(100)->supplements.size()==1&&x.chatTurn(104)->answer==L"第二次答复"&&
+                 x.chatPending.size()==1&&x.chatPending.front().inputId==103,
+                 "reopen during a follow-up deduplicates committed earlier turns, preserves queue and execution order");
+            askReply(100,R"("mid":103,"mode":"follow","q":"待答","text":"第四次答复","state":"done","accepted":[101,104,102,103],
+                  "priorTurns":[{"mid":102,"q":"排在后面的追问","text":"第三次答复","mode":"follow"}])");
+            test(!x.asking()&&x.chatPending.empty()&&x.chatDraft.empty()&&x.chats[0].size()==4&&
+                 x.turn()->answer==L"第四次答复"&&x.chatTurn(102)->answer==L"第三次答复",
+                 "completion can advance and close the final subturn in a single event");
+            x.suspendAsk();act("ask/toggle");
+            store("load",x.chatLoad,R"("cid":99,"turns":[{"mid":104,"q":"先处理","text":"先答","mode":"steer"},
+                {"mid":102,"q":"后处理","text":"后答","mode":"follow"},{"mid":103,"q":"待答","text":"第四次答复","mode":"follow"}])");
+            test(x.chats[0].size()==3&&x.chats[0][1].mid==102&&x.chats[0][1].mode=="follow"&&x.turn()->mid==103,
+                 "history order follows persisted sequence even when IDs are not monotonic");
+            x.chatFetch(99,0,-1);
+            store("load",x.chatLoad,R"("cid":99,"before":104,"turns":[{"mid":105,"q":"早些时候","text":"答复"},{"mid":104,"q":"重叠","text":"重叠"}])");
+            test(x.chats[0].size()==4&&x.chats[0].front().mid==105&&x.chatTurn(104)->q==L"先处理",
+                 "older pagination keeps nonmonotonic IDs and skips overlapping replies");
+            x=saved;
+        }
         for(int i=0;i<66;++i){
             x.setDraft(L"连续问答");act("ask/send");askReply(x.chatId,R"("state":"done","text":"已答复")");
         }

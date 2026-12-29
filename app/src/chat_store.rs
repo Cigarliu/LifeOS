@@ -128,6 +128,20 @@ fn turn(v: &Value, out: &Value) -> Res<Value> {
         "tools":v["tools"]==true,"vision":v["vision"]==true,"textOnly":v["textOnly"]==true,
         "contextUsed":n(out,"contextUsed"),"contextMax":n(out,"contextMax"),"compacted":out["compacted"]==true,
         "image":out["image"]==true || v["image"]==true,"searches":n(out,"searches"),"searched":out["searched"]==true});
+    for key in ["goal", "constraint", "correction", "pending"] {
+        if let Some(q) = out["working"][key]
+            .as_str()
+            .filter(|q| !q.is_empty() && q.chars().count() <= 120 && s(v, "q").contains(*q))
+        {
+            row["working"][key] = json!(q);
+        }
+    }
+    if matches!(s(v, "mode"), "steer" | "follow") {
+        row["mode"] = v["mode"].clone();
+    }
+    row["supplements"]=Value::Array(items(&v["supplements"]).take(4)
+        .filter(|a|matches!(s(a,"mode"),"steer"|"follow") && !s(a,"q").is_empty())
+        .map(|a|json!({"q":s(a,"q").chars().take(1500).collect::<String>(),"mode":s(a,"mode"),"inputId":n(a,"inputId")})).collect());
     for key in ["refs", "views"] {
         let mut links = vec![];
         for r in items(&out[key]).take(8) {
@@ -230,6 +244,26 @@ pub fn append(path: &Path, v: &Value, out: &Value) -> Res<()> {
     })
 }
 
+// The overlay can disappear before the native queue consumes a message.
+// Append rejected text to any newer draft without erasing what was typed.
+pub fn return_pending(path: &Path, v: &Value, input: &[Value]) -> Res<()> {
+    let cid = positive(n(v, "cid"))?;
+    let db = writer(path)?;
+    db.transaction(||{
+        let mut text=String::new();
+        let mut issued=n(v,"mid");
+        db.query("SELECT draft,issued FROM chat_threads WHERE cid=?", &[cid],|r|{
+            if !r.bytes(0).is_empty(){ text=unseal("draft",cid,r.bytes(0))?.as_str().ok_or(BAD)?.to_owned(); }
+            issued=issued.max(r.n(1));Ok(())
+        })?;
+        for item in input {
+            issued=issued.max(n(item,"inputId"));
+            if !text.is_empty(){text.push('\n')}
+            text.push_str(s(item,"q"));
+        }
+        save_draft(&db,&json!({"cid":cid,"draft":text,"issued":issued,"parentMid":v["parentMid"],"parentCid":v["parentCid"]}),cid)
+    })
+}
 fn save_draft(db: &Db, v: &Value, cid: i64) -> Res<()> {
     let draft = s(v, "draft");
     let issued = n(v, "issued");
@@ -311,6 +345,7 @@ fn read_turns(db: &Db, cid: i64, lower: i64, upper: i64, for_ui: bool) -> Res<Ve
             check_sources(db, &mut row)?;
             if for_ui {
                 let fields = row.as_object_mut().ok_or(BAD)?;
+                fields.remove("working");
                 fields.remove("grant");
                 fields.remove("base");
             }
@@ -413,8 +448,10 @@ fn threads(db: &Db, v: &Value, out: &mut Value) -> Res<()> {
                 }
                 budget -= 1;
                 let row = unseal("turn", r.n(0), r.bytes(1))?;
-                for field in ["q", "text"] {
-                    let value = s(&row, field);
+                for value in [s(&row, "q"), s(&row, "text")]
+                    .into_iter()
+                    .chain(items(&row["supplements"]).map(|item| s(item, "q")))
+                {
                     if term.is_empty() || value.to_lowercase().contains(&term) {
                         title = Some(value.to_owned());
                         if !term.is_empty() || followed {

@@ -12,10 +12,34 @@ vector<wstring> Model::suggestions(){
     items.push_back(L"找一下今天的待办");
     return items;
 }
+void Model::restoreAskInput(const wstring& value){
+    if(value.empty())return;
+    // An asynchronous rejection may arrive while the user is composing
+    // another message (or searching history). Leave the active IME intact.
+    bool empty=chatDraft.empty();
+    if(!empty)chatDraft+=L"\n";
+    chatDraft+=value;
+    if(chatEditing()&&composition.empty()&&empty)caret=chatDraft.size();
+}
+void Model::rejectAskInput(const Json& j){
+    if(chatId!=j["id"].num())return;
+    const auto key=j["inputId"].num();
+    const auto q=wide(j["q"].str());
+    auto it=std::find_if(chatPending.begin(),chatPending.end(),[&](const AskInput& input){
+        return key>0?key==input.inputId:q==input.q;
+    });
+    if(it==chatPending.end())return;
+    restoreAskInput(it->q);
+    chatPending.erase(it);
+    if(auto t=turn())t->remeasure=true;
+    tell(L"消息未送达，已放回输入框");repaint();
+}
 void Model::cancelAsk(){
     if(!asking())return;
     chatTail=true;chatGlide=-999;
-    if(auto t=turn();t&&chatDraft.empty())setDraft(t->q);
+    if(auto t=turn();t&&chatDraft.empty())setDraft(t->questionText());
+    for(const auto& input:chatPending)restoreAskInput(input.q);
+    chatPending.clear();
     send(modelCommand("cancelAsk","\"id\":"+std::to_string(chatId)));
     chatId=nextChatKey();chatState.clear();chatPayload.clear();chatScroll=0;
     if(turn())chats[chatIndex].pop_back();
@@ -51,11 +75,11 @@ void Model::sendAsk(bool retry){
         if(!sameGrant(*prior)||prior->image!=entry.image){
             // Keep the original answer intact and let the user review the
             // current destination, scope and attachments before a new send.
-            chatEdit=prior->mid;setDraft(prior->q);
+            chatEdit=prior->mid;setDraft(prior->questionText());
             tell(L"已放回原问题。请核对当前设置与附图后发送。");
             return;
         }
-        entry.q=prior->q;chatEdit=prior->mid;
+        entry.q=prior->questionText();chatEdit=prior->mid;
     }else{
         auto a=chatDraft.find_first_not_of(L" \r\n\t");
         if(a==wstring::npos)return;
@@ -81,7 +105,7 @@ void Model::sendAsk(bool retry){
     if(!chatCid)chatCid=nextChatKey();
     if(chatIndex<0){chatIndex=0;chats.emplace_back();}
     auto& session=chats[chatIndex];
-    if(session.size()>=64){session.erase(session.begin());chatMore=true;}
+    chatPending.clear();
     chatLoad=chatSeek=0;chatLoaded=true;
     entry.awaitingConsent=!directTextEnabled||entry.image;
     entry.mid=entry.issued=chatId=nextChatKey();
@@ -92,7 +116,7 @@ void Model::sendAsk(bool retry){
         ",\"cursorLane\":"+std::to_string(chatAttached||entry.image?entry.lane:lane)+
         ",\"textOnly\":"+(entry.textOnly?"true":"false")+
         ",\"image\":"+(entry.image?"true":"false")+",\"lane\":"+std::to_string(entry.lane);
-    session.push_back(std::move(entry));chatImage=false;setDraft({});chatLoadedDraft.clear();chatPop.clear();
+    session.push_back(std::move(entry));trimChat();chatImage=false;setDraft({});chatLoadedDraft.clear();chatPop.clear();
     chatState="working";chatScroll=0;chatTail=true;chatGlide=-999;turn()->started=ms();playing=gliding=false;
     send(modelCommand("ask",chatPayload+",\"consent\":false"));
 }
@@ -102,6 +126,38 @@ void Model::readAsk(const Json& j){
     auto state=j["state"].str();
     if(j["directText"].boolean())directTextEnabled=true;
     if(chatState!="working"&&!(chatState=="confirm"&&t->visualToken&&state=="error"))return;
+    if(state!="working"&&state!="confirm"&&state!="error"&&state!="done"&&state!="setup")return;
+    auto mid=j["mid"].num(t->mid);
+    if(mid>0&&mid!=t->mid){
+        if(chatTurn(mid))return; // Late stream item from a finished subturn.
+        auto& rows=chats[chatIndex];
+        auto initial=std::move(rows.back());rows.pop_back();
+        appendPriorTurns(j,&initial);
+        if(!chatTurn(initial.mid)){
+            // Never replace the earlier answer with an unpaired delta.
+            rows.push_back(std::move(initial));return;
+        }
+        auto next=readChatRow(j,false,&initial);
+        next.started=ms();
+        rows.push_back(std::move(next));trimChat();t=turn();
+    }
+    if(j["supplements"].ptr)t->supplements=readAskInputs(j["supplements"]);
+    if(j["mode"].ptr)t->mode=j["mode"].str();
+    if(!chatPending.empty()){
+        auto accepted=j["accepted"].list();
+        std::erase_if(chatPending,[&](const AskInput& input){
+            const auto key=input.inputId;
+            return key==mid||std::any_of(accepted.begin(),accepted.end(),[&](auto item){return item.num()==key;})||
+                std::any_of(t->supplements.begin(),t->supplements.end(),[&](const auto& item){return item.inputId==key;});
+        });
+        if(state=="done"||state=="error"||state=="setup"){
+            // A rejection can race the final stream event. Never leave a
+            // pending bubble attached to a completed or failed answer.
+            for(const auto& input:chatPending)restoreAskInput(input.q);
+            if(!chatPending.empty())tell(L"未送达的消息已放回输入框");
+            chatPending.clear();
+        }
+    }
     t->awaitingConsent=state=="confirm"&&!j["visualToken"].num();
     t->remeasure=true;
     if(j["q"].ptr&&!j["q"].str().empty())t->q=wide(j["q"].str());
@@ -113,7 +169,6 @@ void Model::readAsk(const Json& j){
         chatState="setup";chatPayload.clear();chatPop.clear();chatScroll=0;
         repaint();return;
     }
-    if(state!="working"&&state!="confirm"&&state!="error"&&state!="done")return;
     chatState=state;
     if(j["activity"].ptr){
         t->activity.clear();
@@ -258,9 +313,14 @@ void Model::askAction(string op){
     }else if((op=="steer"||op=="queue"||op=="send")&&chatState=="working"){
         if(chatDraft.find_first_not_of(L" \t\r\n")==wstring::npos||!composition.empty())return;
         if(!directTextEnabled||!t||t->image){tell(L"本轮需要确认。草稿已保留，请在回答后发送。");return;}
-        send(modelCommand("askInput","\"id\":"+std::to_string(chatId)+",\"q\":"+quote(utf(chatDraft))+
-            ",\"mode\":"+quote(op=="queue"?"follow":"steer")));
+        if(chatPending.size()>=4){tell(L"正在等待处理，请稍后再发");return;}
+        auto inputId=nextChatKey();
+        auto mode=op=="queue"?"follow":"steer";
+        auto payload=modelCommand("askInput","\"id\":"+std::to_string(chatId)+",\"cid\":"+std::to_string(chatCid)+
+            ",\"inputId\":"+std::to_string(inputId)+",\"q\":"+quote(utf(chatDraft))+",\"mode\":"+quote(mode));
+        chatPending.push_back({inputId,chatDraft,mode});t->remeasure=true;
         setDraft({});chatTail=true;chatGlide=-999;
+        send(payload);
     }else if(op=="stop")cancelAsk();
     else if(op=="local")act("search");
     else if(op=="detach"){
@@ -323,7 +383,7 @@ void Model::askAction(string op){
         chatFetch(item.cid,op.starts_with("task/")||!chatFind.empty()?item.mid:0);
     }else if(op=="edit"&&t&&!asking()){
         if(!chatDraft.empty()){tell(L"请先处理正在编辑的草稿");return;}
-        saveDraft();chatEdit=t->mid;setDraft(t->q);chatImage=chatAttached=false;
+        saveDraft();chatEdit=t->mid;setDraft(t->questionText());chatImage=chatAttached=false;
     }else if(op=="editCancel"){
         if(chatEditCid)chatStore("draft","\"cid\":"+std::to_string(chatEditCid)+",\"draft\":\"\"");
         chatEdit=chatEditCid=0;chatLoadedDraft.clear();setDraft({});

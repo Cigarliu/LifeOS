@@ -458,14 +458,7 @@ void Model::update(const Json& j){
     if(kind=="privacy")excludedCount=int(j["excluded"].size());
     else if(kind=="ask"){readAsk(j);if(j["unsaved"].boolean())tell(L"回答未能保存到本机");return;}
     else if(kind=="chatStore"){if(!memoryMessage(j))readChatStore(j);return;}
-    else if(kind=="askRejected"){
-        if(chatId==j["id"].num()){
-            auto pending=chatDraft;
-            if(!pending.empty())pending+=L" ";
-            setDraft(pending+wide(j["q"].str()));tell(L"补充未送达，已放回输入框");
-        }
-        return;
-    }
+    else if(kind=="askRejected"){rejectAskInput(j);return;}
     else if(kind=="keys"){
         for(int m=0;m<2;m++){
             keys[m]=int(j["values"][m].num(keys[m]));

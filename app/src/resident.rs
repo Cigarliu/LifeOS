@@ -92,7 +92,7 @@ extern "C" fn message(ptr: *const i8) {
     if let Ok(mut v) = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(ptr) }.to_bytes()) {
         if v["cmd"] == "askInput" {
             if !crate::ask::interrupt(&v, ask_epoch().load(Ordering::Acquire)) {
-                post(json!({"type":"askRejected","id":v["id"],"q":v["q"]}));
+                post(json!({"type":"askRejected","id":v["id"],"q":v["q"],"inputId":v["inputId"]}));
             }
             return;
         }

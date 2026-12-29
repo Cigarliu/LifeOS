@@ -5,7 +5,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $fixture = Join-Path $root 'target/fixture'
 $history = Join-Path $fixture 'LifeOS/Rewind/history.db'
 $binary = (Resolve-Path (Join-Path $root 'target/hardware/LifeOS-QA.exe')).Path
-$output = Join-Path $fixture 'LifeOS-065-results.html'
+$output = Join-Path $fixture 'LifeOS-066-results.html'
 $destination = Join-Path $root 'target/ci-measurement.html'
 if (Test-Path -LiteralPath $fixture) {throw 'Refusing to reuse an existing test profile'}
 $previousTarget = $env:CARGO_TARGET_DIR
@@ -29,7 +29,7 @@ function Assert-LifeOSPlayback([string]$document) {
         $document.Contains($fixture) -or $document.Contains($root)) {
         throw 'The report leaked source content or included non-numeric media'
     }
-    if (!$document.Contains('LifeOS 0.6.5') -or !$document.Contains('回放循环 0 次')) {
+    if (!$document.Contains('LifeOS 0.6.6') -or !$document.Contains('回放循环 0 次')) {
         throw 'Unexpected version or fixture wrap'
     }
     if (!$document.Contains('≤ 10,485,760') -or $document.Contains('≤ 5,532,160')) {
@@ -133,7 +133,7 @@ try {
     Assert-LifeOSPlayback $html
     Move-Item -LiteralPath $output -Destination $destination -Force
     Invoke-LifeOSTest '--stress'
-    $stress = Join-Path $fixture 'LifeOS-065-stress.html'
+    $stress = Join-Path $fixture 'LifeOS-066-stress.html'
     $report = [IO.File]::ReadAllText($stress, [Text.UTF8Encoding]::new($false,$true))
     foreach ($expected in @('已完成双屏实测','最长双屏重叠 1860.0 s','就绪 · 100 个样本','时间轴就绪 · 100 个样本','双屏拖动 · 40 个样本','隔离压力测试','DPAPI 解密均值','双屏拖动私有提交峰值','持续回放私有提交峰值','解码回退重试','顺序续解','相对逐帧重解少送')) {
         if (!$report.Contains($expected)) {throw "Missing stress evidence for $expected"}

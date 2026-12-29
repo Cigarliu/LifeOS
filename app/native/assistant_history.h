@@ -27,7 +27,7 @@ void Model::saveDraft(){
     chatLoadedDraft=chatDraft;
 }
 void Model::resetChat(){
-    chats.clear();chatIndex=-1;chatThumbs.clear();
+    chats.clear();chatPending.clear();chatIndex=-1;chatThumbs.clear();
     chatEdit=chatEditCid=chatCid=chatSeek=chatLoad=chatProposal=0;chatParent.clear();
     chatState.clear();chatPayload.clear();chatPop.clear();
     chatDebounce=chatImage=chatAttached=chatNewer=chatMore=false;
@@ -60,6 +60,62 @@ void Model::chatBrowse(bool more){
         ",\"follow\":"+(chatPop=="tasks"?"true":"false");
     if(more)fields+=",\"before\":"+std::to_string(chatBefore)+",\"resume\":"+std::to_string(chatResume);
     chatStore("list",fields);
+}
+static vector<Model::AskInput> readAskInputs(const Json& values){
+    vector<Model::AskInput> inputs;
+    for(auto item:values.list()){
+        auto id=item["inputId"].num();
+        auto q=wide(item["q"].str());
+        if(id<=0||q.empty()||std::any_of(inputs.begin(),inputs.end(),[&](const auto& i){return i.inputId==id;}))continue;
+        inputs.push_back({id,std::move(q),item["mode"].str()});
+        if(inputs.size()>=4)break;
+    }
+    return inputs;
+}
+Model::AskTurn Model::readChatRow(const Json& row,bool complete,const AskTurn* initial){
+    AskTurn t;
+    t.mid=row["mid"].num(row["id"].num());
+    t.issued=row["issued"].num(t.mid);
+    t.q=wide(row["q"].str());t.at=row["at"].num(initial?initial->at:0);
+    t.lane=int(std::clamp<int64_t>(row["lane"].num(initial?initial->lane:2),0,2));
+    t.textOnly=row["textOnly"].boolean(initial&&initial->textOnly);
+    t.mode=row["mode"].str();t.supplements=readAskInputs(row["supplements"]);
+    chatSerial=std::max(chatSerial,t.mid);
+    for(const auto& input:t.supplements)chatSerial=std::max(chatSerial,input.inputId);
+    if(initial){
+        t.scope=initial->scope;t.startPosition=initial->startPosition;t.startLane=initial->startLane;
+    }
+    for(int i=0;i<4;++i)if(row["scope"].str()==scopes[i])t.scope=i;
+    // A restored answer can be read or referenced, never auto-retried
+    // under a different grant. The host independently validates history.
+    t.revision=initial?initial->revision:-1;
+    t.follow=row["follow"].boolean();t.image=row["image"].boolean();
+    if(complete){
+        t.done=true;t.answer=wide(row["text"].str());t.provider=wide(row["model"].str());
+        for(auto item:row["activity"].list()){
+            if(t.activity.size()>=40)break;
+            if(!item.str().empty())t.activity.push_back(wide(item.str()));
+        }
+        readEvidence(t,row);
+    }
+    return t;
+}
+void Model::appendPriorTurns(const Json& j,const AskTurn* initial){
+    for(auto row:j["priorTurns"].list()){
+        auto mid=row["mid"].num();
+        if(mid<=0||mid==j["mid"].num()||chatTurn(mid))continue;
+        auto t=readChatRow(row,true,initial);
+        if(initial&&mid==initial->mid)t.expanded=initial->expanded;
+        chats[chatIndex].push_back(std::move(t));
+    }
+}
+void Model::trimChat(){
+    auto& rows=chats[chatIndex];
+    if(rows.size()<=64)return;
+    const auto remove=rows.size()-64;
+    for(size_t i=0;i<remove;++i)chatScroll-=int(rows[i].height?rows[i].height:200);
+    chatScroll=std::max(0,chatScroll);chatGlide=-999;
+    rows.erase(rows.begin(),rows.begin()+remove);chatMore=true;
 }
 void Model::readChatStore(const Json& j){
     const auto op=j["op"].str();
@@ -104,29 +160,12 @@ void Model::readChatStore(const Json& j){
     }
     auto& current=chats[chatIndex];
     Conversation rows;
-    auto hydrate=[&](const Json& row){
-        AskTurn t;
-        t.mid=row["mid"].num();t.issued=row["issued"].num(t.mid);
-        t.q=wide(row["q"].str());t.at=row["at"].num();
-        t.lane=int(std::clamp<int64_t>(row["lane"].num(2),0,2));
-        t.textOnly=row["textOnly"].boolean();
-        for(int i=0;i<4;++i)if(row["scope"].str()==scopes[i])t.scope=i;
-        // A restored answer can be read or referenced, never auto-retried
-        // under a different grant. The host independently validates history.
-        t.revision=-1;t.follow=row["follow"].boolean();t.image=row["image"].boolean();
-        return t;
-    };
-    int64_t lastMid=newer?current.back().mid:0;
+    // Input IDs reflect submission order. A steer can execute ahead of a
+    // queued follow-up, so respect the database sequence in both directions.
     for(const auto& row:j["turns"].list()){
-        auto t=hydrate(row);
-        if(t.mid<=lastMid||(older&&t.mid>=current.front().mid))continue;
-        lastMid=t.mid;
-        t.done=true;t.answer=wide(row["text"].str());t.provider=wide(row["model"].str());
-        for(auto item:row["activity"].list()){
-            if(t.activity.size()>=40)break;
-            if(!item.str().empty())t.activity.push_back(wide(item.str()));
-        }
-        readEvidence(t,row);rows.push_back(std::move(t));
+        auto mid=row["mid"].num();
+        if(mid<=0||chatTurn(mid)||std::any_of(rows.begin(),rows.end(),[&](const auto& t){return t.mid==mid;}))continue;
+        rows.push_back(readChatRow(row,true));
     }
     const auto count=rows.size();
     if(older){
@@ -140,15 +179,9 @@ void Model::readChatStore(const Json& j){
         chatNewer=count&&j["hasNewer"].boolean();
         current.insert(current.end(),std::make_move_iterator(rows.begin()),std::make_move_iterator(rows.end()));
     }
-    constexpr size_t limit=64;
-    if(current.size()>limit&&!asking()){
-        if(older){current.resize(limit);chatNewer=true;}
-        else{
-            const auto remove=current.size()-limit;
-            for(size_t i=0;i<remove;++i)chatScroll-=int(current[i].height?current[i].height:200);
-            chatScroll=std::max(0,chatScroll);chatGlide=-999;
-            current.erase(current.begin(),current.begin()+remove);chatMore=true;
-        }
+    if(current.size()>64&&!asking()){
+        if(older){current.resize(64);chatNewer=true;}
+        else trimChat();
     }
     chatSeek=seek;
     if(seek&&!chatTurn(seek)&&chatMore&&count)chatFetch(cid,seek,-1);
@@ -160,19 +193,22 @@ void Model::readChatStore(const Json& j){
             }
         }
         auto active=j["active"];
-        if(active["id"].num()>0&&!chatTurn(active["id"].num())){
-            auto t=hydrate(active);t.started=ms();
+        if(active["id"].num()>0&&!chatTurn(active["mid"].num(active["id"].num()))){
+            auto t=readChatRow(active,false);t.started=ms();
             if(active["state"].str()=="confirm"&&!active["visualToken"].num()){
                 if(chatDraft.empty())setDraft(t.q);
                 repaint();return;
             }
             chatId=active["id"].num();chatSerial=std::max(chatSerial,chatId);
-            t.mid=chatId;chatState="working";chatScope=t.scope;
+            appendPriorTurns(active,nullptr);
+            chatPending=readAskInputs(active["pending"]);
+            for(const auto& input:chatPending)chatSerial=std::max(chatSerial,input.inputId);
+            chatState="working";chatScope=t.scope;
             chatAttached=chatImage=chatNearbyText=false;
             if(t.scope==1&&t.at>=first&&t.at<=last){
                 imageLane=t.lane;imageAt=t.at;chatNearbyText=t.textOnly;chatAttached=true;
             }
-            current.push_back(std::move(t));readAsk(active);
+            current.push_back(std::move(t));trimChat();readAsk(active);
         }
     }
     repaint();

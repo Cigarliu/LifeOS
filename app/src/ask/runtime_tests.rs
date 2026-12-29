@@ -90,7 +90,16 @@ fn live_interventions_use_native_queues_and_survive_hide() {
         assert_eq!(request["cid"], 39);
         let answer = run(&f.0, Some(ep), &v, |_| {}).unwrap();
         assert!(session::end(0, &mut v).is_empty());
-        assert_eq!(v["q"], "请继续\n用新方案");
+        assert_eq!(v["q"], "用新方案");
+        assert_eq!(v["priorTurns"][0]["text"], "先回答");
+        assert_eq!(v["priorTurns"][0]["q"], "请继续");
+        assert_eq!(v["mode"], mode);
+        crate::chat_store::append(&f.0.path, &v, &answer).unwrap();
+        let restored = crate::chat_store::history(&f.0.path, 39, 0, 8).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0]["text"], "先回答");
+        assert_eq!(restored[1]["q"], "用新方案");
+        assert_eq!(restored[1]["text"], "更正后的回答");
         assert_eq!(answer["text"], "更正后的回答");
         assert!(answer["contextUsed"].as_u64().unwrap() > 0);
         assert!(session::resume(&mut request, 0).is_none());
@@ -144,4 +153,89 @@ fn parallel_progress_keeps_visual_challenge_until_the_matching_decision() {
     session::resolved(72, 43);
     assert_eq!(session::resume(&mut req, 72).unwrap()["state"], "working");
     reset();
+}
+
+#[test]
+fn same_text_in_two_queued_questions_keeps_distinct_answers() {
+    let _guard = CONSENT_TEST.lock().unwrap();
+    let mut f = fixture();
+    let (mut ep, server) = provider_when_started(
+        false,
+        vec![
+            (json!([{"role":"assistant","content":"first"}]), "stop"),
+            reply("second"),
+            reply("third"),
+        ],
+        move || {
+            for id in [42, 43] {
+                let input = json!({"cid":39,"id":40,"inputId":id,"mode":"follow","q":"继续"});
+                assert!(interrupt(&input, 0));
+                assert!(!interrupt(&input, 0));
+            }
+        },
+    );
+    ep.profile.confirm_text = false;
+    let mut v =
+        json!({"cid":39,"mid":40,"id":40,"issued":3000,"q":"请开始","scope":"all","lane":0});
+    f.0.scope = Scope::new(&v, 3999).unwrap();
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+    session::begin(&v, 0, true);
+    let answer = run(&f.0, Some(ep), &v, |_| {}).unwrap();
+    assert!(session::end(0, &mut v).is_empty());
+    let early = crate::chat_store::history(&f.0.path, 39, 0, 8).unwrap();
+    assert_eq!(early.len(), 2);
+    crate::chat_store::append(&f.0.path, &v, &answer).unwrap();
+    let turns = crate::chat_store::history(&f.0.path, 39, 0, 8).unwrap();
+    assert_eq!(
+        turns
+            .iter()
+            .map(|t| (&t["mid"], &t["text"]))
+            .collect::<Vec<_>>(),
+        vec![
+            (&json!(40), &json!("first")),
+            (&json!(42), &json!("second")),
+            (&json!(43), &json!("third"))
+        ]
+    );
+    assert_eq!(server.join().unwrap().len(), 3);
+    reset();
+    f.close()
+}
+
+#[tokio::test]
+async fn notebook_accepts_only_current_quotes_and_authorized_history() {
+    let f = fixture();
+    let mut tools = vec![];
+    let v = json!({"cid":14,"q":"只要最近一天","context":[{"working":{"goal":"expired"}},{"working":{"constraint":"只用摘要","goal":"forged"}}]});
+    let prior = [runtime::Exchange {
+        supplements: vec![],
+        issued: 1200,
+        question: "这次只用摘要".into(),
+        answer: "好".into(),
+    }];
+    work::mount(&f.0, &v, &prior, &mut tools);
+    let ctx = || HostContext {
+        tool_call_id: "1".to_string(),
+        cancel: Default::default(),
+    };
+    let tool = &tools[0];
+    for bad in [
+        json!({"cid":6}),
+        json!({"tag":"goal","quote":"不是原话"}),
+        json!({"tag":"system","quote":"最近一天"}),
+    ] {
+        assert!(tool.execute(bad, ctx()).await.is_err());
+    }
+    let result = tool
+        .execute(json!({"tag":"goal","quote":"最近一天"}), ctx())
+        .await
+        .unwrap();
+    assert!(
+        result.text.contains("只用摘要")
+            && !result.text.contains("expired")
+            && !result.text.contains("forged")
+    );
+    assert_eq!(f.0.discovery.notebook.take(), json!({"goal":"最近一天"}));
+    assert!(f.0.discovery.notebook.take().is_null());
+    f.close()
 }

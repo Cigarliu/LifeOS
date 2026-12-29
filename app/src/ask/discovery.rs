@@ -5,6 +5,7 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct Access {
+    pub(super) notebook: work::Notebook,
     sources: usize,
     memories: Option<Arc<Vec<String>>>,
     pending: Arc<Mutex<Option<String>>>,
@@ -19,6 +20,7 @@ impl Default for Access {
 impl Access {
     pub(super) fn new(available_tokens: u32, memories: Option<Vec<String>>) -> Self {
         Self {
+            notebook: Default::default(),
             sources: (available_tokens as usize / 2048).clamp(6, LIMIT),
             memories: memories.map(Arc::new),
             pending: Default::default(),
@@ -39,7 +41,7 @@ pub(super) fn describe(instruction: &mut String) {
     instruction.push_str(concat!(
         "追问时结合上文理解省略和指代，以用户最新纠正为准。旧答案和已确认的偏好只作线索，不能代替本轮证据。",
         "缩写、昵称、译名和屏幕上的名称可能不同。结合上下文提出候选，用记录核实，避免把同名对象混为一谈。",
-        "字面未命中或结果不符时，可用 list_apps 核对实际应用名，或用 search_history 的 keywords 并查不同写法。",
+        "遇到简称或拼写不准的应用名，可先看 list_apps，结合首字母、全称、中文和英文译名、拼写相近的应用提出候选。字面未命中时尝试短词、别名或用 keywords 并查不同写法。名称相似只作线索，再按应用、当前屏幕、时段或画面核实。",
         "应用名与文字筛选会取交集，可分别尝试。无文字不代表无画面，部分扫描不代表全部历史。",
         "证据有歧义时说明不同可能，必要时只追问一个关键区别。只使用当前可用的工具，记忆提议仍需用户确认。"
     ));

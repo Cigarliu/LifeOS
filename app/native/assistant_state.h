@@ -6,8 +6,22 @@ struct ViewedFrame {
     bool crop;
     Mark area;
 };
+struct AskInput {
+    int64_t inputId=0;
+    wstring q;
+    string mode;
+};
 struct AskTurn {
     int64_t visualToken=0,mid=0;
+    string mode;
+    vector<AskInput> supplements;
+    wstring questionText() const{
+        // Only for explicit edit, retry and draft recovery. Display and
+        // persisted messages keep the separate user inputs.
+        wstring value=q;
+        for(const auto& item:supplements)value+=L"\n"+item.q;
+        return value;
+    }
     vector<ViewedFrame> views;
     bool textOnly=false,awaitingConsent=false;
     wstring q,answer,provider,keyword,status,proposal;
@@ -31,6 +45,7 @@ struct ChatTitle {
 };
 using Conversation=vector<AskTurn>;
 vector<Conversation> chats;
+vector<AskInput> chatPending;
 vector<ChatTitle> chatTitles;
 vector<std::pair<int,int64_t>> chatThumbs;
 int chatIndex=-1,chatScroll=0,chatLimit=0,chatScope=0;
@@ -66,6 +81,11 @@ AskTurn* chatTurn(int64_t mid){
     return nullptr;
 }
 void readAsk(const Json& j);
+AskTurn readChatRow(const Json& row,bool complete,const AskTurn* initial=nullptr);
+void appendPriorTurns(const Json& j,const AskTurn* initial);
+void trimChat();
+void restoreAskInput(const wstring& value);
+void rejectAskInput(const Json& j);
 void readEvidence(AskTurn& t,const Json& j);
 void readChatStore(const Json& j);
 void chatFetch(int64_t cid=0,int64_t seek=0,int direction=0);
