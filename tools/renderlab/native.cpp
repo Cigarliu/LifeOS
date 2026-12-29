@@ -4,6 +4,7 @@
 #include <d3d11.h>
 #include <dxgi1_4.h>
 #include <dcomp.h>
+#include <initguid.h>
 #include <d2d1_1.h>
 #include <d2d1effects.h>
 #include <dwrite.h>

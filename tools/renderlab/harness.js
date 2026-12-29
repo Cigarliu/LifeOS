@@ -9,6 +9,13 @@ for(let m=0;m<2;m++){
 }
 const reply=data=>queueMicrotask(()=>receive({data}));
 const bridge={addEventListener:(_,f)=>receive=f,postMessage(s){
+ if(s.startsWith('keySet')){
+   const [key,value]=s.slice(6).split(':').map(Number);
+   let values=globalKeys.slice(),result=values[1-key]===value?2:0;
+   if(!result)values[key]=value;
+   queueMicrotask(()=>handleKeys({values,result,active:[true,true],ignored:0}));
+   return
+ }
  if(s==='close'||s.startsWith('key')||s.startsWith('start'))return;
  const {cmd,id,m,t,thumb,add,app,enable,path,q,filter}=JSON.parse(s);
  switch(cmd){

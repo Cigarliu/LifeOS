@@ -46,6 +46,7 @@ fn main() {
         "dwmapi",
         "d3d11",
         "dxgi",
+        "dxguid",
         "dcomp",
         "d2d1",
         "dwrite",

@@ -50,7 +50,11 @@ steps=[
  ('backend','picker'),('esc','-'),('hot0','hotkey'),('repeat','-'),('esc','-'),
  ('login','-'),('login','-'),('indexing','-'),('indexing','-'),('days','days'),('selectday','warning'),('esc','-'),
  ('search','search'),('filter','filter'),('result','result'),('seek','-',600),
- ('tab','-'),('tab','-'),('ocrtext','text'),('esc','-')]
+ ('tab','-'),('tab','-'),('ocrtext','text'),('esc','-'),
+ ('screens','screens'),('view','-',0),('when','-'),('jumptime','jump'),
+ ('seek','-',600),('search','-'),('code','code'),('result','-'),('seek','-',600),
+ ('more','-'),('prefs','-'),('gib','gib'),('picknext','-'),('hot0','-'),('bind','-'),
+ ('hot1','-'),('bind','-'),('resetKey0','-'),('esc','-'),('backtab','-')]
 # End with consent UI after the performance run. No real preferences or grants.
 end=[('welcome','welcome'),('wgc','compatible')]
 def video(img,m,ext):
@@ -121,7 +125,12 @@ with sync_playwright() as p:
     for i in range(3):
         widget('head'+str(i),'header')
         widget('video'+str(i),'#stage .canvasBox')
-        if i==2:widget('labels','#label0,#label1')
+        if i==2:
+            for j in range(6):
+                op('seek',j*100)
+                widget('labels'+str(j),'#label0,#label1')
+            op('seek',600)
+        op('screens');widget('screens'+str(i),'#popup');op('esc')
         op('tab')
     cases=['init 0 single '+sig()]
     for part,seq in enumerate((steps,end)):
@@ -133,8 +142,15 @@ with sync_playwright() as p:
             print(cases[-1])
             if shot in ['calendar','menu']:widget(shot,'#popup')
             if shot in ['keys','text','settings','hotkey','warning']:widget(shot,'#help')
-            if shot in ['picker','days']:widget(shot,'#choice')
+            if shot in ['picker','days','gib']:widget(shot,'#choice')
             if shot in ['search','filter']:widget(shot,'header,#results')
+            if shot=='code':
+                for k in ['code','wechat','explorer','photos','notepad']:
+                    if k!='code':
+                        page.evaluate("k=>{selectedApp='app/'+k;appStrip();results()}",k)
+                        wait()
+                    widget('app/'+k,'header,#results')
+                op('code')
             if shot in ['welcome','compatible']:widget(shot,'#welcome')
             if shot=='enlarged':widget('large','#stage .canvasBox')
             if shot=='settings':

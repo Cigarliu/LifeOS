@@ -16,14 +16,37 @@ struct Model {
  int lane=0,pos=600,zoom=1,rate=30,days=7;
  bool large=false,login=false,ocr=true,watch=false,wgc=false,playing=false;
  int hot=0,bookmark=-1,markedLane=-1;
+ int keys[2]={0x320,0x350},gib=2,backend=3,option=0;
+ int entered[3]={15,10,0},field=-1,digits=0;
+ string app;
+ vector<Slot> results;
  string sheet="-",picker="-";
+ void bindKey(int k){
+   if(!watch)return;
+   if(keys[1-hot]!=k)keys[hot]=k;
+   watch=false;
+ }
+ void choose(int i){
+   if(picker=="days"){
+    constexpr int options[]={1,3,7,14,30};days=options[std::clamp(i,0,4)];
+   }else if(picker=="gib")gib=1<<std::clamp(i,0,6);
+   else if(picker=="backend")backend=3-std::clamp(i,0,2);
+   picker="-";
+ }
+ void jump(){move((entered[0]-15)*3600+entered[1]*60+entered[2]);sheet="-";field=-1;}
+ void digit(int d){
+   if(field<0)return;
+   int n=digits?entered[field]*10+d:d;
+   entered[field]=std::min(field==0?23:59,n);
+   if(++digits==2){field=(field+1)%3;digits=0;}
+ }
  string panel() const{return watch?"hot":picker!="-"?picker:sheet=="text"?"help":sheet;}
  bool starred() const {return bookmark==pos&&markedLane==lane;}
  bool onSearch() const{return sheet=="search"||sheet=="filter";}
  bool modal() const{return sheet=="settings"||sheet=="help"||sheet=="text";}
  int span() const{return zoom==0?600:zoom==1?1800:zoom==2?3600:7200;}
  string signature() const{
-  std::ostringstream s;s<<lane<<','<<pos<<','<<zoom<<','<<large<<','<<starred()<<','<<rate<<','<<panel()<<','<<login<<','<<ocr<<','<<days<<','<<(onSearch()?(sheet=="filter"?4:6):0);
+  std::ostringstream s;s<<lane<<','<<pos<<','<<zoom<<','<<large<<','<<starred()<<','<<rate<<','<<panel()<<','<<login<<','<<ocr<<','<<days<<','<<(onSearch()?results.size():0)<<','<<keys[0]<<'/'<<keys[1]<<','<<backend<<','<<gib;
   return s.str();
  }
  void move(int v){pos=std::clamp(v,0,1199);}
@@ -34,8 +57,11 @@ struct Model {
    else if(sheet!="-"){if(sheet=="text")days=7;sheet="-";}
    else if(large)large=false;
    else if(inspectMode)quitting=true;
-  }else if(watch){return;}
+  }else if(watch){if(op=="bind")bindKey(0x378);return;}
   else if(op=="tab"||op=="backtab")lane=(lane+(op=="tab"?1:2))%3;
+  else if(op=="screens")sheet="screens";
+  else if(op=="view"||op.starts_with("@")){lane=op=="view"?n:op.back()-'0';sheet="-";}
+  else if(op=="latest"||op=="oldest"){move(op=="latest"?1199:0);sheet="-";}
   else if(op=="seek")move(n);
   else if(op=="slide")move(pos+n);
   else if(op=="next2"||op=="prev2")move(pos+(op=="next2"?2:-2));
@@ -48,18 +74,30 @@ struct Model {
   else if(op=="scale")zoom=(zoom+1)%4;
   else if(op=="dbl"&&lane==2)lane=n;
   else if(op=="dbl"||op=="fit")large=!large;
-  else if(op=="when")sheet=sheet=="time"?"-":"time";
+  else if(op=="when"){sheet=sheet=="time"?"-":"time";entered[0]=15;entered[1]=pos/60;entered[2]=pos%60;field=-1;}
+  else if(op=="t0"||op=="t1"||op=="t2"){field=op.back()-'0';digits=0;}
+  else if(op=="jumpGo")jump();
+  else if(op=="jumptime"){act("t1");digit(0);digit(8);digit(2);digit(4);jump();}
   else if(op=="more"||op=="status")sheet=sheet=="main"?"-":"main";
   else if(op=="keys"){sheet="help";days=7;}
-  else if(op=="prefs"){sheet="settings";days=7;}
-  else if(op=="backend"||op=="days"||op=="gib")picker=op;
+  else if(op=="prefs"){sheet="settings";days=7;gib=2;}
+  else if(op=="backend"||op=="days"||op=="gib"){
+   picker=op;option=op=="days"?(days==1?0:days==3?1:days==7?2:days==14?3:4):op=="gib"?int(std::log2(gib)):3-backend;
+  }
+  else if(op=="picknext")choose(option+1);
+  else if(op=="select")choose(n);
+  else if(op=="resetKey0"||op=="resetKey1"){int k=op.back()-'0';keys[k]=k?0x350:0x320;}
   else if(op=="hot0"||op=="hot1"){watch=true;hot=op.back()-'0';}
   else if(op=="login")login=!login;
   else if(op=="indexing")ocr=!ocr;
-  else if(op=="selectday"&&picker=="days"){days=3;picker="-";}
-  else if(op=="search"||op=="query")sheet="search";
-  else if(op=="filter"||op=="app/msedge")sheet="filter";
-  else if(op=="result"){lane=0;pos=2;sheet="-";}
+  else if(op=="selectday"&&picker=="days")choose(option-1);
+  else if(op=="search"||op=="query"||op=="all"){sheet="search";app.clear();}
+  else if(op=="filter"||op=="code"||op.starts_with("app/")){
+   auto name=op=="code"?"app/code":op=="filter"?"app/msedge":op;
+   app=app==name?"":name;sheet=app.empty()?"search":"filter";
+  }else if(op=="result"&&n>=0&&n<int(results.size())){
+   auto v=results[n];lane=v.lane;move(2*v.n);sheet="-";
+  }
   else if(op=="ocrtext"){sheet="text";days=7;}
   else if(op=="welcome")sheet="welcome";
   else if(op=="wgc"||op=="mode2"||op=="mode3")wgc=op!="mode3";
@@ -244,18 +282,34 @@ struct Surface {
     else if(a.kind=='S')shadow(r,a.radius);
     else if(a.kind=='L')hero(r);
     else if(a.kind=='H'){
-     hits.push_back({r,a.id});
+     hits.push_back({r,a.id=="result"?"hit"+std::to_string(model.results.size()):a.id});
      if(hover==a.id)round(r,10,0x3377ff25);
     }else if(a.kind=='V'){
      auto slot=a.slot;
      if(!slot.isThumb){slot.n=model.pos/2;if(model.large)slot.lane=model.lane;}
+     else if(model.onSearch())model.results.push_back(slot);
      video(slot);
     }else if(a.kind=='T'){
      auto t=a.value;
      if(a.id=="time")t=wide(clockLabel(model.pos));
      if(a.id=="speed")t=std::to_wstring(model.rate)+L"×";
      if(a.id=="scale")t=model.zoom==0?L"10 分钟":model.zoom==1?L"30 分钟":model.zoom==2?L"1 小时":L"全部";
-     if(a.id=="t1"||a.id=="t2"||a.id=="t0"){r.left+=11;t=wide(clockLabel(model.pos).substr((a.id[1]-'0')*3,2));}
+     if(a.id=="t1"||a.id=="t2"||a.id=="t0"){
+       int i=a.id[1]-'0';if(i==model.field)round(r,7,0x176affff,1.5f);
+       r.left+=11;t=std::to_wstring(100+model.entered[i]).substr(1);
+     }
+     if(name=="settings"||name=="warning"||name.starts_with("hotkey")){
+       if(t==L"7 天"||t==L"3 天")t=std::to_wstring(model.days)+L" 天";
+       if(t==L"2 GiB")t=std::to_wstring(model.gib)+L" GiB";
+       if(t==L"DDA · 桌面复制"&&model.backend!=3)t=model.backend==2?L"WGC · 限频":L"WGC · 原速";
+       if(a.id=="hot0"||a.id=="hot1"){
+         int id=a.id.back()-'0',key=model.keys[id],k=key&255;
+         if(!model.watch||id!=model.hot){
+           t=wstring(key&512?L"Ctrl + ":L"")+(key&256?L"Alt + ":L"")+(key&1024?L"Shift + ":L"");
+           t+=k==32?L"Space":k>=112?L"F"+std::to_wstring(k-111):wstring(1,wchar_t(k));
+         }
+       }
+     }
      if(a.id=="loginInfo"&&model.login)t=L"已注册，登录后进入托盘，沿用暂停状态";
      text(r,t,a.font,a.weight,a.fill);
     }
@@ -314,17 +368,20 @@ struct Surface {
    const auto& s=model.sheet;
    begin(model.large,s=="welcome");
    if(s=="welcome")widget(model.wgc?"compatible":"welcome");
-   else if(model.onSearch())widget(s);
+   else if(model.onSearch()){
+     model.results.clear();widget(model.app.empty()?"search":model.app=="app/msedge"?"filter":model.app);
+   }
    else if(model.large)widget("large");
    else{
      string m=std::to_string(model.lane);
-     widget("head"+m);widget("video"+m);if(model.lane==2)widget("labels");
+     widget("head"+m);widget("video"+m);if(model.lane==2)widget("labels"+std::to_string((model.pos/100)%6));
      widget("controls");widget(model.starred()?"marked":"star");widget(model.playing?"pause":"play");timeline();
      if(model.modal())blur();
      if(s!="-"){
        hits.clear();
        if(show<1)dc->SetTransform(D2D1::Matrix3x2F::Scale(.98f+.02f*show,.98f+.02f*show,{W/2,H/2}));
        if(s=="main")widget("menu");
+       else if(s=="screens")widget("screens"+m);
        else if(s=="help")widget("keys");
        else if(s=="time")widget("calendar");
        else if(s=="settings"){
@@ -333,7 +390,10 @@ struct Surface {
            bool v=h.id=="login"?model.login:model.ocr;
            round(h.r,12,v?0x2176f7ff:0xaebbd0ff);round(rect(h.r.left+(v?19:3),h.r.top+3,18,18),9,0xffffffff);
          }
-         if(model.picker!="-"){hits.clear();widget(model.picker=="backend"?"picker":model.picker);}
+         if(model.picker!="-"){
+           hits.clear();widget(model.picker=="backend"?"picker":model.picker);
+           if(inspectMode)for(auto& h:hits)if(h.id=="opt"+std::to_string(model.option))round(h.r,9,0x3783f9b0,1.5f);
+         }
        }else if(s=="text")widget("text");
        dc->SetTransform(D2D1::Matrix3x2F::Identity());
      }

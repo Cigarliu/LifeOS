@@ -4,7 +4,7 @@ function keyLab(key,opts={}){
 }
 function signature(){
  let panel=(!welcome.hidden?'welcome':pickerHost?.id|| (watchKey>=0?'hot':inSettings()?'settings':!$('help').hidden?'help':popupType||(searching?(selectedApp?'filter':'search'):'-')));
- return [screen,Math.round(pos-originMs/1000),zoom,+$('shell').classList.contains('enlarge'),+(markIndex()>=0),rate,panel,+labLogin,+state.ocr,Number($('days')?.value||7),searching?document.querySelectorAll('.hit').length:0].join(',')
+ return [screen,Math.round(pos-originMs/1000),zoom,+$('shell').classList.contains('enlarge'),+(markIndex()>=0),rate,panel,+labLogin,+state.ocr,Number($('days')?.value||7),searching?document.querySelectorAll('.hit').length:0,globalKeys.join('/'),state.backend,Number($('gib')?.value||2)].join(',')
 }
 function boxes(){
  return [...document.querySelectorAll('.canvasBox>img')].filter(i=>i.offsetWidth).map(im=>{
@@ -69,6 +69,11 @@ async function operate(op,n=0){
  case 'fav':keyLab('f');break;
  case 'search':keyLab('k',{ctrlKey:true});break;
  case 'filter':document.querySelector('[data-scope="app/msedge"]').click();break;
+ case 'code':document.querySelector('[data-scope="app/code"]').click();break;
+ case 'view':document.querySelector('[data-act="@'+n+'"]').click();break;
+ case 'bind':keyLab('F9',{code:'F9',ctrlKey:true,altKey:true});break;
+ case 'picknext':keyLab('ArrowDown');keyLab('Enter');break;
+ case 'jumptime':$('t1').value='08';$('t2').value='24';$('jumpGo').click();break;
  case 'result':document.querySelector('.hit').click();break;
  case 'selectday':keyLab('ArrowUp');keyLab('Enter');break;
  case 'repeat':for(let i=0;i<64;i++)keyLab('F9',{repeat:true,ctrlKey:true,altKey:true,code:'F9'});break;

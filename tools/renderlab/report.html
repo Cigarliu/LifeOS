@@ -48,7 +48,7 @@ summary{cursor:pointer;font-weight:600}summary span{font-weight:400;margin-left:
 <div class="table"><table id="metrics"></table></div><div id="path"></div></section>
 <section><div><h2>交互与帧校验</h2><span id="result" class="end pill"></span></div>
 <div id="checks"></div><p id="errors"></p>
-<details><summary>逐步检查记录<span>屏幕、时间、缩放、放大、收藏、倍率、浮层、自启、索引、天数、命中数</span></summary><pre id="log"></pre></details>
+<details><summary>逐步检查记录<span>屏幕、时间、缩放、放大、收藏、倍率、浮层、自启、索引、天数、命中数、快捷键、采集方式、容量</span></summary><pre id="log"></pre></details>
 </section>
 <details open><summary>测试范围与判定规则</summary>
 <p>A 使用 0.4.5 的内嵌界面与 JPEG / Base64 传输。B 保留同一套 WebView2 控件，视频通过 DirectComposition 底层显示，截图由 WebView2 透明层和实际视频渲染目标合成。C 通过 Direct2D 和 DirectWrite 绘制矢量控件并用 DirectComposition 显示。三组共享同一 Media Foundation 解码器实现。显示素材来自合成短片循环，包含屏幕编号和帧号。</p>
@@ -62,7 +62,7 @@ summary{cursor:pointer;font-weight:600}summary span{font-weight:400;margin-left:
 const data=__LAB_DATA__,images=__LAB_IMAGES__;
 const $=id=>document.getElementById(id),rows=data.rows,views=data.screens;
 const names=['WebView2','混合合成','全原生绘制'],letters=['A','B','C'],colors=['#4972da','#8258d8','#0a9880'];
-const labels={single:'主屏',secondary:'副屏',dual:'双屏',star:'收藏',zoom:'时间轴缩放',drag:'拖动',enlarged:'放大',calendar:'日期跳转',menu:'更多菜单',keys:'快捷键',settings:'设置',picker:'采集方式',hotkey:'录入热键',days:'保留天数',warning:'缩小范围',search:'搜索',filter:'应用筛选',result:'命中跳转',text:'提取文字',welcome:'首次启动',compatible:'兼容采集'};
+const labels={screens:'显示器菜单',jump:'指定时刻',code:'VS Code 筛选',gib:'容量选项',single:'主屏',secondary:'副屏',dual:'双屏',star:'收藏',zoom:'时间轴缩放',drag:'拖动',enlarged:'放大',calendar:'日期跳转',menu:'更多菜单',keys:'快捷键',settings:'设置',picker:'采集方式',hotkey:'录入热键',days:'保留天数',warning:'缩小范围',search:'搜索',filter:'应用筛选',result:'命中跳转',text:'提取文字',welcome:'首次启动',compatible:'兼容采集'};
 const f=(x,d=1)=>x==null||!Number.isFinite(x)||x<0?'—':x.toFixed(d),pct=(a,p)=>[...a].sort((a,b)=>a-b)[Math.ceil(a.length*p)-1];
 const issues=i=>views.filter(v=>!v.scores[i].pass||v.scores[i].marker===false);
 const safe=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;');

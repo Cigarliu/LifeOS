@@ -31,7 +31,7 @@ window.primitives=(selector,skip='noscript')=>{
      return
    }
    if(el.matches('button,input,[role=button]')){
-     let k=el.id||el.dataset.act||el.dataset.scope||el.dataset.key||(el.classList.contains('hit')?'result':el.classList.contains('exitMini')?'esc':el.dataset.mode?'mode'+el.dataset.mode:'');
+     let k=el.id||el.dataset.act||(el.dataset.scope===''?'all':el.dataset.scope)||el.dataset.key||(el.classList.contains('hit')?'result':el.classList.contains('exitMini')?'esc':el.dataset.mode?'mode'+el.dataset.mode:'');
      if(k)put('H',...box,k)
    }
    if(el.matches('.canvasBox')){
