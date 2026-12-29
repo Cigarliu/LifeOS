@@ -390,8 +390,10 @@ struct Decoder {
         } else if (ordinal > submitted) {
             if (draining) return E_UNEXPECTED;
             TRY_MF(feed(data, size, out, false));
-        } else if (target) {
-            // Already submitted as lookahead on the previous request.
+        } else if (target && ordinal == target) {
+            // Probe an already queued target once. Repeating ProcessOutput for
+            // each already submitted lookahead cannot release another sample
+            // after NEED_MORE_INPUT. A new input or a tail drain can.
             TRY_MF(pump(out, false));
         }
         if (!out) return !draining || !target ? S_FALSE : E_FAIL;

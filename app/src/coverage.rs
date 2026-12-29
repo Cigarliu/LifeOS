@@ -292,7 +292,7 @@ fn report(db: Archive, events: Vec<Event>) -> Res<()> {
     let out = format!(
         r#"<!doctype html><html lang=zh-CN><meta charset=utf-8><title>LifeOS · 双屏记录与检索</title>
 <style>body{{max-width:780px;margin:6vh auto;color:#162538;font:16px/1.7 "Segoe UI",sans-serif;padding:12px}}h2{{color:#1450ad}}table{{width:100%;text-align:left;border-collapse:collapse}}td,th{{padding:8px;border-bottom:1px solid #dbe1eb}}p{{color:#42526b}}</style>
-<h1>双屏记录与检索 · {verdict}</h1><p>LifeOS 0.5.2 · {} · DDA · 双屏同时切换 50 轮，每轮 8 秒</p>
+<h1>双屏记录与检索 · {verdict}</h1><p>LifeOS 0.5.3 · {} · DDA · 双屏同时切换 50 轮，每轮 8 秒</p>
 <h2>画面正确 {a} / 100　·　可检索 {b} / 100</h2>
 <p>主屏 {} / 50 与 {} / 50　·　副屏 {} / 50 与 {} / 50。目标分别为 ≥99 和 ≥95。</p>
 <p>画面按实录解码后的数字墨迹核对。检索在每轮结束 30 秒后查询原数字，前五条内须命中正确屏幕、时间和画面。两项分母均为 100。此测试只覆盖高对比数字，不代表复杂桌面、小字或中文。</p>
@@ -306,7 +306,7 @@ fn report(db: Archive, events: Vec<Event>) -> Res<()> {
     );
     let path = std::env::current_exe()
         .map_err(|_| "path")?
-        .with_file_name("LifeOS-052-coverage.html");
+        .with_file_name("LifeOS-053-coverage.html");
     std::fs::write(path, out).map_err(|_| "file".into())
 }
 pub fn run() -> i32 {

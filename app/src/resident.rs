@@ -664,7 +664,7 @@ impl State {
                 }
                 let replay = self.replay.as_mut().unwrap();
                 if cmd == "frame" {
-                    post(replay.frame(&self.db, m, t, v["thumb"] == true, id)?)
+                    post(replay.frame(&self.db, m, t, v["thumb"] == true, id, v["fast"] == true)?)
                 } else {
                     if self.shown && !self.locked && (0..=1).contains(&m) {
                         replay.text(&self.db, m, t, id, &mut self.idx)?
@@ -1191,6 +1191,7 @@ pub fn measure(stress: bool) -> i32 {
                             v["t"].as_i64().unwrap_or(0),
                             false,
                             v["id"].as_i64().unwrap_or(0),
+                            v["fast"] == true,
                         )
                     })();
                     post(result.unwrap_or_else(

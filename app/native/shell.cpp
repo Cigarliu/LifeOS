@@ -391,6 +391,7 @@ void render(){
         recoverDevice(e.what());return;
     }
     lastDraw=ms();
+    queueAhead();
     if(!entered){opening.presented=intro::elapsed();present();}
     else if(changingArchive){changingArchive=false;intro::enter();SetFocus(host);}
 }
@@ -623,7 +624,9 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
         if(quit)break;
         if(animate()&&surface.pace){
             auto wait=MsgWaitForMultipleObjectsEx(1,&surface.pace,90,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
-            if(wait==WAIT_OBJECT_0+1&&ms()-lastDraw<14)continue;
+            // Consume a just-arrived decoder completion before drawing. The
+            // swap-chain event has priority if both handles are ready.
+            if(wait==WAIT_OBJECT_0+1&&ms()-lastDraw<(fastPlay()?32:14))continue;
         }
         // Device recreation may fail during sleep, a driver reset, or hotplug.
         // Let the user reopen on a fresh device without killing the recorder.

@@ -756,12 +756,24 @@ impl Replay {
         let pixels = self.worker()?.read(db, m, &c)?;
         idx.manual(m as usize, c.t, c.size, pixels, id)
     }
-    pub fn frame(&mut self, db: &Archive, m: i64, t: i64, thumb: bool, id: i64) -> Res<Value> {
+    pub fn frame(
+        &mut self,
+        db: &Archive,
+        m: i64,
+        t: i64,
+        thumb: bool,
+        id: i64,
+        fast: bool,
+    ) -> Res<Value> {
         #[cfg(feature = "acceptance")]
         crate::archive::timing::reset();
         let start = Instant::now();
         let c = db.clip(m, t)?;
-        let label = self.worker()?.frame(db, m, &c, thumb, id, start)?;
+        let label = if fast && !thumb {
+            self.worker()?.frame_fast(db, m, &c, id, start)?
+        } else {
+            self.worker()?.frame(db, m, &c, thumb, id, start)?
+        };
         #[cfg(feature = "acceptance")]
         crate::archive::timing::finish(start);
         if let Some(path) = label {

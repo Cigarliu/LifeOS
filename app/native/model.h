@@ -31,6 +31,7 @@ struct Gap { int64_t a,b; int reason; };
 struct Mark { int lane; int64_t at; float x,y,right,bottom; };
 struct Result { int lane; int64_t t; wstring text; int thumbLane; vector<Mark> marks{}; };
 struct Model {
+    uint64_t playRun=0;
     int lane=0,zoom=1,rate=30,days=7,hot=0;
     int64_t pos=0,first=0,last=0;
     int keys[2]={0x320,0x350},gib=2,backend=3,option=0;
@@ -713,7 +714,7 @@ void Model::act(string op,int64_t n){
     else if(op=="play"||op=="space"){
         if(!haveFrames())return;
         playing=!playing;
-        if(playing){pinned.clear();if(pos>=last-1)pos=first;lastTick=ms();remainder=0;}
+        if(playing){++playRun;pinned.clear();if(pos>=last-1)pos=first;lastTick=ms();remainder=0;}
     }else if(op=="in"||op=="out"||op=="wheel")zoom=std::clamp(zoom+(op=="in"?-1:op=="out"?1:int(n)),0,3);
     else if(op=="scale")zoom=(zoom+1)%4;
     else if(op=="dbl"&&lane==2)lane=n?1:0;

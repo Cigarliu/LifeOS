@@ -58,7 +58,7 @@ def check(folder):
             raise RuntimeError(f"Expected code-page independent ASCII/CRLF: {file.name}")
     for name in ("BACKGROUND", "OFFICE"):
         shutil.copy2(KIT / f"{name}.cmd", folder)
-    report = folder / "LifeOS-052-background.html"
+    report = folder / "LifeOS-053-background.html"
     for name in ("BACKGROUND", "OFFICE"):
         launch(folder, 936, 2, "Extract the full", name)
     shutil.copy2(KIT / "LifeOS-QA.exe", folder)
@@ -78,7 +78,7 @@ def check(folder):
     subprocess.run(["rustc", "idle.rs", "-o", "LifeOS.exe"], cwd=folder, check=True)
     with subprocess.Popen([str(folder / "LifeOS.exe")], cwd=folder) as idle:
         try:
-            launch(folder, 936, 0, "Saved LifeOS-052-background.html")
+            launch(folder, 936, 0, "Saved LifeOS-053-background.html")
         finally:
             idle.terminate()
     html = report.read_text(encoding="utf-8")

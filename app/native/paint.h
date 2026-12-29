@@ -133,6 +133,8 @@ struct Surface {
    auto f2=std::move(binding.factory);
    if(!f2)OK(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,__uuidof(ID2D1Factory1),nullptr,reinterpret_cast<void**>(f2.GetAddressOf())));
    OK(f2->CreateDevice(dx.Get(),&d2));
+   // Bound D2D's transient cache independently of the history texture pool.
+   d2->SetMaximumTextureMemory(16ull<<20);
    OK(d2->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,&dc));
    dc->GetFactory(&factory);dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
    OK(dc->CreateSolidColorBrush(D2D1::ColorF(0),&pen));
@@ -366,7 +368,7 @@ struct Surface {
  }
  Rect video(Rect area,int lane,int64_t moment,float radius,bool thumb=false,const Result* item=nullptr){
    auto at=model.frameAt(lane,moment);
-   auto tex=at>=0?picture(lane,at,thumb):ComPtr<ID3D11Texture2D>{};
+   auto tex=at>=0?picture(lane,at,thumb):Picture{};
    auto r=area;
    if(tex){
      D3D11_TEXTURE2D_DESC d{};tex->GetDesc(&d);
@@ -390,7 +392,28 @@ struct Surface {
    }
    if(!thumb)hit(r,"video"+std::to_string(lane),false);
    if(tex){
-     auto pic=bitmap(tex.Get());
+     ComPtr<ID2D1Bitmap1> pic;
+     if(thumb)pic=bitmap(tex.Get());
+     else{
+       auto& display=displays[lane];
+       if(display.mapped!=tex.Get()||!display.bitmap){
+         display.bitmap=bitmap(tex.Get());display.mapped=tex.Get();
+       }
+       pic=display.bitmap;
+     }
+     // Linear sampling with the original aspect ratio and snapped edges.
+     // A rounded bitmap brush avoids a temporary masked layer for every
+     // monitor on every refresh. Highlights retain their original clip.
+     if(radius>0&&!thumb&&model.pinned.empty()){
+       auto sz=pic->GetSize();
+       auto mx=Mat::Scale((r.right-r.left)/sz.width,(r.bottom-r.top)/sz.height)*Mat::Translation(r.left,r.top);
+       auto bp=D2D1::BrushProperties(1.f,mx);
+       D2D1_BITMAP_BRUSH_PROPERTIES1 props{D2D1_EXTEND_MODE_CLAMP,D2D1_EXTEND_MODE_CLAMP,D2D1_INTERPOLATION_MODE_LINEAR};
+       ComPtr<ID2D1BitmapBrush1> fill;
+       OK(dc->CreateBitmapBrush(pic.Get(),&props,&bp,&fill));
+       D2D1_ROUNDED_RECT rr{r,radius,radius};
+       dc->FillRoundedRectangle(&rr,fill.Get());
+     }else{
      if(radius>0){
        D2D1_ROUNDED_RECT rr{r,radius,radius};
        ComPtr<ID2D1RoundedRectangleGeometry> shape;OK(factory->CreateRoundedRectangleGeometry(&rr,&shape));
@@ -402,6 +425,7 @@ struct Surface {
      else if(!thumb&&displays[lane].frontAt==at&&!model.pinned.empty())
          highlight(r,lane,at,model.pinned,false);
      if(radius>0)dc->PopLayer();
+     }
    }else{
      round(r,radius,0xf5f8ffdd);
      const float x=(r.left+r.right)/2,y=(r.top+r.bottom)/2;

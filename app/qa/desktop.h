@@ -24,6 +24,32 @@ static void snap(const string& name,bool reference=false){
     fprintf(stderr,"Snapshot %s %ux%u\n",name.c_str(),w,h);
 }
 #include "parity.h"
+// Use the three real cached AVC pictures. The second display is still while
+// the first advances. No dependency on wall time or worker speed here.
+static void exercisePrefetch(){
+    const auto t=model.first;
+    const auto right=displays[1].front.Get();
+    auto saved=model;
+    auto start=[&]{
+        model.rate=60;model.move(t);model.act("space");queueAhead();
+        ensure(ahead.active()&&ahead.ready()&&ahead.due==t+2000,"warm next pair");
+    };
+    start();model.pos=t+1999;scheduleFrames();
+    ensure(displays[0].frontAt==t&&ahead.active(),"no future frame");
+    model.act("space");scheduleFrames();
+    ensure(!ahead.active()&&displays[0].frontAt==t,"pause discards prefetch");
+    start();++model.playRun;
+    ensure(!useAhead()&&!ahead.active(),"new play cancels previous run");
+    start();model.lane=1;
+    ensure(!useAhead()&&!ahead.active(),"screen switch cancels pair");
+    model.lane=2;
+    start();model.pos=t+2000;scheduleFrames();
+    ensure(!ahead.active()&&displays[0].frontAt==t+2000&&displays[1].frontAt==t&&
+           displays[1].front.Get()==right,"pair due with one still display");
+    model=std::move(saved);scheduleFrames();
+    ensure(complete()&&displays[0].frontAt==t&&displays[1].frontAt==t,"restore pair after prefetch");
+    fprintf(stderr,"Fast presenter: due, pause, run change, screen switch, static peer OK\n");
+}
 static void qaStep(){
     static int index=0;
     static int last=-1;
@@ -74,6 +100,7 @@ static void qaStep(){
         break;
     case 4:
         ensure(displays[0].frontAt==model.first&&displays[1].frontAt==model.first,"stale pair");
+        exercisePrefetch();
         snap("drag");act("view",0);act("dbl");snap("enlarged");act("esc");
         act("when");snap("calendar");act("t1");snap("jump");act("esc");
         act("more");snap("menu");act("keys");snap("keys");act("esc");

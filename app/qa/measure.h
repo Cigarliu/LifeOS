@@ -8,8 +8,20 @@ extern "C" void benchmark_stress(){stress=true;}
 // The only writer is the archive worker. Read the per-request totals via
 // SRW lock after final presentation so cancellation cannot race teardown.
 static SRWLOCK probeLock=SRWLOCK_INIT;
-static double totals[3]{};
-static unsigned frameSamples=0;
+struct Requests {
+    uint64_t count=0;
+    double sql=0, decrypt=0, rest=0;
+};
+static Requests totals;
+// One writer, append-only. Read only the prefix covered by a locked snapshot.
+// A trace overflow invalidates P95, never silently samples the fast prefix.
+static std::array<double,8192> requestDurations{};
+static Requests snapshot(){
+    AcquireSRWLockShared(&probeLock);
+    auto result=totals;
+    ReleaseSRWLockShared(&probeLock);
+    return result;
+}
 // Keep only the first bounded, non-content diagnostic per lane across
 // the run. The native detail contains enum names, HRESULT and GOP ordinals.
 // The synthetic decoder PTS starts from zero at each IDR.
@@ -31,7 +43,8 @@ extern "C" void benchmark_retry(int lane,int kind,const char* detail){
 }
 extern "C" void benchmark_frame(double sql,double decrypt,double rest){
     AcquireSRWLockExclusive(&probeLock);
-    totals[0]+=sql;totals[1]+=decrypt;totals[2]+=rest;++frameSamples;
+    if(totals.count<requestDurations.size())requestDurations[totals.count]=sql+decrypt+rest;
+    totals.sql+=sql;totals.decrypt+=decrypt;totals.rest+=rest;++totals.count;
     ReleaseSRWLockExclusive(&probeLock);
 }
 static double cpuTime(){
@@ -86,6 +99,13 @@ struct Session {
     vector<double> feedback,ready,warm,seeks,drags,delta;
     vector<double> devices,timelines,requests,decodes,presents,canvases,firstDecoder;
     vector<double> dragDecode,dragSubmit,dragFlush,privateOpen;
+    vector<double> pairIntervals,privatePlay,privateTimes;
+    Requests beforeRequests{};
+    decltype(playback::textureStats()) beforeTextures{};
+    decltype(playbackTrace) beforeTrace{};
+    uint64_t beforeInputs=0;
+    int lastSlot=-1;
+    double lastPair=0;
     bool wrapping=false;
     int reused=0, updates[2]{};
     int64_t priorFrame[2]{};
@@ -112,9 +132,10 @@ struct Session {
         if(n<0)processFailure=true;
         processes=std::max(processes,n);
     }
-    void sample(bool force=false){
+    void sample(bool force=false,int slot=-1){
         if(!force&&ms()-sampled<180)return;
         sampled=ms();
+        if(slot>=0)lastSlot=slot;
         PROCESS_MEMORY_COUNTERS_EX mem{};
         mem.cb=sizeof(mem);
         if(GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem),sizeof mem)){
@@ -123,6 +144,10 @@ struct Session {
             privateBytes=std::max(privateBytes,commit);
             auto& high=phaseCommit[static_cast<unsigned>(phase)];
             high=std::max(high,commit);
+            if(slot>=0){
+                privateTimes.push_back(sampled-wall0);
+                privatePlay.push_back(commit);
+            }
         }
         auto v=telemetry::poll();
         if(v.status!=ERROR_IO_PENDING)pdh=v.status;
@@ -137,8 +162,13 @@ struct Session {
         std::ostringstream s;s<<std::fixed<<std::setprecision(precision)<<value;return s.str();
     }
     void report(const char* reason){
-        phase=Phase::Done;model.playing=false;sample(true);processSample();
+        const bool played=phase==Phase::Play;
+        phase=Phase::Done;model.playing=false;
+        auto all=snapshot();
+        auto pool=playback::textureStats();
+        auto trace=playbackTrace;
         auto stats=playback::stats();
+        sample(true);processSample();
         auto counted=stats.direct+stats.staged;
         bool completed=playTime>=30000&&!decodeError;
         int pass=0,fail=0,missing=0;
@@ -170,6 +200,12 @@ struct Session {
         info("双屏拖动私有提交峰值",phaseCommit[2],"MiB");
         info("定位首帧私有提交峰值",phaseCommit[3],"MiB");
         info("持续回放私有提交峰值",phaseCommit[4],"MiB");
+        if(!privatePlay.empty()){
+            info("播放起始私有提交",privatePlay.front(),"MiB");
+            info("播放逐秒私有提交 P95",percentile(privatePlay,.95),"MiB");
+            info("播放末次私有提交",privatePlay.back(),"MiB");
+        }
+        row("回放私有提交采样",double(privatePlay.size()),"次","31",completed,privatePlay.size()==31,0);
         info("图形设备复用",reused,"次",0);
         if(!privateOpen.empty()){
             info("首轮私有提交",privateOpen.front(),"MiB");
@@ -181,14 +217,38 @@ struct Session {
         info("双屏就绪至提交 P95",percentile(dragSubmit,.95),"ms");
         info("提交后等待 DWM P95",percentile(dragFlush,.95),"ms");
         info("拖动总提交次数",double(dragPresents),"次",0);
-        AcquireSRWLockShared(&probeLock);
-        double n=frameSamples,sql=totals[0],decrypt=totals[1],rest=totals[2];
-        ReleaseSRWLockShared(&probeLock);
+        double n=double(all.count),sql=all.sql,decrypt=all.decrypt,rest=all.rest;
         info("成功取帧请求",n,"次",0);
         info("每请求 · SQLite 查询均值",n?sql/n:-1,"ms",3);
         info("每请求 · DPAPI 解密均值",n?decrypt/n:-1,"ms",3);
         info("每请求 · 解码、缓存与其余处理均值",n?rest/n:-1,"ms",3);
         info("定位与拖动 CPU",cpuOps,"%");info("60× 回放 CPU",cpuPlay,"%");
+        if(played){
+            const double count=double(all.count-beforeRequests.count);
+            const double query=sql-beforeRequests.sql,openMs=decrypt-beforeRequests.decrypt,other=rest-beforeRequests.rest;
+            info("播放成功取帧请求",count,"次",0);
+            info("播放每请求 · SQLite 查询均值",count?query/count:-1,"ms",3);
+            info("播放每请求 · DPAPI 解密均值",count?openMs/count:-1,"ms",3);
+            info("播放每请求 · 解码、缓存与其余处理均值",count?other/count:-1,"ms",3);
+            info("播放每请求 · 总耗时均值",count?(query+openMs+other)/count:-1,"ms",3);
+            double p95Request=-1;
+            if(all.count<=requestDurations.size()){
+                auto start=requestDurations.begin()+beforeRequests.count;
+                p95Request=percentile(vector<double>(start,requestDurations.begin()+all.count),.95);
+            }
+            info("播放每请求 · 总耗时 P95",p95Request,"ms",3);
+            auto diff=[](uint64_t end,uint64_t start){return end>=start?double(end-start):-1.;};
+            const auto packets=diff(stats.submitted,beforeInputs);
+            info("播放实际输入压缩包",packets,"包",0);
+            info("播放每请求 · 输入压缩包",count&&packets>=0?packets/count:-1,"包",3);
+            info("播放新建纹理",diff(pool.created,beforeTextures.created),"张",0);
+            info("播放复用纹理",diff(pool.reused,beforeTextures.reused),"次",0);
+            row("纹理缓存及输出峰值",pool.peakBytes/1048576.,"MiB","≤ 96",completed&&pool.peakBytes>0,pool.peakBytes<=(96ull<<20));
+            info("播放预取",diff(trace.issued,beforeTrace.issued),"组",0);
+            info("到期呈现",diff(trace.published,beforeTrace.published),"组",0);
+            info("延迟超过一个采样周期",diff(trace.late,beforeTrace.late),"组",0);
+            info("追赶时跳过过期目标",diff(trace.skipped,beforeTrace.skipped),"次",0);
+        }
         info("随机双屏定位 P50",percentile(seeks,.5),"ms");info("随机双屏定位 P95",percentile(seeks,.95),"ms");
         info("双屏拖动 P50",percentile(drags,.5),"ms");
         bool dragComplete=drags.size()==40&&dragsWithChange==40;
@@ -197,6 +257,10 @@ struct Session {
         info("双屏均变化的拖动步数",dragsWithChange,"/ 40",0);
         row("持续播放时长",playTime/1000.,"s","≥ 30",playTime>0,completed);
         info("素材时间戳更新上限",possible,"组/s");
+        info("双屏同步换画次数",double(pairs),"组",0);
+        info("同步换画间隔 P95",percentile(pairIntervals,.95),"ms");
+        info("同步换画最长间隔",percentile(pairIntervals,1),"ms");
+        info("末次同步换画至测量结束",played?lastPresent-lastPair:-1,"ms");
         for(int i=0;i<2;i++)info(i?"副屏实际换画":"主屏实际换画",playTime>0?updates[i]*1000./playTime:-1,"帧/s");
         // Only the synthetic fixture guarantees eligible low-delay AVC GOPs.
         // Personal history may legitimately consist of stills or reordered HEVC.
@@ -232,13 +296,13 @@ struct Session {
         info("Video Decode 峰值",gpuPeak.decode,"%");info("Video Processing 峰值",gpuPeak.processing,"%");
         info("3D 峰值",gpuPeak.gpu3d,"%");info("Copy 峰值",gpuPeak.copy,"%");
         row("便携正式版体积",size,"B","≤ 5,532,160",size>0,size<=5532160,0);
-        std::ofstream file(stress?"LifeOS-052-stress.html":"LifeOS-052-results.html",std::ios::trunc|std::ios::binary);
+        std::ofstream file(stress?"LifeOS-053-stress.html":"LifeOS-053-results.html",std::ios::trunc|std::ios::binary);
         file<<R"HTML(<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LifeOS 0.5.2 · 双屏回放</title><style>
+<title>LifeOS 0.5.3 · 双屏回放</title><style>
 body{margin:0 auto;max-width:850px;padding:44px 4vw;background:#f2f5fa;color:#18273d;font:15px/1.7 "Segoe UI","Microsoft YaHei",sans-serif}
 h1{font-size:30px;letter-spacing:-.6px;margin:12px 0}small,p,details{color:#50647e}table{border-collapse:collapse;width:100%;background:white;border-radius:13px;overflow:hidden;font-variant-numeric:tabular-nums}
 td,th{padding:10px 14px;text-align:right;border-bottom:1px solid #e7edf5}th{background:#233655;color:#fff}td:first-child,th:first-child{text-align:left}.ok{color:#007658}.na{color:#935909}.bad{color:#c23924}summary{cursor:pointer;margin-top:22px}details{overflow-wrap:anywhere}
-</style><small>LifeOS 0.5.2　/　Windows 原生回放　/　只读实测</small><h1>双屏回放表现</h1>)HTML";
+</style><small>LifeOS 0.5.3　/　Windows 原生回放　/　只读实测</small><h1>双屏回放表现</h1>)HTML";
         file<<(stress?"<p>隔离压力测试 · 合成 1080p AVC 双轨，每屏 930 帧，重复短 GOP。未读取个人历史。</p>":"<p>个人历史 · 最长连续双屏片段，只读播放。</p>");
         file<<"<b>"<<reason<<" · "<<(fail?"存在未达标项":missing?"仍有指标待验证":"本页性能门槛已通过")
             <<"</b><p>"<<pass<<" 项通过　"<<fail<<" 项未通过　"<<missing<<" 项待验证</p>"
@@ -252,16 +316,21 @@ td,th{padding:10px 14px;text-align:right;border-bottom:1px solid #e7edf5}th{back
               "静态画面复用、双屏连续历史不足 30 分钟导致循环、或源素材更新上限低于目标时，相关指标仅供参考。"
               "引擎利用率按当前进程每秒采样，缺少某类引擎实例不代表占用为零。设备直通率仅反映目标画面转换。"
               "本页只评估前台性能，完整验收另需视觉、交互、后台与长期稳定性测试。</p>";
-        auto series=[&](const char* label,const vector<double>& values){
-            file<<"<details><summary>"<<label<<" · "<<values.size()<<" 个样本（ms）</summary>";
+        auto series=[&](const char* label,const vector<double>& values,const char* unit="ms"){
+            file<<"<details><summary>"<<label<<" · "<<values.size()<<" 个样本（"<<unit<<"）</summary>";
             for(auto v:values)file<<fmt(v,3)<<" ";
             file<<"</details>";
         };
         series("反馈",feedback);series("就绪",ready);series("随机定位",seeks);series("双屏拖动",drags);series("播放 UI 间隔",delta);
+        series("同步换画间隔",pairIntervals);
+        series("私有提交采样偏移",privateTimes);series("回放逐秒私有提交",privatePlay,"MiB");
         series("设备就绪",devices);series("时间轴就绪",timelines);series("申请首帧",requests);
         series("画布就绪",canvases);series("首画面解码就绪",decodes);series("首画面提交",presents);
         series("拖动至双屏就绪",dragDecode);series("拖动提交阶段",dragSubmit);series("等待桌面合成",dragFlush);
-        file<<"<p>每请求均值覆盖所有成功取帧，包括缓存命中。续解和纹理计数仅统计最后一次打开。拖动等待包含提交后的 DwmFlush。未达到条件的结果不能作为硬件通过依据。</p>";
+        file<<"<p>播放每请求仅统计连续播放期间完成的成功请求，含预取与缓存命中。全程每请求均值还包含呼出、定位和拖动。"
+              "输入包计数按解码器提交计，边界上可能有未完成的请求。纹理峰值统计最后一次打开时的缓存和解码目标，不含已移出缓存但仍被引用的纹理。"
+              "同步换画间隔从播放开始计至每次双屏共同更新的提交。逐秒私有提交按启动点及此后各秒首次提交抽样，附实际偏移，"
+              "未采到的点不补值。阶段峰值仍按约 180 ms 采样。拖动等待包含提交后的 DwmFlush。</p>";
         if(!privateOpen.empty()){file<<"<details><summary>每次打开私有提交（MiB）</summary>";for(auto v:privateOpen)file<<fmt(v)<<" ";file<<"</details>";}
         file<<"</html>";file.close();
         PostQuitMessage(file?0:14);
@@ -362,22 +431,41 @@ td,th{padding:10px 14px;text-align:right;border-bottom:1px solid #e7edf5}th{back
             prev[0]=displays[0].frontAt;prev[1]=displays[1].frontAt;
             priorFrame[0]=prev[0];priorFrame[1]=prev[1];
             sourceAt=first;delta.reserve(2400);phase=Phase::Play;
-            cpu0=cpuTime();wall0=lastPresent=ms();
+            pairIntervals.reserve(1000);privatePlay.reserve(31);privateTimes.reserve(31);
+            beforeRequests=snapshot();beforeInputs=playback::stats().submitted;
+            beforeTextures=playback::textureStats();beforeTrace=playbackTrace;
+            cpu0=cpuTime();wall0=lastPresent=lastPair=ms();
+            sample(true,0);
             model.rate=60;model.act("space");repaint();return;
         }
         if(lastDraw<=lastPresent)return;
         ++frameCount;delta.push_back(lastDraw-lastPresent);lastPresent=lastDraw;
+        playTime=lastPresent-wall0;
+        const int slot=std::min(30,int(playTime/1000.));
+        if(slot>lastSlot)sample(true,slot);
         auto& a=displays[0];auto& b=displays[1];
         if(!a.failure.empty()||!b.failure.empty()){decodeError=true;report("播放期间解码失败");return;}
-        if(wrapping&&a.frontAt<=model.pos&&b.frontAt<=model.pos)wrapping=false;
-        for(int i=0;i<2;i++)if(!wrapping&&displays[i].front&&displays[i].frontAt>priorFrame[i]){
+        if(wrapping&&(a.front||b.front))wrapping=false;
+        // Prefetch metadata and UI-only presents never count. A pair may be
+        // late, but both pictures must belong to one instant, never the future.
+        if(!wrapping&&model.pos<end){
+            auto at=std::max({a.frontAt,b.frontAt,first});
+            if(!a.front||!b.front||at>model.pos||a.frontAt<priorFrame[0]||b.frontAt<priorFrame[1]||
+               a.frontAt!=model.frameAt(0,at)||b.frontAt!=model.frameAt(1,at)){
+                decodeError=true;report("双屏提前呈现、回退或时间不一致");return;
+            }
+        }
+        for(int i=0;i<2;i++)if(!wrapping&&model.pos<end&&displays[i].front&&displays[i].frontAt>priorFrame[i]){
             ++updates[i];priorFrame[i]=displays[i].frontAt;
         }
-        if(!wrapping&&a.front&&b.front&&prev[0]<a.frontAt&&prev[1]<b.frontAt){
+        if(!wrapping&&model.pos<end&&a.front&&b.front&&prev[0]<a.frontAt&&prev[1]<b.frontAt){
             ++pairs;prev[0]=a.frontAt;prev[1]=b.frontAt;
+            pairIntervals.push_back(lastPresent-lastPair);lastPair=lastPresent;
         }
         countSource(std::min(model.pos,end-1));
-        playTime=lastPresent-wall0;
+        if(pairs>std::min(source[0],source[1])){
+            decodeError=true;report("双屏换画超出素材上限");return;
+        }
         if(playTime>=30000){
             cpuPlay=cpuShare(cpu0,playTime);
             uiRate=1000.*frameCount/playTime;pairRate=1000.*pairs/playTime;

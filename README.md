@@ -1,12 +1,12 @@
-# LifeOS 0.5.2 · Windows 原生回溯
+# LifeOS 0.5.3 · Windows 原生回溯
 
-[运行说明](app/README.md) · [验收标准](app/GATES.md) · [0.6 架构准备](app/EVIDENCE.md) · [Windows x64 构建](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Fnative-052)
+[运行说明](app/README.md) · [验收标准](app/GATES.md) · [0.6 架构准备](app/EVIDENCE.md) · [Windows x64 构建](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Fnative-053)
 
 此分支的客户端和构建入口在 `app/`。解压便携包，退出旧版本，运行 LifeOS.exe。首次确认后在本机记录一台或两台显示器。用 **Ctrl + Alt + Space** 回溯，**Ctrl + Alt + P** 暂停，**Ctrl + K** 按应用和文字检索。测试时请避开敏感内容。
 
 界面以 Direct2D、DirectWrite、DirectComposition 绘制。Rust 管理采集、历史、异步回放请求和本地文字识别。视频经 Media Foundation 解码，优先交付 D3D11 纹理。原 A/B/C 比较实验保存在 [独立分支](https://github.com/Cigarliu/LifeOS/tree/lab/render-abc-045)。
 
-硬件验证包单独提供。正常记录时用同目录 OFFICE.cmd 连续测三轮，也可用 BACKGROUND.cmd 快速测 120 秒。退出托盘后可用 STRESS.cmd 测量合成双屏 100 次呼出和回放。退出托盘后在可写的本地目录双击 RUN.cmd，只读测量真实双屏历史。报告 `LifeOS-052-results.html` 只含指标。COVERAGE.cmd 经确认后用双屏临时测试库核对 100 个数字事件。GitHub Actions 验证功能，独显性能以本机实测为准。
+硬件验证包单独提供。正常记录时用同目录 OFFICE.cmd 连续测三轮，也可用 BACKGROUND.cmd 快速测 120 秒。退出托盘后可用 STRESS.cmd 测量合成双屏 100 次呼出和回放。退出托盘后在可写的本地目录双击 RUN.cmd，只读测量真实双屏历史。报告 `LifeOS-053-results.html` 只含指标。COVERAGE.cmd 经确认后用双屏临时测试库核对 100 个数字事件。GitHub Actions 验证功能，独显性能以本机实测为准。
 
 ---
 

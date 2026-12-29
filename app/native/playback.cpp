@@ -21,8 +21,10 @@ struct Entry {
     int lane = 0;
     int64_t at = 0;
     bool thumb = false;
-    Image texture;
+    playback::Picture texture;
     uint64_t bytes = 0, used = 0;
+    UINT width = 0, height = 0;
+    int64_t request = 0;
 };
 using Cache = std::array<Entry,32>;
 constexpr uint64_t maxBudget = 96ull << 20;
@@ -32,6 +34,7 @@ Cache cache;
 uint64_t clockTick = 0;
 uint64_t fromKey = 0;
 playback::Stats counters{};
+playback::TextureStats textures{};
 static_assert(sizeof(playback::Stats)==112);
 std::atomic_uint64_t revision{0};
 std::atomic_int64_t latest[2]{};
@@ -68,6 +71,7 @@ void invalidate(bool replace, Device device = {}, bool software = false) {
     if (replace) {
         active.Swap(device);
         counters = {};
+        textures = {};
         counters.warps = software;
         counters.budget = maxBudget;
         fromKey = 0;
@@ -87,7 +91,7 @@ struct Worker {
     ComPtr<ID3D11VideoContext> vctx;
     ComPtr<ID3D11VideoProcessorEnumerator> enumeration;
     ComPtr<ID3D11VideoProcessor> processor;
-    Image output;
+    playback::Picture output;
     UINT codedW=0,codedH=0, width=0,height=0, outW=0,outH=0;
     uint64_t epoch=0;
     int lane=0;
@@ -123,6 +127,44 @@ struct Worker {
         if (active.Get()!=device.Get()) return;
         cacheLimit=std::max(cost,limit);
         dual=budgetKnown && headroom>=(128ull<<20) && !counters.warps;
+    }
+    // The history worker is serial. Reserve one slot and its bytes BEFORE
+    // decoding. Move an exclusively held surface out of the cache under the
+    // lookup lock: no reader can acquire the old timestamp during a write.
+    // D2D submits the previous front on this same protected immediate context
+    // before its UI lease is released. Thumbnails can be short-lived draws
+    // within an open D2D batch, so never recycle their destination here.
+    bool reserve(uint64_t cost) {
+        Cache retired;
+        size_t freed=0;
+        std::lock_guard lock(guard);
+        if (active.Get()!=device.Get() || !valid()) return false;
+        counters.budget=cacheLimit;
+        while (counters.bytes+cost>cacheLimit ||
+               std::all_of(cache.begin(),cache.end(),[](const Entry& e){return bool(e.texture);})) {
+            Entry *oldest=nullptr,*reuse=nullptr;
+            for (auto& e:cache) {
+                if (!e.texture) continue;
+                if (!oldest || e.used<oldest->used) oldest=&e;
+                if (thumb || output || e.thumb || e.width!=outW || e.height!=outH ||
+                    !e.texture.exclusive()) continue;
+                // The other lane may still have a completion in the UI queue.
+                if (e.lane!=lane && e.request==latest[e.lane].load()) continue;
+                if (!reuse || e.used<reuse->used) reuse=&e;
+            }
+            auto* victim=reuse ? reuse : oldest;
+            if (!victim) return false;
+            counters.bytes-=victim->bytes;
+            if (reuse) {
+                output=std::move(reuse->texture);
+                ++textures.reused;
+            } else {
+                // Externally pinned pictures survive eviction unchanged.
+                retired[freed++]=std::move(*victim);
+            }
+            *victim={};
+        }
+        return true;
     }
     HRESULT blit(ID3D11Texture2D* in, UINT index) {
         D3D11_TEXTURE2D_DESC d{};
@@ -218,10 +260,14 @@ void pruneThumbnails(const Thumb* keys, size_t n) {
         e={};
     }
 }
-Image get(int lane,int64_t at,bool thumb) {
+Picture get(int lane,int64_t at,bool thumb) {
     std::lock_guard lock(guard);
     auto* e=lookup(lane,at,thumb);
-    return e ? e->texture : Image{};
+    return e ? e->texture : Picture{};
+}
+TextureStats textureStats() {
+    std::lock_guard lock(guard);
+    return textures;
 }
 Stats stats() {
     std::lock_guard lock(guard);
@@ -306,13 +352,26 @@ extern "C" int pb_begin(Worker* w,int lane,int64_t at,int64_t id,int thumb,
         w->processor.Reset();
     w->width=width;w->height=height;w->outW=outW;w->outH=outH;
     w->direct=false;w->conversion=S_OK;
-    w->limits(uint64_t(outW)*outH*4);
-    D3D11_TEXTURE2D_DESC d{};
-    d.Width=outW;d.Height=outH;
-    d.ArraySize=d.MipLevels=d.SampleDesc.Count=1;
-    d.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
-    d.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
-    return SUCCEEDED(w->device->CreateTexture2D(&d,nullptr,&w->output));
+    const uint64_t cost=uint64_t(outW)*outH*4;
+    w->limits(cost);
+    if (!w->reserve(cost)) return -1;
+    const bool create=!w->output;
+    if (create) {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width=outW;d.Height=outH;
+        d.ArraySize=d.MipLevels=d.SampleDesc.Count=1;
+        d.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        d.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+        Image image;
+        if (FAILED(w->device->CreateTexture2D(&d,nullptr,&image))) return 0;
+        try {w->output=playback::Picture(std::move(image));}
+        catch (const std::bad_alloc&) {return 0;}
+    }
+    std::lock_guard lock(guard);
+    if (active.Get()!=w->device.Get() || w->epoch!=revision.load()) return -1;
+    textures.created+=create;
+    textures.peakBytes=std::max(textures.peakBytes,counters.bytes+cost);
+    return w->valid() ? 1 : -1;
 }
 extern "C" int pb_target(Worker* w,void* decoder,const BYTE* data,int size,BYTE* fallback,
                          char* error,int cap) {
@@ -332,31 +391,12 @@ extern "C" int pb_commit(Worker* w,const BYTE* bgra,double ms) {
     if (!w->valid()) return -1;
     if (!w->direct) w->context->UpdateSubresource(w->output.Get(),0,nullptr,bgra,w->outW*4,0);
     if (FAILED(w->device->GetDeviceRemovedReason())) return 0;
-    Cache retired;
-    size_t freed=0;
     uint64_t cost=uint64_t(w->outW)*w->outH*4;
     std::lock_guard lock(guard);
     if (!w->valid()) return -1;
-    counters.budget=w->cacheLimit;
-    // Fixed slot count AND byte limit. The UI's pinned references survive eviction.
-    for (;;) {
-        auto it=std::min_element(cache.begin(),cache.end(),[](const Entry& a,const Entry& b) {
-            return a.used<b.used;
-        });
-        if (!it->texture && counters.bytes+cost<=counters.budget) {
-            *it={w->lane,w->at,w->thumb,std::move(w->output),cost,++clockTick};
-            break;
-        }
-        if (!it->texture) {
-            it=std::min_element(cache.begin(),cache.end(),[](const Entry& a,const Entry& b) {
-                return a.used && (!b.used || a.used<b.used);
-            });
-        }
-        if (!it->texture || freed==retired.size()) return 0;
-        counters.bytes-=it->bytes;
-        retired[freed++]=std::move(*it);
-        *it={};
-    }
+    auto it=std::find_if(cache.begin(),cache.end(),[](const Entry& e){return !e.texture;});
+    if (it==cache.end() || counters.bytes+cost>counters.budget) return 0;
+    *it={w->lane,w->at,w->thumb,std::move(w->output),cost,++clockTick,w->outW,w->outH,w->id};
     counters.bytes+=cost;
     if (w->direct) ++counters.direct; else ++counters.staged;
     if (FAILED(w->conversion)) counters.failure=w->conversion;
@@ -371,8 +411,19 @@ extern "C" int pb_test_attach(ID3D11Device* device) {
     return playback::attach(device);
 }
 extern "C" void pb_test_expect(int lane,int64_t id) {playback::expect(lane,id);}
-extern "C" ID3D11Texture2D* pb_test_pin(int lane,int64_t at,int thumb) {
-    return playback::get(lane,at,thumb!=0).Detach();
+extern "C" void* pb_test_pin(int lane,int64_t at,int thumb) {
+    auto pin=playback::get(lane,at,thumb!=0);
+    return pin ? new(std::nothrow) playback::Picture(std::move(pin)) : nullptr;
+}
+extern "C" ID3D11Texture2D* pb_test_texture(playback::Picture* pin) {
+    auto* image=pin->Get();
+    image->AddRef();
+    return image;
+}
+extern "C" void pb_test_unpin(playback::Picture* pin) {delete pin;}
+extern "C" void pb_test_texture_stats(uint64_t* out) {
+    const auto s=playback::textureStats();
+    out[0]=s.created;out[1]=s.reused;out[2]=s.peakBytes;
 }
 extern "C" void pb_test_clear() {playback::clear();}
 extern "C" void pb_test_prune() {playback::pruneThumbnails(nullptr,0);}

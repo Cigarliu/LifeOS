@@ -1,7 +1,7 @@
-name: LifeOS Native 0.5.2
+name: LifeOS Native 0.5.3
 on:
   push:
-    branches: [feature/native-052]
+    branches: [feature/native-053]
   workflow_dispatch:
 permissions:
   contents: read
@@ -112,11 +112,11 @@ jobs:
           path: app/target/ci-*.html
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.5.2-Windows-x64
+          name: LifeOS-0.5.3-Windows-x64
           path: app/release/*
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.5.2-Hardware-QA
+          name: LifeOS-0.5.3-Hardware-QA
           path: app/target/hardware/*
           if-no-files-found: error

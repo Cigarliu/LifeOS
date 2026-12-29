@@ -577,13 +577,28 @@ struct Position {
     ordinal: u32,
 }
 impl Position {
-    fn follows(&self, c: &Clip) -> bool {
-        self.key == c.key
-            && self.size == c.size
-            && self.hevc == c.hevc
-            && c.t > self.at
-            && c.t.saturating_sub(self.at) <= 8_000
+    // Only successful direct output creates a Position in production. A
+    // forward IDR starts a *new* ordered stream, never a cross-GOP reference.
+    fn ordered_from(&self, c: &Clip, fast: bool) -> Option<u32> {
+        if self.size != c.size
+            || self.hevc != c.hevc
+            || c.t <= self.at
+            || c.t.saturating_sub(self.at) > 8_000
+        {
+            return None;
+        }
+        if self.key == c.key {
+            return Some(self.ordinal);
+        }
+        (fast && self.at < c.key && c.key <= c.t && c.size.0 * c.size.1 <= 1920 * 1200).then_some(0)
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FrameKind {
+    Normal,
+    Fast,
+    Thumbnail,
 }
 
 // An invalid output poisons this decoder and its GOP, never every future
@@ -780,7 +795,34 @@ impl Playback {
         id: i64,
         start: Instant,
     ) -> Res<Option<String>> {
+        let kind = if thumb {
+            FrameKind::Thumbnail
+        } else {
+            FrameKind::Normal
+        };
+        self.render(db, lane, c, kind, id, start)
+    }
+    pub fn frame_fast(
+        &mut self,
+        db: &Archive,
+        lane: i64,
+        c: &Clip,
+        id: i64,
+        start: Instant,
+    ) -> Res<Option<String>> {
+        self.render(db, lane, c, FrameKind::Fast, id, start)
+    }
+    fn render(
+        &mut self,
+        db: &Archive,
+        lane: i64,
+        c: &Clip,
+        kind: FrameKind,
+        id: i64,
+        start: Instant,
+    ) -> Res<Option<String>> {
         let (w, h) = c.size;
+        let thumb = kind == FrameKind::Thumbnail;
         let size = Self::output_size(c.size, thumb)?;
         let sink = self.sink.0;
         if !(0..=1).contains(&lane) {
@@ -833,7 +875,7 @@ impl Playback {
         }
         let i = lane as usize;
         let mut work = Work::default();
-        let result = self.submit(db, i, c, (size, thumb), start, &mut work);
+        let result = self.submit(db, i, c, (size, kind), start, &mut work);
         let success = result.is_ok();
         unsafe {
             pb_account(
@@ -860,21 +902,32 @@ impl Playback {
         db: &Archive,
         i: usize,
         c: &Clip,
-        (size, thumb): (Size, bool),
+        (size, kind): (Size, FrameKind),
         start: Instant,
         work: &mut Work,
     ) -> Res<String> {
         let sink = self.sink.0;
+        let thumb = kind == FrameKind::Thumbnail;
+        let fast = kind == FrameKind::Fast
+            && (self.exercise() || unsafe { pb_dual(sink) } != 0)
+            && self.tracks[i ^ 1]
+                .decoder
+                .as_ref()
+                .is_none_or(|d| d.size.0 * d.size.1 <= 1920 * 1200);
         let lane = &mut self.tracks[i];
-        let previous = lane.previous.filter(|prev| {
-            !thumb
-                && prev.follows(c)
-                && lane.pool_limited != Some((c.size, c.hevc, c.key))
-                && !lane.retry.suppress(c)
-        });
+        let previous = lane
+            .previous
+            .filter(|_| !thumb)
+            .and_then(|prev| prev.ordered_from(c, fast))
+            .filter(|_| {
+                lane.pool_limited != Some((c.size, c.hevc, c.key)) && !lane.retry.suppress(c)
+            });
         #[cfg(test)]
         let previous = previous.filter(|_| !self.exercise_seek);
-        if previous.is_none() && self.tracks[i].active() {
+        // Flush delayed samples before starting at ordinal one. Going through
+        // seek() here would drain the new GOP's first target, then feed its
+        // entire prefix a second time on the following request.
+        if previous.unwrap_or(0) == 0 && self.tracks[i].active() {
             self.tracks[i].flush();
         }
         self.ensure_decoder(i, c)?;
@@ -885,7 +938,7 @@ impl Playback {
         if let Some(prev) = previous {
             let d = self.tracks[i].decoder.as_ref().unwrap().handle.0;
             let before = unsafe { dec_inputs(d) };
-            let trial = self.advance(db, i, c, d, prev.ordinal);
+            let trial = self.advance(db, i, c, d, prev);
             work.inputs += unsafe { dec_inputs(d) } - before;
             if unsafe { pb_valid(sink) } == 0 {
                 return Err("回放请求已取消".into());
@@ -893,7 +946,7 @@ impl Playback {
             match trial {
                 Ok((target, direct)) => {
                     work.baseline = u64::from(target);
-                    work.resumed = prev.ordinal > 0;
+                    work.resumed = prev > 0;
                     self.tracks[i].retry = RetryWindow::default();
                     ordinal = target;
                     ready = Some((
@@ -1287,6 +1340,43 @@ pub(crate) mod integration {
     }
 
     #[test]
+    fn fast_idr_requires_recent_direct_position_and_compatible_format() {
+        for hevc in [false, true] {
+            let mut prev = Position {
+                key: 1,
+                at: 4001,
+                size: (1920, 1080),
+                hevc,
+                ordinal: 3,
+            };
+            let mut c = Clip {
+                key: 1,
+                t: 6001,
+                size: prev.size,
+                hevc,
+            };
+            assert_eq!(prev.ordered_from(&c, false), Some(3));
+            c.key = 6001;
+            assert_eq!(prev.ordered_from(&c, false), None);
+            assert_eq!(prev.ordered_from(&c, true), Some(0));
+            c.t = 12001;
+            assert_eq!(prev.ordered_from(&c, true), Some(0));
+            c.t += 1;
+            assert_eq!(prev.ordered_from(&c, true), None);
+            c.t = 1;
+            assert_eq!(prev.ordered_from(&c, true), None);
+            c.t = 6001;
+            c.hevc = !hevc;
+            assert_eq!(prev.ordered_from(&c, true), None);
+            c.hevc = hevc;
+            c.size = (3840, 2160);
+            assert_eq!(prev.ordered_from(&c, true), None);
+            prev.size = c.size;
+            assert_eq!(prev.ordered_from(&c, true), None);
+        }
+    }
+
+    #[test]
     fn replay_dimensions_and_software_thumbnail_are_bounded() {
         assert_eq!(std::mem::size_of::<ReplayStats>(), 112);
         assert_eq!(
@@ -1320,6 +1410,9 @@ pub(crate) mod integration {
             fn pb_test_attach(device: P) -> i32;
             fn pb_test_expect(lane: i32, id: i64);
             fn pb_test_pin(lane: i32, at: i64, thumb: i32) -> P;
+            fn pb_test_texture(lease: P) -> P;
+            fn pb_test_unpin(lease: P);
+            fn pb_test_texture_stats(out: *mut u64);
             fn pb_test_clear();
             fn pb_test_prune();
         }
@@ -1406,10 +1499,27 @@ pub(crate) mod integration {
         assert!(show(&mut playback, 1, &right, false, 40).is_some());
         assert!(show(&mut playback, 0, &left, false, 31).is_none());
         assert!(show(&mut playback, 0, &left, true, 90).is_some());
+        struct Pinned {
+            texture: Texture,
+            _lease: Handle,
+        }
+        impl Pinned {
+            fn pixels(&self, size: Size) -> Res<Vec<u8>> {
+                self.texture.pixels(size)
+            }
+        }
         let pin = |lane, t| {
-            let tex = unsafe { pb_test_pin(lane, t, 0) };
-            assert!(!tex.is_null());
-            Texture(Handle(tex, texture_free))
+            let lease = unsafe { pb_test_pin(lane, t, 0) };
+            assert!(!lease.is_null());
+            Pinned {
+                texture: Texture(Handle(unsafe { pb_test_texture(lease) }, texture_free)),
+                _lease: Handle(lease, pb_test_unpin),
+            }
+        };
+        let texture_stats = || {
+            let mut result = [0; 3];
+            unsafe { pb_test_texture_stats(result.as_mut_ptr()) };
+            result
         };
         let l = pin(0, 2001);
         let r = pin(1, 1);
@@ -1426,6 +1536,38 @@ pub(crate) mod integration {
         assert!(playback
             .frame(&a, 0, &left, true, 91, Instant::now())
             .is_err());
+        // Hold two UI leases throughout repeated LRU turnover. New pictures
+        // are deliberately unlike the retained pair. Exercise the same
+        // destination on a cancelled write, then clear all cache ownership.
+        let originals = [l.pixels((128, 96)).unwrap(), r.pixels((128, 96)).unwrap()];
+        let [created, reused, _] = texture_stats();
+        let sink = playback.sink.0;
+        for n in 0..64 {
+            let lane = (n % 2) as i32;
+            let id = 100 + n;
+            let t = 5000 + n;
+            let solid = vec![200 + (n % 50) as u8; 128 * 96 * 4];
+            unsafe {
+                pb_test_expect(lane, id);
+                assert_eq!(pb_begin(sink, lane, t, id, 0, 128, 96, 128, 96), 1);
+                assert_eq!(pb_commit(sink, solid.as_ptr(), 0.), 1);
+            }
+            assert_eq!(pin(lane, t).pixels((128, 96)).unwrap(), solid);
+            let stats = replay_stats();
+            assert!(stats.bytes <= stats.budget);
+        }
+        let [allocations, reuse_count, peak] = texture_stats();
+        assert!(allocations - created <= 32 && reuse_count - reused >= 32);
+        assert_eq!(allocations - created + reuse_count - reused, 64);
+        assert!(peak <= 32 * 128 * 96 * 4);
+        unsafe {
+            pb_test_expect(0, 200);
+            assert_eq!(pb_begin(sink, 0, 8000, 200, 0, 128, 96, 128, 96), 1);
+            pb_test_expect(0, 201);
+            assert_eq!(pb_commit(sink, originals[0].as_ptr(), 0.), -1);
+            pb_cancel(sink);
+            assert!(pb_test_pin(0, 8000, 0).is_null());
+        }
         unsafe {
             pb_test_clear();
         }
@@ -1433,6 +1575,8 @@ pub(crate) mod integration {
         assert!(unsafe { pb_test_pin(0, 2001, 0) }.is_null());
         let left = l.pixels((128, 96)).unwrap();
         let right = r.pixels((128, 96)).unwrap();
+        assert_eq!(left, originals[0]);
+        assert_eq!(right, originals[1]);
         assert!(left[0] > 180 && left[4 * 18] < 45);
         assert!((100..=150).contains(&right[0]));
 
@@ -1480,6 +1624,7 @@ pub(crate) mod integration {
             playback.exercise_seek = !ordered;
             playback.exercise_ordered = ordered;
             let before = replay_stats();
+            let [_, before_reuse, _] = texture_stats();
             let mut count = 0;
             let mut resumed = [0; 2];
             for n in (0..13).chain([3, 1, 4, 9]) {
@@ -1510,6 +1655,9 @@ pub(crate) mod integration {
                 }
             }
             let after = replay_stats();
+            let [_, reused, peak] = texture_stats();
+            assert!(reused > before_reuse, "no BGRA surface reuse");
+            assert!(peak <= 6 * 1920 * 1080 * 4);
             if ordered {
                 eprintln!(
                     "Interleaved AVC: {} continued, {} saved inputs, {} retries, lanes {:?}, {count} matched frames",
@@ -1578,6 +1726,71 @@ pub(crate) mod integration {
             assert_eq!(stats.sequential > before.sequential, base == key);
         }
         eprintln!("AVC fault: one fallback, next IDR resumed, 8 matched frames");
+        // Four short groups per lane including a single-IDR group. Skip the
+        // second group's first picture on one display, then simulate a stale
+        // ordered decoder at the third boundary. No other lane may be reset.
+        unsafe {
+            pb_test_clear();
+            pb_test_expect(0, 31);
+            pb_test_expect(1, 40);
+        }
+        let before = replay_stats();
+        let start = 60_001;
+        let ordinals = [0, 1, 0, 1, 2, 0, 0, 1];
+        for m in 0..2 {
+            let packets = crate::resident::stress_packets(m).unwrap();
+            for (step, n) in ordinals.iter().copied().enumerate() {
+                let t = start + step as i64 * 2000;
+                b.store(
+                    &Sample {
+                        m: m as i64,
+                        t,
+                        until: t + 2000,
+                        app: name,
+                        size,
+                        hevc: false,
+                    },
+                    t - n as i64 * 2000,
+                    None,
+                    packets[n],
+                )
+                .unwrap();
+            }
+        }
+        for (step, n) in ordinals.into_iter().enumerate() {
+            let t = start + step as i64 * 2000;
+            for (m, id) in [(0usize, 31), (1, 40)] {
+                if m == 1 && step == 2 {
+                    continue;
+                }
+                let fault = m == 0 && step == 5;
+                if fault {
+                    // Claim a flushed stream while the MFT still has an
+                    // active sequence. The ordinal check must reject it.
+                    playback.tracks[m].previous.as_mut().unwrap().ordinal = 0;
+                }
+                let c = b.clip(m as i64, t).unwrap();
+                playback
+                    .frame_fast(&b, m as i64, &c, id, Instant::now())
+                    .unwrap();
+                let current = playback.tracks[m].previous.unwrap();
+                assert_eq!(current.key, c.key);
+                assert_eq!(
+                    current.ordinal,
+                    if step == 0 || fault { 0 } else { n as u32 + 1 },
+                    "lane {m} step {step}"
+                );
+                assert_eq!(
+                    fingerprint(&pin(m as i32, t).pixels(size).unwrap()),
+                    reference[2 * n + m],
+                    "fast timestamp mismatch on lane {m} step {step}"
+                );
+            }
+        }
+        let after = replay_stats();
+        assert_eq!(after.retries - before.retries, 1);
+        assert_eq!(after.sequential - before.sequential, 5);
+        eprintln!("Fast AVC: 15 matched pictures, 1 isolated retry, both lanes recovered");
         // The same timestamp in another archive cannot reuse this device's
         // retained frame or the previous decrypted packet prefix.
         playback.exercise_ordered = false;
