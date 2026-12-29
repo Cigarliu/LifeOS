@@ -310,7 +310,14 @@ struct Surface {
     if(a.kind=='P'){
      if(a.fill&255)dc->FillGeometry(a.path.Get(),brush(a.fill));
      if(a.edge&255)dc->DrawGeometry(a.path.Get(),brush(a.edge),a.stroke);
-    }else if(a.kind=='R')round(r,a.radius,a.fill,a.stroke);
+    }else if(a.kind=='R'){
+      if(name=="saved"||name=="duplicate"||name=="reserved"){
+       // Toast material uses a separate 0 3px 15px shadow in the overlay.
+       for(float i=14;i>0;i-=2)
+         round({r.left-i,r.top+3-i,r.right+i,r.bottom+3+i},a.radius+i,0x2c325103);
+      }
+      round(r,a.radius,a.fill,a.stroke);
+    }
     else if(a.kind=='S')shadow(r,a.radius);
     else if(a.kind=='L')hero(r);
     else if(a.kind=='H'){
@@ -323,6 +330,8 @@ struct Surface {
      video(slot);
     }else if(a.kind=='T'){
      auto t=a.value;
+     // Optical baseline of the compact, vertically centred 13px notification.
+     if(a.id=="toast"){r.top+=1;r.bottom+=1;}
      if(a.id=="query"&&model.onSearch()&&!model.query.empty())t=model.query;
      if(a.id=="time")t=wide(clockLabel(model.pos));
      if(a.id=="speed")t=std::to_wstring(model.rate)+L"×";
