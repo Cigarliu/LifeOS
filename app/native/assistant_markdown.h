@@ -226,11 +226,17 @@ struct AskToken final:IDWriteInlineObject {
         *a=*b=DWRITE_BREAK_CONDITION_CAN_BREAK;return S_OK;
     }
 };
+// A bounded set of visible answers share the glyph cache. Stable IDs
+// survive prepending an older page. Code copies parse the clicked answer
+// directly, independently of the last rendered block.
 AskMarkdown md;
-void clearAskMarkdown(){md=AskMarkdown{};}
-wstring askCodeText(size_t index) const{
-    if(index>=md.blocks.size()||md.blocks[index].kind!=AskMarkdown::Code)return {};
-    return md.blocks[index].key;
+std::map<int64_t,AskMarkdown> visibleMarkdown;
+Model::AskTurn* drawingTurn=nullptr;
+void clearAskMarkdown(){md=AskMarkdown{};visibleMarkdown.clear();drawingTurn=nullptr;}
+wstring askCodeText(const Model::AskTurn& t,size_t index) const{
+    auto blocks=AskMarkdown::parse(AskMarkdown::anchored(t.answer,t.anchors));
+    if(index>=blocks.size()||blocks[index].kind!=AskMarkdown::Code)return {};
+    return blocks[index].key;
 }
 float mdLayout(AskMarkdown::Cell& c,AskMarkdown::Kind kind){
     using M=AskMarkdown;
@@ -271,7 +277,7 @@ float mdLayout(AskMarkdown::Cell& c,AskMarkdown::Kind kind){
 float askMarkdownHeight(const wstring& answer,float width){
     using M=AskMarkdown;
     const M::Anchors empty;
-    auto t=model.turn();
+    auto t=drawingTurn;
     const auto& pins=t?t->anchors:empty;
     if(md.source==answer&&md.anchors==pins&&md.width==width)return md.height;
     auto blocks=M::parse(M::anchored(answer,pins));
@@ -330,7 +336,7 @@ void mdCell(AskMarkdown::Cell& c,AskMarkdown::Kind kind,float x,float y,float vi
     }
     UINT fill=kind==M::Quote?0x556984ff:kind==M::Code?0x354a6fff:0x1e3050ff;
     dc->DrawTextLayout({x,y},p,brush(fill));
-    auto t=model.turn();
+    auto t=drawingTurn;
     for(const auto& span:c.spans)if(span.style==M::Source&&t&&span.ref>=0&&span.ref<int(t->refs.size())){
         DWRITE_HIT_TEST_METRICS m{};FLOAT left=0,top=0;
         if(FAILED(p->HitTestTextPosition(span.start,FALSE,&left,&top,&m)))continue;

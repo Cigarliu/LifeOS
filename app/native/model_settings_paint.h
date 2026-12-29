@@ -131,10 +131,56 @@ void soulEditor(){
     button(rect(779,776,105,41),"cfg/soulBack",L"取消");
     button(rect(895,776,122,41),"cfg/soulDone",L"完成",true);
 }
+void memoryEditor(){
+    auto& c=model.provider;
+    sparkle(436,88,24);text(rect(460,65,340,43),L"记忆与上下文",20,620,ink);
+    closeButton(rect(984,70,33,33),"cfg/memoBack");
+    round(rect(423,119,594,1),0,0x3e58871a);
+    auto pref=[&](float y,const string& id,const wchar_t* title,const wchar_t* desc,bool on,bool enabled){
+        text(rect(423,y,510,30),title,15,570,enabled?ink:muted);
+        text(rect(423,y+31,566,26),desc,13,420,muted);
+        round(rect(975,y+3,42,25),13,on?0x2477f7ff:0xaab9cfff);
+        round(rect(975+(on?20.f:3.f),y+6,19,19),10,0xffffffff);
+        if(enabled)hit(rect(423,y,594,56),id,false);
+    };
+    pref(142,"cfg/memoToggle",L"允许此模型按需读取个人偏好",
+        c.tools?L"模型可查阅下方偏好。新增建议需你确认，默认不共享。":L"需先启用工具调用。",c.memories,c.tools);
+    pref(213,"cfg/memoSummary",L"长对话自动摘要",L"允许向同一模型额外发送较早问答生成摘要，可能计费。关闭时仅本地精简。",c.summarize,true);
+    round(rect(423,288,594,1),0,0x3e58871a);
+    text(rect(423,306,350,30),L"个人偏好  ·  "+std::to_wstring(c.notes.size()),15,580,ink);
+    if(!c.notes.empty()){
+        auto clear=rect(900,306,117,30);
+        text(clear,c.memoConfirm==-1?L"确认全部清空":L"清空偏好",13,450,c.memoConfirm==-1?0xbc404bff:muted,2);
+        hit(clear,"cfg/memoClear",false);
+    }
+    configField(rect(423,352,475,41),6,L"添加称呼、术语或工作习惯");
+    button(rect(910,352,107,41),"cfg/memoSave",c.memoEdit?L"更新":L"添加",true);
+    if(c.notes.empty())text(rect(423,430,594,98),c.memoryBusy?L"正在读取…":L"还没有保存偏好",14,450,muted,1);
+    for(size_t n=c.memoPage*5;n<c.notes.size()&&n<c.memoPage*5+5;++n){
+        float y=408.f+48.f*(n%5);
+        auto& [key,body]=c.notes[n];
+        auto edit="cfg/memoItem"+std::to_string(n),drop="cfg/memoDrop"+std::to_string(n);
+        auto row=rect(423,y,510,44);
+        if(hover==edit||c.memoEdit==key)round(row,10,0xdde9ff9a);
+        text(rect(433,y,482,44),fitLabel(body,482,14,450),14,450,ink);
+        hit(row,edit,false);auto del=rect(935,y,82,44);
+        text(del,c.memoConfirm==key?L"确认删除":L"移除",13,450,c.memoConfirm==key?0xbc404bff:muted,2);hit(del,drop,false);
+        round(rect(433,y+46,584,1),0,0x3e588712);
+    }
+    if(c.memoEdit)button(rect(423,659,107,34),"cfg/memoReset",L"取消编辑");
+    if(c.memoPage)button(rect(825,659,90,34),"cfg/memoPrev",L"上一页");
+    if((c.memoPage+1)*5<c.notes.size())button(rect(927,659,90,34),"cfg/memoNext",L"下一页");
+    text(rect(423,704,594,25),L"对话和偏好由 Windows 加密保存。偏好增删立即生效，清空对话时保留。",13,430,muted);
+    text(rect(423,732,594,25),L"访问权限和摘要设置随模型保存。请勿填写密钥等敏感信息。",13,430,muted);
+    text(rect(423,776,456,41),c.status,13,450,c.error?0xbc404bff:muted);
+    button(rect(900,776,117,41),"cfg/memoBack",L"返回",true);
+}
+
 void modelEditor(){
     auto& c=model.provider;
     auto box=rect(392,44,656,812);
     round(viewport(),0,0x26365627);askBackdrop(box);
+    if(c.memoryPage){memoryEditor();return;}
     if(c.soulPage){soulEditor();return;}
     auto soul=rect(837,69,128,36);
     if(c.loaded&&!c.saving&&c.pending.empty()){
@@ -179,6 +225,7 @@ void modelEditor(){
     message->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,18,14);
     dc->DrawTextLayout({424,436},message.Get(),brush(c.error?0xb14134ff:0x4866a4ff),D2D1_DRAW_TEXT_OPTIONS_CLIP);
     round(rect(423,478,594,1),0,0x3d598b1d);
+    if(c.loaded&&!c.saving)button(rect(859,487,158,34),"cfg/memory",L"记忆与上下文   ›");
     text(rect(423,490,250,32),L"高级配置",15,600,ink);
     auto check=[&](float x,const string& name,const wchar_t* label,bool checked){
         if(hover=="cfg/"+name)round(rect(x-7,526,108,33),9,0x4168df10);

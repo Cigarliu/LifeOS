@@ -20,6 +20,16 @@ static size_t afterCaret(const wstring& s,size_t i){
     if(i>=s.size())return s.size();
     return i+((highUnit(s[i])&&i+1<s.size()&&lowUnit(s[i+1]))?2:1);
 }
+static void changedText(){
+    if(model.editingProvider())model.providerChanged();
+    else if(model.chatFinding()){
+        // Keep DPAPI/SQLite work off the keystroke path. Invalidate old
+        // search tickets now so Enter cannot open a stale conversation.
+        model.chatList=model.chatRemove=0;model.chatTitles.clear();model.chatListedMore=false;
+        model.chatDebounce=true;
+        if(!surface.windowOwner||!SetTimer(surface.windowOwner,142,190,nullptr))model.chatBrowse();
+    }else if(!model.chatEditing())model.find();
+}
 static void replaceQuery(wstring text){
     if(model.appsOpen){
         if(model.appSelected){model.appSelected=false;model.appTerm.clear();}
@@ -51,14 +61,14 @@ static void replaceQuery(wstring text){
         }
         text.resize(out);
     }
-    size_t cap=model.editingProvider()?(model.provider.field==5?2000:model.provider.field>=3?7:4096):model.chatEditing()?400:256;
+    size_t cap=model.editingProvider()?(model.provider.field==5?2000:model.provider.field==6?512:model.provider.field>=3?7:4096):model.chatEditing()?400:256;
     size_t space=s.size()>=cap?0:cap-s.size();
     if(text.size()>space)text.resize(space);
     if(!text.empty()&&highUnit(text.back()))text.pop_back();
     for(auto& c:text)if(c<L' '&&!(multiline&&c==L'\n'))c=L' ';
     s.insert(begin,text);model.caret+=text.size();
     model.composition.clear();model.appsOpen=false;
-    if(model.editingProvider())model.providerChanged();else if(!model.chatEditing())model.find();
+    changedText();
 }
 static void pasteQuery(HWND w){
     if(!OpenClipboard(w))return;
@@ -75,7 +85,7 @@ static void pasteQuery(HWND w){
 }
 static void imePosition(HWND w){
     if(!model.editingText()||!surface.dc)return;
-    for(const auto& h:surface.hits)if(h.id==(model.editingProvider()?"cfg/field"+std::to_string(model.provider.field):model.appsOpen?"appFilter":model.chatEditing()?"ask/input":"query")){
+    for(const auto& h:surface.hits)if(h.id==(model.editingProvider()?"cfg/field"+std::to_string(model.provider.field):model.appsOpen?"appFilter":model.chatFinding()?"ask/find":model.chatEditing()?"ask/input":"query")){
         const auto text=model.appsOpen?model.appTerm:model.editingProvider()&&model.provider.field==1?
             wstring(model.caret,L'•'):model.editBuffer().substr(0,model.caret);
         const auto k=model.editingProvider()?model.provider.field:-1;
@@ -149,8 +159,14 @@ static void keyFocus(bool reverse){
 }
 static void scrollAsk(int delta){
     if(model.chatPop.empty()){
-        model.chatScroll=std::clamp(model.chatScroll+delta,0,model.chatLimit);
-        model.chatTail=model.chatScroll>=model.chatLimit;
+        model.chatOrigin=model.chatScroll;
+        int base=model.chatGlide>=0?model.chatTarget:model.chatScroll;
+        model.chatTarget=std::clamp(base+delta,0,model.chatLimit);
+        model.chatTail=false;model.chatGlide=ms();model.chatSeek=0;
+        if(!intro::motion||model.chatOrigin==model.chatTarget){
+            model.chatScroll=model.chatTarget;model.chatGlide=-999;
+            model.chatTail=model.chatScroll>=model.chatLimit&&!model.chatNewer;
+        }
     }else if(model.chatPop!="scope"&&model.chatPop!="attach")
         model.chatMenuScroll=std::clamp(model.chatMenuScroll+delta,0,model.chatMenuLimit);
 }
@@ -227,6 +243,9 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             }else if(wp==VK_TAB)model.act("cfg/esc");
             return true;
         }
+        if(c.memoryPage&&wp==VK_RETURN&&(ctrl||c.field==6)){
+            if(!repeat)model.act("cfg/memoSave");return true;
+        }
         if(ctrl&&wp==VK_RETURN){if(!repeat)model.act(c.soulPage?"cfg/soulDone":"cfg/save");return true;}
         if(wp==VK_TAB){
             keyFocus(shift);
@@ -264,7 +283,7 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         const bool chooser=model.chatPop=="scope"||model.chatPop=="attach";
         if(chooser&&(wp==VK_UP||wp==VK_DOWN)){keyFocus(wp==VK_UP);return true;}
         if(wp==VK_TAB){keyFocus(shift);return true;}
-        if(wp==VK_RETURN&&!repeat&&!model.focus.empty()&&model.focus!="ask/input"){
+        if(wp==VK_RETURN&&!repeat&&!model.focus.empty()&&model.focus!="ask/input"&&model.focus!="ask/find"){
             // Ignore stale keyboard focus after an async answer replaces its controls.
             if(std::any_of(surface.hits.begin(),surface.hits.end(),[](auto& h){return h.id==model.focus;}))
                 model.act(model.focus);
@@ -275,16 +294,20 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             scrollAsk(wp==VK_PRIOR?-220:220);
             return true;
         }
-        if(!model.chatEditing())return true;
+        if(!model.chatEditing()&&!model.chatFinding())return true;
         model.focus.clear();
         if(wp==VK_RETURN){
             if(!repeat){
-                if(shift){replaceQuery(L"\n");imePosition(w);}
-                else model.act("ask/send");
+                if(model.chatFinding()){
+                    if(!model.chatTitles.empty())model.act(model.chatPop=="tasks"?"ask/task/0":"ask/history/0");
+                    else model.chatBrowse();
+                }else if(shift){replaceQuery(L"\n");imePosition(w);}
+                else model.act(ctrl&&model.chatState=="working"?"ask/queue":"ask/send");
             }
             return true;
         }
         if(wp==VK_UP||wp==VK_DOWN){
+            if(model.chatFinding()){scrollAsk(wp==VK_UP?-59:59);return true;}
             const auto edit=surface.askEdit();
             positionAskCaret(edit,edit.x,edit.y+(wp==VK_UP?-11.f:31.f));
             imePosition(w);return true;
@@ -323,8 +346,8 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             model.act("line/"+std::to_string(model.selected));
         }else if(wp==VK_DELETE||wp==VK_BACK){
             if(model.selecting)replaceQuery({});
-            else if(at>0&&wp==VK_BACK){auto i=beforeCaret(s,at);s.erase(i,at-i);at=i;if(model.editingProvider())model.providerChanged();else if(!model.chatEditing())model.find();}
-            else if(at<s.size()&&wp==VK_DELETE){s.erase(at,afterCaret(s,at)-at);if(model.editingProvider())model.providerChanged();else if(!model.chatEditing())model.find();}
+            else if(at>0&&wp==VK_BACK){auto i=beforeCaret(s,at);s.erase(i,at-i);at=i;changedText();}
+            else if(at<s.size()&&wp==VK_DELETE){s.erase(at,afterCaret(s,at)-at);changedText();}
         }else if(wp==VK_LEFT||wp==VK_RIGHT||wp==VK_HOME||wp==VK_END){
             bool left=wp==VK_LEFT||wp==VK_HOME;
             if(model.selecting||wp==VK_HOME||wp==VK_END)at=left?0:s.size();
@@ -393,9 +416,14 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
 }
 static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     if(msg==WM_TIMER&&wp==141){KillTimer(w,141);repaint();return true;}
+    if(msg==WM_TIMER&&wp==142){
+        KillTimer(w,142);
+        if(model.chatDebounce&&model.chatFinding()){model.chatBrowse();repaint();}
+        return true;
+    }
     if(msg==WM_SETCURSOR&&LOWORD(lp)==HTCLIENT){
         if(model.dragging){SetCursor(LoadCursor(nullptr,IDC_SIZEWE));return true;}
-        if(surface.hover=="query"||surface.hover=="appFilter"||surface.hover=="ask/input"||surface.hover.starts_with("cfg/field")){SetCursor(LoadCursor(nullptr,IDC_IBEAM));return true;}
+        if(surface.hover=="query"||surface.hover=="appFilter"||surface.hover=="ask/input"||surface.hover=="ask/find"||surface.hover.starts_with("cfg/field")){SetCursor(LoadCursor(nullptr,IDC_IBEAM));return true;}
         if(!surface.hover.empty()&&surface.hover!="cfg/dismiss"&&surface.hover!="ask/inert"&&!surface.hover.starts_with("video")){
             SetCursor(LoadCursor(nullptr,IDC_HAND));return true;
         }
@@ -445,7 +473,7 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};ScreenToClient(w,&p);
             auto pt=surface.point(p.x,p.y);
             if(pt.x>=model.chatLeft&&pt.x<model.chatLeft+458&&pt.y>=model.chatTop&&pt.y<model.chatBottom){
-                scrollAsk(direction*58);
+                scrollAsk(direction*std::max(1,58*std::abs(int(GET_WHEEL_DELTA_WPARAM(wp)))/WHEEL_DELTA));
                 repaint();return true;
             }
         }
@@ -568,8 +596,8 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
                     positionAskCaret(edit,x-h.r.left,y-h.r.top-10+edit.offset);
                 imePosition(w);
             }
-            if(model.editingSearch()&&id=="query"){
-                auto& value=model.query;
+            if((model.editingSearch()&&id=="query")||(model.chatFinding()&&id=="ask/find")){
+                auto& value=model.chatFinding()?model.chatFind:model.query;
                 if(!value.empty()&&surface.dc){
                     size_t offset=0;
                     for(auto& h:surface.hits)if(h.id==id){

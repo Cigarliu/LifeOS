@@ -76,7 +76,7 @@ static void parity(){
         auto save=v;
         v.chatOpen=true;v.chatState="done";v.chatStart=-999;
         v.providerLoaded=true;v.historyTools=true;v.configuredModel=L"验收示例";
-        v.chatIndex=v.chatCursor=0;
+        v.chatIndex=0;
         Model::AskTurn turn;
         turn.done=true;turn.searched=true;turn.searches=2;turn.at=center;turn.keyword=L"航拍";turn.pick=0;
         turn.q=L"刚才我看了哪些航拍资料？";
@@ -99,9 +99,9 @@ static void parity(){
         ensure(sourceRow("ask/ref0")>0&&sourceRow("ask/ref1")>sourceRow("ask/ref0"),"both inline sources resolved on distinct lines");
         t->activity={L"沿时间轴查找  ·  3 个时刻  ·  8 ms",L"查看历史画面  ·  2 张  ·  54 ms",L"放大画面细节  ·  1 张  ·  19 ms"};
         t->views={{0,center,false,{0,center,0,0,1,1}},{1,center+2000,false,{1,center+2000,0,0,1,1}},{0,center,true,{0,center,.24f,.58f,.52f,.79f}}};
-        v.chatTrace=true;snap("ask-visual-trace");
+        t->expanded=true;snap("ask-visual-trace");
         ensure(sourceRow("ask/ref0")>0&&std::any_of(surface.hits.begin(),surface.hits.end(),[](auto& h){return h.id=="ask/seen/2";}),"verified visual trace links");
-        t->views.clear();t->activity.clear();v.chatTrace=false;
+        t->views.clear();t->activity.clear();t->expanded=false;
         displays[0].frontAt=center;
         t->q=L"把刚才浏览器的画面调出来";t->reveal=0;
         t->answer=L"已提交《**山脊之上**》的定位请求。";t->anchors.clear();
@@ -113,9 +113,10 @@ static void parity(){
         t->refs.clear();t->searched=false;
         snap("ask-code");
         ensure(std::any_of(surface.hits.begin(),surface.hits.end(),[](auto& h){return h.id.starts_with("ask/code/");}),"copyable code block");
-        auto duplicate=v.chats.front();v.chats.resize(10,duplicate);v.chatPop="history";v.chatMenuScroll=0;
+        for(int i=0;i<15;++i)v.chatTitles.push_back({100+i,center,center-i*60000,t->q,false});
+        v.chatPop="history";v.chatMenuScroll=0;
         surface.native();v.chatMenuScroll=v.chatMenuLimit;snap("ask-long-history");
-        ensure(std::any_of(surface.hits.begin(),surface.hits.end(),[](auto& h){return h.id=="ask/history/0";}),"earliest conversation reachable");
+        ensure(std::any_of(surface.hits.begin(),surface.hits.end(),[](auto& h){return h.id=="ask/history/14";}),"earliest conversation reachable");
         v=std::move(save);
     }
     v.lane=1;shot("secondary");

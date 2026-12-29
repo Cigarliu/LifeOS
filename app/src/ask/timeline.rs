@@ -19,6 +19,21 @@ impl Frame {
     }
 }
 
+pub(super) fn clip(db: &Archive, t: i64, mut stop: i64, hi: i64) -> Res<i64> {
+    // Don't carry a held picture through an interruption,
+    // even if a legacy frame has an untrimmed end time.
+    const BREAKS: &str = "SELECT a,COALESCE(b,?3) FROM breaks
+                        WHERE a=(SELECT max(a) FROM breaks WHERE a<=?1)
+                        OR a=(SELECT min(a) FROM breaks WHERE a>?1 AND a<?2 AND (b IS NULL OR b>a))";
+    db.db.query(BREAKS, &[t, stop, hi], |b| {
+        if b.n(1) > b.n(0) && b.n(1) > t {
+            stop = stop.min(b.n(0));
+        }
+        Ok(())
+    })?;
+    Ok(stop)
+}
+
 struct Probe<'a> {
     db: &'a Archive,
     lo: i64,
@@ -90,17 +105,7 @@ impl Probe<'_> {
                         if start >= stop {
                             return Ok(());
                         }
-                        // Don't carry a held picture through an interruption,
-                        // even if a legacy frame has an untrimmed end time.
-                        const BREAKS: &str = "SELECT a,COALESCE(b,?3) FROM breaks
-                        WHERE a=(SELECT max(a) FROM breaks WHERE a<=?1)
-                        OR a=(SELECT min(a) FROM breaks WHERE a>?1 AND a<?2 AND (b IS NULL OR b>a))";
-                        self.db.db.query(BREAKS, &[t, stop, self.hi], |b| {
-                            if b.n(1) > b.n(0) && b.n(1) > t {
-                                stop = stop.min(b.n(0));
-                            }
-                            Ok(())
-                        })?;
+                        stop = clip(self.db, t, stop, self.hi)?;
                         if start >= stop {
                             return Ok(());
                         }
@@ -214,9 +219,8 @@ impl SampleTimeline {
         if stopped() {
             return Err("已停止浏览".into());
         }
-        if search.calls.fetch_add(1, Ordering::Relaxed) >= 8 {
-            return Err("已达到本轮检索上限".into());
-        }
+        search.take_lookup()?;
+        let limit = search.discovery.limit();
         let fields = args.as_object().ok_or("请检查时间参数")?;
         if fields.iter().any(|(key, v)| match key.as_str() {
             "strategy" => !matches!(
@@ -298,7 +302,7 @@ impl SampleTimeline {
                     && r["app"] == title
             }) {
                 i + 1
-            } else if refs.len() < LIMIT {
+            } else if refs.len() < limit {
                 refs.push(json!({"start":row.t,"at":at,"lane":row.lane,"app":title,
                     "sampled":true,"text":"","keyword":"","marks":[]}));
                 refs.len()
@@ -313,19 +317,19 @@ impl SampleTimeline {
             }
             items.push(item);
         }
-        if items.is_empty() && refs.len() >= LIMIT {
+        if items.is_empty() && refs.len() >= limit {
             return Err("来源已满，请使用现有来源".into());
         }
         search.completed.fetch_add(1, Ordering::Relaxed);
         Ok(
             json!({"strategy":strategy,"from":lo,"until":hi,"items":items,
-            "remaining":LIMIT-refs.len(),"partial":probe.partial,"resume":probe.resume}),
+            "remaining":limit-refs.len(),"partial":probe.partial,"resume":probe.resume}),
         )
     }
 }
 
 #[async_trait::async_trait]
-impl AgentTool for SampleTimeline {
+impl HostTool for SampleTimeline {
     fn name(&self) -> &str {
         "sample_timeline"
     }
@@ -343,11 +347,11 @@ impl AgentTool for SampleTimeline {
             "at":{"type":"integer"},"from":{"type":"integer"},"until":{"type":"integer"}
         },"additionalProperties":false})
     }
-    async fn execute(&self, args: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
+    async fn execute(&self, args: Value, ctx: HostContext) -> Result<HostResult, HostError> {
         let result = self
             .sample(&args, || ctx.cancel.is_cancelled())
             .map_err(|e| {
-                ToolError::Failed(match e.as_str() {
+                HostError(match e.as_str() {
                     "已达到本轮检索上限"
                     | "来源已满，请使用现有来源"
                     | "屏幕超出授权范围"
@@ -355,12 +359,7 @@ impl AgentTool for SampleTimeline {
                     _ => "无法探索，请检查时间和授权范围".into(),
                 })
             })?;
-        Ok(ToolResult {
-            content: vec![Content::Text {
-                text: result.to_string(),
-            }],
-            details: json!({"hits":result["items"].as_array().map(Vec::len)}),
-        })
+        Ok(HostResult::rows(result))
     }
 }
 
@@ -426,6 +425,7 @@ mod tests {
                     lane,
                     focus: Some(433),
                 },
+                discovery: Default::default(),
                 calls: Default::default(),
                 completed: Default::default(),
                 ids: Default::default(),
@@ -591,16 +591,16 @@ mod tests {
             .lookup(&json!({"keyword":"private-ocr"}), || false)
             .unwrap();
         assert_eq!(original[0]["id"], 1);
-        for t in 401..401 + LIMIT as i64 {
+        for t in 401..401 + tool.0.discovery.limit() as i64 {
             let row = tool.sample(&json!({"at":t,"count":3}), || false);
-            if tool.0.calls.load(Ordering::Relaxed) > 8 {
+            if tool.0.calls.load(Ordering::Relaxed) > tool.0.discovery.calls() {
                 assert!(row.is_err());
                 break;
             }
             assert!(row.is_ok());
         }
         let refs = tool.0.ids.lock().unwrap();
-        assert!(refs.len() <= LIMIT);
+        assert!(refs.len() <= tool.0.discovery.limit());
         assert_eq!(refs[0]["keyword"], "private-ocr");
     }
 

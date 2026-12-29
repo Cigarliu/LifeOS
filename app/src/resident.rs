@@ -90,6 +90,12 @@ extern "C" fn message(ptr: *const i8) {
         return;
     }
     if let Ok(mut v) = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(ptr) }.to_bytes()) {
+        if v["cmd"] == "askInput" {
+            if !crate::ask::interrupt(&v, ask_epoch().load(Ordering::Acquire)) {
+                post(json!({"type":"askRejected","id":v["id"],"q":v["q"]}));
+            }
+            return;
+        }
         if v["cmd"] == "visualDecision" {
             crate::ask::visual_decision(ask_epoch().load(Ordering::Acquire), &v);
             return;
@@ -103,8 +109,6 @@ extern "C" fn message(ptr: *const i8) {
             Some(
                 "ask"
                     | "cancelAsk"
-                    | "show"
-                    | "hide"
                     | "lock"
                     | "exit"
                     | "erase"
@@ -113,11 +117,18 @@ extern "C" fn message(ptr: *const i8) {
                     | "privacy"
                     | "modelSave"
             )
-        ) {
-            if v["cmd"] != "ask" || v["consent"] != true {
+        ) || (v["cmd"] == "chatStore"
+            && matches!(
+                v["op"].as_str(),
+                Some("delete" | "clear" | "forget" | "clearMemories")
+            ))
+        {
+            let generation = ask_epoch().fetch_add(1, Ordering::AcqRel) + 1;
+            if v["cmd"] != "ask" {
+                crate::ask::reset();
+            } else if v["consent"] != true {
                 crate::ask::revoke();
             }
-            let generation = ask_epoch().fetch_add(1, Ordering::AcqRel) + 1;
             if v["cmd"] == "cancelAsk" {
                 return;
             }
@@ -586,6 +597,17 @@ impl State {
                     post(json!({"type":"privacy","excluded":crate::privacy::rules()?}));
                 }
             }
+            "chatStore" if !self.locked && (self.shown || v["op"] == "draft") => {
+                if self.path.to_str() != Some(":memory:") {
+                    let page = PAGE.load(Ordering::Acquire) as u32;
+                    crate::ask::store(
+                        &self.path,
+                        v.clone(),
+                        ask_epoch().load(Ordering::Acquire),
+                        move |r| post_to(r, page),
+                    );
+                }
+            }
             _ if !self.shown || self.locked => {}
             "modelConfig" | "modelSave" | "modelList" | "modelTest" => {
                 let page = PAGE.load(Ordering::Acquire) as u32;
@@ -599,7 +621,6 @@ impl State {
                 }
             }
             "ask" => {
-                let page = PAGE.load(Ordering::Acquire) as u32;
                 if self.path.to_str() == Some(":memory:") {
                     return Ok(());
                 }
@@ -609,7 +630,7 @@ impl State {
                     v.clone(),
                     now(),
                     ask_epoch().clone(),
-                    move |r| post_to(r, page),
+                    post,
                 ) {
                     post(json!({"type":"ask","state":"error","id":id,"text":e}));
                 }
@@ -704,7 +725,9 @@ impl State {
                 self.idx.collect(&self.db)?;
                 self.idx.reset();
                 post(json!({"type":"move","busy":true}));
-                let result = storage::relocate(&self.root, &mut self.path, &mut self.db, &dir);
+                let result = crate::ask::with_archive(|| {
+                    storage::relocate(&self.root, &mut self.path, &mut self.db, &dir)
+                });
                 let note = match result {
                     Ok(true) => "已迁移并验证本地历史".to_owned(),
                     Ok(false) => "已切换至新库，原文件未能移除，请检查旧目录".to_owned(),
@@ -745,7 +768,7 @@ impl State {
                 let all = v["all"].as_bool().ok_or("缺少删除范围")?;
                 self.replay = None;
                 self.idx.reset();
-                self.db.erase(if all { 0 } else { now() - 900000 })?;
+                crate::ask::with_archive(|| self.db.erase(if all { 0 } else { now() - 900000 }))?;
                 self.timeline()?;
                 post(json!({"message":"已删除指定范围内的历史"}))
             }

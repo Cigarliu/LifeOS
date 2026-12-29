@@ -10,6 +10,8 @@ mod border;
 mod budget;
 #[cfg(windows)]
 mod capture;
+#[cfg(any(windows, test))]
+mod chat_store;
 #[cfg(all(windows, feature = "acceptance"))]
 mod coverage;
 #[cfg(any(windows, test))]
@@ -54,7 +56,19 @@ fn main() {
         std::process::exit(if ok { 0 } else { 2 });
     }
     #[cfg(all(windows, feature = "acceptance"))]
-    if mode.as_deref() == Some(std::ffi::OsStr::new("--measure")) {
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--agent-check")) {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            std::process::exit(2)
+        };
+        let root = std::path::PathBuf::from(local)
+            .join("LifeOS")
+            .join("Rewind");
+        std::process::exit(if ask::field::check(&root).is_ok() {
+            0
+        } else {
+            2
+        });
+    } else if mode.as_deref() == Some(std::ffi::OsStr::new("--measure")) {
         std::process::exit(resident::measure(false));
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--background")) {
         extern "C" {

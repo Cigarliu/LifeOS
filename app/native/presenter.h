@@ -39,8 +39,7 @@ struct ThumbnailWindow {
         }else{
             if(model.hoverTime>=0)include(model.hoverLane,model.hoverTime);
             if(model.chatOpen&&!model.large&&model.sheet=="-"&&model.turn()){
-                if(model.chatTrace)for(auto& frame:model.turn()->views)include(frame.lane,frame.at);
-                for(auto& ref:model.turn()->refs)include(ref.lane,ref.t);
+                for(const auto& item:model.chatThumbs)include(item.first,item.second);
             }
         }
         if(count==next.count&&keys==next.keys)return;

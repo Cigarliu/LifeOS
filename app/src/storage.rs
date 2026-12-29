@@ -136,6 +136,7 @@ pub fn relocate(root: &Path, current: &mut PathBuf, db: &mut Archive, dir: &Path
                 return Err("历史记录数量不一致".into());
             }
         }
+        crate::chat_store::verify_copy(&db.db, &copy.db)?;
         // One synchronous transaction selects the new archive on next startup.
         config(root)?.put(
             "INSERT OR REPLACE INTO location(id,path) VALUES(1,?)",
@@ -192,6 +193,8 @@ mod tests {
     }
     #[test]
     fn migrate_wal_unicode_nonoverwrite_rollback_and_restart() {
+        use crate::chat_store;
+        use serde_json::json;
         let root = std::env::temp_dir().join(format!("LifeOS-test-{}", std::process::id()));
         let out = root.join("历史 1 'backup'");
         fs::create_dir(&root).unwrap();
@@ -215,6 +218,13 @@ mod tests {
         .unwrap();
         a.annotate(0, 100, "search me").unwrap();
         a.star(0, 140, true).unwrap();
+        chat_store::append(
+            &path,
+            &json!({"cid":5,"mid":6,"q":"检索","issued":6}),
+            &json!({"state":"done","text":"找到","refs":[{"lane":0,"start":100,"at":140,"app":"Test"}]}),
+        ).unwrap();
+        chat_store::handle(&path, &json!({"op":"draft","cid":5,"draft":"继续"})).unwrap();
+        chat_store::handle(&path, &json!({"op":"remember","text":"偏好"})).unwrap();
         Retention::new(14, 8).unwrap().save(&a).unwrap();
         let target = out.join("history.db");
         fs::write(&target, b"existing").unwrap();
@@ -229,6 +239,10 @@ mod tests {
         assert!(!root.join("history.db").exists());
         drop(a);
         let mut reopened = Archive::open(&resolve(&root).unwrap()).unwrap();
+        let restored = chat_store::handle(&path, &json!({"op":"load"})).unwrap();
+        assert_eq!(restored["draft"], "继续");
+        assert_eq!(restored["turns"][0]["refs"][0]["at"], 140);
+        assert_eq!(chat_store::recall(&path, "").unwrap(), ["偏好"]);
         assert_eq!(reopened.stars().unwrap(), vec![(0, 140)]);
         assert_eq!(Retention::read(&reopened).unwrap().days, 14);
         assert_eq!(

@@ -266,7 +266,7 @@ void send(const string& cmd){
 void dismiss(int choice=0,bool reuse=true){
     if(!open){if(!reuse)releaseGraphics();return;}
     const bool initial=welcoming;
-    model.forgetAsk();
+    if(locked)model.forgetAsk();else model.suspendAsk();
     const bool retain=reuse&&entered&&!initial&&!locked&&!rebuilds&&model.timelineReady&&!changingArchive;
     welcoming=false;open=false;entered=false;changingArchive=false;++generation;
     endListen();gate.settle(GetTickCount64());

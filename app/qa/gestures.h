@@ -332,23 +332,60 @@ static void exerciseControls(){
     }
     x.setDraft(L"再说一次");act("ask/send");
     {
-        auto data=payload();auto context=Json{data.get()}["context"];
-        test(context.size()==1&&context[0]["q"].str()=="你好"&&context[0]["answer"].str()=="嗨 [1]"&&
-            context[0]["base"].str()=="https://example.invalid/v1"&&context[0]["model"].str()=="test"&&
-            context[0]["tools"].boolean()&&context[0]["scope"].str()=="today"&&context[0]["lane"].num()==2&&
-            context[0]["issued"].num()>0,"authorized question and answer context");
+        auto data=payload();auto wire=Json{data.get()};
+        test(wire["cid"].num()>0&&wire["mid"].num()==x.chatId&&wire["issued"].num()==x.chatId&&
+             wire["cid"].num()==x.chatCid&&!wire["context"].ptr&&wire["q"].str()=="再说一次",
+             "stable conversation key, no client reconstruction of prior messages");
     }
     askReply(x.chatId,R"("state":"done","text":"二","searched":false)");
     for(int i=3;i<=5;++i){
         x.setDraft(std::to_wstring(i));act("ask/send");
         if(i==5){
-            auto data=payload();auto context=Json{data.get()}["context"];
-            test(context.size()==3&&context[0]["answer"].str()=="二"&&context[2]["q"].str()=="4","latest three turns ordered");
+            auto data=payload();
+            test(x.chats[x.chatIndex].size()==5&&!Json{data.get()}["context"].ptr,
+                 "transcript spans more than three turns and stays local");
         }
         askReply(x.chatId,R"("state":"done","text":"回答","searched":false)");
     }
+    {
+        auto original=x;
+        const auto& prior=original.chats[0];
+        auto prefix="ask/at/"+to_string(prior[2].mid)+"/";
+        act(prefix+"trace");
+        test(x.chats[0][2].expanded&&!x.turn()->expanded,"an earlier disclosure is independent");
+        act(prefix+"follow");
+        test(x.chats[0][2].follow&&!x.turn()->follow,"follow operates on the clicked message");
+        act(prefix+"edit");test(x.chatEdit==prior[2].mid&&x.chatDraft==L"3","edit selects the original question");
+        act("ask/editCancel");test(!x.chatEdit&&x.chatDraft.empty()&&x.chats[0].size()==5,"cancel edit preserves transcript");
+        act(prefix+"edit");x.setDraft(L"修改后的问题");act("ask/send");
+        auto branch=payload();auto wire=Json{branch.get()};
+        test(x.chatCid!=original.chatCid&&wire["parentCid"].num()==original.chatCid&&
+             wire["parentMid"].num()==prior[1].mid&&wire["q"].str()=="修改后的问题"&&
+             x.chats[0].size()==3&&!wire["context"].ptr,"edit creates a branch before the selected question");
+        test(!wire["image"].boolean()&&x.turn()->views.empty(),"edited question does not inherit image grants");
+        x=original;act(prefix+"retry");auto retry=payload();
+        test(x.asking()&&Json{retry.get()}["parentMid"].num()==prior[1].mid&&x.turn()->q==L"3",
+            "retry earlier answer branches without replaying future content");
+        x=original;x.setDraft(L"下一问");act("ask/send");auto running=x.chatId;
+        x.directTextEnabled=false;x.setDraft(L"补充一下");act("ask/steer");act("ask/queue");
+        test(x.chatDraft==L"补充一下"&&x.chatId==running&&x.asking(),"additional input respects text consent and retains draft");
+        x.directTextEnabled=true;act("ask/steer");
+        askReply(running,R"("state":"working","q":"下一问\n补充一下","partial":"一段")");
+        test(x.chatDraft.empty()&&x.turn()->q==L"下一问\n补充一下"&&x.chatId==running,"accepted correction stays in the ongoing answer");
+        x.setDraft(L"还有一点");act("ask/queue");
+        test(x.asking()&&x.chatId==running&&x.chatDraft.empty(),"follow-up does not spawn a second foreground generation");
+        act("ask/toggle");test(!x.chatOpen&&x.asking(),"hiding the panel leaves the response running");
+        askReply(running,R"("state":"done","text":"答复","contextUsed":1024,"contextMax":8192,"compacted":true,"proposal":"优先简短回答")");
+        act("ask/toggle");
+        test(x.turn()->answer==L"答复"&&x.turn()->budget==8192&&x.turn()->used==1024&&x.turn()->compacted,
+             "closed panel receives completion and context accounting");
+        act("ask/saveProposal");test(!x.turn()->proposal.empty(),"no preference write before explicit review");
+        act("ask/proposal");act("ask/dismiss");test(!x.turn()->proposal.empty(),"dismiss does not accept proposal");
+        act("ask/proposal");act("ask/saveProposal");test(x.turn()->proposal.empty(),"reviewed preference consumed once");
+        x=original;
+    }
     act("ask/setScope2");x.setDraft(L"这周呢？");act("ask/send");
-    test(Json{payload().get()}["context"].size()==0,"time scope isolation");
+    test(Json{payload().get()}["scope"].str()=="week"&&!Json{payload().get()}["context"].ptr,"time scope sent to host");
     askReply(x.chatId,R"("state":"done","text":"没有结果","searched":true,"searches":2)");
     test(x.turn()->searched&&x.turn()->searches==2&&x.turn()->refs.empty()&&x.pos==originalPos,"real search without matching rows");
     act("prefs");act("cfg/open");
@@ -359,7 +396,7 @@ static void exerciseControls(){
     act("cfg/save");
     receiveTest(R"({"type":"modelSaved","base":"https://example.invalid/v1","model":"test","enabled":true,"tools":true})");
     act("esc");x.setDraft(L"继续");act("ask/send");
-    test(Json{payload().get()}["context"].size()==0,"configuration revision isolation even on key-only changes");
+    test(!Json{payload().get()}["context"].ptr,"no UI-side replay after revision");
     act("ask/stop");x.forgetAsk();act("ask/toggle");
     act("ask/suggest0");test(!x.turn()&&!x.chatDraft.empty(),"examples never auto-submit");
     x.setDraft(L"帮我找到「文档」");act("ask/send");
@@ -389,13 +426,14 @@ static void exerciseControls(){
         auto original=x;
         auto submit=[&](){
             x.setDraft(L"把刚才的画面调出来");act("ask/send");
-            auto data=payload();auto context=Json{data.get()}["context"];
-            test(context.size()&&context[context.size()-1]["refs"].size()==2,"pointers for scoped follow-up");
+            auto data=payload();
+            test(Json{data.get()}["cid"].num()==original.chatCid&&x.chats[x.chatIndex].front().refs.size()==2&&
+                !Json{data.get()}["context"].ptr,"follow-up references local session without resending client OCR");
         };
-        submit();x.chatScroll=74;x.chatTrace=true;x.chatTail=false;
+        submit();x.chatScroll=74;x.turn()->expanded=true;x.chatTail=false;
         askReply(x.chatId,R"("state":"working","text":"正在回答","partial":"一段","activity":["查找历史"])");
         askReply(x.chatId,R"("state":"working","text":"正在回答","partial":"一段文字","activity":["查找历史"])");
-        test(x.chatScroll==74&&x.chatTrace&&x.turn()->answer==L"一段文字"&&x.turn()->activity.size()==1,
+        test(x.chatScroll==74&&x.turn()->expanded&&x.turn()->answer==L"一段文字"&&x.turn()->activity.size()==1,
              "stream does not duplicate or steal scroll");
         const auto done="\"state\":\"done\",\"text\":\"定位请求\",\"searched\":true,\"reveal\":1,"
             "\"refs\":[{\"lane\":2,\"at\":"+s(0)+"},{\"lane\":1,\"at\":"+s(600000)+"}],"
@@ -413,8 +451,60 @@ static void exerciseControls(){
     }
     act("ask/ref0");test(x.pos==a+100000,"explicit citation selection seeks");
     act("ask/ref1");test(x.lane==1&&x.pos==a+600000,"cross-display citation");
-    act("ask/follow");act("ask/new");act("ask/task/0");
-    test(x.turn()&&x.turn()->follow,"reopen followed answer");
+    act("ask/follow");test(x.turn()->follow,"follow the selected answer");
+    act("ask/new");act("ask/tasks");
+    receiveTest("{\"type\":\"chatStore\",\"op\":\"list\",\"request\":"+to_string(x.chatList)+
+        R"(,"threads":[{"cid":80,"mid":81,"title":"文档","follow":true}]})");
+    act("ask/task/0");
+    receiveTest("{\"type\":\"chatStore\",\"op\":\"load\",\"request\":"+to_string(x.chatLoad)+
+        R"(,"cid":80,"turns":[{"mid":81,"q":"文档","text":"一条","follow":true}]})");
+    test(x.turn()&&x.turn()->follow&&x.chatCid==80,"reopen followed answer");
+    {
+        const auto store=[&](const string& op,int64_t key,const string& fields){
+            receiveTest("{\"type\":\"chatStore\",\"op\":"+quote(op)+",\"request\":"+to_string(key)+","+fields+"}");
+        };
+        x.setDraft(L"还没发");x.suspendAsk();test(!x.chatOpen&&!x.turn()&&x.chatDraft.empty(),"suspend releases transcript and draft");
+        act("ask/toggle");auto ticket=x.chatLoad;
+        store("load",ticket-1,R"("cid":600,"draft":"过时")");
+        test(x.chatDraft.empty()&&x.chatLoad==ticket,"ignore late restoration from a previous page");
+        store("load",ticket,R"("cid":80,"draft":"还没发","turns":[{"mid":89,"q":"第一步","text":"你好","activity":["接收输入"]}],"more":true)");
+        test(x.turn()&&x.turn()->mid==89&&x.chatDraft==L"还没发"&&x.turn()->activity.size()==1,
+             "reopen restores draft and transcript without sending");
+        x.chatScroll=17;x.chatTail=false;x.chatFetch(80,0,-1);
+        store("load",x.chatLoad,R"("cid":80,"before":89,"turns":[{"mid":87,"q":"一","text":"二"},{"mid":88,"q":"三","text":"四"},{"mid":89,"q":"重复"}])");
+        test(x.chats[0].size()==3&&x.turn()->mid==89&&x.chatScroll==417&&x.chatDraft==L"还没发",
+             "older page prepends without duplicates, preserving the reading anchor and draft");
+        act("ask/history");test(x.chatFinding()&&x.editBuffer().empty(),"history has an independent IME buffer");
+        auto firstTicket=x.chatList;
+        x.editBuffer()=L"工作";x.chatBrowse();
+        store("list",firstTicket,R"("threads":[{"cid":2,"title":"过时"}])");
+        test(x.chatTitles.empty(),"older search cannot replace current results");
+        store("list",x.chatList,R"("threads":[],"more":true,"before":33,"resume":23)");
+        act("ask/more");test(x.chatList>0,"continue a sparse local search across an empty page");
+        store("list",x.chatList,R"("threads":[{"cid":9,"mid":23,"title":"工作日志"}])");
+        act("ask/remove/0");test(x.chatRemove==9&&x.chatTitles.size()==1,"deletion requires confirmation");
+        act("ask/dismiss");test(x.chatDraft==L"还没发"&&x.caret==x.chatDraft.size(),"dismiss search restores composer");
+        act("ask/history");store("list",x.chatList,R"("threads":[{"cid":80,"title":"第一步"}])");
+        act("ask/clear");test(x.chatRemove==-1&&x.turn(),"clear all also requires confirmation");
+        act("ask/clear");store("clear",0,R"("cid":0)");
+        test(!x.turn()&&x.chatDraft.empty()&&x.chatTitles.empty(),"confirmed clear invalidates in-memory content");
+        x.suspendAsk();act("ask/toggle");
+        store("load",x.chatLoad,R"("cid":99,"active":{"state":"working","id":100,"q":"待续","partial":"正在处理"})");
+        test(x.asking()&&x.turn()&&x.turn()->answer==L"正在处理","reattach an in-flight turn after reopening");
+        askReply(100,R"("state":"done","text":"已完成")");
+        test(x.turn()->done&&x.turn()->answer==L"已完成","resume accepts completion without duplicates");
+        for(int i=0;i<66;++i){
+            x.setDraft(L"连续问答");act("ask/send");askReply(x.chatId,R"("state":"done","text":"已答复")");
+        }
+        test(x.chats[0].size()==64&&x.chatMore,"live transcript remains bounded and older messages are pageable");
+        auto before=x.chats[0].front().mid;
+        x.chatFetch(x.chatCid,0,-1);
+        store("load",x.chatLoad,"\"cid\":99,\"before\":"+to_string(before)+R"(,"turns":[{"mid":100,"q":"最早","text":"第一条"}])");
+        test(x.chats[0].front().mid==100&&x.chatNewer&&x.chats[0].size()==64,"reverse paging evicts only the opposite edge");
+        auto after=x.turn()->mid;x.chatFetch(x.chatCid,0,1);
+        store("load",x.chatLoad,"\"cid\":99,\"after\":"+to_string(after)+",\"turns\":[{\"mid\":"+to_string(after+1)+",\"q\":\"末尾\",\"text\":\"最后\"}]");
+        test(x.chatMore&&!x.chatNewer&&x.turn()->answer==L"最后"&&x.chats[0].size()==64,"forward paging rejoins newest answer");
+    }
     x.forgetAsk();test(x.chats.empty()&&x.chatDraft.empty(),"clear private session");
     act("prefs");act("cfg/open");
     test(x.sheet=="model"&&!x.provider.loaded,"settings to provider");

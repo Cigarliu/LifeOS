@@ -98,7 +98,7 @@ struct Surface {
    return {left+px/scale,top+py/scale};
  }
  void close(Binding* keep=nullptr){
-   if(windowOwner)KillTimer(windowOwner,141);
+   if(windowOwner){KillTimer(windowOwner,141);KillTimer(windowOwner,142);}
    if(pace)CloseHandle(pace);
    if(playTimer)CloseHandle(playTimer);
    if(dc)dc->SetTarget(nullptr);
@@ -1057,13 +1057,19 @@ struct Surface {
       {"ask/toggle",L"Ask LifeOS · Ctrl + J"},{"ask/history",L"对话与跟进"},{"ask/new",L"新对话"},
       {"ask/help",L"检索与隐私"},{"ask/attach",L"添加画面或文字"},{"ask/detach",L"移除附件"},
       {"ask/scope",L"历史检索范围"},{"ask/stop",L"停止生成"},{"ask/copy",L"复制回答与时间"},
-      {"ask/retry",L"重新提问"},{"ask/send",L"发送问题 · Enter　换行 · Shift + Enter"},
+      {"ask/retry",L"从这里重新提问，保留原对话"},{"ask/edit",L"编辑问题并创建分支"},
+      {"ask/context",L"上下文用量估计"},{"ask/latest",L"返回最新消息"},
+      {"ask/steer",L"补充当前问题 · Enter"},{"ask/queue",L"回答完成后继续 · Ctrl + Enter"},{"ask/send",L"发送问题 · Enter　换行 · Shift + Enter"},
       {"status",L"回溯期间暂停记录，返回桌面后继续"},{"screens",L"切换显示器 · Tab"},
       {"more",L"更多操作"},{"closeView",L"返回桌面 · Esc"},{"previous",L"上一段 · ←"},
       {"play",L"播放回溯 · 空格"},{"next",L"下一段 · →"},{"speed",L"每秒回放的历史时间"},
       {"when",L"跳转时间"},{"star",L"收藏此刻 · F"},{"fit",L"放大画面 · 双击"},
       {"out",L"缩小时间轴"},{"scale",L"时间轴可见跨度"},{"in",L"放大时间轴"}};
-   const auto it=tips.find(hover);
+   auto lookup=hover;
+   if(hover.starts_with("ask/at/")){
+      auto slash=hover.find('/',7);if(slash!=string::npos)lookup="ask/"+hover.substr(slash+1);
+   }
+   const auto it=tips.find(lookup);
    if(model.sheet!="-"||model.large||!model.pressed.empty()||it==tips.end()||
       (!model.chatPop.empty()&&hover.starts_with("ask/"))){
       if(!tipId.empty()){tipId.clear();KillTimer(windowOwner,141);}
@@ -1192,4 +1198,4 @@ struct Surface {
  }
 };
 static Surface surface;
-static wstring renderedAskCode(size_t index){return surface.askCodeText(index);}
+static wstring renderedAskCode(const Model::AskTurn& t,size_t index){return surface.askCodeText(t,index);}

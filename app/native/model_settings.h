@@ -3,7 +3,7 @@ void Model::loadProvider(){
     send(modelCommand("modelConfig"));
 }
 void Model::providerFocus(int field){
-    if(field<0||field>=6||(field==5)!=provider.soulPage||!provider.loaded||provider.saving)return;
+    if(field<0||field>=7||(field==5)!=provider.soulPage||(field==6)!=provider.memoryPage||!provider.loaded||provider.saving)return;
     provider.field=field;provider.popup.clear();provider.showKey=false;
     caret=provider.input[field].size();selecting=false;pendingHigh=0;composition.clear();
     focus="cfg/field"+std::to_string(field);
@@ -44,7 +44,7 @@ void Model::providerMessage(const Json& j){
         if(kind=="modelSaved"||base!=configuredBase||name!=configuredModel||
             historyTools!=tools||visionEnabled!=vision||!providerLoaded)++configRevision;
         providerLoaded=true;providerReadFailed=false;
-        visionEnabled=vision;historyTools=tools;
+        visionEnabled=vision;historyTools=tools;directTextEnabled=enabled&&!j["confirmText"].boolean(true);
         configuredBase=std::move(base);configuredModel=std::move(name);
         if(chatState=="setup"&&!needsModel())chatState.clear();
         if(!visionEnabled)chatImage=false;
@@ -54,7 +54,7 @@ void Model::providerMessage(const Json& j){
         c.input[0]=wide(j["base"].str());c.input[2]=wide(j["model"].str());c.input[5]=wide(j["soul"].str());
         c.input[3]=std::to_wstring(j["context"].num(32768));c.input[4]=std::to_wstring(j["output"].num(2048));
         c.hasKey=j["hasKey"].boolean();c.enabled=j["enabled"].boolean();
-        c.confirmText=j["confirmText"].boolean(true);
+        c.confirmText=j["confirmText"].boolean(true);c.memories=j["memories"].boolean();c.summarize=j["summarize"].boolean();
         c.env=j["env"].boolean();c.tools=j["tools"].boolean(true);
         c.vision=j["vision"].boolean();c.thinking=j["thinking"].boolean();
         for(int n=0;n<6;++n)if(j["effort"].str()==efforts[n])c.effort=n;
@@ -86,6 +86,24 @@ void Model::providerMessage(const Json& j){
         c.note(msg.empty()?(ok?L"连接成功":L"连接失败"):msg,!ok);
     }
 }
+bool Model::memoryMessage(const Json& j){
+    auto op=j["op"].str();
+    if(op!="memories"&&op!="forget"&&op!="remember"&&op!="clearMemories")return false;
+    auto& c=provider;
+    if(sheet!="model"||!c.memoryPage){
+        if(op=="remember")tell(j["error"].str().empty()?L"偏好已保存在本机":wide(j["error"].str()));
+        return true;
+    }
+    c.memoryBusy=false;
+    if(!j["error"].str().empty()){c.note(wide(j["error"].str()),true);repaint();return true;}
+    c.notes.clear();
+    for(auto row:j["memories"].list())c.notes.emplace_back(row["id"].num(),wide(row["text"].str()));
+    if(op!="memories"){
+        c.input[6].clear();c.field=-1;c.memoEdit=0;c.memoPage=0;
+        c.note(op=="remember"?L"已保存到本机":L"已从本机移除");
+    }
+    c.memoPage=std::min(c.memoPage,c.notes.empty()?size_t(0):(c.notes.size()-1)/5);repaint();return true;
+}
 void Model::providerAction(const string& action){
     auto& c=provider;
     if(action=="open"&&sheet=="settings"){
@@ -95,6 +113,43 @@ void Model::providerAction(const string& action){
         return;
     }
     if(sheet!="model"||c.saving)return;
+    if(action=="memory"&&!c.memoryPage&&!c.soulPage&&c.loaded&&c.pending.empty()&&c.popup.empty()){
+        c.memoryPage=c.memoryBusy=true;c.field=-1;c.showKey=false;c.memoPage=0;
+        composition.clear();selecting=false;c.note({});chatStore("memories");return;
+    }
+    if(c.memoryPage){
+        auto confirm=std::exchange(c.memoConfirm,int64_t(0));
+        if(action=="esc"||action=="cancel"||action=="memoBack"){
+            c.memoryPage=false;c.field=-1;composition.clear();selecting=false;pendingHigh=0;
+            c.notes.clear();c.memoEdit=0;c.input[6].clear();focus="cfg/memory";
+            c.note(L"访问权限和摘要设置在保存模型后生效。");return;
+        }
+        if(action=="memoToggle"&&c.tools){c.memories=!c.memories;c.memoryChosen=c.memories;return;}
+        if(action=="memoSummary"){c.summarize=!c.summarize;c.summaryChosen=c.summarize;return;}
+        if(c.memoryBusy)return;
+        if(action=="field6"){providerFocus(6);return;}
+        if(action=="memoSave"){
+            if(!composition.empty()||c.input[6].find_first_not_of(L" \r\n\t")==wstring::npos)return;
+            if(c.input[6].size()>512){c.note(L"最多可输入 512 个字符",true);return;}
+            c.memoryBusy=true;chatStore("remember","\"id\":"+std::to_string(c.memoEdit)+",\"text\":"+quote(utf(c.input[6])));return;
+        }
+        c.field=-1;selecting=false;composition.clear();
+        if(action=="memoPrev"&&c.memoPage>0)--c.memoPage;
+        if(action=="memoNext"&&(c.memoPage+1)*5<c.notes.size())++c.memoPage;
+        if(action=="memoReset"){c.input[6].clear();c.memoEdit=0;}
+        if(action=="memoClear"){
+            if(confirm!=-1){c.memoConfirm=-1;return;}
+            c.memoryBusy=true;chatStore("clearMemories");return;
+        }
+        if(action.starts_with("memoItem")||action.starts_with("memoDrop")){
+            auto n=itemIndex(action,8);if(n<0||size_t(n)>=c.notes.size())return;
+            auto& [id,body]=c.notes[n];
+            if(action.starts_with("memoItem")){c.input[6]=body;c.memoEdit=id;providerFocus(6);}
+            else if(confirm!=id)c.memoConfirm=id;
+            else{c.memoryBusy=true;chatStore("forget","\"id\":"+std::to_string(id));}
+        }
+        return;
+    }
     if(c.soulPage){
         if(action=="field5"){providerFocus(5);return;}
         if(action=="soulReset"){
@@ -179,6 +234,8 @@ void Model::providerAction(const string& action){
             ",\"context\":"+std::to_string(context)+",\"output\":"+std::to_string(output)+
             ",\"key\":"+quote(utf(c.input[1]));
         if(action=="save"){
+            args+=",\"memories\":"+string(tf(c.memories))+",\"memoryChosen\":"+tf(c.memoryChosen)+
+                ",\"summarize\":"+tf(c.summarize)+",\"summaryChosen\":"+tf(c.summaryChosen);
             args+=",\"visual\":"+quote(visualModes[c.visual])+",\"quality\":"+quote(qualityModes[c.quality]);
             if(c.visual==2&&c.alwaysChosen&&c.tools&&c.vision)args+=",\"alwaysChosen\":true";
             args+=",\"soul\":"+quote(utf(c.input[5]))+",\"soulEdited\":"+tf(c.soulEdited);

@@ -1,0 +1,329 @@
+// Local SSE fixtures exercise the real yoagent loop. The stub chooses tool
+// calls, so this validates capabilities and isolation, not model accuracy.
+fn add_discovery_frame(f: &mut Fixture, lane: i64, t: i64, name: &str, text: &str) {
+    let app = f.1.label(name.into(), String::new).unwrap();
+    f.1.store(
+        &Sample {
+            m: lane,
+            t,
+            until: t + 50,
+            app,
+            size: (128, 96),
+            hevc: false,
+        },
+        t,
+        None,
+        &[1],
+    )
+    .unwrap();
+    if !text.is_empty() {
+        f.1.annotate(lane, t, text).unwrap();
+    }
+}
+
+#[test]
+fn follow_up_can_reject_a_false_lead_discover_an_alias_and_cite_fresh_evidence() {
+    let mut f = fixture();
+    add_discovery_frame(&mut f, 0, 3300, "Mirage Atlas", "图层切换");
+    add_discovery_frame(&mut f, 0, 3500, "Meteor Arcade", "游戏界面");
+    add_discovery_frame(&mut f, 1, 3600, "SecretApp", "private");
+    add_discovery_frame(&mut f, 0, 4500, "OutsideApp", "private");
+    let (ep, server) = provider(
+        true,
+        vec![
+            call("miss", "search_history", json!({"keyword":"MA"})),
+            call("apps", "list_apps", json!({})),
+            call(
+                "retry",
+                "search_history",
+                json!({"keywords":["layers","图层","图层切换"],"app":"Mirage Atlas"}),
+            ),
+            reply("切换了图层【来源:1】"),
+        ],
+    );
+    let prior = json!({"q":"MA 里刚做了什么？","answer":"指游戏吗？","scope":"all","lane":0,"issued":3000,
+        "base":ep.profile.base,"model":ep.profile.model,"tools":true,"vision":false,
+        "refs":[{"at":3500,"lane":0,"text":"old-ocr"}]});
+    let args = json!({"q":"不是游戏，是画图的那个","consent":true,"scope":"all","lane":0,"context":[prior]});
+    f.0.scope = Scope::new(&args, 3999).unwrap();
+    let out = run(&f.0, Some(ep), &args, |_| {}).unwrap();
+    let requests = server.join().unwrap();
+    let first = requests[0]["messages"].to_string();
+    assert!(first.contains("MA 里") && first.contains("指游戏吗") && first.contains("画图"));
+    assert!(!first.contains("old-ocr") && !first.contains("Mirage Atlas"));
+    assert!(requests[1].to_string().contains("no_literal_match"));
+    let apps = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(apps.contains("Mirage Atlas") && apps.contains("Meteor Arcade"));
+    assert!(!apps.contains("图层切换") && !apps.contains("ZX42 visible"));
+    for req in &requests {
+        let wire = req.to_string();
+        assert!(!wire.contains("SecretApp") && !wire.contains("OutsideApp"));
+        assert!(!wire.contains("image_url") && !wire.contains("recall_memory"));
+    }
+    assert_eq!(out["searches"], 3);
+    assert_eq!(out["refs"][0]["at"], 3300);
+    assert_eq!(out["refs"][0]["app"], "Mirage Atlas");
+    assert_eq!(f.0.ids.lock().unwrap().len(), 1);
+    f.close()
+}
+
+#[test]
+fn discovery_is_bounded_interleaved_and_revocable() {
+    let mut f = fixture();
+    let access = discovery::Access::new(1, None);
+    assert_eq!(access.limit(), 6);
+    assert_eq!(discovery::Access::new(u32::MAX, None).limit(), LIMIT);
+    f.0.discovery = access;
+    add_discovery_frame(&mut f, 0, 3200, "Atlas", "稀有词");
+    for i in 0..8 {
+        add_discovery_frame(&mut f, 0, 3300 + i * 70, "Atlas", &format!("常见词 {i}"));
+    }
+    let bad = [
+        json!({"keywords":[]}),
+        json!({"keywords":["a"," "]}),
+        json!({"keywords":[0]}),
+        json!({"keywords":["x","y","z","a","b","c","d"]}),
+        json!({"keyword":"","keywords":["x"]}),
+        json!({"keywords":["x"],"screen":2}),
+    ];
+    for args in bad {
+        assert!(f.0.discover(&args, || false).is_err());
+    }
+    let args = json!({"keywords":["常见词","稀有词"]});
+    assert!(f.0.discover(&args, || true).is_err());
+    assert!(f.0.ids.lock().unwrap().is_empty());
+    let page = f.0.discover(&args, || false).unwrap();
+    assert_eq!(page["items"][1]["at"], 3200);
+    assert_eq!(page["partial"], true);
+    assert_eq!(page["remaining"], 0);
+    assert!(f.0.discover(&args, || false).is_err());
+    f.0.epoch.store(1, Ordering::Release);
+    assert!(f.0.discover(&args, || false).is_err());
+    assert_eq!(f.0.ids.lock().unwrap().len(), 6);
+    f.close()
+}
+
+#[test]
+fn memory_is_opt_in_filtered_and_only_proposed() {
+    let mut f = fixture();
+    f.0.discovery = discovery::Access::new(
+        32_000,
+        Some(vec!["Map 指图层工具".into(), "unrelated-preference".into()]),
+    );
+    let (mut ep, server) = provider(
+        true,
+        vec![
+            call("find", "recall_memory", json!({"keyword":"map"})),
+            call("propose", "remember", json!({"text":"默认使用毫米"})),
+            call("overwrite", "remember", json!({"text":"替换内容"})),
+            call("read", "recall_memory", json!({"keyword":"毫米"})),
+            reply("请确认提案。"),
+        ],
+    );
+    ep.profile.memories = true;
+    let out = run(
+        &f.0,
+        Some(ep),
+        &json!({"q":"请记住这里用毫米","consent":true}),
+        |_| {},
+    )
+    .unwrap();
+    let requests = server.join().unwrap();
+    assert!(!requests[0].to_string().contains("Map 指图层工具"));
+    assert!(requests[1].to_string().contains("Map 指图层工具"));
+    assert!(requests[2]
+        .to_string()
+        .contains("requires_user_confirmation"));
+    assert!(requests[3].to_string().contains("每次仅可提交"));
+    let last = requests[4]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(!last.contains("默认使用毫米"));
+    assert!(requests
+        .iter()
+        .all(|r| !r.to_string().contains("unrelated-preference")));
+    assert_eq!(f.0.discovery.proposal().as_deref(), Some("默认使用毫米"));
+    assert_eq!(out["searches"], 0);
+    assert!(f.0.ids.lock().unwrap().is_empty());
+    f.close()
+}
+
+#[test]
+fn app_discovery_excludes_gaps_other_screens_and_raw_text() {
+    let mut f = fixture();
+    add_discovery_frame(&mut f, 0, 3300, "Unindexed", "");
+    add_discovery_frame(&mut f, 1, 3300, "OtherScreen", "do not expose");
+    for bad in [
+        json!({"screen":2}),
+        json!({"from":4000}),
+        json!({"path":"/"}),
+        json!({"until":"x"}),
+    ] {
+        assert!(f.0.list_apps(&bad, || false).is_err());
+    }
+    let apps = f.0.list_apps(&json!({"from":2150}), || false).unwrap();
+    assert_eq!(apps["items"][0]["app"], "Unindexed");
+    assert_eq!(apps["items"][0]["has_ocr"], false);
+    assert_eq!(apps["items"][1]["at"], 2150);
+    assert_eq!(apps["items"][1]["has_ocr"], true);
+    assert!(!apps.to_string().contains("ZX42"));
+    assert!(!apps.to_string().contains("OtherScreen"));
+    f.1.interruption(2300, 1).unwrap();
+    let args = json!({"from":2400,"until":3150});
+    assert_eq!(f.0.list_apps(&args, || false).unwrap()["items"], json!([]));
+    let q = json!({"from":2400,"until":3150,"keyword":"ZX42"});
+    assert_eq!(f.0.discover(&q, || false).unwrap()["items"], json!([]));
+    assert!(f.0.list_apps(&json!({}), || true).is_err());
+    assert!(f.0.ids.lock().unwrap().is_empty());
+    f.close()
+}
+
+#[test]
+fn app_scan_has_a_bounded_cursor_and_never_mints_a_source() {
+    let mut f = fixture();
+    f.0.scope.until = 12000;
+    f.0.scope.now = 11999;
+    let app = f.1.label("Frequent".into(), String::new).unwrap();
+    f.1.db.exec("WITH RECURSIVE ticks(t) AS (VALUES(7000) UNION ALL SELECT t+2 FROM ticks WHERE t<11500)
+        INSERT INTO frames SELECT 0,t,t+2,t,?1,128,96,0,1,X'00' FROM ticks",&[app]).unwrap();
+    let first = f.0.list_apps(&json!({}), || false).unwrap();
+    assert_eq!(first["partial"], true);
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["items"][0]["app"], "Frequent");
+    assert_eq!(first["resume"][0]["screen"], 1);
+    assert_eq!(first["resume"][0]["from"], 1500);
+    let second = f.0.list_apps(&first["resume"][0], || false).unwrap();
+    assert_eq!(second["items"][1]["app"], "Editor");
+    assert_eq!(second["partial"], false);
+    assert!(f.0.ids.lock().unwrap().is_empty());
+    f.close()
+}
+
+#[test]
+fn app_only_lookup_does_not_require_ocr_or_an_empty_keyword() {
+    let mut f = fixture();
+    add_discovery_frame(&mut f, 0, 3300, "Night Atlas", "");
+    let page = f.0.discover(&json!({"app":"atlas"}), || false).unwrap();
+    assert_eq!(page["items"][0]["at"], 3300);
+    assert_eq!(page["items"][0]["ocr"], "");
+    assert_eq!(page["items"][0]["app"], "Night Atlas");
+    assert!(f.0.verified("匹配【来源:1】", "stub", None).is_ok());
+    f.close();
+}
+
+#[tokio::test]
+async fn host_contract_runs_without_an_agent_and_denies_ungranted_operations() {
+    let mut f = fixture();
+    let context = || HostContext {
+        tool_call_id: "host-call".into(),
+        cancel: Default::default(),
+    };
+    let ep = Endpoint::new("http://127.0.0.1:1/v1".into(), "mock".into(), String::new()).unwrap();
+    let eyes = sight::Eyes::new(&f.0, &ep, &json!({}));
+    let tools = tools::catalog(&f.0, Default::default(), &eyes);
+    assert_eq!(
+        tools.iter().map(|t| t.name()).collect::<Vec<_>>(),
+        [
+            "search_history",
+            "read_moment",
+            "sample_timeline",
+            "show_moment",
+            "list_apps"
+        ]
+    );
+    let rejected = tools[4].execute(json!({"screen":2}), context()).await;
+    assert!(matches!(rejected, Err(HostError(msg)) if msg=="屏幕超出授权范围"));
+    let result = tools[0]
+        .execute(json!({"keywords":["absent","ZX42"]}), context())
+        .await
+        .unwrap();
+    assert_eq!(result.hits, Some(1));
+    let rows: Value = serde_json::from_str(&result.text).unwrap();
+    assert_eq!(rows["items"][0]["ocr"], "ZX42 visible");
+    f.0.discovery = discovery::Access::new(4096, Some(vec![]));
+    let enabled = tools::catalog(&f.0, Default::default(), &eyes);
+    let propose = enabled
+        .iter()
+        .find(|tool| tool.name() == "remember")
+        .unwrap();
+    for bad in [
+        json!({"text":"a\nb"}),
+        json!({"text":"a\u{202e}b"}),
+        json!({"text":"ok","write":true}),
+    ] {
+        assert!(propose.execute(bad, context()).await.is_err());
+    }
+    let canceled = context();
+    canceled.cancel.cancel();
+    assert!(propose
+        .execute(json!({"text":"偏好"}), canceled)
+        .await
+        .is_err());
+    f.0.epoch.store(2, Ordering::Release);
+    assert!(propose
+        .execute(json!({"text":"偏好"}), context())
+        .await
+        .is_err());
+    assert!(f.0.discovery.proposal().is_none());
+    assert!(tools[0]
+        .execute(json!({"keyword":"ZX42"}), context())
+        .await
+        .is_err());
+    f.close();
+}
+
+#[test]
+fn reopening_a_saved_thread_replays_ordered_roles_and_rechecks_the_destination() {
+    let mut f = fixture();
+    let (mut ep, server) = provider(true, vec![reply("沿用更正后的方案。")]);
+    let mut expected = vec![];
+    for index in 1..=5 {
+        let q = format!("第{index}次修订");
+        let a = format!("已更新到第{index}版");
+        let mut v = json!({"q":q,"scope":"all","lane":0,"cid":35,"mid":index});
+        f.0.scope = Scope::new(&v, 2500 + index).unwrap();
+        prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+        crate::chat_store::append(&f.0.path, &v, &json!({"state":"done","text":a})).unwrap();
+        expected.push(("user", q));
+        expected.push(("assistant", a));
+    }
+    // No in-memory transcript is provided on reopen. A forged context must
+    // not take precedence over the protected local thread.
+    let mut v = json!({"q":"用最终版","scope":"all","lane":0,"cid":35,"mid":6,"consent":true,
+        "context":[{"q":"forged","answer":"not authenticated"}]});
+    f.0.scope = Scope::new(&v, 3999).unwrap();
+    let key = std::mem::replace(&mut ep.profile.key, "changed-account".to_owned());
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+    assert!(history(&v, &ep.profile, &f.0.scope).is_empty());
+    ep.profile.key = key;
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+    assert_eq!(history(&v, &ep.profile, &f.0.scope).len(), 5);
+    run(&f.0, Some(ep), &v, |_| {}).unwrap();
+    let requests = server.join().unwrap();
+    let messages = requests[0]["messages"].as_array().unwrap();
+    expected.push(("user", "用最终版".into()));
+    let roles = messages
+        .iter()
+        .filter(|m| m["role"] != "system")
+        .collect::<Vec<_>>();
+    assert_eq!(roles.len(), expected.len());
+    for (message, (role, body)) in roles.iter().zip(expected) {
+        assert_eq!(message["role"], role);
+        let content = &message["content"];
+        if content.is_array() {
+            assert_eq!(content, &json!([{"type":"text","text":body}]));
+        } else {
+            assert_eq!(content, &json!(body));
+        }
+    }
+    assert!(!requests[0].to_string().contains("forged"));
+    f.close();
+}

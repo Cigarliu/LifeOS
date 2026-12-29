@@ -85,7 +85,7 @@ struct Model {
         };
         if(onSearch()){
             for(int i=resultOffset;i<int(results.size())&&i<resultOffset+12;++i)resolve(results[i]);
-        }else if(turn())for(auto& r:turn()->refs)resolve(r);
+        }else if(chatIndex>=0)for(auto& row:chats[chatIndex])for(auto& r:row.refs)resolve(r);
     }
 
     uint64_t playRun=0;
@@ -456,7 +456,16 @@ void Model::update(const Json& j){
     }
     if(kind=="copied"&&j["return"].boolean()&&previewing()){send("close");return;}
     if(kind=="privacy")excludedCount=int(j["excluded"].size());
-    else if(kind=="ask"){readAsk(j);return;}
+    else if(kind=="ask"){readAsk(j);if(j["unsaved"].boolean())tell(L"回答未能保存到本机");return;}
+    else if(kind=="chatStore"){if(!memoryMessage(j))readChatStore(j);return;}
+    else if(kind=="askRejected"){
+        if(chatId==j["id"].num()){
+            auto pending=chatDraft;
+            if(!pending.empty())pending+=L" ";
+            setDraft(pending+wide(j["q"].str()));tell(L"补充未送达，已放回输入框");
+        }
+        return;
+    }
     else if(kind=="keys"){
         for(int m=0;m<2;m++){
             keys[m]=int(j["values"][m].num(keys[m]));
@@ -922,7 +931,7 @@ void Model::act(string op,int64_t n){
         else send(cmd);
     }else if(op=="eraseAll"||op=="eraseRecent"){
         bool all=op=="eraseAll";
-        ask(all?L"永久删除全部双屏画面、文字及收藏？此操作无法撤销。":L"永久删除最近 15 分钟的画面、文字及对应收藏？此操作无法撤销。",
+        ask(all?L"永久删除全部画面、文字、收藏和对话？已保存的个人偏好仍会保留。此操作无法撤销。":L"永久删除最近 15 分钟的画面、文字及对应收藏？此操作无法撤销。",
             modelCommand("erase",all?"\"all\":true":"\"all\":false"));
     }else if(op=="lab"||op=="labRun"){
         if(paused||!backend||border=="pending"){tell(L"请先确认采集方式并恢复记录");return;}

@@ -37,6 +37,8 @@ pub struct Config {
     pub output: u32,
     pub enabled: bool,
     pub confirm_text: bool,
+    pub memories: bool,
+    pub summarize: bool,
 }
 
 impl Default for Config {
@@ -56,6 +58,8 @@ impl Default for Config {
             output: 2048,
             enabled: false,
             confirm_text: true,
+            memories: false,
+            summarize: false,
         }
     }
 }
@@ -98,7 +102,7 @@ impl Config {
         json!({"base":self.base,"model":self.model,"soul":self.soul,"tools":self.tools,"vision":self.vision,
             "visual":self.visual,"quality":self.quality,
             "thinking":self.thinking,"effort":self.effort,"context":self.context,
-            "output":self.output,"enabled":self.enabled,"confirmText":self.confirm_text})
+            "output":self.output,"enabled":self.enabled,"confirmText":self.confirm_text,"memories":self.memories,"summarize":self.summarize})
     }
     fn view(&self, kind: &str, env: bool) -> Value {
         let mut v = self.fields();
@@ -230,6 +234,8 @@ impl Config {
             soul,
             enabled,
             confirm_text: flag("confirmText", true)?,
+            memories: !probe && flag("memories", false)?,
+            summarize: !probe && flag("summarize", false)?,
             effort,
             context,
             output,
@@ -511,8 +517,12 @@ fn update_profile(root: &Path, v: &Value) -> Res<Config> {
         && v["clearKey"] != true
         && v["key"].as_str().unwrap_or("").is_empty();
     let unchanged_grant = !prior.confirm_text && unchanged_target;
+    let trusted_memory = prior.memories && unchanged_target;
+    let trusted_summary = prior.summarize && unchanged_target;
     let trusted_visual = prior.visual == "always" && unchanged_target;
     let mut c = Config::parse(v, prior, false, false)?;
+    c.memories &= c.tools && (trusted_memory || v["memoryChosen"] == true);
+    c.summarize &= trusted_summary || v["summaryChosen"] == true;
     if !unchanged_grant && v["directTextChosen"] != true {
         c.confirm_text = true;
     }
@@ -884,6 +894,8 @@ mod tests {
             soul: String::new(),
             enabled: true,
             confirm_text: true,
+            memories: false,
+            summarize: false,
             tools: false,
             vision: true,
             visual: "off".into(),

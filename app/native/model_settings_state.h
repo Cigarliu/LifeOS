@@ -1,6 +1,11 @@
 // Embedded in Model. The host returns hasKey, never the stored secret.
 struct ProviderEdit {
-    std::array<wstring,6> input{{L"",L"",L"",L"32768",L"2048",L""}};
+    std::array<wstring,7> input{{L"",L"",L"",L"32768",L"2048",L""}};
+    bool memories=false,summarize=false,memoryPage=false,memoryChosen=false,summaryChosen=false;
+    bool memoryBusy=false;
+    int64_t memoEdit=0,memoConfirm=0;
+    size_t memoPage=0;
+    vector<std::pair<int64_t,wstring>> notes;
     bool soulPage=false,soulEdited=false,soulFollow=true;
     int soulScroll=0,soulLimit=0;
     wstring originalSoul;
@@ -21,6 +26,7 @@ struct ProviderEdit {
         confirmText=true;directTextChosen=false;
         if(visual==2)visual=1;
         alwaysChosen=false;
+        memories=summarize=memoryChosen=summaryChosen=false;
     }
     string confirmationFields(bool save)const{
         string fields=confirmText?",\"confirmText\":true":",\"confirmText\":false";
@@ -71,6 +77,8 @@ static constexpr const wchar_t* visualNames[]={L"禁止自主查看",L"每轮询
 static constexpr const char* qualityModes[]={"auto","preview","detail","native"};
 static constexpr const wchar_t* qualityNames[]={L"自动",L"预览  ·  640 px",L"清晰  ·  1280 px",L"精细  ·  ≤ 2160 px"};
 int64_t providerId=0;
+bool directTextEnabled=false;
+bool memoryMessage(const Json& j);
 bool providerLoaded=false,providerReadFailed=false,visionEnabled=false,historyTools=false;
 int64_t configRevision=0;
 string configuredBase;
@@ -79,8 +87,8 @@ string configReturn="-";
 bool editingProvider() const{
     return sheet=="model"&&provider.field>=0&&provider.popup.empty()&&!provider.saving&&provider.loaded;
 }
-bool editingText() const{return editingProvider()||editingSearch()||chatEditing();}
-wstring& editBuffer(){return editingProvider()?provider.input[provider.field]:chatEditing()?chatDraft:query;}
+bool editingText() const{return editingProvider()||editingSearch()||chatEditing()||chatFinding();}
+wstring& editBuffer(){return editingProvider()?provider.input[provider.field]:chatFinding()?chatFind:chatEditing()?chatDraft:query;}
 void providerAction(const string& action);
 void providerChanged();
 void providerMessage(const Json& j);

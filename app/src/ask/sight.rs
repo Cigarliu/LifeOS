@@ -154,7 +154,7 @@ impl Eyes {
     pub(super) fn enabled(&self) -> bool {
         self.access.load(Ordering::Acquire) != DENIED
     }
-    pub(super) fn add_tools(&self, tools: &mut Vec<Box<dyn AgentTool>>) {
+    pub(super) fn add_tools(&self, tools: &mut Vec<Box<dyn HostTool>>) {
         if self.enabled() {
             tools.push(Box::new(Inspect(self.clone(), false)));
             tools.push(Box::new(Inspect(self.clone(), true)));
@@ -179,7 +179,7 @@ impl Eyes {
         let text = self.prompt.lock().ok()?.take()?;
         Some(json!({"state":"confirm","visualToken":self.serial,"text":text}))
     }
-    async fn permission(&self, first: &Value, ctx: &ToolContext) -> Res<()> {
+    async fn permission(&self, first: &Value, ctx: &HostContext) -> Res<()> {
         if self.access.load(Ordering::Acquire) == ASK {
             let (m, t) = self.s.location(first)?;
             let screens = match self.s.scope.lane {
@@ -247,9 +247,7 @@ impl Eyes {
         if m >= 0 && selected != m {
             return Err("当前没有选择该屏幕".into());
         }
-        if self.s.calls.fetch_add(1, Ordering::Relaxed) >= 8 {
-            return Err("本轮查找次数已用完".into());
-        }
+        self.s.take_lookup()?;
         let db = Archive::reader(&self.s.path)?;
         let mut refs = self.s.ids.lock().map_err(|_| "无法读取来源")?;
         let mut ids = Vec::new();
@@ -263,7 +261,7 @@ impl Eyes {
             let i = if let Some(i) = refs.iter().position(|r| r["lane"] == lane && r["at"] == t) {
                 i
             } else {
-                if refs.len() >= LIMIT {
+                if refs.len() >= self.s.discovery.limit() {
                     return Err("已达到本轮来源上限".into());
                 }
                 refs.push(json!({"pending":true,"sampled":true,"lane":lane,"start":row["t"],"at":t,"app":cut(&string(&row,"app"),80),"text":"","keyword":"","marks":[]}));
@@ -306,7 +304,7 @@ fn sid(id: &Value) -> Res<usize> {
 }
 struct Inspect(Eyes, bool);
 #[async_trait::async_trait]
-impl AgentTool for Inspect {
+impl HostTool for Inspect {
     fn name(&self) -> &'static str {
         if self.1 {
             "inspect_region"
@@ -337,8 +335,8 @@ impl AgentTool for Inspect {
             json!({"type":"object","additionalProperties":false,"properties":{"current":{"type":"boolean"},"screen":{"type":"integer","enum":[1,2],"description":"仅在 current=true 且正在查看双屏时可选"},"source_ids":{"type":"array","items":{"type":"integer","minimum":1},"minItems":1,"maxItems":3},"resolution":resolution}})
         }
     }
-    async fn execute(&self, args: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
-        self.read(args, ctx).await.map_err(ToolError::Failed)
+    async fn execute(&self, args: Value, ctx: HostContext) -> Result<HostResult, HostError> {
+        self.read(args, ctx).await.map_err(HostError)
     }
 }
 impl Inspect {
@@ -406,7 +404,7 @@ impl Inspect {
         };
         Ok((ids, None, edge))
     }
-    async fn read(&self, args: Value, ctx: ToolContext) -> Res<ToolResult> {
+    async fn read(&self, args: Value, ctx: HostContext) -> Res<HostResult> {
         let eyes = &self.0;
         let s = &eyes.s;
         let _one = eyes.lock.lock().await;
@@ -508,7 +506,10 @@ impl Inspect {
             name: self.name().into(),
             photos,
         });
-        Ok(ToolResult{content:vec![Content::Text{text:json!({"image_order":meta,"note":"图像只随本次工具结果交付一次；请区分画面证据和推测。"}).to_string()}],details:json!({"hits":ids.len()})})
+        Ok(HostResult {
+            text: json!({"image_order":meta,"note":"图像只随本次工具结果交付一次；请区分画面证据和推测。"}).to_string(),
+            hits:Some(ids.len()),
+        })
     }
 }
 fn same_view(a: &Value, b: &Value) -> bool {
@@ -568,6 +569,7 @@ impl StreamProvider for Eyes {
                     .messages
                     .iter_mut()
                     .rev()
+                    .skip_while(|m| matches!(m, Message::User { .. }))
                     .take_while(|m| matches!(m, Message::ToolResult { .. }))
                     .find_map(|m| match m {
                         Message::ToolResult {

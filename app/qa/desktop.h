@@ -183,18 +183,60 @@ static void qaStep(){
             model.act("ask/trace");
             reply(R"("state":"working","text":"正在回答","partial":"**找到了**一条记录。","activity":["检索文字   needle  ·  1 个结果  ·  36 ms","读取画面文字  ·  8 ms"])");
             snap("ask-stream");
-            ensure(model.chatTrace&&model.turn()->answer==L"**找到了**一条记录。","stream preserves disclosure");
+            ensure(model.turn()->expanded&&model.turn()->answer==L"**找到了**一条记录。","stream preserves disclosure");
             model.act("ask/trace");
             reply("\"state\":\"done\",\"model\":\"验收样例\",\"text\":\"在记事本里找到了 needle。点击下方时刻可以回到原画面。\",\"searched\":true,\"searches\":2,\"keyword\":\"needle\",\"refs\":[{\"lane\":0,\"at\":"+std::to_string(model.pos)+",\"app\":\"notepad\",\"text\":\"验收记录 · needle\"}]");
             ensure(model.turn()&&model.turn()->refs.size()==1,"Ask source");snap("ask-answer");
             ensure(hasHit("ask/ref0")&&hasHit("ask/trace")&&!hasHit("cfg/open"),"clickable source after tool use");
-            model.act("ask/history");snap("ask-history");
+            {
+                auto prior=model;
+                model.act("ask/new");
+                auto respond=[&](const wchar_t* question,const string& answer){
+                    model.setDraft(question);model.act("ask/send");
+                    reply("\"state\":\"done\",\"text\":"+quote(answer)+",\"contextUsed\":3850,\"contextMax\":16384");
+                };
+                respond(L"把记录整理成一句话","已从今天的讨论中找到**两项决定**。");
+                auto firstKey=std::to_string(model.turn()->mid);
+                respond(L"第一项是什么？","第一项是保留原始资料，方便之后核对。");
+                snap("ask-thread");
+                ensure(hasHit("ask/at/"+firstKey+"/copy")&&hasHit("ask/copy")&&hasHit("ask/context")&&
+                    !hasHit("ask/prev")&&!hasHit("ask/next"),"two complete turns share one scrollable view");
+                model.act("ask/at/"+firstKey+"/edit");snap("ask-branch");
+                ensure(hasHit("ask/editCancel")&&model.chatDraft==L"把记录整理成一句话","inline branch composer");
+                model.act("ask/editCancel");
+                for(int n=0;n<12;++n)respond(L"然后呢？","后续内容仍可在同一对话中查看。");
+                surface.native();
+                ensure(model.chatScroll==model.chatLimit&&model.chatLimit>0&&surface.visibleMarkdown.size()<7,
+                    "long conversation retains only visible DirectWrite answers");
+                scrollAsk(-360);model.chatGlide=ms()-200;snap("ask-scrolled");
+                ensure(!model.chatTail&&hasHit("ask/latest")&&model.chatScroll<model.chatLimit,
+                    "wheel detaches and offers jump to latest");
+                model.act("ask/latest");surface.native();
+                ensure(model.chatTail&&model.chatScroll==model.chatLimit&&!hasHit("ask/latest"),"resume tail");
+                model.directTextEnabled=true;model.setDraft(L"继续");model.act("ask/send");
+                reply(R"("state":"working","text":"正在整理回答","partial":"我会按时间顺序整理。")");
+                model.setDraft(L"补充一下，按时间倒序排列");snap("ask-steer");
+                ensure(hasHit("ask/stop")&&hasHit("ask/steer")&&hasHit("ask/queue"),"generation controls coexist");
+                model=std::move(prior);
+            }
+            model.act("ask/history");
+            configuration("{\"type\":\"chatStore\",\"op\":\"list\",\"request\":"+std::to_string(model.chatList)+
+                R"(,"threads":[{"cid":3,"mid":5,"issued":1720013034000,"title":"刚才在哪看到 needle？"},{"cid":1,"mid":2,"issued":1720012034000,"title":"你好"}]})");
+            snap("ask-history");
             model.act("ask/dismiss");model.act("prefs");snap("ask-settings");
             ensure(hasHit("cfg/open"),"provider accessible in settings");
             model.act("cfg/open");
             configuration(R"({"type":"modelConfig","enabled":true,"base":"https://example.invalid/v1","model":"example-vision","hasKey":true,"tools":true,"vision":true,"thinking":true,"effort":"high","context":262144,"output":65536})");
             ensure(model.provider.input[1].empty(),"no saved key in screenshot");
             snap("model-editor");
+            ensure(hasHit("cfg/memory"),"memory settings entry");
+            model.act("cfg/memory");
+            configuration(R"({"type":"chatStore","op":"memories","memories":[{"id":1,"text":"默认使用简体中文，先给结论。"},{"id":2,"text":"时间统一使用 24 小时制。"}]})");
+            snap("model-memory");
+            ensure(hasHit("cfg/field6")&&hasHit("cfg/memoItem0")&&hasHit("cfg/memoDrop1")&&!hasHit("cfg/test"),
+                "preferences editor and independently removable notes");
+            model.act("cfg/memoItem0");ensure(model.provider.field==6&&model.caret>0,"preference editor focus");
+            model.act("cfg/memoBack");ensure(!model.provider.memoryPage&&model.provider.notes.empty(),"close releases personal notes");
             model.act("cfg/visual");snap("model-visual");model.act("cfg/choice2");
             model.act("cfg/quality");snap("model-quality");model.act("cfg/choice3");
             ensure(model.provider.visual==2&&model.provider.alwaysChosen&&model.provider.quality==3,"explicit visual grant");

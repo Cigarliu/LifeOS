@@ -575,6 +575,9 @@ impl Archive {
     }
     pub fn erase(&mut self, cut: i64) -> Res<()> {
         self.db.transaction(|| {
+            if cut <= 0 {
+                crate::chat_store::purge(&self.db)?;
+            }
             self.db.exec("DELETE FROM breaks WHERE a>=?", &[cut])?;
             self.db
                 .exec("UPDATE breaks SET b=?1 WHERE b IS NULL OR b>?1", &[cut])?;

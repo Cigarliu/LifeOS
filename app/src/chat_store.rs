@@ -1,0 +1,784 @@
+//! Ask's durable projection. The agent owns execution and context management.
+//! Never serialize its transcript (images, arguments, reasoning, OCR, etc.).
+//! Share history.db so relocation, WAL recovery and private erasure stay atomic.
+use crate::db::Db;
+#[cfg(windows)]
+use lifeos::crypt;
+use lifeos::Res;
+use serde_json::{json, Value};
+use std::path::Path;
+
+// SQLite and schema tests run on Linux too. No production fallback to plaintext.
+#[cfg(all(test, not(windows)))]
+fn crypt(data: &[u8], _: bool) -> Res<Vec<u8>> {
+    Ok(data.to_vec())
+}
+
+const TURNS: usize = 8;
+const THREADS: usize = 16;
+const SCAN: i64 = 256;
+const MAX_MEMORIES: i64 = 64;
+const BAD: &str = "无法读取本机对话";
+
+fn ready(db: &Db) -> Res<bool> {
+    Ok(db.one(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_threads')",
+        &[],
+    )? != 0)
+}
+
+fn writer(path: &Path) -> Res<Db> {
+    // Only Archive::open may provision an archive. A delayed save after
+    // relocation must never recreate history.db at its old location.
+    if !path.is_file() {
+        return Err("历史库不可用".into());
+    }
+    let db = Db::open(path)?;
+    db.exec("PRAGMA busy_timeout=1500", &[])?;
+    db.exec("PRAGMA secure_delete=ON", &[])?;
+    if !ready(&db)? {
+        db.transaction(|| {
+            // Branches share immutable encrypted turns, never provider transcripts.
+            for sql in [
+                "CREATE TABLE IF NOT EXISTS chat_threads(cid INTEGER PRIMARY KEY,issued INTEGER NOT NULL,draft BLOB,started INTEGER NOT NULL DEFAULT 0)",
+                "CREATE INDEX IF NOT EXISTS chat_recent ON chat_threads(issued DESC,cid DESC)",
+                "CREATE TABLE IF NOT EXISTS chat_turns(mid INTEGER PRIMARY KEY,body BLOB NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS chat_path(cid INTEGER,seq INTEGER,mid INTEGER NOT NULL,follow INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(cid,seq),UNIQUE(cid,mid)) WITHOUT ROWID",
+                "CREATE INDEX IF NOT EXISTS chat_refs ON chat_path(mid)",
+                "CREATE INDEX IF NOT EXISTS chat_follow ON chat_path(cid,seq) WHERE follow=1",
+                "CREATE TABLE IF NOT EXISTS chat_notes(id INTEGER PRIMARY KEY AUTOINCREMENT,body BLOB NOT NULL)",
+            ] { db.exec(sql,&[])?; }
+            Ok(())
+        })?;
+    }
+    Ok(db)
+}
+
+pub fn verify_copy(source: &Db, copy: &Db) -> Res<()> {
+    if ready(source)? {
+        for table in ["chat_threads", "chat_path", "chat_turns", "chat_notes"] {
+            let sql = format!("SELECT count(*) FROM {table}");
+            if source.one(&sql, &[])? != copy.one(&sql, &[])? {
+                return Err("对话已变化，迁移未完成".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn clear(db: &Db) -> Res<()> {
+    db.exec("DELETE FROM chat_path", &[])?;
+    db.exec("DELETE FROM chat_threads", &[])?;
+    db.exec("DELETE FROM chat_turns", &[])
+}
+
+// Called inside the archive's erasure transaction; do not create chat tables
+// in archives that have never used Ask.
+pub fn purge(db: &Db) -> Res<()> {
+    if ready(db)? {
+        clear(db)?; // Keep explicit user preferences, never derived from the transcript.
+    }
+    Ok(())
+}
+
+fn n(v: &Value, key: &str) -> i64 {
+    v[key].as_i64().unwrap_or(0)
+}
+fn s<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or("")
+}
+fn items(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
+}
+fn positive(id: i64) -> Res<i64> {
+    if id > 0 {
+        Ok(id)
+    } else {
+        Err("无效的记录编号".into())
+    }
+}
+
+// Bind the blob to its role and stable ID so accidental row swaps fail closed.
+fn seal(kind: &str, id: i64, value: &Value) -> Res<Vec<u8>> {
+    let data = serde_json::to_vec(&(kind, id, value)).map_err(|_| BAD)?;
+    if data.len() > 192 * 1024 {
+        return Err("内容过长，未保存".into());
+    }
+    crypt(&data, true)
+}
+fn unseal(kind: &str, id: i64, blob: &[u8]) -> Res<Value> {
+    if blob.len() > 256 * 1024 {
+        return Err(BAD.into());
+    }
+    let (ty, key, data): (String, i64, Value) =
+        serde_json::from_slice(&crypt(blob, false)?).map_err(|_| BAD)?;
+    if key != id || ty != kind {
+        return Err(BAD.into());
+    }
+    Ok(data)
+}
+
+fn turn(v: &Value, out: &Value) -> Res<Value> {
+    if out["state"] != "done" || s(v, "q").trim().is_empty() || s(out, "text").trim().is_empty() {
+        return Err("仅能保存已完成的对话".into());
+    }
+    let mut row = json!({"state":"done","q":s(v,"q"),"text":s(out,"text"),
+        "issued":n(v,"issued"),"scope":s(v,"scope"),"at":n(v,"at"),"lane":n(v,"lane"),
+        "base":s(v,"base"),"model":s(v,"model"),"grant":s(v,"grant"),
+        "tools":v["tools"]==true,"vision":v["vision"]==true,"textOnly":v["textOnly"]==true,
+        "contextUsed":n(out,"contextUsed"),"contextMax":n(out,"contextMax"),"compacted":out["compacted"]==true,
+        "image":out["image"]==true || v["image"]==true,"searches":n(out,"searches"),"searched":out["searched"]==true});
+    for key in ["refs", "views"] {
+        let mut links = vec![];
+        for r in items(&out[key]).take(8) {
+            let mut link =
+                json!({"lane":n(r,"lane"),"at":n(r,"at"),"start":n(r,"start"),"app":s(r,"app")});
+            if key == "views" {
+                link["crop"] = json!(r["crop"] == true);
+                link["bounds"] = Value::Array(
+                    items(&r["bounds"])
+                        .take(4)
+                        .filter(|b| b.is_number())
+                        .cloned()
+                        .collect(),
+                );
+            }
+            links.push(link);
+        }
+        row[key] = Value::Array(links);
+    }
+    row["anchors"] = Value::Array(
+        items(&out["anchors"])
+            .take(64)
+            .filter_map(|a| Some(json!({"offset":a["offset"].as_u64()?,"ref":a["ref"].as_u64()?})))
+            .collect(),
+    );
+    row["activity"] = Value::Array(
+        items(&out["activity"])
+            .take(32)
+            .filter(|v| v.as_str().is_some_and(|l| l.len() <= 256))
+            .cloned()
+            .collect(),
+    );
+    Ok(row)
+}
+
+fn exists(db: &Db, cid: i64) -> Res<bool> {
+    Ok(db.one("SELECT 1 FROM chat_threads WHERE cid=?", &[cid])? != 0)
+}
+fn position(db: &Db, cid: i64, mid: i64) -> Res<i64> {
+    let seq = db.one(
+        "SELECT seq FROM chat_path WHERE cid=? AND mid=?",
+        &[cid, mid],
+    )?;
+    if seq <= 0 {
+        return Err("该消息已删除".into());
+    }
+    Ok(seq)
+}
+fn ensure_thread(db: &Db, v: &Value, cid: i64, issued: i64) -> Res<()> {
+    let time = if issued > 0 {
+        issued
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64
+    };
+    if exists(db, cid)? {
+        db.exec(
+            "UPDATE chat_threads SET issued=max(issued,?) WHERE cid=?",
+            &[time, cid],
+        )?;
+    } else {
+        db.exec(
+            "INSERT INTO chat_threads(cid,issued) VALUES(?,?)",
+            &[cid, time],
+        )?;
+    }
+    // A draft typed while a branched answer is pending can create the new
+    // thread before its first completed message.
+    if n(v, "parentMid") != 0 && db.one("SELECT 1 FROM chat_path WHERE cid=? LIMIT 1", &[cid])? == 0
+    {
+        let parent = n(v, "parentCid");
+        let through = position(db, parent, n(v, "parentMid"))?;
+        db.exec("INSERT INTO chat_path(cid,seq,mid) SELECT ?,seq,mid FROM chat_path WHERE cid=? AND seq<=?", &[cid,parent,through])?;
+    }
+    Ok(())
+}
+
+pub fn append(path: &Path, v: &Value, out: &Value) -> Res<()> {
+    let cid = positive(n(v, "cid"))?;
+    let mid = positive(n(v, "mid"))?;
+    let body = seal("turn", mid, &turn(v, out)?)?;
+    let db = writer(path)?;
+    db.transaction(|| {
+        // Draft and mid use the UI's strictly increasing clock. The host's
+        // issued time can advance while waiting for permission to send.
+        ensure_thread(&db, v, cid, mid)?;
+        db.put("INSERT INTO chat_turns VALUES(?,?)", &[mid], &body)?;
+        db.exec(
+            "INSERT INTO chat_path(cid,seq,mid)
+             SELECT ?1,coalesce(max(seq),0)+1,?2 FROM chat_path WHERE cid=?1",
+            &[cid, mid],
+        )?;
+        db.exec(
+            "UPDATE chat_threads SET started=1,
+             draft=CASE WHEN issued<=?2 THEN NULL ELSE draft END WHERE cid=?1",
+            &[cid, mid],
+        )
+    })
+}
+
+fn save_draft(db: &Db, v: &Value, cid: i64) -> Res<()> {
+    let draft = s(v, "draft");
+    let issued = n(v, "issued");
+    if issued > 0 && db.one("SELECT issued FROM chat_threads WHERE cid=?", &[cid])? > issued {
+        return Ok(()); // A late notification cannot overwrite a newer draft.
+    }
+    if draft.trim().is_empty() {
+        if db.one("SELECT started FROM chat_threads WHERE cid=?", &[cid])? == 0 {
+            // Includes branches containing only inherited messages.
+            return delete(db, cid);
+        }
+        return db.exec(
+            "UPDATE chat_threads SET draft=NULL,issued=max(issued,?) WHERE cid=?",
+            &[issued, cid],
+        );
+    }
+    ensure_thread(db, v, cid, issued)?;
+    db.put(
+        "UPDATE chat_threads SET draft=?2 WHERE cid=?1",
+        &[cid],
+        &seal("draft", cid, &json!(draft))?,
+    )
+}
+
+fn delete(db: &Db, cid: i64) -> Res<()> {
+    // Keep all turns reachable from other branches, including their citations.
+    db.exec("DELETE FROM chat_turns WHERE mid IN (SELECT p.mid FROM chat_path p WHERE p.cid=?1 AND NOT EXISTS(SELECT 1 FROM chat_path x WHERE x.mid=p.mid AND x.cid<>?1))",&[cid])?;
+    db.exec("DELETE FROM chat_path WHERE cid=?", &[cid])?;
+    db.exec("DELETE FROM chat_threads WHERE cid=?", &[cid])
+}
+
+fn check_sources(db: &Db, row: &mut Value) -> Res<()> {
+    let mut positions = vec![];
+    for key in ["refs", "views"] {
+        let mut live = vec![];
+        for r in items(&row[key]) {
+            let valid = db.one(
+                "SELECT 1 FROM frames WHERE m=?1 AND t=?2 AND t<=?3 AND stop>?3",
+                &[n(r, "lane"), n(r, "start"), n(r, "at")],
+            )? != 0;
+            if key == "refs" {
+                positions.push(valid.then_some(live.len()));
+            }
+            if valid {
+                live.push(r.clone())
+            }
+        }
+        if live.len() != items(&row[key]).count() {
+            row["expired"] = json!(true)
+        }
+        row[key] = Value::Array(live);
+    }
+    // Removed evidence can shift ordinal positions. Never rebind to a neighbor.
+    row["anchors"] = Value::Array(
+        items(&row["anchors"])
+            .filter_map(|a| {
+                let index = usize::try_from(a["ref"].as_u64()?).ok()?;
+                let live = (*positions.get(index)?)?;
+                Some(json!({"ref":live,"offset":a["offset"]}))
+            })
+            .collect(),
+    );
+    Ok(())
+}
+
+fn read_turns(db: &Db, cid: i64, lower: i64, upper: i64, for_ui: bool) -> Res<Vec<Value>> {
+    let mut rows = vec![];
+    db.query(
+        "SELECT p.mid,p.follow,t.body FROM chat_path p
+         JOIN chat_turns t ON t.mid=p.mid
+         WHERE p.cid=? AND p.seq BETWEEN ? AND ? ORDER BY p.seq",
+        &[cid, lower, upper],
+        |r| {
+            let mid = r.n(0);
+            let mut row = unseal("turn", mid, r.bytes(2))?;
+            row["cid"] = json!(cid);
+            row["mid"] = json!(mid);
+            row["follow"] = json!(r.n(1) != 0);
+            check_sources(db, &mut row)?;
+            if for_ui {
+                let fields = row.as_object_mut().ok_or(BAD)?;
+                fields.remove("grant");
+                fields.remove("base");
+            }
+            rows.push(row);
+            Ok(())
+        },
+    )?;
+    Ok(rows)
+}
+
+pub fn history(path: &Path, cid: i64, through: i64, limit: usize) -> Res<Vec<Value>> {
+    if cid <= 0 || limit == 0 {
+        return Ok(vec![]);
+    }
+    let db = Db::reader(path)?;
+    if !ready(&db)? {
+        return Ok(vec![]);
+    }
+    let end = if through == 0 {
+        db.one("SELECT max(seq) FROM chat_path WHERE cid=?", &[cid])?
+    } else {
+        position(&db, cid, through)?
+    };
+    read_turns(
+        &db,
+        cid,
+        (end - limit.min(128) as i64 + 1).max(1),
+        end,
+        false,
+    )
+}
+
+// Look at only one encrypted turn at a time. An interrupted search resumes at
+// the first unexamined message in the same thread, even for a very long chat.
+fn threads(db: &Db, v: &Value, out: &mut Value) -> Res<()> {
+    let term = s(v, "keyword").trim().to_lowercase();
+    let followed = v["follow"] == true;
+    let mut before = n(v, "before");
+    let mut resume = n(v, "resume");
+    let mut candidates = vec![];
+    let cursor = if before > 0 && exists(db, before)? {
+        db.one("SELECT issued FROM chat_threads WHERE cid=?", &[before])?
+    } else {
+        i64::MAX
+    };
+    db.query(
+        "SELECT cid,issued,EXISTS(SELECT 1 FROM chat_path p WHERE p.cid=c.cid AND p.follow=1) AS starred,draft
+         FROM chat_threads c WHERE ((issued,cid)<(?1,?2) OR (cid=?2 AND ?3!=0))
+         AND (?4=0 OR starred) ORDER BY issued DESC,cid DESC LIMIT ?5",
+        &[cursor,before,resume,followed as i64,THREADS as i64+1],
+        |r|{
+            candidates.push((r.n(0),r.n(1),r.n(2)!=0,r.bytes(3).to_vec()));
+            Ok(())
+        },
+    )?;
+    let mut more = candidates.len() > THREADS;
+    let mut budget = SCAN;
+    let mut results = vec![];
+    for (cid, issued, follow, draft) in candidates.into_iter().take(THREADS) {
+        if budget == 0 {
+            more = true;
+            break;
+        }
+        let upper = if cid == before && resume > 0 {
+            position(db, cid, resume)?
+        } else {
+            i64::MAX
+        };
+        before = cid;
+        resume = 0;
+        let mut title = None;
+        let mut mid = 0;
+        if !draft.is_empty() && !followed && upper == i64::MAX {
+            let d = unseal("draft", cid, &draft)?;
+            let d = d.as_str().ok_or(BAD)?;
+            if d.to_lowercase().contains(&term) {
+                title = Some(d.to_owned())
+            }
+        }
+        if title.is_none() {
+            // Column names and sort order are fixed; no user text enters SQL.
+            let order = if term.is_empty() && !followed {
+                "ASC"
+            } else {
+                "DESC"
+            };
+            let limit = if term.is_empty() { 1 } else { budget + 1 };
+            let sql = format!(
+                "SELECT p.mid,t.body FROM chat_path p JOIN chat_turns t ON t.mid=p.mid
+                 WHERE p.cid=? AND p.seq<=? AND (?=0 OR p.follow=1)
+                 ORDER BY p.seq {order} LIMIT ?"
+            );
+            db.query(&sql, &[cid, upper, followed as i64, limit], |r| {
+                if title.is_some() {
+                    return Ok(());
+                }
+                if budget == 0 {
+                    resume = r.n(0);
+                    return Ok(());
+                }
+                budget -= 1;
+                let row = unseal("turn", r.n(0), r.bytes(1))?;
+                for field in ["q", "text"] {
+                    let value = s(&row, field);
+                    if term.is_empty() || value.to_lowercase().contains(&term) {
+                        title = Some(value.to_owned());
+                        if !term.is_empty() || followed {
+                            mid = r.n(0)
+                        }
+                        break;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        if let Some(t) = title {
+            let title: String = t
+                .trim()
+                .chars()
+                .take(64)
+                .map(|c| if c.is_whitespace() { ' ' } else { c })
+                .collect();
+            results
+                .push(json!({"cid":cid,"title":title,"issued":issued,"follow":follow,"mid":mid}));
+        }
+        if resume != 0 {
+            more = true;
+            break;
+        }
+    }
+    out["threads"] = Value::Array(results);
+    out["more"] = json!(more);
+    out["before"] = json!(before);
+    out["resume"] = json!(resume);
+    Ok(())
+}
+
+fn load(db: &Db, v: &Value, out: &mut Value) -> Res<()> {
+    let requested = n(v, "cid");
+    let cid = if requested > 0 {
+        requested
+    } else {
+        db.one(
+            "SELECT cid FROM chat_threads ORDER BY issued DESC,cid DESC LIMIT 1",
+            &[],
+        )?
+    };
+    out["cid"] = json!(cid);
+    if cid == 0 {
+        return Ok(());
+    }
+    db.query("SELECT draft FROM chat_threads WHERE cid=?", &[cid], |r| {
+        if !r.bytes(0).is_empty() {
+            out["draft"] = unseal("draft", cid, r.bytes(0))?;
+        }
+        Ok(())
+    })?;
+    let count = db.one("SELECT max(seq) FROM chat_path WHERE cid=?", &[cid])?;
+    let end = if n(v, "before") > 0 {
+        position(db, cid, n(v, "before"))? - 1
+    } else if n(v, "findMid") > 0 {
+        position(db, cid, n(v, "findMid"))?
+    } else {
+        count
+    };
+    let start = if n(v, "after") > 0 {
+        position(db, cid, n(v, "after"))? + 1
+    } else {
+        (end - TURNS as i64 + 1).max(1)
+    };
+    let end = end.min(start + TURNS as i64 - 1);
+    out["turns"] = Value::Array(read_turns(db, cid, start, end, true)?);
+    out["more"] = json!(start > 1);
+    out["hasNewer"] = json!(end < count);
+    Ok(())
+}
+
+fn remember(db: &Db, v: &Value) -> Res<()> {
+    let text = s(v, "text").trim();
+    if text.is_empty() || text.chars().count() > 512 {
+        return Err("记忆内容需为 1 至 512 个字".into());
+    }
+    let mut id = n(v, "id");
+    if id == 0 {
+        if db.one("SELECT count(*) FROM chat_notes", &[])? >= MAX_MEMORIES {
+            return Err("记忆已满，请先删除不再需要的内容".into());
+        }
+        db.exec("INSERT INTO chat_notes(body) VALUES(zeroblob(0))", &[])?;
+        id = db.one("SELECT last_insert_rowid()", &[])?;
+    } else if db.one("SELECT 1 FROM chat_notes WHERE id=?", &[id])? == 0 {
+        return Err("记忆已删除".into());
+    }
+    db.put(
+        "UPDATE chat_notes SET body=?2 WHERE id=?1",
+        &[id],
+        &seal("note", id, &json!(text))?,
+    )
+}
+
+fn notes(db: &Db, keyword: &str, limit: i64) -> Res<Vec<Value>> {
+    let term = keyword.trim().to_lowercase();
+    let mut result = vec![];
+    db.query(
+        "SELECT id,body FROM chat_notes ORDER BY id DESC LIMIT ?",
+        &[MAX_MEMORIES],
+        |r| {
+            if result.len() as i64 >= limit {
+                return Ok(());
+            }
+            let id = r.n(0);
+            let text = unseal("note", id, r.bytes(1))?;
+            if text.as_str().ok_or(BAD)?.to_lowercase().contains(&term) {
+                result.push(json!({"id":id,"text":text}));
+            }
+            Ok(())
+        },
+    )?;
+    Ok(result)
+}
+
+// The host enforces the model grant. No API here lets the agent save a note.
+pub fn recall(path: &Path, keyword: &str) -> Res<Vec<String>> {
+    let db = Db::reader(path)?;
+    if !ready(&db)? {
+        return Ok(vec![]);
+    }
+    Ok(notes(&db, keyword, MAX_MEMORIES)?
+        .iter()
+        .map(|r| s(r, "text").to_owned())
+        .collect())
+}
+
+pub fn handle(path: &Path, v: &Value) -> Res<Value> {
+    let op = s(v, "op");
+    let cid = n(v, "cid");
+    let mut out = json!({"op":op,"request":n(v,"request"),"cid":cid,"requestedCid":cid,"keyword":s(v,"keyword"),"follow":v["follow"]==true,
+        "before":n(v,"before"),"after":n(v,"after"),"findMid":n(v,"findMid"),"resume":0,
+        "more":false,"hasNewer":false,"draft":"","threads":[],"turns":[],"memories":[]});
+    let db = if matches!(op, "load" | "list" | "memories") {
+        let db = Db::reader(path)?;
+        if !ready(&db)? {
+            return Ok(out);
+        }
+        db
+    } else {
+        let db = writer(path)?;
+        db.transaction(|| match op {
+            "delete" => delete(&db, positive(cid)?),
+            "clear" => clear(&db),
+            "draft" => save_draft(&db, v, positive(cid)?),
+            "follow" => db.exec(
+                "UPDATE chat_path SET follow=? WHERE cid=? AND mid=?",
+                &[
+                    (v["follow"] == true) as i64,
+                    positive(cid)?,
+                    positive(n(v, "mid"))?,
+                ],
+            ),
+            "remember" => remember(&db, v),
+            "forget" => db.exec(
+                "DELETE FROM chat_notes WHERE id=?",
+                &[positive(n(v, "id"))?],
+            ),
+            "clearMemories" => db.exec("DELETE FROM chat_notes", &[]),
+            _ => Err("未知的对话操作".into()),
+        })?;
+        db
+    };
+    match op {
+        "load" => {
+            load(&db, v, &mut out)?;
+            if n(v, "before") == 0 && n(v, "after") == 0 {
+                let mut page = json!({});
+                threads(&db, &json!({}), &mut page)?;
+                out["threads"] = page["threads"].take();
+            }
+        }
+        "list" => threads(&db, v, &mut out)?,
+        "memories" | "forget" | "remember" | "clearMemories" => {
+            out["memories"] = Value::Array(notes(&db, "", MAX_MEMORIES)?)
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::Archive;
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    struct TestDb(PathBuf);
+    impl TestDb {
+        fn new() -> Self {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "lifeos-store-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("history.db");
+            drop(Archive::open(&path).unwrap());
+            Self(path)
+        }
+        fn cmd(&self, v: Value) -> Value {
+            handle(&self.0, &v).unwrap()
+        }
+        fn add(&self, cid: i64, mid: i64) {
+            append(
+                &self.0,
+                &json!({"cid":cid,"mid":mid,"q":format!("问题{mid}"),"issued":mid}),
+                &json!({"state":"done","text":format!("答复{mid}")}),
+            )
+            .unwrap();
+        }
+    }
+    impl Drop for TestDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+        }
+    }
+    #[test]
+    fn only_public_final_turns_persist_and_expired_citations_do_not_retarget() {
+        let f = TestDb::new();
+        let db = Db::open(&f.0).unwrap();
+        assert_eq!(f.cmd(json!({"op":"load"}))["cid"], 0);
+        assert!(!ready(&db).unwrap());
+        db.exec(
+            "INSERT INTO frames(m,t,stop,payload) VALUES(0,100,200,x'00'),(0,200,300,x'00')",
+            &[],
+        )
+        .unwrap();
+        let v = json!({"cid":2,"mid":3,"q":"private question","issued":3,"scope":"all","lane":2,"grant":"my-grant","key":"OMIT","context":["OMIT"],"messages":[{"image":"OMIT"}]});
+        assert!(append(&f.0, &v, &json!({"state":"working","text":"partial"})).is_err());
+        append(
+            &f.0,
+            &v,
+            &json!({"state":"done","text":"private answer","thinking":"OMIT","reveal":1,"refs":[
+            {"lane":0,"start":100,"at":101,"text":"OMIT","app":"A"},
+            {"lane":0,"start":200,"at":201,"text":"OMIT","app":"B"}],
+            "views":[{"lane":0,"start":100,"at":102,"app":"A","image":"OMIT"}],
+            "anchors":[{"ref":0,"offset":2},{"ref":1,"offset":4}]}),
+        )
+        .unwrap();
+        let h = history(&f.0, 2, 0, 10).unwrap();
+        assert_eq!(h[0]["grant"], "my-grant");
+        assert!(h[0]["reveal"].is_null());
+        assert!(!h[0].to_string().contains("OMIT"));
+        assert_eq!(h[0]["anchors"][1]["ref"], 1);
+        assert_eq!(h[0]["views"][0]["app"], "A");
+        db.exec("DELETE FROM frames WHERE t=100", &[]).unwrap();
+        let latest = f.cmd(json!({"op":"load"}));
+        let row = &latest["turns"][0];
+        assert_eq!(row["expired"], true);
+        assert!(row["grant"].is_null());
+        assert_eq!(row["anchors"], json!([{"ref":0,"offset":4}]));
+        assert_eq!(row["refs"][0]["app"], "B");
+        assert_eq!(row["views"], json!([]));
+        db.query("SELECT body FROM chat_turns", &[], |r| {
+            assert!(unseal("turn", 4, r.bytes(0)).is_err());
+            assert!(unseal("draft", 3, r.bytes(0)).is_err());
+            #[cfg(windows)]
+            assert!(!String::from_utf8_lossy(r.bytes(0)).contains("private"));
+            Ok(())
+        })
+        .unwrap();
+    }
+    #[test]
+    fn fork_preserves_ancestors_but_never_siblings() {
+        let f = TestDb::new();
+        f.add(1, 10);
+        f.add(1, 11);
+        f.cmd(
+            json!({"op":"draft","cid":2,"parentCid":1,"parentMid":10,"issued":12,"draft":"修改"}),
+        );
+        assert_eq!(f.cmd(json!({"op":"load"}))["draft"], "修改");
+        f.add(2, 13);
+        assert_eq!(f.cmd(json!({"op":"load"}))["draft"], "");
+        let mids = |cid, through| {
+            history(&f.0, cid, through, 4)
+                .unwrap()
+                .iter()
+                .map(|r| n(r, "mid"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(mids(1, 10), [10]);
+        assert_eq!(mids(2, 0), [10, 13]);
+        assert!(history(&f.0, 2, 11, 4).is_err());
+        assert!(handle(
+            &f.0,
+            &json!({"op":"draft","cid":4,"parentCid":2,"parentMid":11,"draft":"无效"})
+        )
+        .is_err());
+        f.cmd(json!({"op":"follow","cid":2,"mid":10,"follow":true}));
+        let list = f.cmd(json!({"op":"list","follow":true}));
+        assert_eq!(list["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(list["threads"][0]["cid"], 2);
+        assert_eq!(list["threads"][0]["mid"], 10);
+        f.cmd(json!({"op":"delete","cid":1}));
+        assert_eq!(mids(2, 0), [10, 13]);
+        let db = Db::reader(&f.0).unwrap();
+        assert_eq!(db.one("SELECT count(*) FROM chat_turns", &[]).unwrap(), 2);
+        f.cmd(json!({"op":"delete","cid":2}));
+        assert_eq!(db.one("SELECT count(*) FROM chat_turns", &[]).unwrap(), 0);
+    }
+    #[test]
+    fn pages_restore_both_directions_and_search_resumes() {
+        let f = TestDb::new();
+        let db = writer(&f.0).unwrap();
+        db.transaction(|| {
+            db.exec("INSERT INTO chat_threads(cid,issued) VALUES(7,1)", &[])?;
+            for i in 1..=SCAN + 1 {
+                let t = json!({"q":format!("第{i}条"),"text":if i==1 {"dEEP 目标"} else {"无"}});
+                db.put(
+                    "INSERT INTO chat_turns VALUES(?,?)",
+                    &[i],
+                    &seal("turn", i, &t)?,
+                )?;
+                db.exec("INSERT INTO chat_path(cid,seq,mid) VALUES(7,?1,?1)", &[i])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let first = f.cmd(json!({"op":"list","keyword":"Deep"}));
+        assert_eq!(first["threads"], json!([]));
+        assert_eq!(first["more"], true);
+        let result = f.cmd(
+            json!({"op":"list","keyword":"Deep","before":first["before"],"resume":first["resume"]}),
+        );
+        assert_eq!(result["threads"][0]["mid"], 1);
+        let page = f.cmd(json!({"op":"load","cid":7,"findMid":10}));
+        assert_eq!(page["turns"][0]["mid"], 3);
+        assert_eq!(page["more"], true);
+        assert_eq!(page["hasNewer"], true);
+        let older = f.cmd(json!({"op":"load","cid":7,"before":3}));
+        assert_eq!(older["turns"][1]["mid"], 2);
+        assert_eq!(older["more"], false);
+        let newer = f.cmd(json!({"op":"load","cid":7,"after":10}));
+        assert_eq!(newer["turns"][0]["mid"], 11);
+        assert_eq!(newer["turns"][7]["mid"], 18);
+    }
+    #[test]
+    fn memory_is_explicit_and_pending_turn_does_not_erase_newer_draft() {
+        let f = TestDb::new();
+        f.cmd(json!({"op":"draft","cid":2,"issued":30,"draft":"另一个问题"}));
+        append(
+            &f.0,
+            &json!({"cid":2,"mid":20,"issued":40,"q":"问题"}),
+            &json!({"state":"done","text":"回答"}),
+        )
+        .unwrap();
+        assert_eq!(f.cmd(json!({"op":"load"}))["draft"], "另一个问题");
+        assert!(recall(&f.0, "").unwrap().is_empty());
+        let a = f.cmd(json!({"op":"remember","text":"短句"}));
+        let id = &a["memories"][0]["id"];
+        f.cmd(json!({"op":"remember","id":id,"text":"prefer 中文"}));
+        assert_eq!(recall(&f.0, "PREFER").unwrap(), ["prefer 中文"]);
+        let mut archive = Archive::open(&f.0).unwrap();
+        archive.erase(100).unwrap();
+        assert_eq!(f.cmd(json!({"op":"load"}))["cid"], 2);
+        archive.erase(0).unwrap();
+        assert_eq!(f.cmd(json!({"op":"load"}))["cid"], 0);
+        assert_eq!(recall(&f.0, "").unwrap(), ["prefer 中文"]);
+        f.cmd(json!({"op":"forget","id":id}));
+        assert!(recall(&f.0, "").unwrap().is_empty());
+        assert!(handle(&f.0, &json!({"op":"remember","text":"x".repeat(513)})).is_err());
+    }
+}
