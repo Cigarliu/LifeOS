@@ -67,10 +67,17 @@ fn local(dir: &Path) -> Res<()> {
     fs::canonicalize(dir).map(|_| ()).map_err(io)
 }
 
+#[cfg(all(windows, feature = "acceptance"))]
+pub fn locate_readonly(root: &Path) -> Res<PathBuf> {
+    locate(root, |dir| Db::reader(&dir.join("location.db")))
+}
 pub fn resolve(root: &Path) -> Res<PathBuf> {
+    locate(root, config)
+}
+fn locate(root: &Path, read: impl Fn(&Path) -> Res<Db>) -> Res<PathBuf> {
     let mut active = None;
     if root.join("location.db").try_exists().map_err(io)? {
-        config(root)?.query("SELECT path FROM location WHERE id=1", &[], |r| {
+        read(root)?.query("SELECT path FROM location WHERE id=1", &[], |r| {
             let dir = std::str::from_utf8(r.bytes(0)).map_err(|e| e.to_string())?;
             let path = Path::new(dir).join("history.db");
             if !path.is_absolute() || !path.is_file() {

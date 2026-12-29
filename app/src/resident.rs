@@ -769,6 +769,7 @@ pub fn run() -> i32 {
 #[cfg(test)]
 #[test]
 #[ignore = "Requires a Windows desktop and system AV decoder"]
+#[cfg(feature = "acceptance")]
 fn native_ui_roundtrip() {
     use crate::{
         archive::Sample,
@@ -863,6 +864,7 @@ fn abc_report_offline() {
 #[cfg(test)]
 #[test]
 #[ignore = "Windows consent callbacks on the native desktop"]
+#[cfg(feature = "acceptance")]
 fn native_welcome() {
     use std::sync::atomic::AtomicI32;
     static ACTION: AtomicI32 = AtomicI32::new(-1);
@@ -929,6 +931,7 @@ fn prefetch_clears_on_cancel_and_lock() {
 #[cfg(test)]
 #[test]
 #[ignore = "Real Windows host. A page that never signals readiness must time out."]
+#[cfg(feature = "acceptance")]
 fn native_open_timeout() {
     extern "C" fn ignore(_: *const i8) {}
     let mode = "timeout".encode_utf16().chain([0]).collect::<Vec<_>>();
@@ -940,4 +943,83 @@ fn native_open_timeout() {
         "Non-ready page cancelled after {} ms",
         start.elapsed().as_millis()
     );
+}
+
+// A distinct measurement executable never starts State::new, recorder,
+// retention, OCR, registration, tray or autostart. No screenshot API here.
+#[cfg(feature = "acceptance")]
+pub fn measure() -> i32 {
+    // Refuse concurrent recording so the benchmark cannot be archived.
+    extern "C" {
+        fn measurement_guard() -> i32;
+    }
+    if unsafe { measurement_guard() } != 1 {
+        return 4;
+    }
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return 1;
+    };
+    let root = PathBuf::from(local).join("LifeOS").join("Rewind");
+    let (tx, rx) = mpsc::channel();
+    if TX.set(tx.clone()).is_err() {
+        return 2;
+    }
+    let worker = std::thread::spawn(move || {
+        let mut archive: Option<Archive> = None;
+        let mut render: Option<Replay> = None;
+        while let Ok(v) = rx.recv() {
+            match v["cmd"].as_str() {
+                Some("show") => {
+                    PAGE.store(v["page"].as_u64().unwrap_or(0), Ordering::Release);
+                    archive = None;
+                    render = None;
+                }
+                Some("ready") => {
+                    let res = (|| -> Res<Value> {
+                        let db = Archive::reader(&storage::locate_readonly(&root)?)?;
+                        let timeline = db.timeline()?;
+                        archive = Some(db);
+                        Ok(timeline)
+                    })();
+                    match res {
+                        Ok(v) => post(v),
+                        Err(_) => fatal("无法只读打开历史库，请先运行便携版并记录双屏。"),
+                    }
+                }
+                Some("frame") if archive.is_some() => {
+                    if v["epoch"].as_u64() != Some(VIEW_EPOCH.load(Ordering::Acquire)) {
+                        continue;
+                    }
+                    let result = (|| -> Res<Value> {
+                        if render.is_none() {
+                            render = Some(Replay::new()?)
+                        }
+                        render.as_mut().unwrap().frame(
+                            archive.as_ref().unwrap(),
+                            v["m"].as_i64().unwrap_or(-1),
+                            v["t"].as_i64().unwrap_or(0),
+                            false,
+                            v["id"].as_i64().unwrap_or(0),
+                        )
+                    })();
+                    post(result.unwrap_or_else(
+                        |_| json!({"type":"frame","id":v["id"],"error":"读取失败"}),
+                    ));
+                }
+                Some("hide" | "lock") => {
+                    render = None;
+                    archive = None;
+                }
+                Some("exit") => break,
+                _ => {}
+            }
+        }
+    });
+    let mode = "measure".encode_utf16().chain([0]).collect::<Vec<_>>();
+    let code = unsafe { shell(mode.as_ptr(), message, None, None) };
+    let _ = tx.send(json!({"cmd":"exit"}));
+    if worker.join().is_err() {
+        return 1;
+    }
+    code
 }

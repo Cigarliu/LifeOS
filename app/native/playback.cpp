@@ -29,6 +29,7 @@ Device active;
 Cache cache;
 uint64_t clockTick = 0;
 playback::Stats counters{};
+static_assert(sizeof(playback::Stats)==64);
 std::atomic_uint64_t revision{0};
 std::atomic_int64_t latest[2]{};
 
@@ -132,7 +133,8 @@ struct Worker {
 int convert(void* sink,void* input,unsigned index) {
     auto& w=*static_cast<Worker*>(sink);
     w.conversion=w.blit(static_cast<ID3D11Texture2D*>(input),index);
-    return w.direct=SUCCEEDED(w.conversion);
+    w.direct=SUCCEEDED(w.conversion);
+    return w.direct;
 }
 }
 namespace playback {
@@ -190,11 +192,15 @@ extern "C" void* pb_open(void** d) {
     return w;
 }
 extern "C" void pb_close(void* h) { delete static_cast<Worker*>(h); }
+extern "C" int pb_bound(Worker* w) {
+    std::lock_guard lock(guard);
+    return active.Get()==w->device.Get();
+}
 extern "C" int pb_valid(Worker* w) { return w->valid(); }
 extern "C" void pb_cancel(Worker* w) {
     w->output.Reset();
     std::lock_guard lock(guard);
-    if (active.Get()==w->device.Get()) ++counters.cancelled;
+    if (active.Get()==w->device.Get() && !w->valid()) ++counters.cancelled;
 }
 // 2 hit, 1 submit packets, 0 allocation/parameter failure, -1 superseded.
 extern "C" int pb_begin(Worker* w,int lane,int64_t at,int64_t id,int thumb,

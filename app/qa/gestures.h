@@ -1,0 +1,166 @@
+#pragma once
+#ifdef LIFEOS_ACCEPTANCE
+// Exercise the production view model and the Rust JSON bridge. No history,
+// hotkey, startup or consent command from this fixture leaves the process.
+static void exerciseControls(){
+    struct Guard {
+        bool original=isolated;
+        Guard(){isolated=true;}
+        ~Guard(){isolated=original;}
+    } guard;
+    Model x;
+    int checks=0;
+    auto test=[&](bool condition,const char* label){
+        ++checks;
+        ensure(condition,"UI state #"+std::to_string(checks)+" "+label);
+    };
+    auto receiveTest=[&](const string& text){
+        OwnedMessage p(view_parse(text.c_str()),view_drop);
+        x.update(Json{p.get()});
+    };
+    auto act=[&](string op,int64_t n=0){x.act(std::move(op),n);};
+    using std::to_string;
+    const int64_t a=asLocal(2024,2,29,15,0,0);
+    const auto s=[&](int offset){return to_string(a+offset);};
+    string timeline="{\"type\":\"timeline\",\"runs\":["
+        "["+s(0)+","+s(100000)+",0,\"code\"],"
+        "["+s(100000)+","+s(250000)+",0,\"msedge\"],"
+        "["+s(300000)+","+s(1200000)+",0,\"notepad\"],"
+        "["+s(0)+","+s(1200000)+",1,\"wechat\"]],"
+        "\"times\":[["+s(0)+","+s(50000)+","+s(100000)+","+s(300000)+","+s(600000)+"],["+s(0)+","+s(600000)+"]],"
+        "\"gaps\":[["+s(250000)+","+s(300000)+",3]],"
+        "\"stars\":[[2,"+s(600000)+"]],\"prefs\":{\"days\":7,\"gib\":2,\"folder\":\"Local\"},"
+        "\"diag\":{\"历史库\":\"1 MiB\"},\"backend\":3,\"icons\":{\"notepad\":\"test\"}}";
+    receiveTest(timeline);
+    test(x.timelineReady&&x.pos==a+1199999,"last visible millisecond");
+    test(x.runs[0].size()==3&&x.runs[1].size()==1,"two timelines");
+    test(x.frameAt(0,a-1)<0&&x.frameAt(0,a)==a,"lower bound");
+    test(x.frameAt(0,a+99999)==a+50000&&x.frameAt(0,a+100000)==a+100000,"adjacent application boundary");
+    test(x.frameAt(0,a+249999)==a+100000&&x.frameAt(0,a+250000)<0,"half-open gap");
+    test(x.frameAt(1,a+265000)==a&&x.frameAt(0,a+265000)<0,"independent coverage");
+    test(x.frameAt(0,a+1200000)<0&&x.frameAt(2,a)<0,"invalid lane or time");
+    test(x.gap(0,a+260000).find(L"锁屏")!=wstring::npos,"gap explanation");
+    test(x.folder==L"Local"&&x.history==L"1 MiB","history settings");
+    test(x.apps.size()==4&&x.icons.at("notepad")=="test","application registry");
+    test(x.title("WeChat")==L"微信"&&x.title("CODE")==L"VS Code","application aliases");
+    act("oldest");test(x.pos==a,"oldest");
+    act("next");test(x.pos==a+100000,"next application");
+    act("next");test(x.pos==a+300000,"skip gap");
+    act("previous");test(x.pos==a+100000,"previous application");
+    act("seek",a+280000);act("gapPrev0");test(x.pos==a+249999,"previous gap boundary");
+    act("seek",a+280000);act("gapNext0");test(x.pos==a+300000,"next gap boundary");
+    act("seek",a+600000);test(!x.starred(),"dual bookmark scope");
+    act("tab");test(x.lane==1,"secondary");
+    act("tab");test(x.lane==2&&x.starred(),"dual and bookmark");
+    act("next2");test(x.pos==a+602000&&!x.starred(),"plus two seconds");
+    act("prev2");test(x.pos==a+600000&&x.starred(),"minus two seconds");
+    act("star");test(x.starred(),"bookmark waits for storage confirmation");
+    receiveTest(R"({"type":"stars","stars":[]})");
+    test(!x.starred(),"bookmark cleared");
+    receiveTest("{\"type\":\"stars\",\"stars\":[[2,"+s(600000)+"]]}");
+    test(x.starred(),"bookmark confirmation");
+    act("speed");test(x.rate==60,"speed 60");
+    act("speed");test(x.rate==120,"speed 120");
+    act("speed");test(x.rate==1,"real time");
+    act("speed");test(x.rate==10,"speed 10");
+    act("speed");test(x.rate==30,"speed wrap");
+    act("in");test(x.zoom==0&&x.span()==600000,"zoom in");
+    act("in");test(x.zoom==0,"zoom limit");
+    act("out");test(x.zoom==1&&x.span()==1800000,"zoom out");
+    act("wheel",1);test(x.zoom==2&&x.span()==3600000,"wheel");
+    act("scale");test(x.zoom==3&&x.span()>=x.last-x.first,"fit history");
+    act("scale");test(x.zoom==0,"zoom cycle");
+    act("slide",20000);test(x.pos==a+620000,"drag");
+    act("slide",9999999);test(x.pos==x.last,"drag bound");
+    act("play");test(x.playing&&x.pos==a,"restart at start");
+    x.lastTick-=100;
+    test(x.tick()&&x.pos>a&&x.pos<=a+4200,"bounded playback delta");
+    act("space");test(!x.playing,"pause");
+    act("play");act("seek",a+600000);test(!x.playing,"seek interrupts playback");
+    act("dbl",1);test(x.lane==1&&!x.large,"dual detail");
+    act("dbl");test(x.large,"enlarge");
+    act("esc");test(!x.large,"leave zoom");
+    act("backtab");test(x.lane==0,"reverse lane");
+    act("screens");test(x.sheet=="screens","display selector");
+    act("@2");test(x.lane==2&&x.sheet=="-","select dual");
+    act("when");test(x.sheet=="time"&&x.year==2024&&x.month==2&&x.day==29,"leap day");
+    act("monthNext");test(x.month==3&&x.day==29,"calendar next");
+    act("monthPrev");test(x.month==2&&x.day==29,"calendar previous");
+    act("t1");x.digit(0);x.digit(8);test(x.field==2&&x.entered[1]==8,"calendar auto advance");
+    x.digit(2);x.digit(4);act("jumpGo");test(x.sheet=="-"&&x.pos==a+504000,"calendar jump");
+    act("more");test(x.sheet=="main","menu");
+    act("keys");test(x.sheet=="help"&&x.modal(),"shortcut sheet");
+    act("esc");test(x.sheet=="-","close shortcut sheet");
+    act("status");test(x.sheet=="main","status menu");
+    act("prefs");test(x.sheet=="settings"&&x.days==7&&x.gib==2,"settings");
+    act("backend");test(x.picker=="backend"&&x.option==0,"backend options");
+    act("esc");test(x.picker=="-"&&x.sheet=="settings","escape current layer");
+    act("days");test(x.option==2&&x.picker=="days","day options");
+    act("opt1");test(x.days==3&&x.originalDays==7,"pending reduction");
+    act("apply");test(x.sheet=="confirm"&&x.focus=="cancel","confirm reduction");
+    act("cancel");test(x.sheet=="settings"&&x.originalDays==7,"cancel reduction");
+    act("esc");test(x.days==7,"discard unsaved changes");
+    act("prefs");act("gib");test(x.option==1&&x.picker=="gib","size options");
+    act("select",2);test(x.gib==4&&x.originalGib==2,"pending increase");
+    receiveTest(R"({"type":"startup","code":1})");test(x.login,"startup enabled");
+    receiveTest(R"({"type":"startup","code":0})");test(!x.login,"startup disabled");
+    act("hot0");test(x.watch&&x.hot==0,"listen rewind");
+    act("esc");test(!x.watch&&x.sheet=="settings","cancel capture");
+    act("hot0");act("chord",0x7b);test(x.watch&&x.keys[0]==0x320,"reject reserved F12");
+    act("chord",0xba);test(!x.watch&&x.keys[0]==0x320,"OEM awaits confirmation");
+    receiveTest(R"({"type":"keys","values":[954,848],"active":[1,1],"result":0})");
+    test(x.keys[0]==0x3ba&&x.toast=="saved","OEM confirmation");
+    act("hot1");test(x.watch&&x.hot==1,"listen pause");
+    receiveTest(R"({"type":"keys","values":[954,848],"active":[1,1],"result":2})");
+    test(!x.watch&&x.toast=="duplicate"&&x.keys[1]==0x350,"duplicate binding");
+    receiveTest(R"({"type":"keys","values":[954,848],"active":[0,1],"result":3})");
+    test(x.failed[0]&&!x.failed[1]&&x.keys[1]==0x350,"registration failure");
+    act("hot1");act("chord",0x6b);test(!x.watch,"numeric keypad");
+    act("hot1");act("chord",0x25);test(!x.watch,"arrow shortcut");
+    act("hot1");act("chord",8);test(!x.watch,"backspace shortcut");
+    act("resetKey0");receiveTest(R"({"type":"keys","values":[800,848],"active":[1,1],"result":0})");
+    test(x.keys[0]==0x320&&!x.failed[0],"reset binding");
+    act("dismissNotice");test(x.toast.empty(),"dismiss feedback");
+    act("esc");act("search");test(x.onSearch()&&x.searching&&x.results.empty(),"start search");
+    auto sendHit=[&](int64_t id){
+        receiveTest("{\"type\":\"hits\",\"id\":"+to_string(id)+",\"rows\":[[0,"+s(100000)+",\"文档\",0]]}");
+    };
+    sendHit(x.findId-1);test(x.results.empty(),"ignore stale response");
+    sendHit(x.findId);test(x.results.size()==1&&x.results[0].text==L"文档","Chinese result");
+    act("appSelect");test(x.appsOpen,"expand apps");
+    act("app/0");test(!x.appsOpen&&x.app==x.apps[0]&&x.sheet=="filter","choose app");
+    act("all");test(x.app.empty()&&x.sheet=="search","clear app");
+    act("filter1");test(x.filter=="0","filter primary");
+    act("filter2");test(x.filter=="1","filter secondary");
+    act("filter3");test(x.filter=="star","filter bookmarks");
+    x.query=L"2024-02-29 15:10";x.find(true);
+    test(x.results.size()==1&&x.results.front().lane==2,"time and bookmark query");
+    act("filter0");test(x.results.size()==2&&x.filter.empty(),"unfiltered timestamp");
+    act("result",0);test(!x.onSearch()&&x.query.empty()&&x.pos==a+600000,"open result");
+    sendHit(x.findId);test(x.results.empty(),"ignore result after dismissal");
+    act("search");x.query=L"记事本";x.find();test(x.findDue>0,"query debounce");
+    act("searchEnd");test(!x.onSearch()&&!x.findDue,"cancel pending query");
+    act("search");sendHit(x.findId);act("hit0");test(x.lane==0&&x.pos==a+100000,"navigate hit");
+    act("ocrtext");test(x.sheet=="text"&&x.textId>0,"request OCR");
+    receiveTest("{\"type\":\"text\",\"id\":"+to_string(x.textId)+",\"text\":\"回溯\"}");
+    test(x.ocrText==L"回溯","local recognition");
+    act("esc");act("diag");test(x.sheet=="diag"&&!x.diagnostics.empty(),"diagnostics");
+    act("lab");test(x.sheet=="confirm","capture benchmark consent");
+    act("esc");test(x.sheet=="diag","cancel capture benchmark");
+    act("privacy");act("eraseRecent");test(x.sheet=="confirm"&&x.confirmAction.find("false")!=string::npos,"recent erase confirmation");
+    act("cancel");act("eraseAll");test(x.sheet=="confirm"&&x.confirmAction.find("true")!=string::npos,"all erase confirmation");
+    act("cancel");test(x.sheet=="privacy","cancel erase");
+    act("prefs");receiveTest(R"({"type":"target","path":"D:/Archive/history.db"})");
+    test(x.sheet=="confirm"&&x.confirmation.find(L"history.db")!=wstring::npos,"folder approval");
+    act("esc");test(x.sheet=="settings","cancel migration");
+    act("esc");
+    receiveTest(R"({"type":"timeline","times":[[],[]],"runs":[],"stars":[],"paused":true})");
+    test(!x.haveFrames()&&x.gap(0,x.pos)==L"已暂停记录","empty paused history");
+    act("play");test(!x.playing&&x.shortHistory(),"disable empty playback");
+    x.sheet="welcome";act("mode2");test(x.wgc,"choose compatibility");
+    act("prefs");test(x.sheet=="welcome","welcome isolation");
+    act("mode3");test(!x.wgc,"choose DDA");
+    test(checks>=81,"interaction coverage");
+    std::fprintf(stderr,"Native controls: %d state checks passed\n",checks);
+}
+#endif

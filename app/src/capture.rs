@@ -480,6 +480,10 @@ impl Replay {
         })
     }
     fn worker(&mut self) -> Res<&mut native::Playback> {
+        // A removed device can be recreated without closing the overlay.
+        if self.playback.as_ref().is_some_and(|p| !p.is_bound()) {
+            self.playback = None;
+        }
         if self.playback.is_none() {
             self.playback = Some(native::Playback::new()?);
         }

@@ -42,7 +42,13 @@ fn main() {
             .is_some_and(|(gray, term)| ocr::verify(&gray, &term).is_ok());
         std::process::exit(if ok { 0 } else { 2 });
     }
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "acceptance"))]
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--measure")) {
+        std::process::exit(resident::measure());
+    } else {
+        std::process::exit(2);
+    }
+    #[cfg(all(windows, not(feature = "acceptance")))]
     std::process::exit(resident::run());
     #[cfg(not(windows))]
     eprintln!("LifeOS requires Windows 11 24H2")

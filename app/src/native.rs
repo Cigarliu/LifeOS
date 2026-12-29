@@ -422,6 +422,7 @@ pub struct ReplayStats {
 extern "C" {
     fn pb_open(device: *mut P) -> P;
     fn pb_close(handle: P);
+    fn pb_bound(handle: P) -> i32;
     fn pb_valid(handle: P) -> i32;
     fn pb_cancel(handle: P);
     fn pb_begin(
@@ -474,6 +475,9 @@ impl Playback {
             device,
             scratch: Vec::new(),
         })
+    }
+    pub fn is_bound(&self) -> bool {
+        unsafe { pb_bound(self.sink.0) != 0 }
     }
     fn ensure_decoder(&mut self, c: &Clip) -> Res<()> {
         if !self
@@ -582,7 +586,12 @@ impl Playback {
             }
             let n = i32::try_from(data.len()).map_err(|_| "视频包过大")?;
             let status = if last {
-                self.scratch.resize(w as usize * h as usize * 3 / 2, 0);
+                // Never zero-fill a full NV12 frame on the direct path. The MFT
+                // bridge writes only to this reserved capacity on a CPU fallback.
+                self.scratch.clear();
+                self.scratch
+                    .try_reserve_exact(w as usize * h as usize * 3 / 2)
+                    .map_err(|_| "无法分配兼容解码缓冲区")?;
                 unsafe {
                     pb_target(
                         sink,
@@ -618,6 +627,11 @@ impl Playback {
         let pixels = if direct {
             None
         } else {
+            // pb_target returned 1. Decoder::planes initialized each byte of
+            // the packed Y and UV planes before releasing the MFT sample.
+            unsafe {
+                self.scratch.set_len(w as usize * h as usize * 3 / 2);
+            }
             Some(resample(
                 &self.scratch,
                 w as _,
@@ -775,6 +789,7 @@ pub(crate) mod integration {
         assert_eq!(unsafe { pb_test_attach(device.dev) }, 1);
         let _guard = Detach;
         let mut playback = Playback::new().unwrap();
+        assert!(playback.is_bound());
         let mut a = Archive::open(std::path::Path::new(":memory:")).unwrap();
         let app = a.label("Synthetic".into(), String::new).unwrap();
         for (m, t, payload) in [(0, 1, idr(36)), (0, 2001, patch(195)), (1, 1, idr(126))] {
@@ -866,6 +881,10 @@ pub(crate) mod integration {
         let right = r.pixels((128, 96)).unwrap();
         assert!(left[0] > 180 && left[4 * 18] < 45);
         assert!((100..=150).contains(&right[0]));
+        unsafe {
+            pb_test_attach(null_mut());
+        }
+        assert!(!playback.is_bound());
         eprintln!("Verified H.264 archive → BGRA → pinned dual surfaces, mid-GOP cancellation, stale suppression and eviction.");
     }
 

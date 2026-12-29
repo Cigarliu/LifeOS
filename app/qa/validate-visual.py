@@ -1,0 +1,155 @@
+"""Measure production D2D surfaces from the isolated 128 x 96 AVC replay.
+No desktop screenshots, no OCR fonts or browser installation are required.
+These structural tests deliberately make no pixel-equivalence / SSIM claim.
+"""
+from html import escape
+import json
+from pathlib import Path
+import sys
+
+from PIL import Image, ImageChops
+
+SCENES = """single secondary dual star zoom drag enlarged calendar menu keys
+settings picker hotkey days warning search filter result text screens jump code gib
+conflict typed welcome compatible diag privacy gap wide portrait""".split()
+
+# Region in the reference canvas, minimum pixels of high contrast foreground.
+# Labels, keycaps and dividers can shift a few pixels depending on installed fonts.
+INK = {
+    "calendar": (573, 364, 868, 427, 110),
+    "menu": (1086, 89, 1343, 475, 700),
+    "keys": (512, 184, 709, 710, 1050),
+    "picker": (702, 400, 925, 546, 300),
+    "days": (755, 464, 832, 640, 65),
+    "gib": (850, 391, 929, 641, 110),
+    "text": (513, 243, 798, 290, 120),
+    "screens": (1090, 80, 1297, 230, 180),
+    "diag": (413, 118, 820, 171, 100),
+    "privacy": (505, 320, 808, 367, 90),
+    "gap": (367, 354, 1073, 445, 100),
+}
+for name in "settings hotkey warning conflict".split():
+    INK[name] = (477, 170, 721, 697, 800)
+for name in "search filter code typed".split():
+    INK[name] = (165, 85, 432, 132, 190)
+for name in ("welcome", "compatible"):
+    INK[name] = (563, 316, 876, 428, 1000)
+
+def foreground(image, box):
+    pixels = image.crop(box[:4]).convert("L").histogram()
+    return sum(pixels[:150])
+
+
+def inspect_video(im, lane, landscape=False, portrait=False, enlarged=False):
+    # Measure horizontal + vertical spans from the actual decoded, neutral
+    # AVC interior. Use the synthetic source aspect ratio, not a golden PNG.
+    w, h = im.size
+    cx = (.25 if lane == 0 else .75) if landscape else .5
+    cy = (.25 if lane == 0 else .71) if portrait else (.5 if enlarged else .45)
+    x, y = round(cx*w), round(cy*h)
+    p = im.load()
+    c = p[x, y]
+
+    def extent(dx, dy):
+        for k in range(max(w, h)):
+            a, b = x+k*dx, y+k*dy
+            if not (0 <= a < w and 0 <= b < h):
+                break
+            if any(abs(u-v) > 6 for u, v in zip(p[a, b], c)):
+                break
+        return k
+
+    sw, sh = extent(-1, 0)+extent(1, 0)-1, extent(0, -1)+extent(0, 1)-1
+    return {"lane": lane, "rgb": c, "size": [sw, sh], "aspect": round(sw/max(sh, 1), 4)}
+
+
+def main(root):
+    evidence = {}
+    problems = []
+    cards = []
+    for name in SCENES:
+        local = []
+        path = root / (name + ".png")
+        entry = evidence[name] = {"problems": local}
+        wanted = {"wide": (1920, 1080), "portrait": (1080, 1920)}.get(name, (1440, 900))
+        try:
+            with Image.open(path) as source:
+                if source.size != wanted or source.format != "PNG":
+                    raise ValueError(f"expected {wanted} PNG, got {source.size} {source.format}")
+                if "A" in source.getbands() and source.getextrema()[3][0] != 255:
+                    local.append("unexpected transparent pixels")
+                image = source.convert("RGB")
+            entry["canvas"] = wanted
+            lo, hi = image.convert("L").getextrema()
+            if name != "enlarged" and hi-lo < 80:
+                local.append("flat or blank image")
+            if name in INK:
+                box = INK[name]
+                n = entry["foreground"] = foreground(image, box)
+                if n < box[-1]:
+                    local.append(f"low foreground contrast at {box[:4]} ({n})")
+            if name in ("single", "secondary", "dual", "zoom", "star", "drag", "result", "jump"):
+                if foreground(image, (42, 20, 161, 62)) < 150:
+                    local.append("missing header")
+                if foreground(image, (615, 768, 830, 813)) < 90:
+                    local.append("missing time control")
+            if name in ("dual", "wide", "portrait", "single", "secondary", "enlarged"):
+                dual = name in ("dual", "wide", "portrait")
+                lanes = [0, 1] if dual else [int(name == "secondary")]
+                frames = entry["frames"] = []
+                for lane in lanes:
+                    frame = inspect_video(image, lane, dual and name != "portrait",
+                                          name == "portrait", name == "enlarged")
+                    frames.append(frame)
+                    rgb = frame["rgb"]
+                    if max(rgb)-min(rgb)>9 or not (8 < rgb[0] < 228):
+                        local.append(f"missing neutral AVC frame {lane}")
+                    if abs(frame["aspect"] - 4/3) > .065 or min(frame["size"]) < 385:
+                        local.append(f"clipped, stretched or missing frame {lane}")
+                if dual and abs(frames[0]["rgb"][0]-frames[1]["rgb"][0]) < 30:
+                    local.append("both outputs show the same luminance")
+            if name == "star":
+                colors = image.crop((1166, 773, 1206, 813)).getcolors(1600) or []
+                if sum(n for n, (r, g, b) in colors if r > 185 and 95 < g < 220 and b < 110) < 12:
+                    local.append("bookmark not visibly active")
+        except (OSError, ValueError) as exc:
+            local.append(str(exc))
+        print(name, json.dumps(entry, ensure_ascii=True))
+        problems.extend(f"{name}: {msg}" for msg in local)
+        cards.append(f'<a href="{name}.png"><img loading="lazy" src="{name}.png" alt="{name}">{name}</a>')
+    changes = {}
+    for a, b, rect, minimum in (
+        ("welcome", "compatible", (510, 436, 930, 595), 2000),
+        ("settings", "picker", (662, 389, 950, 569), 1000),
+        ("settings", "hotkey", (770, 436, 922, 496), 110),
+        ("settings", "days", (745, 456, 853, 650), 500),
+        ("settings", "gib", (838, 384, 947, 649), 500),
+        ("settings", "warning", (491, 669, 950, 727), 1000),
+    ):
+        if evidence[a]["problems"] or evidence[b]["problems"]:
+            continue
+        with Image.open(root/(a+".png")) as first, Image.open(root/(b+".png")) as second:
+            delta = ImageChops.difference(first.crop(rect).convert("RGB"), second.crop(rect).convert("RGB"))
+            changed = sum(delta.convert("L").histogram()[16:])
+            changes[b] = changed
+            if changed < minimum:
+                problems.append(f"{b}: no meaningful control change from {a}, {changed} pixels")
+    data = {"screens": evidence, "changed_pixels": changes, "failures": problems}
+    (root/"visual-checks.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.5.0 · Native QA</title>
+    <style>body{font:15px 'Segoe UI',sans-serif;margin:4%;color:#182744;background:#f5f8ff}
+    main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:24px}
+    a{color:inherit;text-decoration:none}img{display:block;width:100%;border-radius:12px;margin-bottom:8px}
+    pre{color:#923d25;white-space:pre-wrap}</style>
+    <h1>LifeOS 0.5.0 · 原生回溯</h1>
+    <p>使用两路 128 × 96 合成 AVC 录像，检查画面比例、双屏区分、文字对比度及控件状态变化。点击图片查看原图。</p>
+    <p>这项检查不计算 SSIM。界面一致性、动态过渡与真实历史性能仍需单独验收。</p>"""
+    html += "<pre>" + escape("\n".join(problems)) + "</pre><main>" + "".join(cards) + "</main>"
+    (root/"visual-summary.html").write_text(html, encoding="utf-8")
+    if problems:
+        raise SystemExit("\n".join(problems))
+    print(f"{len(evidence)} native screenshot structural checks passed")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))

@@ -31,6 +31,10 @@ fn main() {
     code.push_str("};\n");
     std::fs::write(root.join("layout.inc"), code).unwrap();
     let mut b = cc::Build::new();
+    println!("cargo:rerun-if-changed=qa");
+    if std::env::var_os("CARGO_FEATURE_ACCEPTANCE").is_some() {
+        b.define("LIFEOS_ACCEPTANCE", None);
+    }
     b.cpp(true)
         .flag("/std:c++20")
         .flag("/EHsc")

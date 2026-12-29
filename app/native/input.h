@@ -87,6 +87,15 @@ static void keyFocus(bool reverse){
     if(i==options.end())model.focus=reverse?options.back():options.front();
     else model.focus=options[(size_t(i-options.begin())+(reverse?options.size()-1:1))%options.size()];
 }
+// Keep drag updates and long jumps immediate. Mouse-wheel and segment
+// navigation can animate short distances without blocking decode or input.
+static void keyStep(bool shift,bool next){
+    auto from=model.pos;
+    if(model.gliding)model.pos=model.glideTarget;
+    model.act(shift?(next?"next2":"prev2"):(next?"next":"previous"));
+    const auto target=model.pos;model.pos=from;
+    model.glide(target,intro::motion&&!shift);
+}
 static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     const bool ctrl=(GetKeyState(VK_CONTROL)&0x8000)!=0;
     const bool alt=(GetKeyState(VK_MENU)&0x8000)!=0;
@@ -129,11 +138,16 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             model.selecting=false;
         }else if(wp==VK_UP||wp==VK_DOWN||wp==VK_TAB){
             const int step=wp==VK_UP?-1:wp==VK_DOWN?1:shift?-1:1;
-            if(model.appsOpen)model.appOffset=std::clamp(model.appOffset+step,0,std::max(0,int(model.apps.size())-1));
+            if(model.appsOpen){
+                const auto selected=itemIndex(model.focus,4);
+                const auto index=std::clamp(selected<0?model.appOffset:selected+step,0,std::max(0,int(model.apps.size())-1));
+                model.focus="app/"+std::to_string(index);
+                model.appOffset=std::clamp(model.appOffset,index-model.visibleApps+1,index);
+            }
             else model.selectResult(model.selected+step);
         }else if(wp==VK_PRIOR||wp==VK_NEXT)model.act(wp==VK_PRIOR?"prevPage":"nextPage");
         else if(wp==VK_RETURN&&!repeat){
-            if(model.appsOpen)model.act("app/"+std::to_string(model.appOffset));
+            if(model.appsOpen)model.act(model.focus.starts_with("app/")?model.focus:"app/"+std::to_string(model.appOffset));
             else model.act("result",model.selected);
         }
         if(model.onSearch())imePosition(w);
@@ -171,8 +185,8 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     if(repeat&&wp!=VK_LEFT&&wp!=VK_RIGHT&&wp!=VK_ADD&&wp!=VK_SUBTRACT)return true;
     switch(wp){
     case VK_TAB:model.act(shift?"backtab":"tab");break;
-    case VK_LEFT:model.act(shift?"prev2":"previous");break;
-    case VK_RIGHT:model.act(shift?"next2":"next");break;
+    case VK_LEFT:keyStep(shift,false);break;
+    case VK_RIGHT:keyStep(shift,true);break;
     case VK_SPACE:model.act("space");break;
     case VK_HOME:model.act("oldest");break;
     case VK_END:model.act("latest");break;
@@ -187,6 +201,15 @@ static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     return true;
 }
 static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
+    if(msg==WM_TIMER&&wp==141){KillTimer(w,141);repaint();return true;}
+    if(msg==WM_SETCURSOR&&LOWORD(lp)==HTCLIENT){
+        if(model.dragging){SetCursor(LoadCursor(nullptr,IDC_SIZEWE));return true;}
+        if(surface.hover=="query"){SetCursor(LoadCursor(nullptr,IDC_IBEAM));return true;}
+        if(!surface.hover.empty()&&!surface.hover.starts_with("video")){
+            SetCursor(LoadCursor(nullptr,IDC_HAND));return true;
+        }
+        return false;
+    }
     if(model.onSearch()&&(msg==WM_IME_COMPOSITION||msg==WM_IME_STARTCOMPOSITION||msg==WM_IME_ENDCOMPOSITION))
         return queryIME(w,msg,lp);
     if(msg==WM_KEYDOWN||msg==WM_SYSKEYDOWN){
@@ -230,7 +253,12 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             model.scroll=std::clamp(model.scroll+direction*3,0,model.scrollMax);
         else if(model.sheet=="-"&&!model.dragging){
             if(GET_KEYSTATE_WPARAM(wp)&MK_CONTROL)model.act("wheel",direction);
-            else model.act("slide",direction*model.span()*120/2600);
+            else{
+                auto delta=int64_t(GET_WHEEL_DELTA_WPARAM(wp));
+                const auto units=std::min<int64_t>(std::abs(delta),300);
+                auto target=model.gliding?model.glideTarget:model.pos;
+                model.glide(target+direction*model.span()*units/2600,intro::motion);
+            }
         }
         repaint();return true;
     }
@@ -269,7 +297,7 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         model.focus.clear();model.pressed=id;
         if(model.watch){model.act("esc");if(id=="hot"+std::to_string(model.hot))model.pressed.clear();}
         if(inRail){
-            model.dragging=true;model.dragMoved=false;
+            model.gliding=false;model.dragging=true;model.dragMoved=false;
             model.dragX=x;model.dragOrigin=model.pos;model.playing=false;
             model.hoverTime=-1;SetCapture(w);
         }
@@ -277,7 +305,8 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     }
     if(model.dragging){
         model.dragging=false;
-        if(!model.dragMoved)model.move(model.dragOrigin+int64_t((x-W*.5)*step));
+        if(!model.dragMoved)model.glide(model.dragOrigin+int64_t((x-W*.5)*step),intro::motion);
+        else model.move(model.dragOrigin+int64_t((model.dragX-x)*step));
         ReleaseCapture();
     }else if(model.pressed==id){
         if(id.empty()){
@@ -288,7 +317,8 @@ static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
                 if(!model.query.empty()&&surface.dc){
                     size_t offset=0;
                     for(auto& h:surface.hits)if(h.id=="query"){
-                        float px=std::max(0.f,x-h.r.left);
+                        float after=surface.measure(model.query.substr(0,model.caret),14);
+                        float px=std::max(0.f,x-h.r.left+std::max(0.f,after-(h.r.right-h.r.left)+6));
                         while(offset<model.query.size()){
                             auto end=afterCaret(model.query,offset);
                             if(surface.measure(model.query.substr(0,end),14)>px+3.5f)break;

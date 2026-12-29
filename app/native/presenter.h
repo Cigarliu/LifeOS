@@ -69,7 +69,7 @@ static void acceptFrame(const Json& j){
 static void scheduleFrames(){
     // During continuous play finish the current pair before skipping ahead.
     // During scrubbing supersede obsolete GOP work immediately.
-    if(!model.timelineReady)return;
+    if(model.measuring||!model.timelineReady)return;
     const bool playingPair=model.playing&&!complete();
     for(int m=0;m<2;m++){
         auto& d=displays[m];

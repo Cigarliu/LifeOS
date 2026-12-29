@@ -6,6 +6,9 @@
 
 static void send(const string&);
 static void repaint();
+static bool complete();
+static int64_t request(int lane,int64_t at,bool thumbnail);
+static void forgetFrames();
 static std::tm clockParts(int64_t t){
     std::tm out{};
     std::time_t sec=static_cast<std::time_t>(std::max<int64_t>(0,t)/1000);
@@ -35,6 +38,19 @@ struct Model {
     int resultOffset=0,appOffset=0,selected=0;
     int visibleResults=6,visibleApps=8,cols=3,scroll=0,scrollMax=0,startup=0;
     bool selecting=false,searching=false;
+    bool measuring=false;
+    vector<std::pair<int,int64_t>> probeList;
+    vector<double> probeTimes;
+    int64_t probeID=0;
+    double probeStarted=0;
+    wstring probeNote;
+    void startProbe();
+    void nextProbe();
+    void stopProbe(const wstring& note);
+    bool measured(const Json& result);
+    bool gliding=false;
+    int64_t glideOrigin=0,glideTarget=0;
+    double glideAt=0;
     bool dragging=false,dragMoved=false,tracking=false;
     int64_t dragOrigin=0;
     float dragX=0;
@@ -69,7 +85,7 @@ struct Model {
     string panel() const{return watch?"hot":picker!="-"?picker:sheet;}
     bool onSearch() const{return sheet=="search"||sheet=="filter";}
     bool modal() const{return sheet=="settings"||sheet=="help"||sheet=="text"||sheet=="confirm"||sheet=="diag";}
-    bool moving() const{return playing||findDue!=0||!toast.empty();}
+    bool moving() const{return measuring||gliding||playing||findDue!=0||!toast.empty();}
     bool starred() const;
     bool tick();
     int64_t span() const;
@@ -78,6 +94,7 @@ struct Model {
     static wstring title(const string& name);
     wstring gap(int m,int64_t t) const;
     void move(int64_t t);
+    void glide(int64_t target,bool animated);
     void notice(const string& name);
     void tell(const wstring& body);
     void choose(int index);
@@ -198,8 +215,14 @@ wstring Model::gap(int m,int64_t t) const{
     if(t>=runs[m].back().b)return L"晚于本屏最后一条记录";
     return L"此时段没有保留画面";
 }
+void Model::glide(int64_t target,bool animated){
+    auto bounded=std::clamp(target,first,last);
+    if(!animated||bounded==pos||std::abs(bounded-pos)>span()*3/4){move(bounded);return;}
+    playing=false;hoverTime=-1;
+    gliding=true;glideOrigin=pos;glideTarget=bounded;glideAt=ms();
+}
 void Model::move(int64_t t){
-    playing=false;
+    gliding=false;playing=false;
     pos=std::clamp(t,first,last);
     hoverTime=-1;
 }
@@ -215,6 +238,7 @@ void Model::tell(const wstring& body){
     message=body;notice("message");
 }
 void Model::readTimeline(const Json& j){
+    if(measuring)stopProbe(L"历史已更新，自测已停止");
     const bool reset=!timelineReady||!haveFrames();
     if(onSearch()){clearSearch();sheet="-";}
     paused=j["paused"].boolean();ocr=j["ocr"].boolean(true);report=j["report"].boolean();
@@ -336,18 +360,18 @@ void Model::copy(const wstring& text){
 }
 void Model::clearSearch(){
     ++findId;findDue=0;searching=false;
-    query.clear();composition.clear();caret=0;selecting=false;filter.clear();app.clear();
+    query.clear();composition.clear();pendingHigh=0;caret=0;selecting=false;filter.clear();app.clear();
     results.clear();appsOpen=false;resultOffset=appOffset=selected=0;
     send(modelCommand("cancelFind"));
 }
 void Model::selectResult(int i){
     if(i<0||i>=int(results.size()))return;
-    selected=i;
+    selected=i;focus="results";
     if(i<resultOffset)resultOffset=i-i%cols;
     if(i>=resultOffset+visibleResults)resultOffset=(i/cols+1)*cols-visibleResults;
 }
 void Model::find(bool immediate){
-    ++findId;results.clear();resultOffset=selected=0;searching=true;
+    ++findId;results.clear();resultOffset=selected=0;searching=true;focus.clear();
     send(modelCommand("cancelFind"));
     findDue=ms()+130;
     if(immediate)schedule();
@@ -398,10 +422,71 @@ void Model::schedule(){
     send(modelCommand("find","\"id\":"+std::to_string(findId)+",\"q\":"+quote(needle)
         +",\"filter\":"+quote(filter)+",\"app\":"+quote(folded(app))+",\"aliases\":["+aliases+"]"));
 }
+// One outstanding decode at a time, stratified over the full local archive.
+// Only the elapsed intervals are kept. The measured range ends when the
+// surface is ready; it excludes presentation and monitor scan-out.
+void Model::startProbe(){
+    if(measuring){stopProbe(L"已停止自测");return;}
+    if(!timelineReady||!complete()){tell(L"等待当前画面就绪，再开始自测");return;}
+    int laneCount=int(!times[0].empty())+int(!times[1].empty());
+    if(!laneCount){tell(L"当前历史没有画面");return;}
+    for(const auto& samples:times)if(!samples.empty()&&samples.size()<20){
+        tell(L"每个屏幕至少需要 20 个录制时刻");return;
+    }
+    uint32_t seed=uint32_t(GetTickCount64());
+    auto pick=[&](size_t n){seed=seed*1664525u+1013904223u;return size_t(seed)%n;};
+    probeTimes.clear();probeList.clear();
+    const size_t groups=20/laneCount;
+    for(int m=0;m<2;m++)if(!times[m].empty()){
+        const auto& samples=times[m];
+        for(size_t k=0;k<groups;k++){
+            auto start=k*samples.size()/groups,end=(k+1)*samples.size()/groups;
+            probeList.emplace_back(m,samples[start+pick(end-start)]);
+        }
+    }
+    for(size_t n=probeList.size();n>1;n--)std::swap(probeList[n-1],probeList[pick(n)]);
+    measuring=true;playing=gliding=false;
+    nextProbe();
+}
+void Model::nextProbe(){
+    auto i=probeTimes.size();
+    if(i==20){
+        std::sort(probeTimes.begin(),probeTimes.end());
+        auto fmt=[](double t){return std::to_wstring(int(std::round(t)));};
+        stopProbe(L"随机定位 20 次 · P50 "+fmt(probeTimes[9])+L" ms · P95 "+fmt(probeTimes[18])+L" ms");
+        return;
+    }
+    probeNote=L"正在定位  "+std::to_wstring(i+1)+L" / 20";
+    auto [m,t]=probeList[i];
+    probeStarted=ms();probeID=request(m,t,false);
+}
+void Model::stopProbe(const wstring& note){
+    if(!measuring)return;
+    measuring=false;probeID=0;probeNote=note;
+    probeList.clear();probeTimes.clear();
+    forgetFrames();repaint();
+}
+bool Model::measured(const Json& result){
+    if(!measuring||probeID!=result["id"].num())return false;
+    auto [m,t]=probeList[probeTimes.size()];
+    if(result["at"].num(-1)!=t||result["m"].num(-1)!=m||!result["error"].str().empty()){
+        stopProbe(L"自测未通过 · 未收到目标画面");return true;
+    }
+    probeTimes.push_back(ms()-probeStarted);nextProbe();repaint();
+    return true;
+}
 bool Model::tick(){
     const auto now=ms();bool changed=false;
+    if(measuring&&now-probeStarted>8000){stopProbe(L"自测未通过 · 定位超时");changed=true;}
     if(!toast.empty()&&now>=expiry){toast.clear();changed=true;}
     if(findDue&&now>=findDue){schedule();changed=true;}
+    if(gliding){
+        // Time-based ease-out avoids stepping controls through a GPU stall.
+        double r=1-std::clamp((now-glideAt)/155.,0.,1.);
+        pos=glideTarget+int64_t(double(glideOrigin-glideTarget)*r*r*r);
+        if(pos==glideTarget)gliding=false;
+        changed=true;
+    }
     if(playing){
         const auto elapsed=std::clamp(now-lastTick,0.,140.)*rate+remainder;
         const auto jumpMs=int64_t(elapsed);
@@ -444,14 +529,15 @@ void Model::jump(){
     move(t);sheet="-";field=-1;
 }
 void Model::ask(wstring body,string action){
-    playing=false;
+    playing=gliding=false;scroll=0;
     previousSheet=sheet;confirmation=std::move(body);confirmAction=std::move(action);
     sheet="confirm";focus="cancel";picker="-";
 }
 void Model::act(string op,int64_t n){
     using std::to_string;
-    hoverTime=-1;focus.clear();
+    hoverTime=-1;focus.clear();gliding=false;
     if(op=="cancel"||op=="searchEnd")op="esc";
+    if(measuring&&op!="measure"&&op!="diagCopy"&&op!="copy")stopProbe(L"已停止自测");
     if(sheet=="welcome"){
         if(op=="mode2"||op=="wgc")wgc=true;
         if(op=="mode3")wgc=false;
@@ -574,7 +660,8 @@ void Model::act(string op,int64_t n){
         if(paused||!backend||border=="pending"){tell(L"请先确认采集方式并恢复记录");return;}
         ask(L"请关闭敏感内容。将暂停个人历史并在两块屏幕上依次测试三种采集方式，每组 60 秒。临时加密库会自动清理，报告仅含设备与统计信息。打开回溯可中止。",modelCommand("labRun"));
     }else if(op=="labOpen"&&report)send(modelCommand("labOpen"));
-    else if(op=="diagCopy"||op=="copy")copy(diagnostics);
+    else if(op=="measure"&&sheet=="diag")startProbe();
+    else if(op=="diagCopy"||op=="copy")copy(probeNote.empty()?diagnostics:diagnostics+L"\n"+probeNote);
     else if(op=="backend"||op=="days"||op=="gib"){
         picker=op;
         option=op=="days"?(days==1?0:days==3?1:days==7?2:days==14?3:4):
@@ -584,7 +671,7 @@ void Model::act(string op,int64_t n){
     }else if(op=="hot0"||op=="hot1"){
         hot=op.back()-'0';watch=true;send("keyWatch"+to_string(hot));
     }else if(op=="dismissNotice")toast.clear();
-    else if(op=="query"&&onSearch()){appsOpen=false;}
+    else if(op=="query"&&onSearch()){appsOpen=false;focus.clear();}
     else if(op=="search"||op=="query"||op=="stars"){
         playing=large=false;sheet="search";app.clear();query.clear();caret=0;selecting=false;
         filter=op=="stars"?"star":"";find(true);

@@ -31,7 +31,9 @@ struct Surface {
  std::map<string,vector<Shape>> style;
  std::map<std::pair<int,int>,ComPtr<IDWriteTextFormat>> formats;
  vector<Hit> hits;
- string hover;
+ string hover,tipId;
+ double tipDue=0;
+ HWND windowOwner=nullptr;
  ComPtr<ID2D1Bitmap1> bitmap(ID3D11Texture2D* t,bool dst=false){
    ComPtr<IDXGISurface> s;OK(t->QueryInterface(IID_PPV_ARGS(&s)));
    auto p=D2D1::BitmapProperties1(dst?D2D1_BITMAP_OPTIONS_TARGET:D2D1_BITMAP_OPTIONS_NONE,
@@ -52,6 +54,7 @@ struct Surface {
    return {left+px/scale,top+py/scale};
  }
  void close(){
+   if(windowOwner)KillTimer(windowOwner,141);
    if(pace)CloseHandle(pace);
    if(dc)dc->SetTarget(nullptr);
    if(target)target->SetRoot(nullptr);
@@ -68,6 +71,7 @@ struct Surface {
  }
  void open(HWND window,ID3D11Device* device){
    if(comp)close();
+   windowOwner=window;
    RECT bounds{};GetClientRect(window,&bounds);
    width=bounds.right;height=bounds.bottom;
    ensure(width>0&&height>0&&device,"Empty native surface");
@@ -292,8 +296,13 @@ struct Surface {
    auto snap=[&](float v){return std::round(v*scale)/scale;};
    r={snap(r.left),snap(r.top),snap(r.right),snap(r.bottom)};
    if(radius>0){
-     for(float i=0;i<28;i+=4)
-       round({r.left-i,r.top-i*.65f+5,r.right+i,r.bottom+i*1.2f+4},radius+i,0x192a5305);
+     // Stroke the penumbra only. Overdrawing entire display-sized rectangles
+     // repeatedly is surprisingly expensive on integrated adapters.
+     for(int n=0;n<8;++n){
+       float i=1.5f+n*3,dy=3+i*.20f;
+       round({r.left-i,r.top-i+dy,r.right+i,r.bottom+i+dy},radius+i,
+             0x192a5300u+(n==0?24:19-n*2),4.5f);
+     }
    }
    if(!thumb)hit(r,"video"+std::to_string(lane),false);
    if(tex){
@@ -314,8 +323,14 @@ struct Surface {
        thumb||error.empty()?L"正在载入画面…":error;
      text(rect(r.left+12,y-32,r.right-r.left-24,32),title,thumb?13:18,550,0x233659ff,1);
      if(!thumb&&at<0&&model.timelineReady){
-       text(rect(x-150,y+2,300,24),wide(dateLabel(moment)+"   "+clockLabel(moment)),13,450,0x41577dff,1);
-       if(!model.runs[lane].empty()){
+       auto& line=model.runs[lane];
+       auto next=std::upper_bound(line.begin(),line.end(),moment,[](int64_t t,const Segment& s){return t<s.a;});
+       auto stamp=[](int64_t t){return dayLabel(t)+L" "+wide(clockLabel(t));};
+       wstring range;
+       if(next!=line.begin())range=stamp((next-1)->b)+(next==line.end()?L" 之后":L"  –  ");
+       if(next!=line.end())range+=stamp(next->a)+(next==line.begin()?L" 之前":L"");
+       text(rect(x-200,y+2,400,24),range,13,450,0x41577dff,1);
+       if(!line.empty()){
          if(model.runs[lane].front().a<moment)button(rect(x-116,y+37,110,32),"gapPrev"+std::to_string(lane),L"上一个片段");
          if(model.runs[lane].back().b>moment)button(rect(x+6,y+37,110,32),"gapNext"+std::to_string(lane),L"下一个片段");
        }
@@ -325,7 +340,17 @@ struct Surface {
    return r;
  }
  void monitors(){
-   if(model.large&&model.lane<2){video(viewport(),model.lane,model.pos,0);return;}
+   if(model.large){
+     auto r=viewport();
+     if(model.lane<2)video(r,model.lane,model.pos,0);
+     else for(int i=0;i<2;++i){
+       auto area=r;
+       if(width>=height){if(i)area.left=720;else area.right=720;}
+       else {if(i)area.top=450;else area.bottom=450;}
+       video(area,i,model.pos,0);
+     }
+     return;
+   }
    if(model.lane!=2){video({left+35,top+84,W-left-35,H-top-142},model.lane,model.pos,14.4f);return;}
    bool stacked=height>width;
    for(int i=0;i<2;i++){
@@ -505,6 +530,7 @@ struct Surface {
      if(h.id=="backend")y=h.r.top;
    }
    if(model.backend!=3)button(rect(678,y,116,31),"access",model.border=="allowed"?L"恢复黄边":model.border=="pending"?L"正在申请":L"申请无黄边");
+   if(model.busy){text(rect(550,201,338,35),L"正在迁移本地历史…",13,500,0x1767e7ff,1);}
    if(model.picker!="-"){
      hits.clear();widget(model.picker=="backend"?"picker":model.picker);
    }
@@ -633,6 +659,7 @@ struct Surface {
         auto& key=model.apps[i];
         Rect row=rect(999,243+n*36.f,260,36);
         if(key==model.app)round(row,10,0xd9e7ffff);
+        if(!n)round(row,10,0x347ce8a8,1.2f);
         hit(row,"app/"+std::to_string(i));
         icon(rect(1010,row.top+8,20,20),key);
         text(rect(1043,row.top,189,36),model.title(key));
@@ -672,8 +699,11 @@ struct Surface {
  void dialog(){
    if(model.sheet=="diag"){
      card(rect(394,103,652,694),L"硬件诊断");
-     paragraph(rect(421,180,598,526),model.diagnostics,14);
+     paragraph(rect(421,180,598,480),model.diagnostics,14);
+     button(rect(421,676,124,36),"measure",model.measuring?L"停止自测":L"随机定位自测");
+     text(rect(561,676,458,36),model.probeNote,13,500,0x3155a2ff);
      button(rect(421,732,110,36),"diagCopy",L"复制诊断",true);
+     if(model.backend!=3)button(rect(546,732,120,36),"access",model.border=="allowed"?L"恢复黄边":L"申请无黄边");
      if(model.report)button(rect(778,732,111,36),"labOpen",L"上次报告");
      button(rect(900,732,119,36),"lab",L"采集对比");
    }else if(model.sheet=="privacy"){
@@ -712,6 +742,36 @@ struct Surface {
    dc->SetTransform(Mat::Scale(float(width)/sw,float(height)/sh));
    dc->DrawImage(effect.Get());
    dc->SetTransform(base);
+ }
+ void tooltip(){
+   static const std::map<string,wstring> tips={
+      {"status",L"回溯期间暂停记录，返回桌面后继续"},{"screens",L"切换显示器 · Tab"},
+      {"more",L"更多操作"},{"closeView",L"返回桌面 · Esc"},{"previous",L"上一段 · ←"},
+      {"play",L"播放回溯 · 空格"},{"next",L"下一段 · →"},{"speed",L"每秒回放的历史时间"},
+      {"when",L"跳转时间"},{"star",L"收藏此刻 · F"},{"fit",L"放大画面 · 双击"},
+      {"out",L"缩小时间轴"},{"scale",L"时间轴可见跨度"},{"in",L"放大时间轴"}};
+   const auto it=tips.find(hover);
+   if(model.sheet!="-"||model.large||!model.pressed.empty()||it==tips.end()){
+      if(!tipId.empty()){tipId.clear();KillTimer(windowOwner,141);}
+      return;
+   }
+   if(hover!=tipId){
+      tipId=hover;tipDue=ms()+430;
+      SetTimer(windowOwner,141,460,nullptr);return;
+   }
+   if(ms()<tipDue)return;
+   for(const auto& h:hits)if(h.id==hover){
+      auto label=it->second;
+      if(hover=="status"&&model.paused)label=L"已暂停记录";
+      if(hover=="status"&&!model.error.empty())label=model.error;
+      if(hover=="star"&&model.starred())label=L"取消收藏 · F";
+      if(hover=="play"&&model.playing)label=L"暂停回溯 · 空格";
+      float w=std::min(540.f,measure(label,12,500)+24);
+      float x=std::clamp((h.r.left+h.r.right-w)*.5f,left+8,W-left-8-w);
+      Rect dst=rect(x,h.r.top>85?h.r.top-38:h.r.bottom+8,w,30);
+      round(dst,10,0x23304af1);text(dst,label,12,500,0xffffffff,1);
+      break;
+   }
  }
  void notice(){
    if(model.toast.empty()||ms()>=model.expiry)return;
@@ -763,7 +823,7 @@ struct Surface {
    if(!model.focus.empty()){
      for(const auto& h:hits)if(h.id==model.focus)round(h.r,8,0x3487fcb0,1.4f);
    }
-   notice();
+   tooltip();notice();
    OK(dc->EndDraw());ComPtr<ID3D11Texture2D> dst;
    OK(chain->GetBuffer(0,IID_PPV_ARGS(&dst)));
    ctx->CopyResource(dst.Get(),frame.Get());

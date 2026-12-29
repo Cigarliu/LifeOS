@@ -30,6 +30,15 @@ pub struct Archive {
     pub apps: HashMap<i64, (String, String)>,
 }
 impl Archive {
+    #[cfg(any(test, feature = "acceptance"))]
+    pub fn reader(path: &Path) -> Res<Self> {
+        let mut a = Self {
+            db: Db::reader(path)?,
+            apps: HashMap::new(),
+        };
+        a.reload()?;
+        Ok(a)
+    }
     pub fn open(path: &Path) -> Res<Self> {
         let db = Db::open(path)?;
         for sql in [
@@ -455,6 +464,23 @@ mod tests {
             &[0, 0, 1, if t == key { 101 } else { 65 }, 1],
         )
         .unwrap()
+    }
+    #[test]
+    fn acceptance_does_not_create_modify_or_prune_existing_frames() {
+        let name = std::env::temp_dir().join(format!("lifeos-readonly-{}.db", std::process::id()));
+        assert!(!name.exists());
+        assert!(Archive::reader(&name).is_err());
+        assert!(!name.exists());
+        let mut db = Archive::open(&name).unwrap();
+        frame(&mut db, 0, 2000, 2000, None);
+        let read = Archive::reader(&name).unwrap();
+        assert_eq!(read.timeline().unwrap()["times"][0][0], 2000);
+        assert!(read.db.exec("DELETE FROM frames", &[]).is_err());
+        assert!(read.star(0, 2000, true).is_err());
+        drop(read);
+        assert_eq!(db.db.one("SELECT COUNT(*) FROM frames", &[]).unwrap(), 1);
+        drop(db);
+        std::fs::remove_file(name).unwrap();
     }
     #[test]
     fn two_monitors_reference_intervals_and_pause() {

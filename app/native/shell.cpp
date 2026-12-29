@@ -44,6 +44,8 @@
 #include "tray_menu.h"
 #include "playback.h"
 #include "telemetry.h"
+#include <tlhelp32.h>
+#undef small
 #undef DrawText
 using Microsoft::WRL::ComPtr;
 using std::string;
@@ -233,7 +235,7 @@ void dismiss(int choice=0){
     if(initial){
         if(consent)consent(0,locked?0:choice);
         if(testDir==L"welcome")PostQuitMessage(0);
-    }else if(testDir.empty())receive("{\"cmd\":\"hide\"}");
+    }else if(testDir.empty()||testDir==L"measure")receive("{\"cmd\":\"hide\"}");
     tray();
 }
 void fault(const char* error){
@@ -296,7 +298,7 @@ static void diagnostics(){
     repaint();
 }
 double lastDraw=-1000;
-bool animate(){return open&&entered&&(model.playing||ms()-reveal<145);}
+bool animate(){return open&&entered&&(model.playing||model.gliding||ms()-reveal<145);}
 void render(){
     if(!open||!gpu||dialogOpen)return;
     if(!welcoming&&!model.timelineReady)return;
@@ -335,7 +337,7 @@ void menu(){
     if(choice==1)launch();if(choice==2)pause();if(choice==3)PostQuitMessage(0);
 }
 LRESULT handle(HWND w,UINT msg,WPARAM a,LPARAM b){
-    if(open&&entered&&!locked&&!dialogOpen&&input(w,msg,a,b))return 0;
+    if(testDir!=L"measure"&&open&&entered&&!locked&&!dialogOpen&&input(w,msg,a,b))return 0;
     if(taskbar&&msg==taskbar){tray(true);return 0;}
     switch(msg){
     case WM_ERASEBKGND:return TRUE;
@@ -427,7 +429,7 @@ LRESULT handle(HWND w,UINT msg,WPARAM a,LPARAM b){
         OwnedMessage p(reinterpret_cast<void*>(b),view_drop);
         if(!open||welcoming||locked||(a&&a!=WPARAM(generation)))return 0;
         Json j{p.get()};
-        if(j["type"].str()=="frame")acceptFrame(j);
+        if(j["type"].str()=="frame"){if(!model.measured(j))acceptFrame(j);}
         else {
             if(j["type"].str()=="timeline"&&instrument){instrument=false;telemetry::stop();}
             model.update(j);
@@ -455,6 +457,7 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
 #ifdef LIFEOS_ACCEPTANCE
 #include "../qa/gestures.h"
 #include "../qa/desktop.h"
+#include "../qa/measure.h"
 #endif
 
 }
@@ -512,7 +515,11 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
         receive("{\"cmd\":\"start\"}");
     }else{
         if(testDir==L"bridge")bindings.init(host,nullptr);
-        welcoming=testDir==L"welcome";SetTimer(host,1,42000,nullptr);launch();
+        if(testDir==L"measure"){
+            if(!WTSRegisterSessionNotification(host,NOTIFY_FOR_THIS_SESSION))throw std::runtime_error("Session lock notification failed");
+            if(auto active=FindWindowW(cls,nullptr);active&&active!=host)throw std::runtime_error("LifeOS is running");
+        }
+        welcoming=testDir==L"welcome";SetTimer(host,1,testDir==L"measure"?180000:60000,nullptr);launch();
     }
     for(bool quit=false;!quit;){
         for(int i=0;i<48&&PeekMessageW(&msg,nullptr,0,0,PM_REMOVE);i++){
@@ -526,7 +533,7 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
         }
         render();
 #ifdef LIFEOS_ACCEPTANCE
-        if(!testDir.empty())qaStep();
+        if(testDir==L"measure")measureStep();else if(!testDir.empty())qaStep();
 #endif
         if(open&&dirty&&(entered||model.timelineReady&&complete()))continue;
         if(animate()&&surface.pace)continue;
@@ -539,6 +546,7 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
     }
     }catch(const std::exception& e){fault(e.what());msg.wParam=2;}
     dismiss();if(testDir.empty()){Shell_NotifyIconW(NIM_DELETE,&icon);WTSUnRegisterSessionNotification(host);}
+    if(testDir==L"measure")WTSUnRegisterSessionNotification(host);
     bindings.stop();
     if(bindings.root)RegCloseKey(bindings.root);
     int result=int(msg.wParam);
@@ -552,3 +560,9 @@ extern "C" int unique_instance(){
     if(auto w=FindWindowW(cls,nullptr))PostMessageW(w,SHOW,0,0);
     return 0;
 }
+#ifdef LIFEOS_ACCEPTANCE
+extern "C" int measurement_guard(){
+    HANDLE guard=CreateMutexW(nullptr,FALSE,L"Local\\LifeOS.Rewind.4");
+    return guard&&GetLastError()!=ERROR_ALREADY_EXISTS;
+}
+#endif
