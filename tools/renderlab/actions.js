@@ -17,8 +17,11 @@ function layers(){
 }
 async function settle(){
  const until=performance.now()+14000;
- for(let i=0;i<2||busy||pending.size||(!playing&&raf);i++){
-   if(performance.now()>until)throw Error('frame queue timeout');
+ const outstanding=()=>searching
+    ? !$('hits')?.querySelector('.hit') || !!$('hits').querySelector('.canvasBox:not(:has(img))')
+    : [...document.querySelectorAll('#stage .canvasBox')].some(e=>e.offsetWidth&&!e.querySelector('img'));
+ for(let i=0;i<1||busy||pending.size||(!playing&&raf)||welcome.hidden&&outstanding();i++){
+   if(performance.now()>until)throw Error('frame queue timeout '+signature()+' / '+busy?.id+' / '+pending.size);
    await rafLab()
  }
  const images=[...document.querySelectorAll('.canvasBox>img')].filter(e=>e.offsetWidth);

@@ -25,6 +25,7 @@ write(gen/'decode.inc',swap(decode,'        ComPtr<ID3D11Device> owner;', '''   
 native=src(app/'src/native.rs')
 write(gen/'transfer.rs', native[native.index('pub fn image('):native.index('#[cfg(test)]',native.index('pub fn image('))])
 body=swap(ui,'const bridge=window.chrome.webview;',src('harness.js'))
+body=swap(body,'d.toDateString()===new Date().toDateString()', 'false')
 body=swap(body,'</script>',src('actions.js')+'\n</script>')
 write(out/'a.html',body)
 # B presents translucent HTML chrome over the DComp root. No canvas video.
