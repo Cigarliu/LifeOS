@@ -99,7 +99,7 @@ mod tests {
             assert_eq!(dst[0], 0x77);
             assert_eq!(dst[w * h * 4 + 1], 0x77);
             for i in 0..w * h {
-                let pos = 1 + w * h + i / w / 2 * w + (i % w & !1);
+                let pos = 1 + w * h + i / w / 2 * w + ((i % w) & !1);
                 let y = (src[i + 1] as i32 - 16) * 298;
                 let u = src[pos] as i32 - 128;
                 let v = src[pos + 1] as i32 - 128;

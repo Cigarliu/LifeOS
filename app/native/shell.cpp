@@ -581,7 +581,7 @@ extern "C" void post_json(void* json, unsigned page){
     ReleaseSRWLockShared(&delivery);
 }
 extern "C" void update_tray(int stopped,int error){PostMessageW(host,STATUS,stopped,error);}
-extern "C" HWND privacy_owner(){return host;}
+extern "C" void privacy_set_owner(HWND);
 extern "C" int copy_text(const char* text){
     auto w=wide(text);
     size_t n=(w.size()+1)*sizeof(wchar_t);
@@ -603,6 +603,7 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
     host=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOREDIRECTIONBITMAP,cls,L"LifeOS",WS_POPUP,
         0,0,10,10,nullptr,nullptr,wc.hInstance,nullptr);
     if(!host)return 1;
+    privacy_set_owner(host);
     AcquireSRWLockExclusive(&delivery);accepting=true;ReleaseSRWLockExclusive(&delivery);
     BOOL disable=TRUE;
     DwmSetWindowAttribute(host,DWMWA_TRANSITIONS_FORCEDISABLED,&disable,sizeof(disable));
@@ -687,7 +688,7 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
     AcquireSRWLockExclusive(&delivery);accepting=false;ReleaseSRWLockExclusive(&delivery);
     MSG pending{};
     while(PeekMessageW(&pending,host,SEND,SEND,PM_REMOVE))if(pending.message==SEND)view_drop(reinterpret_cast<void*>(pending.lParam));
-    DestroyWindow(host);RoUninitialize();return result;
+    privacy_set_owner(nullptr);DestroyWindow(host);RoUninitialize();return result;
 }
 extern "C" int unique_instance(){
     HANDLE m=CreateMutexW(nullptr,FALSE,L"Local\\LifeOS.Rewind.4");

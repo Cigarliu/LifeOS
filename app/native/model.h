@@ -9,21 +9,43 @@ static void repaint();
 static bool complete();
 static int64_t request(int lane,int64_t at,bool thumbnail);
 static void forgetFrames();
+// POD bridge to the local calendar and search grammar in calendar_native.rs.
+struct UiClock { int year,month,day,hour,minute,second,weekday; };
+struct UiCalendarWindow {
+    int64_t first,last,start,end;
+    bool earlier,later;
+    size_t count[2];
+};
+struct UiInterval { int64_t start,end; };
+struct UiTimeSelection {
+    int64_t from,until;
+    size_t labelStart,labelLen,termStart,termLen;
+};
+extern "C" {
+UiClock ui_clock(int64_t);
+void ui_time_label(int64_t,int,char*,size_t);
+int monthLength(int,int);
+int64_t asLocal(int,int,int,int,int,int);
+bool ui_month_allowed(int,int,int,int64_t,int64_t);
+void ui_change_month(int*,int*,int*,int,int64_t,int64_t);
+void ui_adjust_time(int*,int,int*,int);
+bool ui_time_digit(int*,int*,int*,int);
+int ui_day_state(const UiCalendarWindow*,int64_t,int64_t,const void*,UiInterval(*)(const void*,size_t,size_t));
+bool ui_search_time(const wchar_t*,size_t,int64_t,int,bool,UiTimeSelection*);
+}
 static std::tm clockParts(int64_t t){
-    std::tm out{};
-    std::time_t sec=static_cast<std::time_t>(std::max<int64_t>(0,t)/1000);
-    if(sec<=32503680000LL)localtime_s(&out,&sec);
-    return out;
+    const auto c=ui_clock(t);
+    return {c.second,c.minute,c.hour,c.day,c.month-1,c.year-1900,c.weekday,0,-1};
 }
 static string clockLabel(int64_t t,bool seconds=true){
-    auto p=clockParts(t);char b[32]{};
-    strftime(b,sizeof b,seconds?"%H:%M:%S":"%H:%M",&p);
-    return b;
+    char value[32]{};
+    ui_time_label(t,seconds?2:1,value,sizeof(value));
+    return value;
 }
 static string dateLabel(int64_t t){
-    auto p=clockParts(t);char b[32]{};
-    strftime(b,sizeof b,"%Y-%m-%d",&p);
-    return b;
+    char value[32]{};
+    ui_time_label(t,0,value,sizeof(value));
+    return value;
 }
 
 struct Segment { int64_t a,b; string app; };
@@ -167,15 +189,11 @@ struct Model {
     bool haveFrames() const{return earlier||later||!runs[0].empty()||!runs[1].empty();}
     enum class DayState { Empty, Unknown, Recorded };
     DayState calendarDay(int64_t a,int64_t b)const{
-        if(a<0||b<=a||!haveFrames()||b<=first||a>last)return DayState::Empty;
-        for(const auto& line:runs){
-            auto j=std::lower_bound(line.begin(),line.end(),a,[](const Segment& v,int64_t t){return v.b<=t;});
-            if(j!=line.end()&&j->a<b)return DayState::Recorded;
-        }
-        // Only the current timeline window has been read. A day outside it
-        // is still navigable, but we must not claim it contains a recording.
-        if((earlier&&a<windowStart)||(later&&b>windowEnd))return DayState::Unknown;
-        return DayState::Empty;
+        const UiCalendarWindow window{first,last,windowStart,windowEnd,earlier,later,{runs[0].size(),runs[1].size()}};
+        return static_cast<DayState>(ui_day_state(&window,a,b,this,[](const void* data,size_t lane,size_t index){
+            const auto& segment=static_cast<const Model*>(data)->runs[lane][index];
+            return UiInterval{segment.a,segment.b};
+        }));
     }
     void clearSearch();
     void selectResult(int i);
@@ -201,10 +219,7 @@ struct Model {
     bool editingSearch() const{return sheet=="search"||sheet=="filter";}
     bool onSearch() const{return editingSearch()||(sheet=="main"&&menuReturn!="-")||(previewing()&&previousSheet!="-");}
     bool monthAllowed(int step) const{
-        auto t=clockParts(step<0?first:last);
-        int edge=(t.tm_year+1900)*12+t.tm_mon;
-        int next=year*12+month-1+step;
-        return step<0?next>=edge:next<=edge;
+        return ui_month_allowed(year,month,step,first,last);
     }
     bool enabled(const string& id) const{
         if(id=="previous")return pos>first;
@@ -218,10 +233,7 @@ struct Model {
         return true;
     }
     void adjustTime(int delta){
-        if(field<0||field>2)return;
-        int count=field?60:24;
-        entered[field]=(entered[field]+delta+count)%count;
-        digits=0;
+        ui_adjust_time(entered,field,&digits,delta);
     }
     bool modal() const{return previewing()||sheet=="model"||sheet=="settings"||sheet=="help"||sheet=="text"||sheet=="confirm"||sheet=="diag";}
     bool moving() const{return measuring||gliding||playing||(waitingWindow&&!onSearch())||findDue!=0||!toast.empty();}
@@ -263,58 +275,6 @@ wstring Model::title(const string& name){
     auto i=aliases.find(folded(name));
     return i==aliases.end()?wide(name):i->second;
 }
-static int monthLength(int y,int m){
-    constexpr int table[]={31,28,31,30,31,30,31,31,30,31,30,31};
-    return m==2&&y%4==0&&(y%100!=0||y%400==0)?29:table[std::clamp(m,1,12)-1];
-}
-static int64_t asLocal(int y,int m,int d,int hh,int mm,int ss){
-    if(y<1970||y>2999||m<1||m>12||d<1||d>monthLength(y,m)||hh<0||hh>23||mm<0||mm>59||ss<0||ss>59)return -1;
-    std::tm v{};v.tm_year=y-1900;v.tm_mon=m-1;v.tm_mday=d;
-    v.tm_hour=hh;v.tm_min=mm;v.tm_sec=ss;v.tm_isdst=-1;
-    auto t=std::mktime(&v);
-    if(t<0||v.tm_hour!=hh||v.tm_mday!=d)return -1;
-    return int64_t(t)*1000;
-}
-static bool parseDate(wstring s,int64_t cursor,int64_t& a,int64_t& b){
-    // Exact date and time grammar; leave other input untouched for full-text search.
-    size_t offset=0;
-    auto take=[&](wchar_t c){
-        if(offset<s.size()&&s[offset]==c){++offset;return true;}
-        return false;
-    };
-    auto num=[&](int maxDigits){
-        int n=0,digits=0;
-        while(digits<maxDigits&&offset<s.size()&&s[offset]>=L'0'&&s[offset]<=L'9'){
-            n=n*10+s[offset++]-L'0';++digits;
-        }
-        return digits?n:-1;
-    };
-    auto now=clockParts(cursor);int y=now.tm_year+1900,m=now.tm_mon+1,d=now.tm_mday;
-    bool dated=false;
-    if(s.starts_with(L"今天")||s.starts_with(L"昨天")){
-        now=clockParts(int64_t(std::time(nullptr))*1000);
-        now.tm_hour=12;now.tm_isdst=-1;
-        if(s[0]==L'昨')--now.tm_mday;
-        if(std::mktime(&now)<0)return false;
-        y=now.tm_year+1900;m=now.tm_mon+1;d=now.tm_mday;offset=2;dated=true;
-    }else if(s.size()>=8&&(s[4]==L'-'||s[4]==L'/')){
-        y=num(4);if(!take(L'-')&&!take(L'/'))return false;
-        m=num(2);if(!take(L'-')&&!take(L'/'))return false;
-        d=num(2);dated=true;
-    }
-    if(dated&&offset==s.size()){
-        a=asLocal(y,m,d,0,0,0);
-        if(++d>monthLength(y,m)){d=1;if(++m>12){m=1;y++;}}
-        b=asLocal(y,m,d,0,0,0);return a>=0&&b>a;
-    }
-    if(dated&&!take(L' '))return false;
-    int hh=num(2);if(!take(L':'))return false;
-    int mm=num(2);bool exact=take(L':');int ss=exact?num(2):0;
-    if(offset!=s.size())return false;
-    a=asLocal(y,m,d,hh,mm,ss);b=a+(exact?1000:60000);return a>=0;
-}
-
-#include "search_time.h"
 int64_t Model::span() const{
     static constexpr int64_t narrow[]={30000,120000,300000,600000};
     static constexpr int64_t wideSpan[]={600000,1800000,3600000};
@@ -575,11 +535,11 @@ void Model::find(bool immediate){
 void Model::schedule(){
     findDue=0;
     if(!onSearch())return;
-    wstring term=query;
-    const auto begin=term.find_first_not_of(L" \t\n\r");
-    term=begin==wstring::npos?L"":term.substr(begin,term.find_last_not_of(L" \t\n\r")-begin+1);
-    int64_t a=0,b=0;
-    const bool date=searchTime(term,pos,period,literal,rangeLabel,a,b);
+    UiTimeSelection selection{};
+    const bool date=ui_search_time(query.data(),query.size(),pos,period,literal,&selection);
+    rangeLabel=query.substr(selection.labelStart,selection.labelLen);
+    wstring term=query.substr(selection.termStart,selection.termLen);
+    int64_t a=selection.from,b=selection.until;
     if(appending){a=from;b=until;}else{from=a;until=b;}
     if(date&&!earlier&&!later&&!windowEnd){
         if(filter=="star"){
@@ -749,18 +709,10 @@ void Model::choose(int i){
     else if(id=="backend")send(modelCommand("backend","\"path\":"+std::to_string(3-std::clamp(i,0,2))));
 }
 void Model::changeMonth(int n){
-    if(!monthAllowed(n))return;
-    int target=(year*12+month-1)+n;
-    if(target<1970*12||target>=3000*12)return;
-    year=target/12;month=target%12+1;
-    day=std::min(day,monthLength(year,month));
+    ui_change_month(&year,&month,&day,n,first,last);
 }
 void Model::digit(int d){
-    if(field<0||field>2||d<0||d>9)return;
-    const int v=digits?entered[field]*10+d:d;
-    entered[field]=std::min(field==0?23:59,v);
-    if(++digits==2){field=std::min(field+1,2);digits=0;}
-    focus="t"+std::to_string(field);
+    if(ui_time_digit(entered,&field,&digits,d))focus="t"+std::to_string(field);
 }
 void Model::jump(){
     const auto t=asLocal(year,month,day,entered[0],entered[1],entered[2]);

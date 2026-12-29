@@ -105,7 +105,14 @@ struct LocalTime {
 extern "C" {
     fn _localtime64_s(local: *mut LocalTime, seconds: *const i64) -> i32;
     fn _mktime64(local: *mut LocalTime) -> i64;
-    fn privacy_owner() -> HWND;
+}
+// The standalone media crate can be used without a window (benchmarks
+// and tests). The desktop host registers its owner for modal UI only.
+static OWNER: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+#[no_mangle]
+pub extern "C" fn privacy_set_owner(owner: HWND) {
+    OWNER.store(owner.0, std::sync::atomic::Ordering::Release);
 }
 
 fn local_time(ms: i64) -> Option<LocalTime> {
@@ -116,7 +123,15 @@ fn local_time(ms: i64) -> Option<LocalTime> {
 /// Calendar fields in local wall time. Months are one-based and Sunday is zero.
 pub fn local_parts(ms: i64) -> Option<[i32; 7]> {
     let t = local_time(ms)?;
-    Some([t.year + 1900, t.mon + 1, t.mday, t.hour, t.min, t.sec, t.wday])
+    Some([
+        t.year + 1900,
+        t.mon + 1,
+        t.mday,
+        t.hour,
+        t.min,
+        t.sec,
+        t.wday,
+    ])
 }
 
 /// Reject local hours that the CRT had to normalize across a DST gap.
@@ -124,7 +139,11 @@ pub fn local_instant([year, month, day, hour, min, sec]: [i32; 6]) -> Option<i64
     let mut t = LocalTime {
         year: year.checked_sub(1900)?,
         mon: month.checked_sub(1)?,
-        mday: day, hour, min, sec, isdst: -1,
+        mday: day,
+        hour,
+        min,
+        sec,
+        isdst: -1,
         ..Default::default()
     };
     let stamp = unsafe { _mktime64(&mut t) };
@@ -679,7 +698,7 @@ pub unsafe extern "C" fn edit_protection(buf: *mut u16, len: usize) -> i32 {
     if buf.is_null() || len == 0 || len > isize::MAX as usize / 2 {
         return -1;
     }
-    let owner = privacy_owner();
+    let owner = HWND(OWNER.load(std::sync::atomic::Ordering::Acquire));
     if !IsWindow(Some(owner)).as_bool() {
         return -1;
     }

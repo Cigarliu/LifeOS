@@ -184,27 +184,7 @@ struct Surface {
    // Procedural gradient, independent of pictures from the test scenes.
    constexpr int w=240,h=150;
    vector<UINT> bg(w*h);
-   for(int y=0;y<h;y++)for(int x=0;x<w;x++){
-    float a=float(x)/w,b=float(y)/h;
-    using intro::mix;
-    auto radial=[&](float x0,float y0,float k){
-      return intro::ramp(1-std::hypot((a-x0)/std::max(x0,1-x0),(b-y0)/std::max(y0,1-y0))/k);
-    };
-    float t=.775f*a+.225f*b;
-    UINT p=t<.43f?mix(0xb1cef7,0xe3defc,t/.43f):mix(0xe3defc,0xffddd5,(t-.43f)/.52f);
-    p=mix(p,0xa4eaff,radial(.02f,.87f,.57f));
-    p=mix(p,0xded7fc,radial(1,.85f,.57f));
-    p=mix(p,t<.43f?mix(0x7898bd,0xb6aab8,t/.43f):mix(0xb6aab8,0x7f8ba1,(t-.43f)/.57f),.24f);
-    p=mix(p,0xffffff,std::max((.35f-b)*.41f,(b-.71f)*.75f));
-    p=mix(p,0xfff6ef,.44f*radial(.96f,.06f,.37f));p=mix(p,0xf7fcff,.69f*radial(.49f,.99f,.57f));
-    if(welcome){
-      t=.65f*a+.35f*b;
-      p=t<.51f?mix(0xb2cff7,0xe5e4fe,t/.51f):mix(0xe5e4fe,0xe2d9fc,(t-.51f)/.49f);
-      p=mix(p,0xffe1d5,radial(.93f,0,.55f));
-      p=mix(p,0x9ce8ff,.67f*radial(.12f,.86f,.54f));
-    }
-    bg[y*w+x]=p|0xff000000;
-   }
+   intro::intro_gradient(bg.data(),w,h,welcome);
    ComPtr<ID2D1Bitmap1> bmp;
    auto prop=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_IGNORE));
    OK(dc->CreateBitmap(D2D1::SizeU(w,h),bg.data(),w*4,&prop,&bmp));return bmp;

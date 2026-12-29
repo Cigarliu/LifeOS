@@ -800,7 +800,7 @@ impl Encoder {
         sample
             .SetSampleDuration(pts(self.sent + 1) - pts(self.sent))
             .at("sample duration")?;
-        if self.sent % GOP == 0 {
+        if self.sent.is_multiple_of(GOP) {
             self.force();
         }
         self.mft

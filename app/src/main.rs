@@ -8,6 +8,8 @@ mod ask;
 mod border;
 #[cfg(any(windows, test))]
 mod budget;
+#[cfg(any(windows, test))]
+mod calendar_native;
 #[cfg(windows)]
 mod capture;
 #[cfg(any(windows, test))]

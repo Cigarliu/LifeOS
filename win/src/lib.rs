@@ -1,23 +1,33 @@
 #![cfg(windows)]
+#[cfg(feature = "acceptance")]
+pub mod background;
+pub mod bridge;
+#[cfg(feature = "bench")]
+pub mod capture;
+pub mod consent;
+pub mod convert;
+#[cfg(feature = "acceptance")]
+pub mod coverage;
+pub mod decode;
 pub mod desktop;
 pub mod duplication;
-pub mod consent;
 pub mod encode;
-pub mod decode;
-pub mod trace;
+pub mod intro;
+#[cfg(all(feature = "acceptance", feature = "playback"))]
+pub mod measure;
+#[cfg(feature = "playback")]
+pub mod nv12;
 pub mod platform;
-pub mod convert;
-pub mod bridge;
-pub mod vision;
-pub mod settings;
+#[cfg(feature = "playback")]
+pub mod playback;
 pub mod protection;
-#[cfg(feature="playback")] pub mod playback;
-#[cfg(feature="playback")] pub mod nv12;
-#[cfg(feature="bench")] pub mod capture;
-#[cfg(feature="bench")] pub mod scene;
-#[cfg(feature="bench")] pub mod roi;
+#[cfg(feature = "bench")]
+pub mod roi;
+#[cfg(feature = "bench")]
+pub mod scene;
+pub mod settings;
 pub mod shortcuts;
-pub mod tray_menu;
-#[cfg(feature="acceptance")] pub mod coverage;
 pub mod telemetry;
-#[cfg(feature="acceptance")] pub mod background;
+pub mod trace;
+pub mod tray_menu;
+pub mod vision;

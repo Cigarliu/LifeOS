@@ -36,7 +36,7 @@ use windows::{
     },
 };
 type Handle = *mut c_void;
-type Picture = Arc<ID3D11Texture2D>;
+pub type Picture = Arc<ID3D11Texture2D>;
 type Size = (u32, u32);
 const MAX_BUDGET: u64 = 96 << 20;
 const SLOTS: usize = 32;
@@ -150,7 +150,7 @@ pub unsafe extern "C" fn pb_ui_attach(raw: Handle) -> bool {
     let Some(d) = ID3D11Device::from_raw_borrowed(&raw) else {
         return false;
     };
-    if d.GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED.0 as u32 != 0 {
+    if d.GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED.0 != 0 {
         return false;
     }
     let Ok(ctx) = d.GetImmediateContext() else {
@@ -207,13 +207,15 @@ pub unsafe extern "C" fn pb_ui_prune(keys: *const ThumbKey, n: usize) {
         }
     }
 }
+/// Keep this lease through the last draw. Cloning only the COM handle would
+/// let the cache reuse a destination that a presentation still references.
+pub fn picture(lane: i32, at: i64, thumb: bool) -> Option<Picture> {
+    lock().lookup(ThumbKey { lane, at }, thumb).cloned()
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pb_ui_get(lane: i32, at: i64, thumb: bool) -> Handle {
-    lock()
-        .lookup(ThumbKey { lane, at }, thumb)
-        .map_or(ptr::null_mut(), |p| {
-            Arc::into_raw(p.clone()).cast_mut().cast()
-        })
+    picture(lane, at, thumb).map_or(ptr::null_mut(), |p| Arc::into_raw(p).cast_mut().cast())
 }
 
 struct Blitter {
