@@ -68,6 +68,7 @@ async function operate(op,n=0){
  case 'prev2':keyLab('ArrowLeft',{shiftKey:true});break;
  case 'fav':keyLab('f');break;
  case 'search':keyLab('k',{ctrlKey:true});break;
+ case 'typed':query.value='code';query.dispatchEvent(new InputEvent('input',{bubbles:true}));await waitMs(235);break;
  case 'filter':document.querySelector('[data-scope="app/msedge"]').click();break;
  case 'code':document.querySelector('[data-scope="app/code"]').click();break;
  case 'view':document.querySelector('[data-act="@'+n+'"]').click();break;

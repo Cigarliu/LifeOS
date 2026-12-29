@@ -135,6 +135,9 @@ fn main() -> io::Result<()> {
     });
     fs::create_dir(&root)?;
     let hevc = run("P", true, &root)?;
+    if !hevc {
+        fs::rename(root.join("P"), root.join("HEVC-probe"))?;
+    }
     if !hevc && !run("P", false, &root)? {
         return Err(io::Error::other(
             "No usable Windows AVC/HEVC decoder. See P/events.tsv",
@@ -158,7 +161,13 @@ fn main() -> io::Result<()> {
             return Err(io::Error::other("Render lab failed. Inspect events.tsv"));
         }
     } else {
-        let _ = Command::new("explorer.exe").arg(&report).spawn();
+        if !ok {
+            eprintln!("Incomplete measurements. Check the report and events.tsv.");
+        }
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        Command::new(Path::new(&system).join("explorer.exe"))
+            .arg(&report)
+            .spawn()?;
     }
     Ok(())
 }

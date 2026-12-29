@@ -19,6 +19,7 @@ static void device(){
  DXGI_ADAPTER_DESC desc{};OK(adapter->GetDesc(&desc));
  ComPtr<IDXGIAdapter1> a1;DXGI_ADAPTER_DESC1 desc1{};
  if(SUCCEEDED(adapter.As(&a1))&&SUCCEEDED(a1->GetDesc1(&desc1)))warp|=(desc1.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)!=0;
+ warp|=(desc.VendorId==0x1414&&desc.DeviceId==0x8c)||wstring(desc.Description)==L"Microsoft Basic Render Driver";
  record("adapter",utf(desc.Description));metric("warp",warp);
  ComPtr<ID3D10Multithread> protection;
  if(SUCCEEDED(ctx.As(&protection)))protection->SetMultithreadProtected(TRUE);

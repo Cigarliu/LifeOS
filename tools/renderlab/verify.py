@@ -10,7 +10,8 @@ assert d['ok'] and d['ci'] and d['base']=='7369798'
 assert d['build']==os.environ.get('GITHUB_SHA',d['build'])
 cases=[line.split() for line in (root.parent/'actions.txt').read_text().splitlines()]
 shots=[x[2] for x in cases if x[2]!='-']
-assert len(set(shots))==len(shots)>=21 and len(d['screens'])==len(shots)
+assert len(set(shots))==len(shots)>=26 and len(d['screens'])==len(shots)
+assert len(cases)>=81
 for i,g in enumerate('ABC'):
     row=d['rows'][i]
     assert row['valid'] and not row.get('error') and not row['mismatch']
@@ -18,10 +19,12 @@ for i,g in enumerate('ABC'):
     assert row['advance']>0 and row['playHz']>0
     assert len(row['drag'])==40 and len(row['seek'])==20
     assert row['frames']==row['staged']+row['direct']>0
-    if i==2:assert row['processes'] in [0,1]
+    if i==2:assert row['processes']==1
     scores=[v['scores'][i] for v in d['screens']]
     assert sum(s.get('marker')==True for s in scores)==7
     print(g, len(row['check']), 'states checked, visual review:',[k for k,s in zip(shots,scores) if not s['pass']])
+    assert all(s['pass'] for s in scores), 'Visual parity gate failed for '+g
+    if 'Basic Render Driver' in row['adapter']:assert row['warp']==1
     for shot in shots:
         with Image.open(root/g/(shot+'.png')) as p:
             assert p.size==(1440,900)

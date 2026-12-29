@@ -66,6 +66,11 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
  if(!inspectMode||group!='C')return DefWindowProcW(w,msg,wp,lp);
  auto act=[](string op,int arg=0){model.act(op,arg);dirtyUI=true;};
  int x=GET_X_LPARAM(lp),y=GET_Y_LPARAM(lp);
+ if(msg==WM_CHAR&&model.onSearch()){
+   if(wp==VK_BACK&&!model.query.empty())model.query.pop_back();
+   else if(wp>=32&&wp!=127&&model.query.size()<40)model.query.push_back(wchar_t(wp));
+   model.app.clear();model.sheet="search";dirtyUI=true;return 0;
+ }
  if(msg==WM_KEYDOWN||msg==WM_SYSKEYDOWN){
    if((lp&(1LL<<30))&&wp!=VK_LEFT&&wp!=VK_RIGHT)return 0;
    if(model.watch&&wp!=VK_ESCAPE){

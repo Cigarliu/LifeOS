@@ -19,6 +19,16 @@ struct Model {
  int keys[2]={0x320,0x350},gib=2,backend=3,option=0;
  int entered[3]={15,10,0},field=-1,digits=0;
  string app;
+ wstring query;
+ string typedList() const {
+   wstring q=query;
+   for(auto& ch:q)if(ch>='A'&&ch<='Z')ch+=32;
+   static const std::pair<const wchar_t*,const char*> aliases[]={
+    {L"vs code","code"},{L"microsoft edge msedge","msedge"},{L"notepad 记事本","notepad"},
+    {L"explorer 文件资源管理器","explorer"},{L"photos 照片","photos"},{L"wechat 微信","wechat"}};
+   for(auto [title,key]:aliases)if(wstring(title).find(q)!=wstring::npos)return string("typed/")+key;
+   return "typed/none";
+ }
  vector<Slot> results;
  string sheet="-",picker="-";
  void bindKey(int k){
@@ -95,8 +105,10 @@ struct Model {
   else if(op=="login")login=!login;
   else if(op=="indexing")ocr=!ocr;
   else if(op=="selectday"&&picker=="days")choose(option-1);
-  else if(op=="search"||op=="query"||op=="all"){sheet="search";app.clear();}
+  else if(op=="search"||op=="query"||op=="all"){sheet="search";app.clear();query.clear();playing=false;large=false;}
+  else if(op=="typed")query=L"code";
   else if(op=="filter"||op=="code"||op.starts_with("app/")){
+   query.clear();
    auto name=op=="code"?"app/code":op=="filter"?"app/msedge":op;
    app=app==name?"":name;sheet=app.empty()?"search":"filter";
   }else if(op=="result"&&n>=0&&n<int(results.size())){
@@ -303,6 +315,7 @@ struct Surface {
      video(slot);
     }else if(a.kind=='T'){
      auto t=a.value;
+     if(a.id=="query"&&model.onSearch()&&!model.query.empty())t=model.query;
      if(a.id=="time")t=wide(clockLabel(model.pos));
      if(a.id=="speed")t=std::to_wstring(model.rate)+L"×";
      if(a.id=="scale")t=model.zoom==0?L"10 分钟":model.zoom==1?L"30 分钟":model.zoom==2?L"1 小时":L"全部";
@@ -378,7 +391,7 @@ struct Surface {
    begin(model.large,s=="welcome");
    if(s=="welcome")widget(model.wgc?"compatible":"welcome");
    else if(model.onSearch()){
-     model.results.clear();widget(model.app.empty()?"search":model.app=="app/msedge"?"filter":model.app);
+     model.results.clear();widget(!model.query.empty()?model.typedList():model.app.empty()?"search":model.app=="app/msedge"?"filter":model.app);
    }
    else if(model.large)widget("large");
    else{

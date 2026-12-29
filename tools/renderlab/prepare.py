@@ -59,7 +59,8 @@ steps=[
  ('hot1','-'),('bind','-'),('hot0','-'),('chord','-',186),
  ('hot1','-'),('chord','-',107),('hot0','-'),('chord','-',37),
  ('hot1','-'),('chord','-',123),('chord','-',8),
- ('resetKey0','-'),('resetKey1','-'),('esc','-'),('backtab','-')]
+ ('resetKey0','-'),('resetKey1','-'),('esc','-'),
+ ('search','-'),('typed','typed'),('result','-'),('seek','-',600),('backtab','-')]
 # End with consent UI after the performance run. No real preferences or grants.
 end=[('welcome','welcome'),('wgc','compatible')]
 def video(img,m,ext):
@@ -149,6 +150,14 @@ with sync_playwright() as p:
             if shot in ['keys','text','settings','hotkey','warning']:widget(shot,'#help')
             if shot in ['picker','days','gib']:widget(shot,'#choice')
             if shot in ['search','filter']:widget(shot,'header,#results')
+            if shot=='typed':
+                # Name queries and empty results use the same layout as the shipping UI.
+                for key in ['code','msedge','notepad','explorer','photos','wechat','none']:
+                    if key!='code':
+                        page.evaluate("k=>{query.value=k;results()}",key)
+                        if key!='none':wait()
+                    widget('typed/'+key,'header,#results')
+                page.evaluate("()=>{query.value='code';results()}");wait()
             if shot=='code':
                 for k in ['code','wechat','explorer','photos','notepad']:
                     if k!='code':

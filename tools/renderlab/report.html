@@ -24,7 +24,7 @@ article .row{font-weight:600}article sub{vertical-align:baseline;font-size:13px;
 #view{position:relative;width:100%;aspect-ratio:1.6;border-radius:15px;overflow:hidden;user-select:none;touch-action:none;cursor:ew-resize;background:#e8edf9}
 #view img,#view canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 #view em{position:absolute;top:14px;left:14px;background:#14243ec9;backdrop-filter:blur(12px);padding:4px 12px;font:500 12px/1.6 "Segoe UI","Microsoft YaHei UI";color:white;border-radius:12px}
-#view em.right{left:auto;right:14px}#handle{position:absolute;top:0;bottom:0;width:2px;background:white;box-shadow:0 0 5px #183a7655}#handle:after{content:'‹   ›';font:600 20px/37px Arial;color:#3c60af;text-align:center;position:absolute;top:50%;width:37px;height:37px;margin:-19px;background:white;box-shadow:0 2px 14px #183a7644;border-radius:50%}
+#view:hover em,#view:focus-visible em{opacity:0}#view em.right{left:auto;right:14px}#handle{position:absolute;top:0;bottom:0;width:2px;background:white;box-shadow:0 0 5px #183a7655}#handle:after{content:'‹   ›';font:600 20px/37px Arial;color:#3c60af;text-align:center;position:absolute;top:50%;width:37px;height:37px;margin:-19px;background:white;box-shadow:0 2px 14px #183a7644;border-radius:50%}
 .line{justify-content:space-between;gap:8px;margin-top:13px;color:#5b7290;font-size:13px}.line strong{color:#192b48}
 #diff[aria-pressed=true]{color:#3259c9;background:#e6edff}
 .table{overflow:auto}table{border-collapse:collapse;width:100%;margin-top:13px;text-align:right;white-space:nowrap}th,td{padding:10px 11px;border-bottom:1px solid #e7edf6}th{color:#526786;font-weight:500;font-size:13px;background:#f5f8fc}th:first-child,td:first-child{text-align:left}td:first-child{color:#526783}td.good{color:#087354;font-weight:600}td.no{color:#ac6018}
@@ -52,9 +52,9 @@ summary{cursor:pointer;font-weight:600}summary span{font-weight:400;margin-left:
 </section>
 <details open><summary>测试范围与判定规则</summary>
 <p>A 使用 0.4.5 的内嵌界面与 JPEG / Base64 传输。B 保留同一套 WebView2 控件，视频通过 DirectComposition 底层显示，截图由 WebView2 透明层和实际视频渲染目标合成。C 通过 Direct2D 和 DirectWrite 绘制矢量控件并用 DirectComposition 显示。三组共享同一 Media Foundation 解码器实现。显示素材来自合成短片循环，包含屏幕编号和帧号。</p>
-<p>原生首绘与就绪各计一次，从创建测试窗口开始。就绪包括解码和渲染提交。随机定位清空图片或纹理缓存，按真实 IDR 到目标帧解码 20 次。连续拖动双屏 40 步，每步前进 6 秒。计时至渲染器确认并调用 DwmFlush，包含消息往返。吞吐为顺序完成的双屏更新频率，不能直接代表显示器实刷 FPS。另在 60× 回放约 1.7 秒，记录每秒 UI 更新、两屏均换帧的频率和 UI 最长间隔。A/B 统计动画帧回调与图像就绪，C 统计原生绘制及合成提交，均非物理上屏时间。CPU 是定位与拖动区间的整机归一化进程树均值。工作集和专用显存为抽样峰值，工作集可能重复计入共享页。缺失值显示为横线。</p>
+<p>按 A、B、C 顺序分别启动新进程。A 可能额外承担系统首次加载 WebView2 的开销，首帧时间应多次对照。原生首绘与就绪各计一次，从创建测试窗口开始。就绪包括解码和渲染提交。随机定位清空图片或纹理缓存，按真实 IDR 到目标帧解码 20 次。连续拖动双屏 40 步，每步前进 6 秒。计时至渲染器确认并调用 DwmFlush，包含消息往返。吞吐为顺序完成的双屏更新频率，不能直接代表显示器实刷 FPS。另在 60× 回放约 1.7 秒，记录每秒 UI 更新、两屏均换帧的频率和 UI 最长间隔。A/B 统计动画帧回调与图像就绪，C 统计原生绘制及合成提交，均非物理上屏时间。CPU 是定位与拖动区间的整机归一化进程树均值。工作集和专用显存为抽样峰值，工作集可能重复计入共享页。缺失值显示为横线。</p>
 <p>视觉筛查采用 8 × 8 亮度 SSIM。全图要求 ≥ 0.94，平均 RGB 绝对误差 ≤ 8，顶部与重点区域 SSIM 均 ≥ 0.90，重点区域通道平均误差大于 24 的像素占比 ≤ 8%。任一场景或交互失败都阻止替换。通过截图筛查后仍需对照动画、键鼠与中文输入体验。</p>
-<p>本实验固定 1440 × 900 画布，读取内存中的两路 1080p 素材，未访问个人历史、真实屏幕、OCR、托盘或系统设置。C 验证所列场景的原生实现，界面布局在构建时从 0.4.5 提取为矢量部件。真实键盘输入法、全局热键注册、后台功耗和完整产品包大小需另测。GPU 路径按实际纹理处理计数，无法据此证明视频解码引擎使用率。</p>
+<p>本实验使用 0.4.5 加同一版简化设置与扩展快捷键。固定 1440 × 900 画布，读取内存中的两路 1080p 素材，未访问个人历史、真实屏幕、OCR、托盘或系统设置。C 验证所列场景的原生实现，界面布局在构建时从 0.4.5 提取为矢量部件。真实键盘输入法、全局热键注册、后台功耗和完整产品包大小需另测。GPU 路径按实际纹理处理计数，无法据此证明视频解码引擎使用率。</p>
 </details>
 <footer id="foot"></footer>
 </main>
@@ -62,7 +62,7 @@ summary{cursor:pointer;font-weight:600}summary span{font-weight:400;margin-left:
 const data=__LAB_DATA__,images=__LAB_IMAGES__;
 const $=id=>document.getElementById(id),rows=data.rows,views=data.screens;
 const names=['WebView2','混合合成','全原生绘制'],letters=['A','B','C'],colors=['#4972da','#8258d8','#0a9880'];
-const labels={screens:'显示器菜单',jump:'指定时刻',code:'VS Code 筛选',gib:'容量选项',single:'主屏',secondary:'副屏',dual:'双屏',star:'收藏',zoom:'时间轴缩放',drag:'拖动',enlarged:'放大',calendar:'日期跳转',menu:'更多菜单',keys:'快捷键',settings:'设置',picker:'采集方式',hotkey:'录入热键',days:'保留天数',warning:'缩小范围',search:'搜索',filter:'应用筛选',result:'命中跳转',text:'提取文字',welcome:'首次启动',compatible:'兼容采集'};
+const labels={typed:'键入搜索',screens:'显示器菜单',jump:'指定时刻',code:'VS Code 筛选',gib:'容量选项',single:'主屏',secondary:'副屏',dual:'双屏',star:'收藏',zoom:'时间轴缩放',drag:'拖动',enlarged:'放大',calendar:'日期跳转',menu:'更多菜单',keys:'快捷键',settings:'设置',picker:'采集方式',hotkey:'录入热键',days:'保留天数',warning:'缩小范围',search:'搜索',filter:'应用筛选',result:'命中跳转',text:'提取文字',welcome:'首次启动',compatible:'兼容采集'};
 const f=(x,d=1)=>x==null||!Number.isFinite(x)||x<0?'—':x.toFixed(d),pct=(a,p)=>[...a].sort((a,b)=>a-b)[Math.ceil(a.length*p)-1];
 const issues=i=>views.filter(v=>!v.scores[i].pass||v.scores[i].marker===false);
 const safe=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;');
@@ -81,6 +81,7 @@ $('metrics').innerHTML='<thead><tr><th>指标</th>'+names.map((n,i)=>'<th>'+lett
  return '<tr><td>'+label+'</td>'+vals.map(v=>'<td class="'+(j<10&&best===v&&!flag?'good':'')+'">'+f(v,d)+(v>=0?' '+unit:'')+'</td>').join('')+'</tr>'
 }).join('')+'</tbody>';
 $('path').innerHTML=rows.map((r,i)=>'<div>'+letters[i]+' · '+safe(r.decoder||'无解码结果')+(r.fallback?' · '+safe(r.fallback):'')+(r.partial?' · 进程采样不完整':'')+'</div>').join('');
+if(data.hevc_error)$('path').append(document.createTextNode('HEVC 探测未通过，三组统一使用 H.264。'+data.hevc_error));
 let idx=Math.max(0,views.findIndex(x=>x.name==='dual')),which=2,split=50,diff=false,generation=0;
 function position(n){
  split=Math.max(0,Math.min(n,100));$('view').setAttribute('aria-valuenow',Math.round(split));
@@ -96,7 +97,7 @@ async function display(){
  $('caption').textContent=(m.marker===true?'屏号与帧码正确。':m.marker===false?'帧码错误，请核对内容。':'')+(diff?' 差异图按预览像素放大 4 倍，蓝框标出重点区域。':'');
  $('diff').setAttribute('aria-pressed',diff);$('heat').hidden=!diff;$('handle').hidden=diff;
  position(split);if(!diff||!m.roi)return;
- await Promise.all([a.decode(),b.decode()]);if(token!==generation)return;
+ try{await Promise.all([a.decode(),b.decode()])}catch(e){if(token===generation)$('caption').textContent='预览不可用，检查原始 PNG。';return}if(token!==generation)return;
  const c=$('heat').getContext('2d',{willReadFrequently:true});c.drawImage(a,0,0);
  const left=c.getImageData(0,0,1440,900);c.drawImage(b,0,0);
  const right=c.getImageData(0,0,1440,900);

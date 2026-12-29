@@ -57,7 +57,7 @@ fn roi(name: &str) -> Area {
         "keys" | "text" => (480, 120, 480, 660),
         "calendar" => (553, 312, 334, 460),
         "screens" | "menu" => (1030, 52, 360, 420),
-        "search" | "filter" | "code" => (148, 80, 1144, 768),
+        "search" | "filter" | "code" | "typed" => (148, 80, 1144, 768),
         "enlarged" => (0, 45, 1440, 810),
         _ => (0, 750, 1440, 150),
     }
@@ -211,7 +211,9 @@ pub fn write(root: &Path, hevc: bool, ci: bool) -> io::Result<bool> {
         row["valid"] = json!(valid);
         ok &= valid;
     }
+    let failed_probe = parse(&root.join("HEVC-probe"));
     let data = json!({"rows":rows,"screens":screens,"codec":if hevc{"HEVC"}else{"H.264"},"ci":ci,
+   "hevc_error":failed_probe["error"],
    "base":"7369798","build":option_env!("GITHUB_SHA").unwrap_or("local"),"ok":ok,
    "exe":fs::metadata(std::env::current_exe()?)?.len()});
     fs::write(root.join("metrics.json"), serde_json::to_vec_pretty(&data)?)?;
