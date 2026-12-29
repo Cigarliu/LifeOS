@@ -1,0 +1,10 @@
+LifeOS 0.4.5 · offline OCR
+qppocr, qppocr-core, qppocr-kernels 0.5.0 (https://github.com/qinwenhui/qppocr)
+Used under the Apache License, Version 2.0.
+PP-OCRv6 models and character dictionary, Copyright PaddlePaddle Authors.
+https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx
+https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx
+Apache License, Version 2.0. See LICENSE.txt.
+Modified for LifeOS. Selected FP32 weights are stored as scaled blocks of
+64 signed bytes and reconstructed for FP32 inference. The Tiny dictionary
+was exported from inference.yml. No runtime downloads or telemetry.

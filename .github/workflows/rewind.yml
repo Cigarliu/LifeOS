@@ -1,7 +1,7 @@
 name: LifeOS Rewind
 on:
   push:
-    branches: [feature/rewind]
+    branches: [feature/rewind, feature/rewind-ocr-045]
   workflow_dispatch:
 permissions:
   contents: read
@@ -32,6 +32,7 @@ jobs:
         run: ./sdk.ps1
       - name: Format and Windows tests
         run: |
+          ./qa/check-model.ps1
           cargo fmt --check
           if ($LASTEXITCODE) {exit 1}
           cargo test --locked -- --nocapture
@@ -79,12 +80,12 @@ jobs:
           if ($LASTEXITCODE) {exit 1}
           $n=(Get-Item target/release/lifeos.exe).Length
           Write-Host "LifeOS binary bytes = $n"
-          if ($n -gt 1MB -or $n -gt (886784 + 96KB)) {throw "Binary size budget exceeded"}
+          if ($n -gt 6MB) {throw "Binary size budget exceeded"}
       - name: Verify and assemble portable build
         run: |
           New-Item -ItemType Directory release | Out-Null
           Copy-Item target/release/lifeos.exe release/LifeOS.exe
-          Copy-Item README.md,GATES.md release/
+          Copy-Item README.md,GATES.md,model/NOTICE.txt,model/LICENSE.txt release/
           $hash = (Get-FileHash release/LifeOS.exe).Hash.ToLowerInvariant()
           "$hash  LifeOS.exe" | Set-Content -Encoding ascii release/SHA256SUMS
           "$env:GITHUB_SHA" | Set-Content -Encoding ascii release/COMMIT
@@ -94,15 +95,27 @@ jobs:
           if (!$exe.Contains('LifeOS · 双屏采集对比') -or $exe.Contains('QA · 合成数据')) {throw 'Report template verification failed'}
           if (!$exe.Contains('const bridge=window.chrome.webview;')) {throw 'Production UI unavailable'}
           "Portable binary $($bytes.Length) bytes, SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Check OCR on two lanes, DPAPI and the standard executable
+        run: |
+          cargo test --locked --release --bin lifeos real_dual_index -- --ignored --nocapture
+          if ($LASTEXITCODE) { exit 1 }
+          ./qa/check-package.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LifeOS-0.4.5-Windows-x64
+          path: app/release/*
+          if-no-files-found: error
+      - name: UPX compress, integrity test and execute packed OCR
+        run: ./qa/check-package.ps1 -Packed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LifeOS-0.4.5-Windows-x64-UPX
+          path: app/target/packed/*
+          if-no-files-found: error
       - name: Validate optional Windows identity package
         run: ./package-test.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.4.4-MSIX-Test
+          name: LifeOS-0.4.5-MSIX-Test
           path: app/target/package/*
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: LifeOS-0.4.4-Windows-x64
-          path: app/release/*
           if-no-files-found: error

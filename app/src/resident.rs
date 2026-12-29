@@ -52,6 +52,14 @@ fn post(v: Value) {
         unsafe { post_json(s.as_ptr()) }
     }
 }
+pub fn ocr_ready() {
+    if let Some(tx) = TX.get() {
+        let _ = tx.send(json!({"cmd":"_ocrReady"}));
+    }
+}
+pub fn ocr_reply(id: i64, text: &str) {
+    post(json!({"type":"text","id":id,"text":text}))
+}
 extern "C" fn report_consent(serial: u32, status: i32) {
     if let Some(tx) = TX.get() {
         let _ = tx.send(json!({"cmd":"_wgc","serial":serial,"status":status}));
@@ -74,7 +82,7 @@ extern "C" fn message(ptr: *const i8) {
     }
     if let Ok(mut v) = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(ptr) }.to_bytes()) {
         // Web content must never supply the trusted native grant result.
-        if matches!(v["cmd"].as_str(), Some("_wgc" | "_folder")) {
+        if matches!(v["cmd"].as_str(), Some("_wgc" | "_folder" | "_ocrReady")) {
             return;
         }
         if matches!(
@@ -176,6 +184,9 @@ impl State {
         }
     }
     fn interrupt(&mut self, reason: i64) {
+        if reason != 1 {
+            self.idx.reset();
+        }
         let at = now();
         if let Some(mut session) = self.record.take() {
             if let Err(e) = session.finish(&self.db, &mut self.diag) {
@@ -329,6 +340,7 @@ impl State {
         let t = v["t"].as_i64().unwrap_or_default();
         let id = v["id"].as_i64().unwrap_or_default();
         match cmd {
+            "_ocrReady" if self.record.is_none() => self.idx.collect(&self.db)?,
             "start" => {
                 self.started = true;
                 self.waiting();
@@ -392,6 +404,7 @@ impl State {
                 self.retry = Instant::now()
             }
             "hide" => {
+                self.idx.reset();
                 self.pending_dir = None;
                 self.shown = false;
                 self.replay = None;
@@ -488,6 +501,7 @@ impl State {
                 let dir = self.pending_dir.take().ok_or("请重新选择存储目录")?;
                 self.replay = None;
                 self.idx.collect(&self.db)?;
+                self.idx.reset();
                 post(json!({"type":"move","busy":true}));
                 let result = storage::relocate(&self.root, &mut self.path, &mut self.db, &dir);
                 let note = match result {
@@ -519,15 +533,17 @@ impl State {
                     "INSERT OR REPLACE INTO options VALUES(2,?)",
                     &[self.idx.enabled as _],
                 )?;
+                self.idx.reset();
                 self.idx.enabled = !self.idx.enabled;
                 self.timeline()?;
                 post(
-                    json!({"message":if self.idx.enabled{"已开启低频本地识别"}else{"已关闭后台识别"}}),
+                    json!({"message":if self.idx.enabled{"已开启离线增量识别"}else{"已关闭后台识别"}}),
                 )
             }
             "erase" => {
                 let all = v["all"].as_bool().ok_or("缺少删除范围")?;
                 self.replay = None;
+                self.idx.reset();
                 self.db.erase(if all { 0 } else { now() - 900000 })?;
                 self.timeline()?;
                 post(json!({"message":"已删除指定范围内的历史"}))
@@ -566,7 +582,9 @@ impl State {
                 if cmd == "frame" {
                     post(replay.frame(&self.db, m, t, v["thumb"] == true, id)?)
                 } else {
-                    post(json!({"type":"text","text":replay.text(&self.db,m,t)?}))
+                    if self.shown && !self.locked && (0..=1).contains(&m) {
+                        replay.text(&self.db, m, t, id, &mut self.idx)?
+                    }
                 }
             }
             _ => {}
@@ -619,7 +637,7 @@ impl State {
                         if v["cmd"] == "frame" {
                             post(json!({"type":"frame","id":v["id"],"error":e}))
                         } else if v["cmd"] == "text" {
-                            post(json!({"type":"text","text":e}))
+                            post(json!({"type":"text","id":v["id"],"text":e}))
                         } else if v["cmd"] == "ready" {
                             fatal(&e)
                         } else {

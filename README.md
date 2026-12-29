@@ -1,4 +1,4 @@
-# LifeOS · Windows 回溯 0.4.4
+# LifeOS · Windows 回溯 0.4.5
 
 当前分支的客户端位于 [app](app/README.md)。[Windows 构建与界面截图](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml) · [验收门禁](app/GATES.md)
 

@@ -142,6 +142,13 @@ impl Archive {
         }
         self.db.put("INSERT OR REPLACE INTO words SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM frames WHERE m=?1 AND t=?2)",&[m,t],&crypt(text.as_bytes(),true)?)
     }
+    pub fn annotate_background(&self, m: i64, t: i64, text: &str) -> Res<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        // A late queued result cannot replace a manual extraction or restore erased history.
+        self.db.put("INSERT OR IGNORE INTO words SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM frames WHERE m=?1 AND t=?2)",&[m,t],&crypt(text.as_bytes(),true)?)
+    }
     pub fn clip(&self, m: i64, t: i64) -> Res<Clip> {
         let mut clip = None;
         self.db.query(

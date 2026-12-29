@@ -8,12 +8,13 @@ mod border;
 mod capture;
 #[cfg(any(windows, test))]
 mod db;
+#[cfg(any(windows, test))]
+mod indexing;
+mod inference;
 #[cfg(windows)]
 mod lab;
 #[cfg(windows)]
 mod native;
-#[cfg(windows)]
-#[path = "../../src/ocr.rs"]
 mod ocr;
 #[cfg(windows)]
 mod resident;
@@ -21,11 +22,26 @@ mod resident;
 mod storage;
 #[cfg(windows)]
 use resident::{cancelled, now};
-#[cfg(windows)]
 fn main() {
-    std::process::exit(resident::run())
-}
-#[cfg(not(windows))]
-fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--lifeos-ocr-worker")) {
+        std::process::exit(if inference::child().is_ok() { 0 } else { 3 });
+    }
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--verify-ocr")) {
+        let sample = args.next().and_then(|p| {
+            let mut gray = vec![0u8; 512 * 384];
+            std::io::Read::read_exact(&mut std::fs::File::open(p).ok()?, &mut gray).ok()?;
+            Some(gray)
+        });
+        let expected = args.next().and_then(|s| s.into_string().ok());
+        let ok = sample
+            .zip(expected)
+            .is_some_and(|(gray, term)| ocr::verify(&gray, &term).is_ok());
+        std::process::exit(if ok { 0 } else { 2 });
+    }
+    #[cfg(windows)]
+    std::process::exit(resident::run());
+    #[cfg(not(windows))]
     eprintln!("LifeOS requires Windows 11 24H2")
 }

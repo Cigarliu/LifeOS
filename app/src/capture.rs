@@ -3,14 +3,13 @@ use crate::{
     archive::{Archive, Sample, Size},
     border::Border,
     native::{self, Codec, Decoder, Desktop, Device, Texture},
-    now, ocr,
+    now,
 };
 use lifeos::{is_idr, Res};
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
     rc::Rc,
-    sync::mpsc::{self, Receiver, SyncSender},
     time::{Duration, Instant},
 };
 extern "C" {
@@ -18,68 +17,7 @@ extern "C" {
     fn monitor_count() -> i32;
     fn battery_watts() -> f64;
 }
-type Scan = (i64, i64, Size, Vec<u8>);
-pub struct Indexer {
-    tx: SyncSender<Scan>,
-    rx: Receiver<(i64, i64, Res<String>)>,
-    pub status: String,
-    last: [i64; 2],
-    pub enabled: bool,
-}
-impl Indexer {
-    pub fn new(enabled: bool) -> Self {
-        let (tx, jobs) = mpsc::sync_channel::<Scan>(0);
-        let (done, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            extern "C" {
-                fn mta() -> i32;
-                fn uninit();
-            }
-            if unsafe { mta() } == 0 {
-                return;
-            }
-            while let Ok((m, t, (w, h), pixels)) = jobs.recv() {
-                let res = ocr::recognize(w as _, h as _, &pixels);
-                if done.send((m, t, res)).is_err() {
-                    break;
-                }
-            }
-            unsafe { uninit() }
-        });
-        Self {
-            tx,
-            rx,
-            enabled,
-            last: [0, 0],
-            status: "等待采样".into(),
-        }
-    }
-    fn offer(&mut self, m: usize, t: i64, size: Size, tex: &Texture) {
-        if !self.enabled || t - self.last[m] < 20000 {
-            return;
-        }
-        if let Ok(pix) = tex.pixels(size) {
-            if self.tx.try_send((m as _, t, size, pix)).is_ok() {
-                self.last[m] = t
-            }
-        }
-    }
-    pub fn collect(&mut self, db: &Archive) -> Res<()> {
-        for (m, t, out) in self.rx.try_iter() {
-            if !self.enabled {
-                continue;
-            }
-            self.status = match out {
-                Ok(text) => {
-                    db.annotate(m, t, &text)?;
-                    format!("已识别 · {} 字", text.chars().count())
-                }
-                Err(e) => e,
-            }
-        }
-        Ok(())
-    }
-}
+pub use crate::indexing::Indexer;
 struct Stream {
     codec: Codec,
     tex: Rc<Texture>,
@@ -418,9 +356,7 @@ impl Recorder {
             self.latencies.pop_front();
         }
         for (i, s) in self.streams.iter().enumerate() {
-            if changed[i] {
-                idx.offer(i, t, s.size, &s.tex)
-            }
+            idx.offer(i, t, changed[i], s.size, || s.tex.pixels(s.size));
         }
         let mut live = self.device.counters();
         if let Some(other) = &self.second {
@@ -566,12 +502,10 @@ impl Replay {
             }
         }
     }
-    pub fn text(&mut self, db: &Archive, m: i64, t: i64) -> Res<String> {
+    pub fn text(&mut self, db: &Archive, m: i64, t: i64, id: i64, idx: &mut Indexer) -> Res<()> {
         let c = db.clip(m, t)?;
         let pixels = self.decode(db, m, &c)?;
-        let text = ocr::recognize(c.size.0 as _, c.size.1 as _, &pixels)?;
-        db.annotate(m, c.t, &text)?;
-        Ok(text)
+        idx.manual(m as usize, c.t, c.size, pixels, id)
     }
     pub fn frame(&mut self, db: &Archive, m: i64, t: i64, thumb: bool, id: i64) -> Res<Value> {
         let start = Instant::now();

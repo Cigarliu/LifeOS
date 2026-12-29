@@ -1,0 +1,547 @@
+//! Screen OCR. Only tile fingerprints and positioned text survive a scan.
+//! All coordinates are half-open in original screen pixels.
+#[cfg(not(test))]
+use crate::inference::Session;
+#[cfg(test)]
+use crate::inference::Tested as Session;
+use lifeos::Res;
+use qppocr::{Engine, ModelSource, Tier};
+use std::time::Instant;
+
+const DET: &[u8; 2712312] = include_bytes!("../model/det.bin");
+const REC: &[u8; 1254199] = include_bytes!("../model/rec.bin");
+const DICT: &str = include_str!("../model/dict.txt");
+const WEAK: f32 = 0.85;
+const TILE: usize = 48;
+
+fn unpack(mut bytes: &[u8], size: usize) -> Res<Vec<u8>> {
+    // Trusted, embedded files only. Raw ranges alternate with blocks of 64
+    // signed values and one f32 scale. No model or screenshot touches TEMP.
+    let mut out = Vec::with_capacity(size);
+    let err = "内置 OCR 权重异常";
+    while !bytes.is_empty() {
+        let header = bytes.get(..8).ok_or(err)?;
+        let n = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let blocks = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        if out.len() + n + blocks * 256 > size || 8 + n + blocks * 68 > bytes.len() {
+            return Err(err.into());
+        }
+        out.extend_from_slice(&bytes[8..8 + n]);
+        for b in bytes[8 + n..8 + n + blocks * 68].chunks_exact(68) {
+            let scale = f32::from_le_bytes(b[..4].try_into().unwrap());
+            for &x in &b[4..] {
+                out.extend_from_slice(&(scale * (x as i8 as f32)).to_le_bytes())
+            }
+        }
+        bytes = &bytes[8 + n + blocks * 68..];
+    }
+    if out.len() != size {
+        return Err(err.into());
+    }
+    Ok(out)
+}
+pub(crate) fn load() -> Res<Engine> {
+    Engine::builder()
+        .tier(Tier::Tiny)
+        .threads(2)
+        .detect_orientation(false)
+        .advanced(|a| {
+            a.det_max_side = 960;
+            a.det_limit_side_len = 128;
+            a.rec_shards = 1;
+            a.retry_conf = 0.; // bounded spatially matched retries below
+        })
+        .build_with(ModelSource::Bytes {
+            det: unpack(DET, 9880512)?,
+            rec: unpack(REC, 4462639)?,
+            cls: None,
+            dict: Some(DICT.to_owned()),
+        })
+        .map_err(|e| format!("本地文字模型加载失败 · {e}"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct Rect {
+    l: usize,
+    t: usize,
+    r: usize,
+    b: usize,
+}
+impl Rect {
+    fn area(self) -> usize {
+        self.r.saturating_sub(self.l) * self.b.saturating_sub(self.t)
+    }
+    fn union(self, x: Self) -> Self {
+        if self.area() == 0 {
+            return x;
+        }
+        Self {
+            l: self.l.min(x.l),
+            t: self.t.min(x.t),
+            r: self.r.max(x.r),
+            b: self.b.max(x.b),
+        }
+    }
+    fn overlap(self, x: Self) -> usize {
+        Self {
+            l: self.l.max(x.l),
+            t: self.t.max(x.t),
+            r: self.r.min(x.r),
+            b: self.b.min(x.b),
+        }
+        .area()
+    }
+    fn expand(self, dx: usize, dy: usize, bounds: Self) -> Self {
+        Self {
+            l: self.l.saturating_sub(dx).max(bounds.l),
+            t: self.t.saturating_sub(dy).max(bounds.t),
+            r: (self.r + dx).min(bounds.r),
+            b: (self.b + dy).min(bounds.b),
+        }
+    }
+    fn matches(self, x: Self) -> bool {
+        let common = self.overlap(x);
+        common > 0 && common * 2 >= self.area().max(x.area())
+    }
+}
+#[derive(Clone, Debug)]
+struct Line {
+    rect: Rect,
+    text: String,
+    score: f32,
+}
+
+struct Frame<'a> {
+    all: Rect,
+    pixels: &'a [u8],
+}
+impl<'a> Frame<'a> {
+    fn new((w, h): (i32, i32), pixels: &'a [u8]) -> Res<Self> {
+        if !(8..=16384).contains(&w)
+            || !(8..=16384).contains(&h)
+            || w * h > 36_000_000
+            || pixels.len() != (w * h * 4) as usize
+        {
+            return Err("OCR 画面尺寸无效".into());
+        }
+        Ok(Self {
+            all: Rect {
+                l: 0,
+                t: 0,
+                r: w as usize,
+                b: h as usize,
+            },
+            pixels,
+        })
+    }
+    fn rows(&self, rect: Rect) -> impl Iterator<Item = &[u8]> {
+        let stride = self.all.r * 4;
+        self.pixels[rect.t * stride..rect.b * stride]
+            .chunks_exact(stride)
+            .map(move |s| &s[rect.l * 4..rect.r * 4])
+    }
+    fn tiles(&self, old: &[u64]) -> (Vec<u64>, Rect) {
+        let mut hashes = Vec::with_capacity(self.all.r.div_ceil(TILE) * self.all.b.div_ceil(TILE));
+        let mut dirty = Rect::default();
+        for y in (0..self.all.b).step_by(TILE) {
+            for x in (0..self.all.r).step_by(TILE) {
+                let tile = Rect {
+                    l: x,
+                    t: y,
+                    r: (x + TILE).min(self.all.r),
+                    b: (y + TILE).min(self.all.b),
+                };
+                let mut sig = 0x9e3779b97f4a7c15u64;
+                for row in self.rows(tile) {
+                    // Two BGR pixels at once. Some desktops vary only the alpha byte.
+                    let mut pairs = row.chunks_exact(8);
+                    for p in &mut pairs {
+                        sig = (sig.rotate_left(17)
+                            ^ (u64::from_le_bytes(p.try_into().unwrap()) & 0x00ffffff00ffffff))
+                            .wrapping_mul(0x9e3779b185ebca87);
+                    }
+                    if let Ok(p) = pairs.remainder().try_into() {
+                        sig = sig.rotate_left(17) ^ u64::from(u32::from_le_bytes(p) & 0xffffff);
+                    }
+                }
+                if old.get(hashes.len()) != Some(&sig) {
+                    dirty = dirty.union(tile)
+                }
+                hashes.push(sig);
+            }
+        }
+        (hashes, dirty)
+    }
+    fn read(&self, engine: &mut Session, roi: Rect) -> Res<Vec<Line>> {
+        let mut data = Vec::with_capacity(roi.area() * 3);
+        for row in self.rows(roi) {
+            for p in row.chunks_exact(4) {
+                data.extend_from_slice(&[p[2], p[1], p[0]])
+            }
+        }
+        let result = engine.run((roi.r - roi.l) as u32, (roi.b - roi.t) as u32, data)?;
+        Ok(result
+            .into_iter()
+            .filter_map(|(pts, text, score)| {
+                let mut r = Rect {
+                    l: roi.r,
+                    t: roi.b,
+                    ..Default::default()
+                };
+                for [x, y] in pts {
+                    let x = x.clamp(0., (roi.r - roi.l) as f32);
+                    let y = y.clamp(0., (roi.b - roi.t) as f32);
+                    r.l = r.l.min(roi.l + x as usize);
+                    r.r = r.r.max(roi.l + x.ceil() as usize);
+                    r.t = r.t.min(roi.t + y as usize);
+                    r.b = r.b.max(roi.t + y.ceil() as usize);
+                }
+                (r.area() > 0).then_some(Line {
+                    rect: r,
+                    text,
+                    score,
+                })
+            })
+            .collect())
+    }
+}
+#[derive(Default)]
+struct Cache {
+    all: Rect,
+    hashes: Vec<u64>,
+    lines: Vec<Line>,
+    edits: u8,
+}
+impl Cache {
+    fn plan(&self, dirty: Rect, bounds: Rect) -> (Rect, Rect) {
+        if self.all != bounds || self.edits >= 12 || dirty.area() * 2 >= bounds.area() {
+            return (bounds, bounds);
+        }
+        // Invalidate whole old lines crossing the changed tiles. Keep surrounding
+        // text as inference context only, never splice two partial transcriptions.
+        let core = dirty.expand(12, 4, bounds);
+        let mut affected = core;
+        for l in &self.lines {
+            if core.overlap(l.rect) > 0 {
+                affected = affected.union(l.rect)
+            }
+        }
+        let roi = affected.expand(96, 24, bounds);
+        if roi.area() * 5 >= bounds.area() * 3 {
+            (bounds, bounds)
+        } else {
+            (core, roi)
+        }
+    }
+    fn merge(&mut self, core: Rect, mut found: Vec<Line>) {
+        found.retain(|l| l.rect.overlap(core) > 0);
+        self.lines.retain(|old| {
+            old.rect.overlap(core) == 0 && !found.iter().any(|l| l.rect.matches(old.rect))
+        });
+        self.lines.extend(found);
+        self.lines.sort_by_key(|l| (l.rect.t, l.rect.l));
+    }
+    fn text(&self) -> String {
+        self.lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+#[derive(Default)]
+pub struct Scanner {
+    engine: Option<Session>,
+    screens: [Cache; 2],
+}
+#[derive(Debug)]
+pub struct Output {
+    pub text: String,
+    pub kind: &'static str,
+    pub retried: usize,
+    pub improved: usize,
+    pub ms: u128,
+}
+fn improve(line: &mut Line, options: Vec<Line>) -> bool {
+    // A different, clearer neighbouring line must never replace this one.
+    if let Some(best) = options
+        .into_iter()
+        .filter(|p| {
+            p.rect.matches(line.rect)
+                && p.score > line.score + 0.025
+                && p.text.chars().count() * 2 >= line.text.chars().count()
+        })
+        .max_by(|a, b| a.score.total_cmp(&b.score))
+    {
+        line.score = best.score;
+        line.text = best.text;
+        return true;
+    }
+    false
+}
+impl Scanner {
+    pub fn idle(&mut self) {
+        self.engine = None
+    }
+    pub fn scan(
+        &mut self,
+        lane: usize,
+        size: (i32, i32),
+        pixels: &[u8],
+        manual: bool,
+    ) -> Res<Output> {
+        let start = Instant::now();
+        let frame = Frame::new(size, pixels)?;
+        let mut scratch = Cache::default();
+        let cache = if manual {
+            &mut scratch
+        } else {
+            self.screens.get_mut(lane).ok_or("屏幕编号无效")?
+        };
+        let (hashes, dirty) = if manual {
+            (Vec::new(), frame.all)
+        } else {
+            frame.tiles(&cache.hashes)
+        };
+        let mut result = Output {
+            text: String::new(),
+            kind: "复用",
+            retried: 0,
+            improved: 0,
+            ms: 0,
+        };
+        if dirty.area() != 0 || cache.all != frame.all {
+            let (core, roi) = cache.plan(dirty, frame.all);
+            if self.engine.is_none() {
+                self.engine = Some(Session::open()?)
+            }
+            let engine = self.engine.as_mut().unwrap();
+            let mut found = frame.read(engine, roi)?;
+            let mut weak = found
+                .iter_mut()
+                .filter(|l| l.rect.overlap(core) > 0 && l.score < WEAK)
+                .collect::<Vec<_>>();
+            weak.sort_by(|a, b| a.score.total_cmp(&b.score));
+            for line in weak.into_iter().take(if manual { 3 } else { 1 }) {
+                let crop = line.rect.expand(14, 10, frame.all);
+                if crop.area() > 180_000 || crop == roi {
+                    continue;
+                }
+                result.retried += 1;
+                if let Ok(options) = frame.read(engine, crop) {
+                    result.improved += usize::from(improve(line, options));
+                }
+            }
+            if roi == frame.all {
+                cache.lines = found;
+                cache.edits = 0;
+                result.kind = "全屏";
+            } else {
+                cache.merge(core, found);
+                cache.edits += 1;
+                result.kind = "增量";
+            }
+            cache.hashes = hashes;
+            cache.all = frame.all;
+        }
+        result.text = cache.text();
+        result.ms = start.elapsed().as_millis();
+        Ok(result)
+    }
+}
+
+// Explicit health check for the distributed binary. It never enters the
+// resident UI, opens the archive, or takes a screenshot.
+pub fn verify(gray: &[u8], expected: &str) -> Res<()> {
+    if gray.len() != 512 * 384 || expected.is_empty() {
+        return Err("无效的离线检查输入".into());
+    }
+    let mut px = Vec::with_capacity(gray.len() * 4);
+    for &v in gray {
+        px.extend_from_slice(&[v, v, v, 255])
+    }
+    let mut s = Scanner::default();
+    let a = s.scan(0, (512, 384), &px, false)?;
+    if !a.text.contains(expected) {
+        return Err("未命中检查文字".into());
+    }
+    let b = s.scan(0, (512, 384), &px, false)?;
+    if b.kind != "复用" || b.text != a.text {
+        return Err("复用校验失败".into());
+    }
+    for row in px.chunks_exact_mut(512 * 4).skip(80).take(48) {
+        row[100 * 4..].fill(255)
+    }
+    let c = s.scan(0, (512, 384), &px, false)?;
+    #[cfg(test)]
+    eprintln!("{a:?} {c:?}");
+    if c.kind != "增量" || c.text.contains(expected) || c.text.is_empty() {
+        return Err("增量校验失败".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hash_covers_last_pixel_and_ignores_alpha() {
+        let mut data = vec![0; 49 * 49 * 4];
+        let a = Frame::new((49, 49), &data).unwrap().tiles(&[]).0;
+        *data.last_mut().unwrap() = 255;
+        assert_eq!(Frame::new((49, 49), &data).unwrap().tiles(&a).1.area(), 0);
+        data[49 * 49 * 4 - 2] = 1;
+        assert_eq!(Frame::new((49, 49), &data).unwrap().tiles(&a).1.area(), 1);
+        assert!(Frame::new((49, 50), &data).is_err());
+        assert!(unpack(&[255; 8], 64).is_err());
+    }
+    fn line(x: usize, s: &str, score: f32) -> Line {
+        Line {
+            rect: Rect {
+                l: x,
+                t: 20,
+                r: x + 100,
+                b: 40,
+            },
+            score,
+            text: s.into(),
+        }
+    }
+    #[test]
+    fn retry_cannot_substitute_neighbor_or_regress() {
+        let mut l = line(10, "old", 0.66);
+        assert!(!improve(
+            &mut l,
+            vec![
+                line(120, "neighbor", 1.),
+                line(11, "bad", 0.62),
+                line(10, "x", 0.99)
+            ]
+        ));
+        assert!(improve(
+            &mut l,
+            vec![line(10, "new", 0.91), line(150, "neighbor", 0.99)]
+        ));
+        assert_eq!(l.text, "new");
+    }
+    #[test]
+    fn old_line_invalidation_and_context_dedup() {
+        let mut c = Cache {
+            lines: vec![line(0, "left", 1.), line(200, "right", 1.)],
+            ..Default::default()
+        };
+        c.merge(
+            Rect {
+                l: 0,
+                r: 10,
+                t: 18,
+                b: 42,
+            },
+            vec![line(0, "added", 1.), line(201, "noise", 0.61)],
+        );
+        assert_eq!(c.text(), "added\nright");
+        c.merge(
+            Rect {
+                l: 60,
+                r: 100,
+                t: 19,
+                b: 41,
+            },
+            vec![],
+        );
+        assert_eq!(c.text(), "right");
+    }
+    #[test]
+    fn full_geometry_resets_even_if_hash_count_matches() {
+        let a = Rect {
+            l: 0,
+            t: 0,
+            r: 1920,
+            b: 1080,
+        };
+        let c = Cache {
+            all: a,
+            ..Default::default()
+        };
+        let b = Rect { r: 1919, ..a };
+        assert_eq!(c.plan(Rect::default(), b), (b, b));
+    }
+    #[test]
+    #[ignore = "runs actual embedded model in optimized build"]
+    fn actual_model() {
+        verify(include_bytes!("../qa/samples/desk.gray"), "验收报告").unwrap()
+    }
+    #[test]
+    #[ignore = "local corpus, paths passed explicitly"]
+    fn corpus() {
+        let mut s = Scanner::default();
+        let root = std::path::PathBuf::from(std::env::var_os("LIFEOS_OCR_CORPUS").unwrap());
+        let terms: Vec<Vec<String>> =
+            serde_json::from_slice(&std::fs::read(root.join("truth.json")).unwrap()).unwrap();
+        let mut count = 0;
+        for name in [
+            "12-dark", "12-light", "14-dark", "14-light", "16-dark", "16-light", "full", "roi",
+        ] {
+            let raw = std::fs::read(if matches!(name, "roi" | "full") {
+                root.join(format!("gap/{name}.rgb"))
+            } else {
+                root.join(format!("tests/{name}-4.rgb"))
+            })
+            .unwrap();
+            let u = |i| i32::from_le_bytes(raw[i..i + 4].try_into().unwrap());
+            let mut px = Vec::with_capacity((raw.len() - 8) / 3 * 4);
+            for p in raw[8..].chunks_exact(3) {
+                px.extend_from_slice(&[p[2], p[1], p[0], 255])
+            }
+            let v = s.scan(0, (u(0), u(4)), &px, false).unwrap();
+            let normalize = |x: &str| x.to_lowercase().split_whitespace().collect::<String>();
+            let text = normalize(&v.text);
+            let hits = terms
+                .iter()
+                .flatten()
+                .filter(|x| text.contains(&normalize(x)))
+                .count();
+            println!(
+                "{name} {} {}ms retry {}/{} hits {hits} {}",
+                v.kind,
+                v.ms,
+                v.improved,
+                v.retried,
+                if name == "full" || name == "roi" {
+                    v.text.replace('\n', "|")
+                } else {
+                    String::new()
+                }
+            );
+            count += hits;
+            if name == "12-dark" {
+                println!(
+                    "warm RSS {}",
+                    std::fs::read_to_string("/proc/self/status")
+                        .unwrap()
+                        .lines()
+                        .find(|x| x.starts_with("VmRSS"))
+                        .unwrap()
+                );
+                let v = s.scan(0, (u(0), u(4)), &px, false).unwrap();
+                println!("same frame {} {} ms", v.kind, v.ms);
+                for row in px.chunks_exact_mut(1920 * 4).skip(90).take(30) {
+                    row[116 * 4..490 * 4].fill(28)
+                }
+                let v = s.scan(0, (u(0), u(4)), &px, false).unwrap();
+                println!("partial {} {} ms", v.kind, v.ms);
+                assert!(!v.text.contains("验收报告") && v.text.contains("卫通链路"));
+            }
+        }
+        println!("hits {count}");
+        s.idle();
+        println!(
+            "idle RSS {}",
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find(|x| x.starts_with("VmRSS"))
+                .unwrap()
+        );
+    }
+}

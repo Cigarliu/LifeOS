@@ -949,7 +949,7 @@ function preferences(refresh=true){
  const cell=(icon,color,title,subtitle,control,id='',attrs='')=>'<section '+attrs+'>'+tint(icon,color)+'<div>'+title+'<small '+(id?'id="'+id+'"':'')+'>'+subtitle+'</small></div>'+control+'</section>';
  modal('设置','<div id="prefs"><h3>启动与记录</h3><div class="group">'+
    cell('power','','登录 Windows 时启动','',toggle('login','登录时启动',false),'loginInfo')+
-   cell('scan','violet','屏幕文字索引','在本机识别屏幕文字，关闭后保留已有索引',toggle('indexing','文字索引',state.ocr))+
+   cell('scan','violet','屏幕文字索引','本地增量识别，关闭后保留已有索引',toggle('indexing','文字索引',state.ocr))+
    cell('display','','桌面采集','',picker('backend','采集方式',captureModes,state.backend??1),'pathNote')+
    cell('shield','aqua','系统采集黄边',esc(state.diag['无边框授权']||'不可用'),'<button id="access" class="soft" '+(!b||b.pending?'disabled':'')+'>'+(b?.allowed?'恢复黄边':'申请无黄边')+'</button>','','id="borderRow"')+
    '</div><h3>本地历史<span class="used">'+esc(state.diag['历史库']||'')+'</span></h3><div class="group">'+
@@ -1001,7 +1001,7 @@ function diagnostics(){
  const b=state.border;
  const action=state.backend===0?row('display','选择采集方式','prefs'):state.backend===3?row('display','更改采集方式','prefs','DDA'):b?.pending?'<div class="noteLine">正在等待 Windows 授权</div>':b?.allowed?row('display','恢复系统黄边','keepBorder'):b?row('lock','申请无黄边采集','requestBorder'):'';
  const note=state.backend===3?'':b?.partial?'部分屏幕未确认无黄边，请查看逐屏回读。':b?.hint?'便携版未获得权限。若系统要求包身份，可用同版 MSIX 测试。':b?.allowed?'回读显示本应用的请求。其他采集工具仍可能要求黄边。':'';
- showMenu('diag',$('more'),head('硬件诊断','LifeOS 0.4.4')+row('chip','双屏采集对比','lab','A / B / C')+(state.report?row('arrow','打开上次对比报告','labOpen'):'')+action+(note?'<div class="noteLine">'+note+'</div>':'')+(state.error?'<div class="noteLine danger">'+esc(state.error)+'</div>':'')+
+ showMenu('diag',$('more'),head('硬件诊断','LifeOS 0.4.5')+row('chip','双屏采集对比','lab','A / B / C')+(state.report?row('arrow','打开上次对比报告','labOpen'):'')+action+(note?'<div class="noteLine">'+note+'</div>':'')+(state.error?'<div class="noteLine danger">'+esc(state.error)+'</div>':'')+
  machine+'<hr>'+row('clock','随机定位自测','measure','20 次')+row('copy','复制诊断信息','copy'),'',436)
 }
 function action(c){
@@ -1096,11 +1096,12 @@ function modal(title,body){
  el.onclick=e=>{if(e.target===el)closeSheet()};
  if(was)el.querySelector('.exitMini').focus({preventScroll:true})
 }
+let ocrSerial=0;
 $('stage').oncontextmenu=e=>{
  e.preventDefault();const box=e.target.closest('.canvasBox');
  if(!box||!box.querySelector('img'))return;
- modal('画面文字','<footer>正在使用 Windows 本地识别…</footer>');
- send('text',{m:box=== $('second')?1:screen===1?1:0,t:Number(box.dataset.at)})
+ modal('画面文字','<footer><span id="ocrWaiting">正在本机提取文字…</span></footer>');
+ send('text',{id:++ocrSerial,m:box=== $('second')?1:screen===1?1:0,t:Number(box.dataset.at)})
 };
 function extracted(text){
  if($('help').hidden)return;
@@ -1265,7 +1266,7 @@ bridge.addEventListener('message',({data:d})=>{
  if(d.type==='timeline')load(d);
  if(d.type==='frame'){if(d.id<0)measured(d);else display(d)}
  if(d.type==='hits')hits(d);
- if(d.type==='text')extracted(d.text);
+ if(d.type==='text'&&d.id===ocrSerial&&$('ocrWaiting'))extracted(d.text);
  if(d.type==='stars'){bookmarks=d.stars.map(([m,t])=>({m,t:t/1000}));paint()}
  if(d.message)notice(d.message);
 });
