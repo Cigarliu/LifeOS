@@ -16,8 +16,15 @@ fn main() {
         return;
     }
     let v = std::fs::read("native/rewind.vec").unwrap();
-    let packed = pack(&v);
+    let packed = pack(&v, 4);
     let root = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    for file in ["det.bin", "rec.bin"] {
+        let input = format!("model/{file}");
+        println!("cargo:rerun-if-changed={input}");
+        let data = std::fs::read(&input).unwrap();
+        let bytes = pack(&data, 2);
+        std::fs::write(root.join(file), bytes).unwrap();
+    }
     let mut code = format!(
         "static constexpr size_t styleLen={};\nstatic const unsigned char layoutBytes[]={{",
         v.len()
@@ -100,11 +107,11 @@ fn main() {
 // Compress vector commands with the inbox Windows XPRESS Huffman codec.
 // Cross-platform Rust checks generate the uncompressed form.
 #[cfg(not(windows))]
-fn pack(data: &[u8]) -> Vec<u8> {
+fn pack(data: &[u8], _algorithm: u32) -> Vec<u8> {
     data.to_vec()
 }
 #[cfg(windows)]
-fn pack(data: &[u8]) -> Vec<u8> {
+fn pack(data: &[u8], _algorithm: u32) -> Vec<u8> {
     #[link(name = "cabinet")]
     extern "system" {
         fn CreateCompressor(alg: u32, opt: usize, out: *mut usize) -> i32;
@@ -122,7 +129,7 @@ fn pack(data: &[u8]) -> Vec<u8> {
     let mut n = 0;
     let mut handle = 0;
     unsafe {
-        assert_ne!(CreateCompressor(4, 0, &mut handle), 0);
+        assert_ne!(CreateCompressor(_algorithm, 0, &mut handle), 0);
         let ok = Compress(
             handle,
             data.as_ptr(),

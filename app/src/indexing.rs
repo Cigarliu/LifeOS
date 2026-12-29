@@ -50,6 +50,15 @@ impl Pending {
 }
 type Queue = Arc<(Mutex<Pending>, Condvar)>;
 fn worker(q: Queue, done: mpsc::Sender<Done>, notify: fn()) {
+    #[cfg(windows)]
+    unsafe {
+        extern "system" {
+            fn SetThreadPriority(h: *mut std::ffi::c_void, priority: i32) -> i32;
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+        }
+        // Only lower the indexer. Never change priority of the host/UI.
+        SetThreadPriority(GetCurrentThread(), -1);
+    }
     let mut scanner = Scanner::default();
     let mut generation = 0;
     let mut deadline: Option<std::time::Instant> = None;

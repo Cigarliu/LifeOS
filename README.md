@@ -1,8 +1,12 @@
-# LifeOS · Windows 回溯 0.4.5
+# LifeOS 0.5.0 · Windows 原生回溯
 
-当前分支的客户端位于 [app](app/README.md)。[Windows 构建与界面截图](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml) · [验收门禁](app/GATES.md)
+[运行说明](app/README.md) · [验收标准](app/GATES.md) · [Windows x64 构建](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Fnative-050)
 
-首次确认记录方式后自动记录本机一或两台活动显示器。推荐单文件 DDA。硬件诊断提供 WGC 原速、WGC 限频和 DDA 三组真机对比。时间轴空档可查看已知原因并跳至相邻画面。右键托盘进入设置，调整登录自启、文字索引、黄边、历史位置和保留范围。Ctrl + K 支持按应用筛选。按 Ctrl + Alt + Space 打开时间轴，按 Ctrl + Alt + P 暂停或恢复。请先关闭敏感内容。打包时仅包含新版客户端。
+此分支的客户端和构建入口在 `app/`。解压便携包，退出旧版本，运行 LifeOS.exe。首次确认后在本机记录一台或两台显示器。用 **Ctrl + Alt + Space** 回溯，**Ctrl + Alt + P** 暂停，**Ctrl + K** 按应用和文字检索。测试时请避开敏感内容。
+
+界面以 Direct2D、DirectWrite、DirectComposition 绘制。Rust 管理采集、历史、异步回放请求和本地文字识别。视频经 Media Foundation 解码，优先交付 D3D11 纹理。原 A/B/C 比较实验保存在 [独立分支](https://github.com/Cigarliu/LifeOS/tree/lab/render-abc-045)。
+
+硬件验证包单独提供。退出托盘后在可写的本地目录双击 RUN.cmd，只读测量真实双屏历史。报告 `LifeOS-050-results.html` 只含指标。GitHub Actions 验证功能，独显性能以本机实测为准。
 
 ---
 

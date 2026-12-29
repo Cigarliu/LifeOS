@@ -27,9 +27,6 @@ use resident::{cancelled, now};
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
-    if mode.as_deref() == Some(std::ffi::OsStr::new("--lifeos-ocr-worker")) {
-        std::process::exit(if inference::child().is_ok() { 0 } else { 3 });
-    }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--verify-ocr")) {
         let sample = args.next().and_then(|p| {
             let mut gray = vec![0u8; 512 * 384];

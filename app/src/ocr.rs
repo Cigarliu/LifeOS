@@ -1,15 +1,18 @@
 //! Screen OCR. Only tile fingerprints and positioned text survive a scan.
 //! All coordinates are half-open in original screen pixels.
-#[cfg(not(test))]
 use crate::inference::Session;
-#[cfg(test)]
-use crate::inference::Tested as Session;
 use lifeos::Res;
 use qppocr::{Engine, ModelSource, Tier};
 use std::time::Instant;
 
+#[cfg(not(all(windows, target_env = "msvc")))]
 const DET: &[u8; 2712312] = include_bytes!("../model/det.bin");
+#[cfg(not(all(windows, target_env = "msvc")))]
 const REC: &[u8; 1254199] = include_bytes!("../model/rec.bin");
+#[cfg(all(windows, target_env = "msvc"))]
+const DET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/det.bin"));
+#[cfg(all(windows, target_env = "msvc"))]
+const REC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rec.bin"));
 const DICT: &str = include_str!("../model/dict.txt");
 const WEAK: f32 = 0.85;
 const TILE: usize = 48;
@@ -40,6 +43,49 @@ fn unpack(mut bytes: &[u8], size: usize) -> Res<Vec<u8>> {
     }
     Ok(out)
 }
+fn weights(input: &[u8], len: usize, size: usize) -> Res<Vec<u8>> {
+    if input.len() == len {
+        return unpack(input, size);
+    }
+    #[cfg(all(windows, target_env = "msvc"))]
+    {
+        #[link(name = "cabinet")]
+        extern "system" {
+            fn CreateDecompressor(algorithm: u32, allocator: usize, result: *mut usize) -> i32;
+            fn Decompress(
+                h: usize,
+                src: *const u8,
+                n: usize,
+                dst: *mut u8,
+                capacity: usize,
+                written: *mut usize,
+            ) -> i32;
+            fn CloseDecompressor(h: usize) -> i32;
+        }
+        // One model at a time, once per recognition session. Preserve the
+        // exact quantized bytes, using the inbox MSZIP decoder in memory.
+        let (mut h, mut n) = (0, 0);
+        let mut buf = vec![0u8; len];
+        unsafe {
+            if CreateDecompressor(2, 0, &mut h) == 0 {
+                return Err("无法启动本地解压".into());
+            }
+            let ok = Decompress(
+                h,
+                input.as_ptr(),
+                input.len(),
+                buf.as_mut_ptr(),
+                len,
+                &mut n,
+            );
+            CloseDecompressor(h);
+            if ok != 0 && n == len {
+                return unpack(&buf, size);
+            }
+        }
+    }
+    Err("内置识别模型长度不符".into())
+}
 pub(crate) fn load() -> Res<Engine> {
     Engine::builder()
         .tier(Tier::Tiny)
@@ -52,8 +98,8 @@ pub(crate) fn load() -> Res<Engine> {
             a.retry_conf = 0.; // bounded spatially matched retries below
         })
         .build_with(ModelSource::Bytes {
-            det: unpack(DET, 9880512)?,
-            rec: unpack(REC, 4462639)?,
+            det: weights(DET, 2712312, 9880512)?,
+            rec: weights(REC, 1254199, 4462639)?,
             cls: None,
             dict: Some(DICT.to_owned()),
         })

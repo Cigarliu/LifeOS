@@ -444,6 +444,7 @@ struct Surface {
      if(t==L"暂停或恢复记录"&&model.failed[1]){t+=L"    注册失败";r.right+=121;fill=0xb34e2fff;}
    }
    if(name=="menu"){
+     if(r.left<1200&&r.top>120){r.top+=1;r.bottom+=1;}
      if(r.left>1220&&r.top>122&&r.top<148){t=shortcuts::label(model.keys[1]);r.left=1213;align=2;}
      if(r.left>1250&&r.top>236&&r.top<266){t=std::to_wstring(model.stars.size())+L" 个";r.left=1218;align=2;}
      if(t==L"已开启"&&!model.ocr)t=L"已关闭";
