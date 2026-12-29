@@ -2,10 +2,10 @@
 // No prompt, citation or task is serialized into the user's history.
 struct AskTurn {
     wstring q,answer,provider,keyword;
-    int scope=0,lane=2,pick=-1;
-    int64_t at=0;
+    int scope=0,lane=2,pick=-1,searches=0;
+    int64_t at=0,issued=0,revision=0;
     vector<Result> refs;
-    bool follow=false,done=false,image=false;
+    bool follow=false,done=false,image=false,searched=false;
 };
 using Conversation=vector<AskTurn>;
 vector<Conversation> chats;
@@ -23,6 +23,7 @@ static constexpr const char* scopes[]={"today","here","week","all"};
 bool askAnimating() const{return chatOpen&&intro::motion&&ms()-chatStart<185;}
 bool chatEditing() const{return chatOpen&&!large&&sheet=="-"&&chatPop.empty()&&chatState!="confirm";}
 bool asking() const{return chatState=="working"||chatState=="confirm";}
+bool needsModel() const{return providerLoaded&&configuredModel.empty();}
 AskTurn* turn(){return chatIndex<0||chats[chatIndex].empty()?nullptr:chatCursor<0?&chats[chatIndex].back():&chats[chatIndex][chatCursor];}
 void readAsk(const Json& j);
 void askAction(string op);

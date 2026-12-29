@@ -75,12 +75,36 @@ std::string name(IMFActivate* a) {
     return "unnamed hardware MFT";
 }
 
-bool control(ICodecAPI* codec, const GUID& key, ULONG v, bool boolean=false) {
+// The probe consumes the first rejected operation before preparing another
+// lane. A subsequent rollback must neither erase it nor issue extra COM calls.
+#ifdef LIFEOS_ACCEPTANCE
+struct QualityFailure {
+    const char* stage;
+    unsigned hr, expected, vt, actual;
+};
+thread_local QualityFailure qualityFailure{};
+#endif
+void rememberQualityFailure(const char* stage,HRESULT hr,ULONG expected=0,
+                            const VARIANT* value=nullptr) noexcept {
+#ifdef LIFEOS_ACCEPTANCE
+    if (!stage || qualityFailure.stage) return;
+    unsigned vt=value ? value->vt : VT_EMPTY;
+    unsigned actual=vt==VT_UI4 ? value->ulVal : vt==VT_I4 ? unsigned(value->lVal) : 0u;
+    qualityFailure={stage,static_cast<unsigned>(hr),static_cast<unsigned>(expected),vt,actual};
+#else
+    (void)stage; (void)hr; (void)expected; (void)value;
+#endif
+}
+
+bool control(ICodecAPI* codec, const GUID& key, ULONG v, bool boolean=false,
+             const char* stage=nullptr) {
     if (!codec) return false;
     VARIANT arg{};
     if (boolean) { arg.vt=VT_BOOL; arg.boolVal=v ? VARIANT_TRUE : VARIANT_FALSE; }
     else { arg.vt=VT_UI4; arg.ulVal=v; }
-    return codec->SetValue(&key,&arg) == S_OK;
+    const HRESULT hr=codec->SetValue(&key,&arg);
+    if(hr!=S_OK && stage) rememberQualityFailure(stage,hr,v);
+    return hr==S_OK;
 }
 
 ComPtr<IMFMediaType> media(int w,int h,const GUID& subtype) {
@@ -146,13 +170,14 @@ struct Headers {
 // Per-thread, consumed by the isolated hardware acceptance probe. Never
 // keep references to a retired transform or a packet in the diagnostics.
 thread_local unsigned closedCount=0,confirmedCount=0,timeoutCount=0;
-bool confirms(ICodecAPI* c,const GUID& key,ULONG expected) noexcept {
+bool confirms(ICodecAPI* c,const GUID& key,ULONG expected,const char* stage) noexcept {
     if(!c)return false;
     VARIANT result{};
     const HRESULT hr=c->GetValue(&key,&result);
     const bool matched=SUCCEEDED(hr)&&
         ((result.vt==VT_UI4&&result.ulVal==expected)||
          (result.vt==VT_I4&&ULONG(result.lVal)==expected));
+    if(!matched && stage) rememberQualityFailure(stage,hr,expected,&result);
     VariantClear(&result);
     return matched;
 }
@@ -521,13 +546,26 @@ extern "C" int enc_quality(void* h,unsigned q) noexcept {
     auto* codec=enc->codec.Get();
     const auto& key=CODECAPI_AVEncCommonQuality;
     const auto& rc=CODECAPI_AVEncCommonRateControlMode;
-    auto verified=[&](ULONG v) {
-        return confirms(codec,rc,eAVEncCommonRateControlMode_Quality)&&confirms(codec,key,v);
+    auto verified=[&](ULONG v,const char* modeStage=nullptr,const char* qualityStage=nullptr) {
+        return confirms(codec,rc,eAVEncCommonRateControlMode_Quality,modeStage)
+            && confirms(codec,key,v,qualityStage);
     };
-    if(!codec || !verified(q==70?82:70) || codec->IsModifiable(&key)!=S_OK)
+    if(!codec) {
+#ifdef LIFEOS_ACCEPTANCE
+        qualityFailure.stage="ICodecAPI.unavailable";
+#endif
         return q==70?0:-1;
-    if(control(codec,key,q) && verified(q)
-       && control(codec,CODECAPI_AVEncVideoForceKeyFrame,1))return 1;
+    }
+    if(!verified(q==70?82:70,"GetValue.initial.rateControl","GetValue.initial.quality"))
+        return q==70?0:-1;
+    const HRESULT modifiable=codec->IsModifiable(&key);
+    if(modifiable!=S_OK) {
+        rememberQualityFailure("IsModifiable.quality",modifiable);
+        return q==70?0:-1;
+    }
+    if(control(codec,key,q,false,"SetValue.quality")
+       && verified(q,"GetValue.changed.rateControl","GetValue.changed.quality")
+       && control(codec,CODECAPI_AVEncVideoForceKeyFrame,1,false,"SetValue.forceKeyFrame"))return 1;
     if(q==70 && (verified(82) || (control(codec,key,82)&&verified(82))))return 0;
     return -1;
 }
@@ -535,5 +573,12 @@ extern "C" void enc_shutdown_stats(unsigned* out) noexcept {
     out[0]=closedCount;out[1]=confirmedCount;out[2]=timeoutCount;
 }
 #ifdef LIFEOS_ACCEPTANCE
+// All stage names are string literals. No native allocations cross the ABI.
+extern "C" const char* enc_take_quality_failure(unsigned* out) noexcept {
+    const auto failure=qualityFailure;
+    qualityFailure={};
+    out[0]=failure.hr; out[1]=failure.expected; out[2]=failure.vt; out[3]=failure.actual;
+    return failure.stage;
+}
 #include "../../../app/native/hevc_trace.h"
 #endif

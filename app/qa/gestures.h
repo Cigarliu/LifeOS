@@ -216,18 +216,81 @@ static void exerciseControls(){
     test(x.waitingWindow&&x.pos==a,"stale window ignored");
     receiveTest(timeline.substr(0,timeline.size()-1)+",\"windowId\":"+to_string(revision)+"}");
     test(!x.waitingWindow&&x.pos==a&&x.frameAt(0,a)==a,"recenter without jumping to end");
-    act("ask/toggle");x.setDraft(L"帮我找到「文档」");act("ask/send");
-    auto first=x.chatId;
     auto askReply=[&](int64_t id,const string& body){
         receiveTest("{\"type\":\"ask\",\"id\":"+to_string(id)+","+body+"}");
     };
+    auto payload=[&](){
+        auto json="{"+x.chatPayload+"}";
+        return OwnedMessage(view_parse(json.c_str()),view_drop);
+    };
+    act("ask/toggle");
+    {
+        auto failed=x;
+        OwnedMessage p(view_parse(R"({"type":"modelError","error":"配置暂不可用"})"),view_drop);
+        failed.update(Json{p.get()});
+        test(failed.needsModel()&&failed.providerReadFailed&&!failed.asking(),"profile read failure offers settings");
+    }
+    x.setDraft(L"你好");act("ask/send");
+    askReply(x.chatId,R"("state":"setup")");
+    test(!x.turn()&&x.needsModel()&&x.chatDraft==L"你好"&&!x.asking(),"setup keeps draft, never fakes a reply");
+    act("cfg/open");test(x.sheet=="-","model editor only accessible from settings");
+    act("ask/local");test(x.onSearch()&&x.query.empty(),"independent local search");
+    x.query=L"local only";act("ask/toggle");
+    test(x.chatEditing()&&x.chatDraft==L"你好"&&x.caret==2,"Ctrl+J restores private draft after Ctrl+K");
+    act("ask/local");act("esc");
+    test(x.chatEditing()&&x.chatDraft==L"你好"&&x.caret==2,"Escape restores draft and caret");
+    act("prefs");act("cfg/open");
+    test(x.sheet=="model","general settings opens provider");
+    receiveTest(R"({"type":"modelConfig","enabled":false})");
+    act("cfg/enabled");x.provider.input[0]=L"https://example.invalid/v1";x.provider.input[2]=L"test";
+    act("cfg/save");
+    receiveTest(R"({"type":"modelSaved","base":"https://example.invalid/v1","model":"test","enabled":true,"tools":true})");
+    act("esc");
+    test(x.chatOpen&&!x.needsModel()&&x.chatDraft==L"你好"&&!x.turn(),"saving does not auto-send");
+    auto originalPos=x.pos;
+    act("ask/send");
+    askReply(x.chatId,"\"state\":\"done\",\"text\":\"嗨 [1]\",\"searched\":false,\"refs\":[{\"lane\":0,\"at\":"+s(100000)+"}]");
+    test(x.turn()->done&&!x.turn()->searched&&x.turn()->refs.empty()&&x.turn()->answer==L"嗨 [1]"&&
+        x.suggestions().empty()&&x.pos==originalPos,"plain conversation, no synthetic sources or follow-ups");
+    x.setDraft(L"再说一次");act("ask/send");
+    {
+        auto data=payload();auto context=Json{data.get()}["context"];
+        test(context.size()==1&&context[0]["q"].str()=="你好"&&context[0]["answer"].str()=="嗨 [1]"&&
+            context[0]["base"].str()=="https://example.invalid/v1"&&context[0]["model"].str()=="test"&&
+            context[0]["tools"].boolean()&&context[0]["scope"].str()=="today"&&context[0]["lane"].num()==2&&
+            context[0]["issued"].num()>0,"authorized question and answer context");
+    }
+    askReply(x.chatId,R"("state":"done","text":"二","searched":false)");
+    for(int i=3;i<=5;++i){
+        x.setDraft(std::to_wstring(i));act("ask/send");
+        if(i==5){
+            auto data=payload();auto context=Json{data.get()}["context"];
+            test(context.size()==3&&context[0]["answer"].str()=="二"&&context[2]["q"].str()=="4","latest three turns ordered");
+        }
+        askReply(x.chatId,R"("state":"done","text":"回答","searched":false)");
+    }
+    act("ask/setScope2");x.setDraft(L"这周呢？");act("ask/send");
+    test(Json{payload().get()}["context"].size()==0,"time scope isolation");
+    askReply(x.chatId,R"("state":"done","text":"没有结果","searched":true,"searches":2)");
+    test(x.turn()->searched&&x.turn()->searches==2&&x.turn()->refs.empty()&&x.pos==originalPos,"real search without matching rows");
+    act("prefs");act("cfg/open");
+    receiveTest(R"({"type":"modelConfig","base":"https://example.invalid/v1","model":"test","enabled":true,"tools":true})");
+    act("cfg/save");
+    receiveTest(R"({"type":"modelSaved","base":"https://example.invalid/v1","model":"test","enabled":true,"tools":true})");
+    act("esc");x.setDraft(L"继续");act("ask/send");
+    test(Json{payload().get()}["context"].size()==0,"configuration revision isolation even on key-only changes");
+    act("ask/stop");x.forgetAsk();act("ask/toggle");
+    act("ask/suggest0");test(!x.turn()&&!x.chatDraft.empty(),"examples never auto-submit");
+    x.setDraft(L"帮我找到「文档」");act("ask/send");
+    auto first=x.chatId;
     askReply(first,R"("state":"confirm","text":"仅在确认后发送")");
     test(x.chatState=="confirm"&&!x.chatEditing(),"per-turn consent");
     act("ask/stop");test(!x.turn()&&x.chatDraft==L"帮我找到「文档」","cancel restores draft");
     act("ask/send");askReply(first,R"("state":"done","text":"过期结果")");
     test(x.asking()&&x.turn()->answer.empty(),"stale answer ignored");
-    askReply(x.chatId,"\"state\":\"done\",\"text\":\"找到两个时刻\",\"refs\":[{\"lane\":0,\"at\":"+s(100000)+"},{\"lane\":2,\"at\":"+s(0)+"},{\"lane\":1,\"at\":"+s(600000)+"}]");
-    test(x.turn()->refs.size()==2&&x.pos==a+100000,"reject invalid source and route answer");
+    askReply(x.chatId,"\"state\":\"done\",\"text\":\"找到两个时刻\",\"searched\":true,\"searches\":1,\"refs\":[{\"lane\":0,\"at\":"+s(100000)+"},{\"lane\":2,\"at\":"+s(0)+"},{\"lane\":1,\"at\":"+s(600000)+"}]");
+    test(x.turn()->refs.size()==2&&x.pos==originalPos&&x.turn()->answer==L"找到两个时刻","valid sources without implicit seek or injected citations");
+    act("ask/ref0");test(x.pos==a+100000,"explicit citation selection seeks");
     act("ask/ref1");test(x.lane==1&&x.pos==a+600000,"cross-display citation");
     act("ask/follow");act("ask/new");act("ask/task/0");
     test(x.turn()&&x.turn()->follow,"reopen followed answer");
@@ -261,7 +324,9 @@ static void exerciseControls(){
     act("view",0);act("seek",a);act("ask/image");act("seek",a+100000);
     x.setDraft(L"图片内容");act("ask/send");
     test(x.turn()->image&&x.turn()->lane==0&&x.turn()->at==a&&!x.chatImage,"one-shot pinned frame");
-    askReply(x.chatId,R"("state":"done","text":"图片检索完成")");act("ask/retry");
+    askReply(x.chatId,R"("state":"done","text":"图片内容","image":true,"searched":false)");
+    test(x.turn()->image&&!x.turn()->searched,"image-only conversation");
+    act("ask/retry");
     test(x.turn()&&!x.turn()->image,"retry must not reattach private evidence");
     x.forgetAsk();
     receiveTest(R"({"type":"timeline","times":[[],[]],"runs":[],"stars":[],"paused":true})");

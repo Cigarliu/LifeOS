@@ -81,7 +81,7 @@ struct Run {
 <title>LifeOS · 后台占用实测</title>
 <style>body{max-width:940px;margin:32px auto;padding:0 18px;font:15px/1.7 system-ui,'Microsoft YaHei';color:#182940;background:#f6f8fc;font-variant-numeric:tabular-nums}
 h1{font-size:25px}h2,summary{font-weight:600;font-size:18px}small,p{color:#53667c}table{border-collapse:collapse;width:100%;background:white}th,td{padding:8px;border-bottom:1px solid #e3eaf2;text-align:right}th:first-child,td:first-child{text-align:left}th{background:#eaf0f7;position:sticky;top:0}svg{width:100%;background:white}text{fill:#53667c;font-size:12px}details{overflow:auto}summary{cursor:pointer}strong{color:#086f63}em,.over td:nth-child(4){color:#b14423;font-style:normal;font-weight:bold}</style>
-<h1>LifeOS 0.6.0 · 后台占用实测</h1>)";
+<h1>LifeOS 0.6.1 · 后台占用实测</h1>)";
         if(round)out<<"<h2>第 "<<round<<" 轮　/　3</h2>";
         out<<(cpu.mean<=2&&minute<=2&&cpu.p95<=2?"<strong>CPU 达标</strong>":"<em>CPU 未达标</em>")
            <<"　平均、最差连续 60 秒和逐秒 P95 均须 ≤ 2%。<br>"
@@ -158,7 +158,7 @@ static bool snapshotTime(HANDLE h,uint64_t& ticks){
 }
 static bool save(const Path& folder,const std::string& text,bool office){
     if(text.empty())return false;
-    auto path=folder/(office?L"LifeOS-060-office.html":L"LifeOS-060-background.html"),temp=path;
+    auto path=folder/(office?L"LifeOS-061-office.html":L"LifeOS-061-background.html"),temp=path;
     temp+=L".tmp-"+std::to_wstring(GetCurrentProcessId());
     HANDLE file=CreateFileW(temp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(file==INVALID_HANDLE_VALUE)return false;

@@ -12,7 +12,7 @@ from PIL import Image, ImageChops
 SCENES = """single secondary dual star zoom drag enlarged calendar menu keys
 settings picker hotkey days warning search filter result text screens jump code gib
 conflict typed welcome compatible diag privacy gap wide portrait hover highlight highlight-open scroll diag-bottom
-ask-empty ask-permission ask-answer ask-history ask-desktop model-editor model-list model-effort ask-image""".split()
+ask-setup ask-empty ask-greeting ask-permission ask-answer ask-history ask-desktop ask-settings model-editor model-list model-effort ask-image""".split()
 
 # Region in the reference canvas, minimum pixels of high contrast foreground.
 # Labels, keycaps and dividers can shift a few pixels depending on installed fonts.
@@ -21,6 +21,9 @@ INK = {
     "model-list": (440, 440, 755, 550, 120),
     "model-effort": (833, 567, 1017, 789, 120),
     "ask-desktop": (952, 146, 1370, 605, 450),
+    "ask-setup": (952, 220, 1370, 605, 420),
+    "ask-greeting": (952, 146, 1370, 595, 140),
+    "ask-settings": (545, 174, 626, 210, 30),
     "ask-empty": (952, 220, 1370, 605, 380),
     "ask-permission": (952, 146, 1370, 595, 330),
     "ask-answer": (952, 146, 1370, 595, 430),
@@ -165,6 +168,8 @@ def main(root):
         ("model-editor", "model-list", (423, 437, 893, 552), 1100),
         ("model-editor", "model-effort", (833, 567, 1017, 789), 1100),
         ("ask-empty", "ask-answer", (952, 145, 1370, 599), 2000),
+        ("ask-setup", "ask-empty", (952, 145, 1370, 599), 1800),
+        ("ask-greeting", "ask-answer", (952, 145, 1370, 599), 1200),
         ("ask-answer", "ask-permission", (952, 145, 1370, 599), 1500),
         ("settings", "picker", (662, 389, 950, 569), 1000),
         ("settings", "hotkey", (770, 436, 922, 496), 110),
@@ -182,12 +187,12 @@ def main(root):
                 problems.append(f"{b}: no meaningful control change from {a}, {changed} pixels")
     data = {"screens": evidence, "changed_pixels": changes, "failures": problems}
     (root/"visual-checks.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
-    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.6.0 · Native QA</title>
+    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.6.1 · Native QA</title>
     <style>body{font:15px 'Segoe UI',sans-serif;margin:4%;color:#182744;background:#f5f8ff}
     main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:24px}
     a{color:inherit;text-decoration:none}img{display:block;width:100%;border-radius:12px;margin-bottom:8px}
     pre{color:#923d25;white-space:pre-wrap}</style>
-    <h1>LifeOS 0.6.0 · 原生回溯</h1>
+    <h1>LifeOS 0.6.1 · 原生回溯</h1>
     <p>使用两路 128 × 96 合成 AVC 录像，检查画面比例、双屏区分、文字对比度及控件状态变化。点击图片查看原图。</p>
     <p>这项检查不计算 SSIM。界面一致性、动态过渡与真实历史性能仍需单独验收。</p>"""
     html += "<pre>" + escape("\n".join(problems)) + "</pre><main>" + "".join(cards) + "</main>"

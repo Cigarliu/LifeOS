@@ -26,10 +26,23 @@ void Model::providerChanged(){
 void Model::providerMessage(const Json& j){
     auto& c=provider;
     auto kind=j["type"].str();
+    if(kind=="modelError"&&!providerLoaded){
+        // Opening Ask reads the profile before the settings editor exists.
+        // Make a read failure actionable rather than leaving a loading view.
+        providerLoaded=true;providerReadFailed=true;++configRevision;
+    }
     if(kind=="modelConfig"||kind=="modelSaved"){
-        providerLoaded=true;
-        visionEnabled=j["enabled"].boolean()&&j["vision"].boolean();
-        configuredModel=j["enabled"].boolean()?wide(j["model"].str()):wstring{};
+        bool enabled=j["enabled"].boolean();
+        bool tools=enabled&&j["tools"].boolean(true),vision=enabled&&j["vision"].boolean();
+        auto base=enabled?j["base"].str():string{};
+        auto name=enabled?wide(j["model"].str()):wstring{};
+        // A save may rotate the key without changing any visible fields.
+        if(kind=="modelSaved"||base!=configuredBase||name!=configuredModel||
+            historyTools!=tools||visionEnabled!=vision||!providerLoaded)++configRevision;
+        providerLoaded=true;providerReadFailed=false;
+        visionEnabled=vision;historyTools=tools;
+        configuredBase=std::move(base);configuredModel=std::move(name);
+        if(chatState=="setup"&&!needsModel())chatState.clear();
         if(!visionEnabled)chatImage=false;
         if(sheet!="model")return;
         if(kind=="modelConfig"&&c.loaded)return; // ignore duplicate load callbacks
@@ -41,7 +54,7 @@ void Model::providerMessage(const Json& j){
         c.vision=j["vision"].boolean();c.thinking=j["thinking"].boolean();
         for(int n=0;n<6;++n)if(j["effort"].str()==efforts[n])c.effort=n;
         if(kind=="modelSaved"){
-            providerAction("cancel");tell(configuredModel.empty()?L"已保存 · 仅使用本机检索":L"已保存模型配置");
+            providerAction("cancel");tell(configuredModel.empty()?L"已关闭模型 · Ctrl + K 在本机搜索":L"已保存模型配置");
         }else if(c.env)c.note(L"已读取环境变量。保存后优先使用这里的配置。");
     }else if(sheet=="model"&&kind=="modelError"){
         ++providerId;c.pending.clear();c.saving=false;
@@ -68,7 +81,7 @@ void Model::providerMessage(const Json& j){
 }
 void Model::providerAction(const string& action){
     auto& c=provider;
-    if(action=="open"&&(sheet=="settings"||sheet=="-")){
+    if(action=="open"&&sheet=="settings"){
         cancelAsk();chatImage=false;chatPop.clear();playing=false;large=false;
         configReturn=sheet;sheet="model";c.eraseKey();c=ProviderEdit{};
         c.note(L"正在读取本机配置…");composition.clear();selecting=false;pendingHigh=0;loadProvider();

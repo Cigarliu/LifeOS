@@ -126,7 +126,7 @@ void askComposer(float x,float bottom,bool active){
     auto at=measure(value.substr(0,i),14),end=at+measure(active?model.composition:L"",14);
     float px=field.left-std::max(0.f,end-392);
     dc->PushAxisAlignedClip(field,D2D1_ANTIALIAS_MODE_ALIASED);
-    if(value.empty())text(field,model.turn()?L"继续追问…":L"向 LifeOS 提问…",14,400,0x8294bbff);
+    if(value.empty())text(field,model.needsModel()?L"写下问题，配置模型后再发送…":model.turn()?L"继续追问…":L"向 LifeOS 提问…",14,400,0x8294bbff);
     else{
         if(model.selecting&&active)round(rect(px,field.top+9,measure(value,14),23),2,0x2176f729);
         text(rect(px,field.top,16384,41),value,14);
@@ -135,19 +135,23 @@ void askComposer(float x,float bottom,bool active){
     if(active)round(rect(px+end,field.top+11,1.3f,19),.5f,indigo);
     dc->PopAxisAlignedClip();
     float y=bottom-42;
-    askButton(x+43,y,"attach");askIcon(x+76,y,"clock");
-    auto label=model.chatImage?L"前后 15 分钟":model.chatAttached?L"当前画面附近":model.scopeLabels[model.chatScope];
-    text(rect(x+90,y-15,153,30),wstring(label)+L"  ⌄",12.5f,450,0x415d94ff);
-    hit(rect(x+65,y-15,145,30),"ask/scope",false);
+    if(model.historyTools){
+        askButton(x+43,y,"attach");askIcon(x+76,y,"clock");
+        auto label=model.chatImage?L"前后 15 分钟":model.chatAttached?L"当前画面附近":model.scopeLabels[model.chatScope];
+        text(rect(x+90,y-15,153,30),wstring(label)+L"  ⌄",12.5f,450,0x415d94ff);
+        hit(rect(x+65,y-15,145,30),"ask/scope",false);
+    }else if(model.providerLoaded){
+        text(rect(x+31,y-15,180,30),model.needsModel()?L"尚未启用模型":L"已关闭历史检索",12.5f,450,muted);
+    }
     if(model.visionEnabled&&!model.asking()){
         auto label=model.chatImage?(wstring(model.imageLane?L"副屏 ":L"主屏 ")+wide(clockLabel(model.imageAt))+L"  ×"):L"＋ 本次附图";
         askTag(rect(x+221,y-14,159,28),"image",label,model.chatImage);
     }
     auto send=rect(x+398,y-16,32,32);
-    round(send,16,model.asking()||!value.empty()?0x5b74faff:0x9baaffff);
+    round(send,16,model.asking()||(!model.needsModel()&&!value.empty())?0x5b74faff:0x9baaffff);
     if(model.asking())round(rect(x+409,y-5,10,10),2,0xffffffff);
     else askIcon(x+414,y,"send",0xffffffff);
-    hit(send,model.asking()?"ask/stop":"ask/send",false);
+    if(model.asking()||!model.needsModel())hit(send,model.asking()?"ask/stop":"ask/send",false);
 }
 void askMenu(float x,float y,float bottom){
     auto& pop=model.chatPop;
@@ -169,10 +173,10 @@ void askMenu(float x,float y,float bottom){
     round(curtain,20,0xf7f9ffff);
     if(pop=="help"){
         text(rect(x+24,y+26,390,34),L"检索与隐私",18,600,ink);
-        wstring body=L"默认仅在本机检索文字、应用与时间。点击相关时刻即可回到原画面。按 Ctrl + J 收起或打开侧栏。\n\n"
-            L"接入模型\n点击顶部的模型名称填写接口地址与密钥，也可设置以下环境变量。\n\n"
-            L"LIFEOS_BASE_URL    兼容 OpenAI 的接口地址\nLIFEOS_MODEL          模型名称\nLIFEOS_API_KEY        接口密钥\n\n"
-            L"使用模型前会逐次请求确认。问题、历史问题、匹配文字和主动附加的单屏画面可能含隐私信息，请确认接收方可信。";
+        wstring body=L"按 Ctrl + K 在本机搜索文字、应用与日期。按 Ctrl + J 打开或收起对话。\n\n"
+            L"在「设置 → 模型配置」中启用工具调用后，模型可以按需查找你选择范围内的历史。点击引用即可回到原画面。\n\n"
+            L"每轮发送前都会请求确认。模型可能收到当前问题、最近三轮问答、匹配的文字及应用名称。请确认接口可信。\n\n"
+            L"选择「本次附图」才会发送一张单屏画面。后续追问不会重复附图。回到桌面时清除本次对话。";
         auto l=layout(body,14,400,401,430,true);
         l->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,23,17);
         dc->DrawTextLayout({x+25,y+80},l.Get(),brush(0x435878ff),D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -199,12 +203,27 @@ void askMenu(float x,float y,float bottom){
     askTag(rect(x+159,bottom-61,140,35),"dismiss",L"返回对话");
 }
 void askBody(float x,float y,float end){
-    const auto t=model.turn();auto choices=model.suggestions();
+    const auto t=model.turn();
+    if(!t)model.chatLimit=model.chatScroll=0;
+    if(model.needsModel()&&(!t||model.chatState=="setup")){
+        auto a=y+(end-y-208)/2;
+        sparkle(x+229,a+24,40);
+        text(rect(x+10,a+58,438,32),model.providerReadFailed?L"无法读取模型配置":L"模型尚未启用",20,600,ink,1);
+        text(rect(x+10,a+96,438,24),model.providerReadFailed?L"请前往「设置 → 模型配置」检查后重试。":
+            L"在「设置 → 模型配置」中启用模型，即可开始对话。",13,400,muted,1);
+        button(rect(x+157,a+138,144,38),"prefs",L"打开设置",true);
+        auto local=rect(x+142,a+183,174,31);
+        text(local,L"本机搜索    Ctrl + K",13,450,hover=="ask/local"?indigo:muted,1);
+        hit(local,"ask/local",false);
+        return;
+    }
     if(!t){
-        auto a=y+std::max(10.f,(end-y-337)/2);
+        auto choices=model.suggestions();
+        auto a=y+std::max(10.f,(end-y-(choices.empty()?120:337))/2);
         sparkle(x+229,a+21,37);
-        text(rect(x+10,a+52,438,31),L"想找哪个时刻？",20,600,ink,1);
-        text(rect(x+10,a+89,438,23),L"从双屏记录里查找线索，点击引用回到原画面。",13,400,muted,1);
+        text(rect(x+10,a+52,438,31),L"想聊点什么？",20,600,ink,1);
+        text(rect(x+10,a+89,438,23),!model.providerLoaded?L"正在读取模型配置…":model.historyTools?
+            L"可以直接提问，也可以请我帮你找回屏幕上的线索。":L"当前可以对话。启用工具调用后，模型也能查找历史。",13,400,muted,1);
         for(int i=0;i<int(choices.size());i++){
             auto r=rect(x+42,a+134+49*i,374,43);
             auto id="ask/suggest"+std::to_string(i);
@@ -218,15 +237,6 @@ void askBody(float x,float y,float end){
         return;
     }
     const bool pending=model.asking(),confirm=model.chatState=="confirm";
-    if(!pending){
-        auto left=x+17;
-        for(int i=0;i<std::min<int>(2,int(choices.size()));++i){
-            float w=std::min(206.f,measure(choices[i],12.5f,500)+24);
-            askTag(rect(left,end-35,w,30),"suggest"+std::to_string(i),choices[i]);
-            left+=w+8;
-        }
-        end-=42;
-    }
     float a=y+17-model.chatScroll;
     const float l=x+20,r=x+438;
     const auto start=hits.size();
@@ -251,30 +261,33 @@ void askBody(float x,float y,float end){
         auto label=(t->lane?wstring(L"附图 · 副屏   "):wstring(L"附图 · 主屏   "))+dayLabel(t->at)+L"  "+wide(clockLabel(t->at));
         text(rect(l,a-6,418,24),label,12,450,indigo,2);a+=24;
     }
-    if(t->done){
+    if(t->searched){
         askIcon(l+7,a+12,"check",indigo);
-        auto trace=wstring(t->lane==2?L"已检索双屏记录":t->lane?L"已检索副屏记录":L"已检索主屏记录");
+        wstring trace=L"已检索历史";
+        if(t->searches>0)trace+=L"  ·  "+std::to_wstring(t->searches)+L" 次";
         text(rect(l+21,a,200,24),trace+(model.chatTrace?L"  ⌃":L"  ⌄"),12.5f,400,muted);
-        hit(rect(l,a,144,24),"ask/trace",false);a+=31;
+        hit(rect(l,a,178,24),"ask/trace",false);a+=31;
         if(model.chatTrace){
-            text(rect(l+21,a,372,23),wstring(model.scopeLabels[t->scope])+L"  ·  "+(t->keyword.empty()?t->q:t->keyword),12.5f,450,indigo);
+            auto range=wstring(model.scopeLabels[t->scope])+(t->lane==2?L"  ·  全部屏幕":t->lane?L"  ·  副屏":L"  ·  主屏");
+            if(!t->keyword.empty())range+=L"  ·  "+t->keyword;
+            text(rect(l+21,a,372,23),range,12.5f,450,indigo);
             a+=32;
         }
-    }else{
+    }else if(!t->done){
         sparkle(l+10,a+12,18);
-        text(rect(l+27,a,358,24),confirm?L"发送前确认":pending?L"正在查找相关时刻…":L"本次检索未完成",14,550,indigo);
+        text(rect(l+27,a,358,24),confirm?L"发送前确认":pending?L"正在处理…":L"未能完成回答",14,550,indigo);
         a+=34;
     }
-    // Render [1] … [8] as real DirectWrite hit targets over the corresponding
-    // glyphs. The textual answer is retained verbatim for the clipboard.
-    auto answer=layout(t->answer,15,400,416,32760,true);
+    // Only the suffix below contains verified references. Preserve arbitrary
+    // brackets in the model's text, e.g. code containing an array index.
+    auto display=t->answer;
+    for(size_t n=0;n<t->refs.size();++n)display+=L" ["+std::to_wstring(n+1)+L"]";
+    auto answer=layout(display,15,400,416,26.f*(1+display.size()),true);
     answer->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,26,19);
     answer->GetMetrics(&metrics);
     dc->DrawTextLayout({l,a},answer.Get(),brush(ink));
-    for(size_t i=0;i+2<t->answer.size();++i){
-        if(t->answer[i]!=L'['||t->answer[i+2]!=L']')continue;
-        int n=t->answer[i+1]-L'1';
-        if(n<0||n>=int(t->refs.size()))continue;
+    for(int n=0;n<int(t->refs.size());++n){
+        auto i=t->answer.size()+1+4*n;
         DWRITE_HIT_TEST_METRICS h[4]{};UINT32 count=0;
         if(FAILED(answer->HitTestTextRange(UINT32(i),3,l,a,h,4,&count))||count!=1)continue;
         auto tag=rect(h[0].left-.5f,h[0].top+3,h[0].width+1,20);
@@ -344,13 +357,6 @@ void askPane(){
     askBackdrop({x,y,x+458,bottom});
     sparkle(x+33,y+28,22);
     text(rect(x+53,y+9,106,38),L"Ask LifeOS",17.5f,600,ink);
-    auto t=model.turn();
-    auto label=model.configuredModel.empty()?wstring(L"模型配置"):model.configuredModel;
-    if(label.size()>13)label=label.substr(0,12)+L"…";
-    auto cfg=rect(x+151,y+13,136,30);
-    round(cfg,14,hover=="cfg/open"?0xe6edffff:0x5374cc0f);
-    text(cfg,label+L"  ⌄",12,450,0x4864a3ff,1);
-    hit(cfg,"cfg/open",false);
     auto help=rect(x+293,y+13,28,30);
     text(help,L"ⓘ",15,450,muted,1);hit(help,"ask/help",false);
     askButton(x+348,y+28,"new");askButton(x+381,y+28,"history");

@@ -75,12 +75,12 @@ static void parity(){
     {
         auto save=v;
         v.chatOpen=true;v.chatState="done";v.chatStart=-999;
-        v.providerLoaded=true;v.configuredModel=L"验收示例";
+        v.providerLoaded=true;v.historyTools=true;v.configuredModel=L"验收示例";
         v.chatIndex=v.chatCursor=0;
         Model::AskTurn turn;
-        turn.done=true;turn.at=center;turn.keyword=L"航拍";turn.pick=0;
+        turn.done=true;turn.searched=true;turn.searches=2;turn.at=center;turn.keyword=L"航拍";turn.pick=0;
         turn.q=L"刚才我看了哪些航拍资料？";
-        turn.answer=L"你在浏览器看过《山脊之上》，取景地是意大利多洛米蒂山脉 [1]。随后又在副屏查看了影像小组发来的素材预览 [2]。";
+        turn.answer=L"你在浏览器看过《山脊之上》，取景地是意大利多洛米蒂山脉。随后又在副屏查看了影像小组发来的素材预览。";
         turn.refs.push_back({0,center,L"山脊之上  ·  AERIA",0});
         turn.refs.back().app="msedge";
         turn.refs.push_back({1,center+2000,L"影像小组  ·  素材预览",1});

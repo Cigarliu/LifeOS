@@ -23,7 +23,7 @@
 
 上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-060) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
 
-**Ctrl + J** 在回溯旁打开 Ask。默认本地检索，可配置 OpenAI 兼容服务，按次确认文字和主动选择的历史截图。按时间、应用和屏幕查找，点引用回到原画面。测试版请使用历史副本。
+**Ctrl + J** 在回溯旁打开 Ask。在设置里启用 OpenAI 兼容模型后可直接对话。授权后，模型可以按需检索历史、查看指定时刻的文字。只发送本次主动选择并确认的截图。点引用回到原画面。离线搜索用 **Ctrl + K**。测试版请使用历史副本。
 
 ## 刚才那条报错，在哪个窗口？
 

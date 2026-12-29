@@ -798,7 +798,7 @@ void Model::act(string op,int64_t n){
         else if(picker!="-")picker="-";
         else if(appsOpen){appsOpen=false;composition.clear();}
         else if(sheet!="-"){
-            if(onSearch())clearSearch();
+            if(onSearch()){clearSearch();if(chatOpen)caret=chatDraft.size();}
             if(sheet=="settings"){days=originalDays;gib=originalGib;}
             sheet="-";field=-1;scroll=0;
         }else if(large)large=false;

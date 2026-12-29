@@ -150,31 +150,42 @@ static void qaStep(){
             Model restore=model;auto restoreDisplay=displays[0];
             bool previousIsolated=std::exchange(isolated,true);
             parityRendering=true;displays[0].next=displays[0].front;
-            model.act("ask/toggle");model.chatStart=-999;snap("ask-empty");
-            model.setDraft(L"刚才在哪看到「needle」？");model.act("ask/send");
-            const auto id=std::to_string(model.chatId);
-            auto reply=[&](const string& data){
-                auto json="{\"type\":\"ask\",\"id\":"+id+","+data+"}";
-                OwnedMessage obj(view_parse(json.c_str()),view_drop);model.update(Json{obj.get()});
+            model.act("ask/toggle");model.chatStart=-999;
+            auto hasHit=[](const string& id){
+                return std::any_of(surface.hits.begin(),surface.hits.end(),[&](auto& h){return h.id==id;});
             };
-            reply(R"("state":"confirm","model":"验收样例","text":"发送给 example.invalid 的内容包括问题、最近三个问题和检索到的文字。不会发送截图。是否继续？")");
-            ensure(model.chatState=="confirm","Ask explicit permission");snap("ask-permission");
-            model.act("ask/allow");
-            reply("\"state\":\"done\",\"model\":\"验收样例\",\"text\":\"在记事本里找到了 needle。点击下方时刻可以回到原画面。\",\"keyword\":\"needle\",\"refs\":[{\"lane\":0,\"at\":"+std::to_string(model.pos)+",\"app\":\"notepad\",\"text\":\"验收记录 · needle\"}]");
-            ensure(model.turn()&&model.turn()->refs.size()==1,"Ask source");snap("ask-answer");
-            ensure(std::any_of(surface.hits.begin(),surface.hits.end(),[](auto& h){return h.id=="ask/ref0";}),"clickable Ask source");
-            model.act("ask/history");snap("ask-history");
-            model.act("ask/dismiss");model.act("cfg/open");
             auto configuration=[](const string& value){
                 OwnedMessage obj(view_parse(value.c_str()),view_drop);model.update(Json{obj.get()});
             };
+            auto reply=[&](const string& data){
+                configuration("{\"type\":\"ask\",\"id\":"+std::to_string(model.chatId)+","+data+"}");
+            };
+            configuration(R"({"type":"modelConfig","enabled":false})");snap("ask-setup");
+            ensure(hasHit("prefs")&&hasHit("ask/local")&&!hasHit("cfg/open")&&!hasHit("ask/send"),"setup links only to general settings and local search");
+            configuration(R"({"type":"modelConfig","enabled":true,"base":"https://example.invalid/v1","model":"验收样例","tools":true})");
+            snap("ask-empty");ensure(!hasHit("cfg/open")&&hasHit("ask/send"),"configured conversation without editor shortcut");
+            model.setDraft(L"你好");model.act("ask/send");
+            reply(R"("state":"done","model":"验收样例","text":"你好！今天想聊点什么？","searched":false,"searches":0,"image":false)");
+            snap("ask-greeting");
+            ensure(hasHit("ask/copy")&&!hasHit("ask/trace")&&!hasHit("ask/ref0")&&!hasHit("ask/suggest0"),"plain answer without search traces or suggestions");
+            model.act("ask/new");model.setDraft(L"刚才在哪看到 needle？");model.act("ask/send");
+            reply(R"("state":"confirm","model":"验收样例","text":"本次问题将发给 example.invalid。若模型调用工具，可能发送匹配的应用名和文字。不会发送截图。是否继续？")");
+            ensure(model.chatState=="confirm","Ask explicit permission");snap("ask-permission");
+            model.act("ask/allow");
+            reply("\"state\":\"done\",\"model\":\"验收样例\",\"text\":\"在记事本里找到了 needle。点击下方时刻可以回到原画面。\",\"searched\":true,\"searches\":2,\"keyword\":\"needle\",\"refs\":[{\"lane\":0,\"at\":"+std::to_string(model.pos)+",\"app\":\"notepad\",\"text\":\"验收记录 · needle\"}]");
+            ensure(model.turn()&&model.turn()->refs.size()==1,"Ask source");snap("ask-answer");
+            ensure(hasHit("ask/ref0")&&hasHit("ask/trace")&&!hasHit("cfg/open"),"clickable source after tool use");
+            model.act("ask/history");snap("ask-history");
+            model.act("ask/dismiss");model.act("prefs");snap("ask-settings");
+            ensure(hasHit("cfg/open"),"provider accessible in settings");
+            model.act("cfg/open");
             configuration(R"({"type":"modelConfig","enabled":true,"base":"https://example.invalid/v1","model":"example-vision","hasKey":true,"tools":true,"vision":true,"thinking":true,"effort":"high","context":262144,"output":65536})");
             ensure(model.provider.input[1].empty(),"no saved key in screenshot");
             snap("model-editor");
             model.act("cfg/list");
             configuration("{\"type\":\"modelResult\",\"id\":"+std::to_string(model.providerId)+",\"ok\":true,\"models\":[\"example-local\",\"example-vision\",\"example-tools\"]}");
             snap("model-list");model.act("cfg/choice1");
-            model.act("cfg/effort");snap("model-effort");model.act("esc");model.act("esc");
+            model.act("cfg/effort");snap("model-effort");model.act("esc");model.act("esc");model.act("esc");
             model.act("ask/image");ensure(model.chatImage,"explicit attachment");snap("ask-image");
             model=std::move(restore);displays[0]=restoreDisplay;
             parityRendering=false;isolated=previousIsolated;

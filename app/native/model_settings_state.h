@@ -35,7 +35,9 @@ struct ProviderEdit {
 static constexpr const char* efforts[]={"auto","none","low","medium","high","xhigh"};
 static constexpr const wchar_t* effortNames[]={L"自动",L"关闭",L"低",L"中",L"高",L"极高"};
 int64_t providerId=0;
-bool providerLoaded=false,visionEnabled=false;
+bool providerLoaded=false,providerReadFailed=false,visionEnabled=false,historyTools=false;
+int64_t configRevision=0;
+string configuredBase;
 wstring configuredModel;
 string configReturn="-";
 bool editingProvider() const{

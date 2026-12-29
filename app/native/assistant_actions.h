@@ -1,15 +1,11 @@
 #pragma once
 vector<wstring> Model::suggestions(){
-    vector<wstring> items;
-    if(auto t=turn();t&&!t->refs.empty()){
-        auto& ref=t->refs.front();
-        if(!ref.app.empty())items.push_back(L"查找「"+wide(ref.app)+L"」");
-        items.push_back(t->keyword.empty()?L"查找「报错」":L"查找「"+t->keyword.substr(0,12)+L"」");
-    }else{
-        items={L"帮我找一下刚才看到的「报错」",L"我在哪看到过「会议」？"};
-        if(!apps.empty())items.push_back(L"我在「"+wide(apps.front())+L"」看过什么？");
-        items.push_back(L"找一下今天的「待办」");
-    }
+    // Examples only populate the composer. No prompt, shortcut or retry
+    // selects a tool or manufactures a follow-up on the user's behalf.
+    if(turn()||!providerLoaded||needsModel()||!historyTools)return {};
+    vector<wstring> items={L"帮我找一下刚才看到的报错",L"我在哪看到过会议安排？"};
+    if(!apps.empty())items.push_back(L"我在 "+wide(apps.front())+L" 看过什么？");
+    items.push_back(L"找一下今天的待办");
     return items;
 }
 void Model::cancelAsk(){
@@ -25,6 +21,7 @@ void Model::forgetAsk(){
 }
 void Model::sendAsk(bool retry){
     if(asking())return;
+    if(needsModel()){tell(L"请先在设置中启用模型");return;}
     AskTurn entry;
     if(retry&&turn()){
         entry.q=turn()->q;entry.scope=turn()->scope;entry.at=turn()->at;entry.lane=turn()->lane;
@@ -33,7 +30,6 @@ void Model::sendAsk(bool retry){
         if(chatImage&&visionEnabled){
             entry.image=true;entry.lane=imageLane;entry.at=imageAt;entry.scope=1;
         }
-        if(chatCursor<0)chats[chatIndex].pop_back();
     }else{
         auto a=chatDraft.find_first_not_of(L" \r\n\t");
         if(a==wstring::npos)return;
@@ -43,18 +39,41 @@ void Model::sendAsk(bool retry){
             entry.image=true;entry.lane=imageLane;entry.at=imageAt;entry.scope=1;
         }
     }
-    chatCursor=-1;
+    // A follow-up to an earlier turn must never include replies after it.
+    // Preserve the original conversation when continuing from that point.
+    if(chatCursor>=0){
+        auto& prior=chats[chatIndex];
+        Conversation prefix(prior.begin(),prior.begin()+chatCursor+1);
+        if(chats.size()==10)chats.erase(chats.begin());
+        chatIndex=int(chats.size());chats.push_back(std::move(prefix));
+        chatCursor=-1;
+    }
     if(chatIndex<0){
         if(chats.size()==10)chats.erase(chats.begin());
         chatIndex=int(chats.size());chats.emplace_back();
     }
     auto& session=chats[chatIndex];
+    if(retry&&!session.empty())session.pop_back();
     if(session.size()==12)session.erase(session.begin());
+    entry.revision=configRevision;
+    entry.issued=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
     string context;
-    for(size_t i=session.size()>3?session.size()-3:0;i<session.size();++i){
-        auto& t=session[i];if(!t.done)continue;
-        if(!context.empty())context+=',';
-        context+="{\"q\":"+quote(utf(t.q))+"}";
+    int remaining=3;
+    for(auto i=session.rbegin();i!=session.rend()&&remaining;++i){
+        // Stop at the first boundary. Changing back to a previous endpoint
+        // or scope must not resurrect a different run of conversation.
+        if(!providerLoaded||i->revision!=entry.revision||i->scope!=entry.scope||i->lane!=entry.lane||
+           (entry.scope==1&&i->at!=entry.at)||
+           ((entry.scope==0||entry.scope==2)&&dateLabel(i->issued)!=dateLabel(entry.issued)))break;
+        if(!i->done)continue;
+        context="{\"q\":"+quote(utf(i->q))+",\"answer\":"+quote(utf(i->answer))+
+            ",\"scope\":"+quote(scopes[i->scope])+",\"lane\":"+std::to_string(i->lane)+
+            ",\"at\":"+std::to_string(i->at)+",\"issued\":"+std::to_string(i->issued)+
+            ",\"base\":"+quote(configuredBase)+",\"model\":"+quote(utf(configuredModel))+
+            ",\"tools\":"+(historyTools?"true":"false")+",\"vision\":"+(visionEnabled?"true":"false")+"}"+
+            (context.empty()?string{}:","+context);
+        --remaining;
     }
     chatPayload="\"id\":"+std::to_string(++chatId)+",\"q\":"+quote(utf(entry.q))+
         ",\"scope\":"+quote(scopes[entry.scope])+",\"at\":"+std::to_string(entry.at)+
@@ -67,11 +86,21 @@ void Model::readAsk(const Json& j){
     auto t=turn();
     if(!t||j["id"].num(-1)!=chatId||chatState!="working")return;
     auto state=j["state"].str();
+    if(state=="setup"){
+        setDraft(t->q);chats[chatIndex].pop_back();
+        ++configRevision;providerLoaded=true;configuredBase.clear();configuredModel.clear();visionEnabled=historyTools=false;
+        chatState="setup";chatPayload.clear();chatPop.clear();chatScroll=0;
+        repaint();return;
+    }
     if(state!="working"&&state!="confirm"&&state!="error"&&state!="done")return;
     chatState=state;t->answer=wide(j["text"].str());t->provider=wide(j["model"].str());
     if(state=="working"||state=="confirm"){chatScroll=0;chatPop.clear();repaint();return;}
     chatPayload.clear();
     t->done=state=="done";
+    t->image=t->image&&j["image"].boolean();
+    t->searched=t->done&&j["searched"].boolean();
+    if(!t->searched){chatScroll=0;repaint();return;}
+    t->searches=int(std::clamp<int64_t>(j["searches"].num(),0,INT_MAX));
     t->keyword=wide(j["keyword"].str());
     for(auto r:j["refs"].list()){
         int m=int(r["lane"].num(-1));int64_t at=r["at"].num(-1);
@@ -87,16 +116,15 @@ void Model::readAsk(const Json& j){
         }
         t->refs.push_back(std::move(ref));
     }
-    for(size_t n=0;n<t->refs.size();++n)t->answer+=L" ["+std::to_wstring(n+1)+L"]";
     chatScroll=0;
-    if(t->done&&!t->refs.empty()&&chatOpen&&sheet=="-"&&!large&&!dragging&&!playing)askAction("ref0");
     repaint();
 }
 void Model::askAction(string op){
     if(op=="toggle"){
         if(onSearch()){
+            if(!chatOpen)setDraft(query);
+            clearSearch();caret=chatDraft.size();sheet="-";chatPop.clear();
             if(chatOpen)return;
-            setDraft(query);clearSearch();caret=chatDraft.size();sheet="-";
         }
         chatOpen=!chatOpen;chatPop.clear();large=playing=false;composition.clear();
         if(!chatOpen){cancelAsk();chatImage=false;}
@@ -107,6 +135,7 @@ void Model::askAction(string op){
     const auto previous=std::exchange(chatPop,string{});
     auto t=turn();
     if(op=="stop")cancelAsk();
+    else if(op=="local")act("search");
     else if(op=="image"){
         if(!visionEnabled||asking())return;
         if(chatImage){chatImage=false;return;}
@@ -117,16 +146,16 @@ void Model::askAction(string op){
         auto m=itemIndex(op,op.starts_with("here")?4:3);
         if(m<0||m>1)return;
         if(op.starts_with("ocr")){act("ocrtext",m);return;}
-        lane=m;chatImage=false;chatAttached=true;chatScope=1;setDraft(L"这个画面里有什么？");
+        lane=m;chatImage=false;chatAttached=true;chatScope=1;
+        if(chatDraft.empty())setDraft(L"这个画面里有什么？");
     }else if((op=="prev"||op=="next")&&t&&!asking()){
         auto latest=int(chats[chatIndex].size())-1;
         auto cursor=chatCursor<0?latest:chatCursor;
         chatCursor=std::clamp(cursor+(op=="prev"?-1:1),0,latest);
         if(chatCursor==latest)chatCursor=-1;
         chatScroll=0;chatTrace=false;
-        if(!turn()->refs.empty())askAction("ref0");
     }else if(op=="allow"&&chatState=="confirm"&&t){
-        chatState="working";t->answer=L"正在检索…";chatScroll=0;
+        chatState="working";t->answer.clear();chatScroll=0;
         send(modelCommand("ask",chatPayload+",\"consent\":true"));
     }else if(op=="new"){
         cancelAsk();chatCursor=chatIndex=-1;chatState.clear();setDraft({});chatScroll=chatScope=0;chatImage=chatAttached=false;
@@ -141,7 +170,6 @@ void Model::askAction(string op){
             for(int k=int(thread.size())-1;k>=0;--k)if(thread[k].follow){chatCursor=k;break;}
         }
         chatScroll=0;setDraft({});chatState=turn()?(turn()->done?"done":"error"):"";
-        if(turn()&&!turn()->refs.empty())askAction("ref0");
     }else if(op.starts_with("setScope")){
         chatScope=std::clamp(itemIndex(op,8),0,3);chatImage=chatAttached=false;
     }else if(op=="attach"){
@@ -151,7 +179,7 @@ void Model::askAction(string op){
     else if(op=="retry"&&t)sendAsk(true);
     else if(op.starts_with("suggest")){
         int i=itemIndex(op,7);auto choices=suggestions();
-        if(i>=0&&i<int(choices.size())){setDraft(choices[i]);sendAsk();}
+        if(i>=0&&i<int(choices.size()))setDraft(choices[i]);
     }else if(op=="copy"&&t){
         wstring value=t->answer;
         for(const auto& r:t->refs)value+=L"\r\n"+wide(dateLabel(r.t)+" "+clockLabel(r.t))+L"  "+title(r.app)+(r.lane?L" · 副屏":L" · 主屏");

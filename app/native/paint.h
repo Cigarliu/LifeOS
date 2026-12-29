@@ -697,7 +697,7 @@ struct Surface {
      if(h.id=="esc")header=h.r.top;
    }
    auto exclusions=model.excludedCount?L"排除应用 · "+std::to_wstring(model.excludedCount):L"排除应用  ›";
-   button(rect(545,header,81,30),"cfg/open",L"模型配置");
+   button(rect(545,header,81,30),"cfg/open",L"模型配置  ›");
    button(rect(633,header,94,30),"excludeApps",exclusions);
    text(rect(740,header,50,30),L"桌面透出",12,450,0x536784ff,2);
    round(rect(799,header,106,30),15,0xffffffb0);
@@ -1004,7 +1004,7 @@ struct Surface {
  void tooltip(){
    static const std::map<string,wstring> tips={
       {"ask/toggle",L"Ask LifeOS · Ctrl + J"},{"ask/history",L"对话与跟进"},{"ask/new",L"新对话"},
-      {"cfg/open",L"模型配置"},{"ask/help",L"检索与隐私"},{"ask/image",L"本次附加一帧，发送前确认"},{"ask/attach",L"限定到当前画面附近"},{"ask/stop",L"停止"},
+      {"ask/help",L"检索与隐私"},{"ask/image",L"本次附加一帧，发送前确认"},{"ask/attach",L"限定到当前画面附近"},{"ask/stop",L"停止"},
       {"ask/copy",L"复制回答与时间"},{"ask/retry",L"重新提问"},{"ask/send",L"发送问题 · Enter"},
       {"status",L"回溯期间暂停记录，返回桌面后继续"},{"screens",L"切换显示器 · Tab"},
       {"more",L"更多操作"},{"closeView",L"返回桌面 · Esc"},{"previous",L"上一段 · ←"},

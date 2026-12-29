@@ -10,11 +10,40 @@ use std::{
 };
 
 const SIZE: Size = (1920, 1080);
-const REPORT: &str = "LifeOS-060-HEVC.json";
+const REPORT: &str = "LifeOS-061-HEVC.json";
 extern "C" {
     fn trace_init() -> i32;
     fn trace_mark(stage: *const std::ffi::c_char, lane: i32, frame: i32);
     fn enc_shutdown_stats(out: *mut u32);
+    fn enc_take_quality_failure(out: *mut u32) -> *const std::ffi::c_char;
+}
+fn blocked_at(frame: i32, pending: usize) -> Value {
+    let mut fields = [0u32; 4];
+    // Same worker as Stream::prepare. The native side returns a string literal
+    // and copies HRESULT, expected value, VARTYPE and numeric readback.
+    let ptr = unsafe { enc_take_quality_failure(fields.as_mut_ptr()) };
+    let mut event = json!({"frame":frame, "pending":pending});
+    if ptr.is_null() {
+        event["stage"] = json!("stream.restartWithoutControlFailure");
+        return event;
+    }
+    let stage = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+    event["stage"] = json!(stage);
+    if stage != "ICodecAPI.unavailable" {
+        event["hresult"] = json!(format!("0x{:08X}", fields[0]));
+    }
+    if stage.starts_with("GetValue.") || stage.starts_with("SetValue.") {
+        event["expected"] = json!(fields[1]);
+    }
+    if stage.starts_with("GetValue.") {
+        event["variantType"] = json!(fields[2]);
+        event["actual"] = match fields[2] {
+            3 => json!(fields[3] as i32), // VT_I4
+            19 => json!(fields[3]),       // VT_UI4
+            _ => Value::Null,
+        };
+    }
+    event
 }
 fn mark(stage: &CStr, lane: usize, frame: i32) {
     unsafe { trace_mark(stage.as_ptr(), lane as i32 + 1, frame + 1) }
@@ -57,6 +86,8 @@ fn probe(frames: i32) -> Res<Value> {
         streams.push(Stream::new(&device, SIZE, true, streams.first())?);
     }
     let mut pixels = vec![0u8; 1920 * 1080 * 4];
+    let mut blocked = [Value::Null, Value::Null];
+    let mut pending_at_30 = [None; 2];
     for n in 0..frames {
         for (lane, s) in streams.iter_mut().enumerate() {
             mark(c"upload", lane, n);
@@ -78,7 +109,14 @@ fn probe(frames: i32) -> Res<Value> {
             }
             mark(c"prepare", lane, n);
             let damage = if lane == 0 && n < 60 { 920 } else { 12 };
+            let pending = s.stored.pending.len();
+            if n == 30 {
+                pending_at_30[lane] = Some(pending);
+            }
             s.prepare(&device, &db, Some(damage), time(n))?;
+            if s.adaptive.blocked && blocked[lane].is_null() {
+                blocked[lane] = blocked_at(n, pending);
+            }
             if (lane == 1 || n < 30 || n == 60) && s.adaptive.quality != adaptive::NORMAL {
                 return Err("Unexpected quality outside sustained motion".into());
             }
@@ -97,6 +135,7 @@ fn probe(frames: i32) -> Res<Value> {
         let a = &s.adaptive;
         lanes.push(json!({"encoder":s.codec.info,"frames":s.stored.committed,
             "bytes":s.stored.video_bytes,"adaptive":a.enabled,"q70Submitted":a.at_motion,
+            "firstBlock":blocked[lane],"pendingAtFrame30":pending_at_30[lane],
             "switches":a.switches,"blocked":a.blocked,"finalQuality":a.quality}));
     }
     // Keep this close to the failure window seen in the independent probe.
@@ -230,6 +269,45 @@ fn attempt(index: usize, frames: i32, enabled: bool) -> std::io::Result<Value> {
         "exit":status.code().map(|code|format!("0x{code:08X}")),
         "milliseconds":start.elapsed().as_millis() as u64,"trace":trace,"result":result}))
 }
+// The 30-frame shutdown probes stop before the first eligible boundary.
+// Compare only matched 61-frame runs, including both motion and static lanes.
+fn comparison(fixed: &Value, adaptive: &Value) -> Value {
+    let bytes = |run: &Value| -> Option<u64> {
+        let lanes = run["result"]["lanes"].as_array()?;
+        if run["ok"] != true || lanes.len() != 2 || lanes.iter().any(|l| l["frames"] != 61) {
+            return None;
+        }
+        lanes[0]["bytes"]
+            .as_u64()?
+            .checked_add(lanes[1]["bytes"].as_u64()?)
+    };
+    let motion = &adaptive["result"]["lanes"][0];
+    let status = if adaptive["ok"] != true {
+        "probeFailed"
+    } else if motion["adaptive"] != true {
+        "notEnabled"
+    } else if motion["blocked"] == true {
+        "blocked"
+    } else if motion["pendingAtFrame30"].as_u64().unwrap_or(0) > 0 {
+        "pendingAtBoundary"
+    } else if motion["q70Submitted"] == 30
+        && motion["switches"] == 2
+        && motion["finalQuality"] == 82
+    {
+        "switchedAndRestored"
+    } else {
+        "incompleteSwitch"
+    };
+    let base = bytes(fixed);
+    let candidate = bytes(adaptive);
+    let savings = base
+        .zip(candidate)
+        .filter(|(b, _)| *b > 0)
+        .map(|(b, a)| 100.0 * (b as f64 - a as f64) / b as f64);
+    json!({"status":status,"switchPass":status=="switchedAndRestored",
+        "firstBlock":motion["firstBlock"],"fixedBytes":base,
+        "adaptiveRunBytes":candidate,"observedSavingsPercent":savings})
+}
 pub fn hevc_check() -> i32 {
     let mut runs = Vec::new();
     for (index, (frames, enabled)) in [(30, false), (61, false), (61, true), (30, true)]
@@ -241,14 +319,12 @@ pub fn hevc_check() -> i32 {
         runs.push(row);
     }
     let stable = runs.iter().all(|run| run["ok"] == true);
-    let motion = &runs[2]["result"]["lanes"][0];
-    let switched = motion["q70Submitted"].as_u64().unwrap_or_default() > 0
-        && motion["finalQuality"] == 82
-        && motion["blocked"] == false;
+    let comparison = comparison(&runs[1], &runs[2]);
     let report = json!({"build":env!("BUILD_ID"),"version":env!("CARGO_PKG_VERSION"),
         "test":"Synthetic dual 1080p / hardware MFT / in-memory archive / no desktop",
-        "stabilityPass":stable,"adaptiveSwitchObserved":switched,
-        "note":"Switches require control readback. Grayscale probes are synthetic. No OCR or real-world storage gate inferred.",
+        "stabilityPass":stable,"adaptiveSwitchObserved":comparison["switchPass"],
+        "comparison61":comparison,
+        "note":"Exit code covers stability only. Savings compare dual-lane synthetic payloads. A blocked run cannot establish Q70 effectiveness. No OCR or real-world storage gate inferred.",
         "runs":runs});
     if fs::write(REPORT, serde_json::to_vec_pretty(&report).unwrap()).is_err() {
         return 3;
@@ -257,5 +333,34 @@ pub fn hevc_check() -> i32 {
         0
     } else {
         2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stability_alone_does_not_imply_savings_or_switching() {
+        let mut run = json!({"ok":true,"result":{"lanes":[
+            {"frames":61,"bytes":90,"adaptive":true,"blocked":true,"switches":0,
+             "q70Submitted":0,"finalQuality":82,"firstBlock":{"stage":"IsModifiable.quality"}},
+            {"frames":61,"bytes":10}
+        ]}});
+        let fixed = run.clone();
+        let blocked = comparison(&fixed, &run);
+        assert_eq!(blocked["status"], "blocked");
+        assert_eq!(blocked["switchPass"], false);
+        assert_eq!(blocked["observedSavingsPercent"], 0.0);
+        assert!(comparison(&Value::Null, &run)["observedSavingsPercent"].is_null());
+        let motion = &mut run["result"]["lanes"][0];
+        motion["blocked"] = json!(false);
+        motion["firstBlock"] = Value::Null;
+        motion["switches"] = json!(2);
+        motion["q70Submitted"] = json!(30);
+        motion["bytes"] = json!(75);
+        let changed = comparison(&fixed, &run);
+        assert_eq!(changed["switchPass"], true);
+        assert_eq!(changed["observedSavingsPercent"], 15.0);
     }
 }

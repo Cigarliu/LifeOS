@@ -1,4 +1,4 @@
-name: LifeOS Native 0.6.0
+name: LifeOS Native 0.6.1
 on:
   push:
     branches: [feature/lifeos-060]
@@ -42,6 +42,8 @@ jobs:
           if ($LASTEXITCODE) {exit 1}
           python qa/prepare-scenes.py
           if ($LASTEXITCODE) {exit 1}
+          cargo test --release --locked --features acceptance --bin lifeos stability_alone_does_not_imply_savings_or_switching -- --nocapture
+          if ($LASTEXITCODE) {exit 1}
           cargo test --release --locked --features acceptance --bin lifeos coverage_reference -- --nocapture
           if ($LASTEXITCODE) {exit 1}
           foreach ($mode in @('cancel','close','escape','dda','wgc')) {
@@ -81,7 +83,7 @@ jobs:
           if (!$exe.Contains('DCompositionCreateDevice') -or !$exe.Contains('DWriteCreateFactory')) {throw 'Missing native imports'}
           $n=$bytes.Length
           Write-Host "Native LifeOS binary bytes = $n"
-          "Portable x64 $n bytes. 0.6.0 budget 10485760 bytes" >> $env:GITHUB_STEP_SUMMARY
+          "Portable x64 $n bytes. 0.6.1 budget 10485760 bytes" >> $env:GITHUB_STEP_SUMMARY
           if ($n -gt 10485760) {throw 'Preview exceeds portable size budget'}
           Copy-Item README.md,GATES.md,model/NOTICE.txt,model/LICENSE.txt release/
           "$env:GITHUB_SHA" | Set-Content -Encoding ascii release/COMMIT
@@ -104,7 +106,7 @@ jobs:
           if ($LASTEXITCODE) {exit 1}
       - name: Gate production size and assemble hardware acceptance kit
         run: |
-          if ((Get-Item release/LifeOS.exe).Length -gt 10485760) {throw '0.6.0 size ceiling exceeded'}
+          if ((Get-Item release/LifeOS.exe).Length -gt 10485760) {throw '0.6.1 size ceiling exceeded'}
           New-Item -ItemType Directory -Force target/hardware | Out-Null
           Copy-Item release/LifeOS.exe,release/COMMIT,release/README.md,release/GATES.md,qa/RUN.cmd,qa/STRESS.cmd,qa/BACKGROUND.cmd,qa/COVERAGE.cmd,qa/OFFICE.cmd,qa/HEVC.cmd,model/NOTICE.txt,model/LICENSE.txt target/hardware/
           Copy-Item target/release/lifeos.exe target/hardware/LifeOS-QA.exe
@@ -118,12 +120,12 @@ jobs:
           path: app/target/ci-*.html
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.6.0-Windows-x64
+          name: LifeOS-0.6.1-Windows-x64
           path: app/release/*
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.6.0-Hardware-QA
+          name: LifeOS-0.6.1-Hardware-QA
           path: app/target/hardware/*
           if-no-files-found: error
 

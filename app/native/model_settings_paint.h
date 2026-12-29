@@ -55,7 +55,7 @@ void modelEditor(){
     text(close,L"×",18,400,muted,1);hit(close,"esc");
     round(rect(423,119,594,1),0,0x3e58871a);
     text(rect(423,133,125,29),L"Ask LifeOS",15,600,ink);
-    text(rect(423,160,497,21),c.enabled?L"每次发送前确认，密钥仅在此电脑上加密保存。":L"当前仅在本机检索。启用后可使用下方模型。",12.5f,400,muted);
+    text(rect(423,160,497,21),c.enabled?L"每次发送前确认，密钥仅在此电脑上加密保存。":L"打开右侧开关即可与模型对话。本机搜索始终可用。",12.5f,400,muted);
     auto toggle=rect(974,146,42,25);
     round(toggle,13,c.enabled?0x2477f7ff:0xaab9cfff);
     round(rect(toggle.left+(c.enabled?20:3),toggle.top+3,19,19),10,0xffffffff);
@@ -113,7 +113,7 @@ void modelEditor(){
     auto note=c.vision?L"图片输入需在提问时单独附加，仅包含选择的单屏历史画面。":L"仅在点击获取模型、测试连接或确认发送问题后访问接口。";
     text(rect(424,708,592,25),note,12.5f,400,muted);
     round(rect(423,752,594,1),0,0x4961921e);
-    if(!c.tools)text(rect(423,778,316,36),L"工具调用已关闭",12.5f,450,muted);
+    if(!c.tools)text(rect(423,778,316,36),L"已关闭工具调用，模型无法检索历史。",12.5f,450,muted);
     button(rect(784,776,105,41),"cfg/cancel",L"取消");
     button(rect(900,776,117,41),!c.loaded?"cfg/retry":"cfg/save",!c.loaded?L"重新读取":c.saving?L"保存中…":L"保存",true);
     if(c.saving){hits.clear();return;}
