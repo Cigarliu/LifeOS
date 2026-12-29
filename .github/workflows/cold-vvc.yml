@@ -1,0 +1,35 @@
+name: Cold lab · optional VVC reference
+on:
+  push:
+    branches: [lab/cold-053]
+    paths: ['tools/cold/build-vvc.ps1','tools/cold/src/research.rs','.github/workflows/cold-vvc.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cold-vvc-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  reference:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: tools/cold
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and validate pinned Fraunhofer sources on synthetic samples
+        run: |
+          ./build-vvc.ps1
+          rustc --edition=2021 --test src/research.rs -o target/research-test.exe
+          if ($LASTEXITCODE) { exit 1 }
+          ./target/research-test.exe --ignored real_vvc --nocapture
+          if ($LASTEXITCODE) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LifeOS-Cold-Optional-VVC
+          path: tools/cold/target/vvc/*
+          if-no-files-found: error
