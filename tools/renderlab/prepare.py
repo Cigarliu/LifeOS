@@ -32,6 +32,8 @@ write(out/'a.html',body)
 plane=swap(body,'</style>','''
 html,body,#shell,#shell.enlarge,#stage .canvasBox,#hits .canvasBox,.canvasBox img{background:transparent!important}
 .wash,.canvasBox img{visibility:hidden!important}
+body:has(#help:not([hidden])) #shell{filter:blur(18px) saturate(1.04)}
+body #help{backdrop-filter:none}
 #stage .canvasBox,.hit .canvasBox{background:transparent!important;box-shadow:none!important}
 </style>''')
 plane=swap(plane,"im.src='data:image/jpeg;base64,'+data.image;",'''im.src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";''')

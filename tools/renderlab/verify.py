@@ -41,7 +41,10 @@ with sync_playwright() as p:
             page.locator('#cases button').nth(j).click()
             assert page.evaluate("async()=>{for(const k of ['base','compare']){await $(k).decode();if($(k).naturalWidth!==1440)return false}return true}")
     page.locator('#diff').click()
-    page.wait_for_function("document.querySelector('#heat').getContext('2d').getImageData(0,0,1,1).data[3]>0")
+    for _ in range(200):
+        if page.evaluate("document.querySelector('#heat').getContext('2d').getImageData(0,0,1,1).data[3]>0"):break
+        page.wait_for_timeout(50)
+    else:raise AssertionError('Difference map was never drawn')
     page.locator('#diff').click()
     page.locator('#view').press('ArrowLeft')
     assert page.locator('#view').get_attribute('aria-valuenow')=='46'

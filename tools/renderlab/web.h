@@ -38,6 +38,7 @@ struct Browser {
   if(op=="need"){
    int id,m,n,thumb;ensure(bool(s>>id>>m>>n>>thumb),"frame endpoint");
    auto& f=film.get(m,n,thumb!=0);
+   if(group=='A')film.bytes+=f.jpeg.size();
    auto json=L"{\"type\":\"frame\",\"id\":"+std::to_wstring(id)+L",\"index\":"+std::to_wstring(n)+L",\"image\":\""+(group=='A'?wide(f.jpeg):L"plane")+L"\"}";
    OK(view->PostWebMessageAsJson(json.c_str()));
   }else if(op=="motion"){

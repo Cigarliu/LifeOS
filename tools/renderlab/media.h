@@ -17,6 +17,8 @@ static void device(){
  }
  ComPtr<IDXGIDevice> dev;OK(gpu.As(&dev));OK(dev->GetAdapter(&adapter));
  DXGI_ADAPTER_DESC desc{};OK(adapter->GetDesc(&desc));
+ ComPtr<IDXGIAdapter1> a1;DXGI_ADAPTER_DESC1 desc1{};
+ if(SUCCEEDED(adapter.As(&a1))&&SUCCEEDED(a1->GetDesc1(&desc1)))warp|=(desc1.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)!=0;
  record("adapter",utf(desc.Description));metric("warp",warp);
  ComPtr<ID3D10Multithread> protection;
  if(SUCCEEDED(ctx.As(&protection)))protection->SetMultithreadProtected(TRUE);
@@ -85,6 +87,7 @@ struct Film {
  vector<Bytes> packets[2];
  void* dec=nullptr;
  std::deque<Frame> cache;
+ Bytes nv;
  int direct=0,staged=0,hits=0,count=0;
  long long bytes=0;
  double decodeMs=0,transferMs=0;
@@ -104,14 +107,14 @@ struct Film {
   char info[512]{};
   dec=dec_open(gpu.Get(),IW,IH,hevc,info,512);ensure(dec!=nullptr,info);
  }
- Frame& get(int lane,int serial,bool thumb=false){
+ Frame& get(int lane,int serial,bool thumb=false,bool compose=false){
   ensure(lane>=0&&lane<=1&&serial>=0&&serial<=600,"invalid frame index");
-  if(!bypass)for(auto& x:cache)if(x.n==serial&&x.m==lane&&x.thumb==thumb){hits++;return x;}
+  if(!bypass)for(auto& x:cache)if(x.n==serial&&x.m==lane&&x.thumb==thumb){if(!compose)hits++;return x;}
   if(cache.size()>=12)cache.pop_front();
   auto& item=cache.emplace_back(Frame{lane,serial,thumb});
   if(group!='A')item.surface=texture(IW,IH);
   int index=serial%60;usedBlit=false;
-  Bytes nv(IW*IH*3/2);char info[512]{};
+  nv.resize(IW*IH*3/2);char info[512]{};
   double t=ms();sink=item.surface.Get();
   for(int i=(index/30)*30;i<=index;i++){
     auto& pkt=packets[lane][i];
@@ -126,7 +129,7 @@ struct Film {
   size_t length=transfer(nv.data(),out.data(),out.size(),group=='A'?int(thumb):2);
   ensure(length>0&&length<=out.size(),"Rust pixel conversion failed");
   if(group=='A'){
-    item.jpeg.assign((char*)out.data(),length);bytes+=length;
+    item.jpeg.assign((char*)out.data(),length);
     size_t size=0;for(auto& x:cache)size+=x.jpeg.size();
     while(size>12000000&&cache.size()>1){size-=cache.front().jpeg.size();cache.pop_front();}
   }else ctx->UpdateSubresource(item.surface.Get(),0,nullptr,out.data(),IW*4,0);

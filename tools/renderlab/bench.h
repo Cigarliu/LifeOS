@@ -66,8 +66,35 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
  if(!inspectMode||group!='C')return DefWindowProcW(w,msg,wp,lp);
  auto act=[](string op,int arg=0){model.act(op,arg);dirtyUI=true;};
  int x=GET_X_LPARAM(lp),y=GET_Y_LPARAM(lp);
- if(msg==WM_KEYDOWN){
+ if(msg==WM_KEYDOWN||msg==WM_SYSKEYDOWN){
    if((lp&(1LL<<30))&&wp!=VK_LEFT&&wp!=VK_RIGHT)return 0;
+   if(model.watch&&wp!=VK_ESCAPE){
+     auto mod=(GetKeyState(VK_CONTROL)<0?2:0)|(GetKeyState(VK_MENU)<0?1:0)|(GetKeyState(VK_SHIFT)<0?4:0);
+     if(wp==VK_TAB)act("esc");
+     else if((mod&3)&&((wp>='A'&&wp<='Z')||(wp>='0'&&wp<='9')||wp==VK_SPACE||(wp>=VK_F1&&wp<=VK_F11))){
+       model.bindKey((mod<<8)|int(wp));dirtyUI=true;
+     }
+     return 0;
+   }
+   if(msg==WM_SYSKEYDOWN)return DefWindowProcW(w,msg,wp,lp);
+   if(model.picker!="-"&&wp!=VK_ESCAPE){
+    if(wp==VK_UP||wp==VK_DOWN){
+     int cnt=model.picker=="backend"?3:model.picker=="days"?5:7;
+     model.option=(model.option+(wp==VK_UP?-1:1)+cnt)%cnt;dirtyUI=true;
+    }else if(wp==VK_RETURN||wp==VK_SPACE)act("select",model.option);
+    return 0;
+   }
+   if(model.sheet=="time"&&wp!=VK_ESCAPE){
+     if(wp>='0'&&wp<='9'){model.digit(int(wp-'0'));dirtyUI=true;}
+     if(wp==VK_RETURN)act("jumpGo");
+     if(wp==VK_TAB){model.field=(model.field+1)%3;model.digits=0;dirtyUI=true;}
+     return 0;
+   }
+   if(wp!=VK_ESCAPE&&model.sheet!="-"){
+     if(model.onSearch()&&wp==VK_RETURN)act("result");
+     if(model.sheet=="welcome"&&(wp==VK_LEFT||wp==VK_RIGHT))act(model.wgc?"mode3":"mode2");
+     return 0;
+   }
    switch(wp){
     case VK_ESCAPE:act("esc");break;
     case VK_TAB:act(GetKeyState(VK_SHIFT)<0?"backtab":"tab");break;
@@ -85,8 +112,8 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
    }
    return 0;
  }
- if(msg==WM_MOUSEWHEEL){int sign=GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1;
-  if(GET_KEYSTATE_WPARAM(wp)&MK_CONTROL)act("wheel",sign);else act("slide",sign*model.span()/24);return 0;
+ if(msg==WM_MOUSEWHEEL&&model.sheet=="-"){int sign=GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1;
+  if(GET_KEYSTATE_WPARAM(wp)&MK_CONTROL)act("wheel",sign);else act("slide",int(-GET_WHEEL_DELTA_WPARAM(wp)*model.span()/2600.));return 0;
  }
  if(msg==WM_LBUTTONDBLCLK&&model.sheet=="-"){act("dbl",int(x>W/2));return 0;}
  if(msg==WM_RBUTTONUP&&model.sheet=="-"){act("ocrtext");return 0;}
@@ -102,9 +129,13 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
  if(msg==WM_LBUTTONUP){
   if(dragging){dragging=0;ReleaseCapture();if(abs(x-dragX)<3)act("slide",(x-W/2)*model.span()/W);return 0;}
   string id=hoverID(x,y);
-  if(id=="screens")id="tab";
   if(id=="searchEnd")id="esc";
-  if(model.picker!="-")id=model.picker=="days"&&id=="3"?"selectday":"esc";
+  if(model.watch)act("esc");
+  if(model.picker!="-"){
+    if(id.starts_with("opt"))act("select",id.back()-'0');else act("esc");
+    return 0;
+  }
+  if(id.starts_with("hit")){act("result",id.back()-'0');return 0;}
   if(id.empty()&&model.sheet!="-")id="esc";
   act(id);return 0;
  }
@@ -139,9 +170,10 @@ struct Lab {
      ensure(status.starts_with("2,"+std::to_string(frame*2)+","),"wrong seek time");stats.sample((++i%6)==0);
    }
    double u=ms();
+   // 6 seconds = 4.8 px at this zoom. The production rail ignores < 3 px.
    for(int k=0;k<40;k++){
-     double s=ms();string status=run("slide",2);metric("drag",ms()-s);
-     ensure(status.starts_with("2,"+std::to_string(228+2*k)+","),"wrong drag time");
+     double s=ms();string status=run("slide",6);metric("drag",ms()-s);
+     ensure(status.starts_with("2,"+std::to_string(232+6*k)+","),"wrong drag time "+status);
      if(k%5==0)stats.sample();
    }
    metric("hz",40000./(ms()-u));
@@ -169,17 +201,22 @@ struct Lab {
    run("seek",600);
  }
  void inspect(){
-   double previous=ms(),base=0;
+   double previous=ms(),base=0,reveal=-1000;
+   string panel=model.panel();
    while(!quitting){
     events();
+    if(panel!=model.panel()){
+      panel=model.panel();reveal=intro::motion&&panel!="-"?ms():-1000;
+    }
     if(model.playing){
       double t=ms();base+=(t-previous)*model.rate/1000;
       if(base>=1){model.move(model.pos+(int)base);base-=int(base);dirtyUI=true;}
       if(model.pos==1199)model.playing=false;
     }
     previous=ms();
-    if(dirtyUI){surface.native();dirtyUI=false;}
-    MsgWaitForMultipleObjects(0,nullptr,FALSE,model.playing?5:70,QS_ALLINPUT);
+    double u=std::clamp((ms()-reveal)/170.,0.,1.);
+    if(dirtyUI||u<1){surface.native(float(1-std::pow(1-u,3)));dirtyUI=u<1;}
+    MsgWaitForMultipleObjects(0,nullptr,FALSE,model.playing||dirtyUI?5:70,QS_ALLINPUT);
    }
  }
  void suite(){

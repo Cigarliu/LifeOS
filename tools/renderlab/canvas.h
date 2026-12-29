@@ -229,16 +229,24 @@ struct Surface {
    dc->DrawTextLayout({r.left,r.top},layout.Get(),brush(fill));
  }
  void video(Slot a){
-   auto& f=film.get(a.lane,a.n,a.isThumb!=0);
+   auto& f=film.get(a.lane,a.n,a.isThumb!=0,group=='B');
    auto pic=bitmap(f.surface.Get());
-   if(a.radius>0)shadow(a.r,a.radius);
+   // Match the 5:1 sampling phase of the production preview, on the GPU.
+   if(a.isThumb){
+     auto reduced=bitmap(texture(384,216).Get(),true);dc->SetTarget(reduced.Get());
+     auto dst=rect(.4f,.4f,384,216);
+     dc->DrawBitmap(pic.Get(),&dst,1,D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+     dc->SetTarget(buffer.Get());pic=reduced;
+   }
+   a.r={std::round(a.r.left),std::round(a.r.top),std::round(a.r.right),std::round(a.r.bottom)};
+   if(a.radius>0)for(float i=45;i>0;i-=3)round({a.r.left-i,a.r.top-i*.7f+10,a.r.right+i,a.r.bottom+1.35f*i},a.radius+i,0x192a5302);
    D2D1_ROUNDED_RECT rr{a.r,a.radius,a.radius};
    ComPtr<ID2D1RoundedRectangleGeometry> shape;OK(factory->CreateRoundedRectangleGeometry(&rr,&shape));
    auto props=D2D1::LayerParameters1();props.geometricMask=shape.Get();
    dc->PushLayer(&props,nullptr);
    dc->DrawBitmap(pic.Get(),&a.r,1,D2D1_INTERPOLATION_MODE_LINEAR);
    dc->PopLayer();
-   if(a.radius>0)round(a.r,a.radius,0xffffffb0,1);
+   if(a.radius>0)round({a.r.left-.5f,a.r.top-.5f,a.r.right+.5f,a.r.bottom+.5f},a.radius,0xffffffff,1);
  }
  void blur(){
    OK(dc->EndDraw());
@@ -321,7 +329,7 @@ struct Surface {
  }
  void timeline(){
    const bool dual=model.lane==2;
-   float scale=float(W)/model.span(),base=H-72.52f;
+   float scale=float(W)/model.span(),base=826.f;
    for(int m=0;m<2;m++)if(dual||m==model.lane){
     float y=base+(dual?6+19.f*m:14),h=dual?7.f:10;
     round(rect(0,y,W,h),4,0x6b759d21);
@@ -329,12 +337,13 @@ struct Surface {
      int app=(i+2*m)%6;
      const float x=W/2+(i*100-model.pos)*scale;
      if(x>W||x+100*scale<0)continue;
-     round(rect(x+1.3f,y,100*scale-2.6f,h),4,accent(app));
+     round(rect(x+1,y,100*scale-2,h),4,accent(app));
+     round(rect(x+2,y,100*scale-4,1),1,0xffffff36);
      if(100*scale>=(dual?23:31)){
-       const float d=dual?20.f:26,c=x+50*scale;
-       auto r=rect(c-d/2,y+(h-d)/2,d,d);
-       round(r,6,accent(app));round(r,6,0xffffffce,1);
-       r.left+=4;text(r,wstring(1,L"MV微文记照"[app]),12,600,0xffffffff);
+       const float c=x+50*scale+2;
+       auto r=rect(c-11,y+(h-22)/2+1,22,22);
+       round(rect(c-13,y+(h-26)/2,26,26),7,dual?0xffffff7a:0xfffffff0);
+       round(r,5,accent(app));r.left+=4;text(r,wstring(1,L"MV微文记照"[app]),13,650,0xffffffff);
      }
     }
    }

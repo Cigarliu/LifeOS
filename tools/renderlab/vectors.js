@@ -17,6 +17,11 @@ window.primitives=(selector,skip='noscript')=>{
    alpha*=Number(s.opacity); if(!alpha)return;
    const box=[r.x,r.y,r.width,r.height];
    if(el.matches('svg')){
+     if(el.parentElement.id==='more'||el.closest('#more')){
+       const d=3;
+       for(let x of [-1,0,1])put('R',r.x+r.width/2+x*r.width*.3-d/2,r.y+r.height/2-d/2,d,d,d/2,rgba(s.color,alpha),0)
+       return
+     }
      for(const path of el.querySelectorAll('path')){
        const ps=getComputedStyle(path),m=path.getScreenCTM(),len=path.getTotalLength();
        const points=[],paths=[];let pts=[];
@@ -50,8 +55,11 @@ window.primitives=(selector,skip='noscript')=>{
    const fill=rgba(col,alpha);
    if(!fill.endsWith('00'))put('R',...box,rad,fill,0);
    if(parseFloat(s.borderTopWidth)>0){
-     put('R',...box,rad,rgba(s.borderTopColor,alpha),parseFloat(s.borderTopWidth))
+     const w=parseFloat(s.borderTopWidth);
+     if(!parseFloat(s.borderRightWidth))put('R',r.x,r.y,r.width,w,0,rgba(s.borderTopColor,alpha),0)
+     else put('R',Math.round(r.x)+w/2,Math.round(r.y)+w/2,Math.round(r.right)-Math.round(r.x)-w,Math.round(r.bottom)-Math.round(r.y)-w,rad,rgba(s.borderTopColor,alpha),w)
    }
+   if(parseFloat(s.borderBottomWidth)&&!parseFloat(s.borderRightWidth))put('R',r.x,r.bottom-1,r.width,1,0,rgba(s.borderBottomColor,alpha),0)
    if(el.matches('.switch')){
       const x=r.x+(el.getAttribute('aria-checked')==='true'?19:3);
       put('R',x,r.y+3,18,18,9,'ffffffff',0)
