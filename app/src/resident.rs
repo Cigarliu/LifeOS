@@ -105,6 +105,7 @@ struct State {
     db: Archive,
     root: PathBuf,
     path: PathBuf,
+    pending_dir: Option<PathBuf>,
     retention: Retention,
     shown: bool,
     paused: bool,
@@ -157,6 +158,7 @@ impl State {
                 _ => 0,
             },
             picking: false,
+            pending_dir: None,
             armed: false,
             report: None,
             diag,
@@ -257,6 +259,12 @@ impl State {
         if self.backend == 3 {
             return;
         }
+        // A different package identity can have no saved decision. Keep the
+        // system border until the user explicitly asks in this installation.
+        if !manual && self.border.needs_choice() {
+            self.border.keep();
+            return;
+        }
         if let Some((serial, ask)) = self.border.begin(manual) {
             self.announce_grant = ask;
             if unsafe { request_border(serial, i32::from(ask)) } == 0 {
@@ -339,7 +347,7 @@ impl State {
                     self.picking = false;
                     unsafe { border_notice(0) }
                     self.paused = true;
-                    if matches!(status, 2 | 3) {
+                    if !self.locked && matches!(status, 2 | 3) {
                         self.switch(status)?;
                         self.paused = false;
                     }
@@ -372,6 +380,7 @@ impl State {
                 }
             }
             "lock" => {
+                self.pending_dir = None;
                 self.armed = false;
                 self.locked = true;
                 self.interrupt(3);
@@ -383,6 +392,7 @@ impl State {
                 self.retry = Instant::now()
             }
             "hide" => {
+                self.pending_dir = None;
                 self.shown = false;
                 self.replay = None;
                 if std::mem::take(&mut self.armed)
@@ -466,8 +476,16 @@ impl State {
                 self.timeline()?;
                 post(json!({"message":"已更新历史保留范围"}))
             }
-            "_folder" if self.path.to_str() != Some(":memory:") => {
+            "_folder" if self.shown && !self.locked && self.path.to_str() != Some(":memory:") => {
                 let dir = PathBuf::from(v["dir"].as_str().ok_or("无效目录")?);
+                post(json!({"type":"target","path":dir.join("history.db").to_string_lossy()}));
+                self.pending_dir = Some(dir);
+            }
+            "moveCancel" => self.pending_dir = None,
+            "moveApproved" if self.shown && !self.locked => {
+                // Only the native picker supplies a target. A web message can confirm
+                // that choice once, never provide its own filesystem path.
+                let dir = self.pending_dir.take().ok_or("请重新选择存储目录")?;
                 self.replay = None;
                 self.idx.collect(&self.db)?;
                 post(json!({"type":"move","busy":true}));
@@ -703,6 +721,11 @@ fn native_ui_roundtrip() {
         s.shown = true;
         assert!(s.control(&json!({"cmd":"labRun"})).is_err());
         assert!(!s.armed);
+        let approve = json!({"cmd":"moveApproved","dir":"C:/forged"});
+        assert!(s.control(&approve).is_err());
+        s.pending_dir = Some("pending".into());
+        s.control(&json!({"cmd":"moveCancel"})).unwrap();
+        assert!(s.control(&approve).is_err());
         s.replay = Some(Replay::new().unwrap());
         let a = now() - 4500;
         for (m, t, key, code) in [
@@ -823,4 +846,90 @@ fn abc_report_snapshot() {
         },
         0
     );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires Windows WebView2. No capture worker, only the native consent callback."]
+fn native_welcome() {
+    use std::sync::atomic::AtomicI32;
+    static ACTION: AtomicI32 = AtomicI32::new(-1);
+    static LEAKED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn unexpected(_: *const i8) {
+        LEAKED.store(true, Ordering::SeqCst);
+    }
+    extern "C" fn result(serial: u32, action: i32) {
+        if serial != 0 || ACTION.swap(action, Ordering::SeqCst) != -1 {
+            LEAKED.store(true, Ordering::SeqCst);
+        }
+    }
+    let mode = std::env::var("LIFEOS_TEST_WELCOME").unwrap_or_default();
+    let (expected, step) = match mode.as_str() {
+        "dda" => (3, "start.click();start.click()"),
+        "wgc" => (2, "alt.click();start.click();start.click()"),
+        "escape" => (
+            0,
+            "document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))",
+        ),
+        "close" => (0, "welcome.querySelector('.exitMini').click()"),
+        _ => (0, "alt.click();welcome.querySelector('.quiet').click()"),
+    };
+    let script = r#"
+        bridge.addEventListener('message',({data:d})=>{
+          if(d.type!=='enter'||welcome.hidden||lanes||!$('shell').hidden)return;
+          const alt=welcome.querySelector('[data-mode="2"]');
+          const start=welcome.querySelector('.cta');
+          send('ready');
+          send('backend',{path:3});
+          __STEP__
+        });
+        </script>"#;
+    let html =
+        include_str!("../ui/index.html").replace("</script>", &script.replace("__STEP__", step));
+    let page = CString::new(html).unwrap();
+    let folder = std::env::current_dir()
+        .unwrap()
+        .join("target/qa-welcome")
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0])
+        .collect::<Vec<_>>();
+    let qa = "welcome".encode_utf16().chain([0]).collect::<Vec<_>>();
+    let code = unsafe {
+        shell(
+            page.as_ptr(),
+            folder.as_ptr(),
+            qa.as_ptr(),
+            unexpected,
+            Some(result),
+            None,
+        )
+    };
+    assert_eq!(code, 0);
+    assert!(!LEAKED.load(Ordering::SeqCst));
+    assert_eq!(ACTION.load(Ordering::SeqCst), expected);
+}
+
+#[cfg(test)]
+#[test]
+fn closed_or_locked_welcome_cannot_resume() {
+    for lock in [false, true] {
+        let mut s = State::new(":memory:".into()).unwrap();
+        s.picking = true;
+        if lock {
+            s.control(&json!({"cmd":"lock"})).unwrap();
+        }
+        s.control(&json!({"cmd":"_wgc","serial":0,"status":if lock {3} else {0}}))
+            .unwrap();
+        assert!(s.paused && !s.picking && s.backend == 0);
+        assert_eq!(
+            s.db.db
+                .one("SELECT v FROM options WHERE id=1", &[])
+                .unwrap(),
+            1
+        );
+        s.control(&json!({"cmd":"_wgc","serial":0,"status":3}))
+            .unwrap();
+        assert!(s.paused && s.backend == 0);
+    }
 }

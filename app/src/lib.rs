@@ -104,3 +104,12 @@ fn webview_snapshots() {
         0
     );
 }
+
+#[cfg(all(test, windows))]
+#[test]
+fn native_tray_uses_dpi_and_restores_gdi_state() {
+    extern "C" {
+        fn test_tray_render() -> i32;
+    }
+    assert_eq!(unsafe { test_tray_render() }, 0);
+}

@@ -64,10 +64,10 @@ const fixture=(()=>{
  let cb;
  function respond(data){setTimeout(()=>cb({data}),3)}
  return {addEventListener:(_,f)=>cb=f,postMessage(s){
-   if(s==='close'){window.closedByTest=true;return}
+   if(['startDDA','startWGC','close'].includes(s)){window.confirmed=s;return}
    let {cmd,id,m,t,add,app,enable}=JSON.parse(s);
    if(cmd==='startup')respond({type:'startup',code:enable?1:0});
-   if(cmd==='ready'){respond({type:'timeline',icons,runs,times:history,stars:[],paused:false,prefs:{days:7,gib:2,folder:'D:/LifeOS/History'},border:{allowed:true},diag:{GPU:'QA','无边框授权':'Windows 已允许','主屏边框':'已请求无黄边 · false','副屏边框':'已请求无黄边 · false'},ocr:true});setTimeout(()=>go(center/1000),20)}
+   if(cmd==='ready'){respond({type:'timeline',icons,runs,times:history,stars:[],paused:false,backend:2,prefs:{days:7,gib:2,folder:'D:/LifeOS/History'},border:{allowed:true},diag:{'历史库':'12.8 MiB · 314 帧',GPU:'QA','无边框授权':'Windows 已允许','主屏边框':'已请求无黄边 · false','副屏边框':'已请求无黄边 · false'},ocr:true});setTimeout(()=>go(center/1000),20)}
    if(cmd==='frame')respond({type:'frame',id,image:images[m],at:t});
    if(cmd==='star')respond({type:'stars',stars:add?[[m,t]]:[]});
    if(cmd==='text')respond({type:'text',text:'QA · 画面文字'});

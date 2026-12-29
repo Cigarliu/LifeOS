@@ -52,6 +52,9 @@ impl Border {
             screens: [0; 2],
         }
     }
+    pub fn needs_choice(&self) -> bool {
+        self.phase == Phase::First
+    }
     pub fn awaiting(&self) -> bool {
         self.phase == Phase::Waiting
     }

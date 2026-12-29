@@ -10,6 +10,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native");
     println!("cargo:rerun-if-changed=qa/border.cpp");
     println!("cargo:rerun-if-changed=qa/dda.cpp");
+    println!("cargo:rerun-if-changed=qa/tray.cpp");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
     if std::env::var("TARGET").unwrap() != "x86_64-pc-windows-msvc" {
         return;
@@ -32,6 +33,7 @@ fn main() {
         .file("native/settings.cpp")
         .file("qa/border.cpp")
         .file("qa/dda.cpp")
+        .file("qa/tray.cpp")
         .compile("engine");
     println!("cargo:rerun-if-changed=../tools/bench/native");
     println!(

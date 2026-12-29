@@ -42,11 +42,11 @@
  await expect('pause',()=>state.paused);
  preferences();
  await expect('startup response',()=>!$('login').disabled);
- $('backend').value='3';$('backend').onchange();
+ $('backend').click();pick.querySelector('[data-key="3"]').click();
  await expect('persist DDA preference',()=>state.backend===3&&$('borderRow').hidden);
- $('days').value='14';$('days').onchange();$('apply').click();
+ $('days').click();pick.querySelector('[data-key="14"]').click();$('apply').click();
  await expect('retention update',()=>state.prefs.days===14);
- $('help').hidden=true;
+ closeSheet();
  $('more').click();document.querySelector('[data-act="privacy"]').click();
  document.querySelector('[data-act="all"]').click();
  document.querySelector('[data-act="eraseall"]').click();

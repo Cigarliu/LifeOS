@@ -19,16 +19,7 @@ extern "C" int has_identity() noexcept {
 
 // Run on the Win32 STA. Use a single async operation for the process, never a
 // request per monitor. A positive result is the only grant accepted by Rust.
-extern "C" void border_dialog(unsigned request, bool ask, Complete complete) noexcept {
-    if(ask){
-        const int choice=MessageBoxW(nullptr,
-            L"是否向 Windows 申请无黄边采集？\n\n"
-            L"LifeOS 将记录本机所有活动屏幕，保存于本地。允许后，主屏和副屏都将请求关闭系统采集边框。"
-            L"托盘图标和暂停快捷键 Ctrl + Alt + P 会保留。\n\n"
-            L"选择“否”会保留系统黄边并继续记录。可在硬件诊断中更改。",
-            L"LifeOS · 屏幕采集提示",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2|MB_SETFOREGROUND|MB_TOPMOST);
-        if(choice!=IDYES){complete(request,-1);return;}
-    }
+extern "C" void border_dialog(unsigned request, Complete complete) noexcept {
     try{
         using f::Metadata::ApiInformation;
         if(!ApiInformation::IsPropertyPresent(L"Windows.Graphics.Capture.GraphicsCaptureSession",L"IsBorderRequired")||

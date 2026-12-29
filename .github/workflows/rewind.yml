@@ -48,9 +48,14 @@ jobs:
           if ($LASTEXITCODE) {exit 1}
           cargo test --locked --bin lifeos abc_report_snapshot -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
-          if ((Get-ChildItem target/evidence/*.png).Count -ne 7) {throw 'Missing screenshots'}
+          if ((Get-ChildItem target/evidence/*.png).Count -ne 10) {throw 'Missing screenshots'}
           cargo test --locked --bin lifeos native_ui_roundtrip -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
+          foreach ($mode in @('cancel','close','escape','dda','wgc')) {
+            $env:LIFEOS_TEST_WELCOME = $mode
+            cargo test --locked --bin lifeos native_welcome -- --ignored --nocapture
+            if ($LASTEXITCODE) {exit 1}
+          }
           Add-Type -AssemblyName System.Drawing
           foreach ($file in (Get-ChildItem target/evidence/*.png)) {
             $img = [System.Drawing.Bitmap]::FromFile($file.FullName)
@@ -93,11 +98,11 @@ jobs:
         run: ./package-test.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.4.3-MSIX-Test
+          name: LifeOS-0.4.4-MSIX-Test
           path: app/target/package/*
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.4.3-Windows-x64
+          name: LifeOS-0.4.4-Windows-x64
           path: app/release/*
           if-no-files-found: error
