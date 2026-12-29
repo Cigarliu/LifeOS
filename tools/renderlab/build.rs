@@ -18,9 +18,7 @@ fn main() {
     let sdk = std::env::current_dir()
         .unwrap()
         .join(app)
-        .join("sdk/build/native")
-        .canonicalize()
-        .unwrap();
+        .join("sdk/build/native");
     cc::Build::new()
         .cpp(true)
         .flag("/std:c++20")
@@ -60,6 +58,11 @@ fn main() {
         "mfplat",
         "mf",
         "mfuuid",
+        "wmcodecdspuuid",
+        "windowsapp",
+        "strmiids",
+        "propsys",
+        "d3dcompiler",
         "psapi",
         "runtimeobject",
         "uuid",

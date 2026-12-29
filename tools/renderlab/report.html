@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:">
+<title>LifeOS · 回溯渲染对比</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#1d2c49;background:radial-gradient(ellipse at 13% 0,#dbeafe,transparent 34%),radial-gradient(ellipse at 98% 8%,#e9e3ff,transparent 34%),#f2f5fb;background-size:100% 930px;background-repeat:no-repeat;font:14px/1.65 "Segoe UI","Microsoft YaHei UI",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1190px;margin:auto;padding:28px 32px 70px}header,section>div:first-child,.row,.line{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{margin-bottom:34px}header strong{font-size:21px;letter-spacing:-.65px}header i{height:17px;width:1px;background:#2632492e}
+header span,p,small,.weak,summary span{color:#576c8b}p{margin:5px 0 10px}h1,h2,h3{line-height:1.25;margin:0}h1{font-size:clamp(26px,3vw,35px);letter-spacing:-1.2px}h2{font-size:20px;letter-spacing:-.6px}h3{font-size:16px}a{color:#365db5}button,select{font:inherit;background:none;border:0;cursor:pointer;color:inherit;border-radius:11px;padding:7px 13px;transition:background-color .15s,transform .15s}
+button:hover{background:#edf2ff}button:active{transform:scale(.98)}button:focus-visible{outline:3px solid #446de4}
+.end{margin-left:auto}#machine{font-size:13px;margin-top:9px}.pill{font-size:12px;border-radius:20px;padding:5px 12px;font-weight:600;background:#e1ecff;color:#2958b6}
+.pass{background:#dff8ed;color:#097758}.warn{background:#fff0d8;color:#965218}.fail{background:#ffe5e9;color:#ba354d}
+section,article,details{border:1px solid #fff;background:#ffffffea;box-shadow:0 7px 28px #1c346608,0 1px 4px #1d2b4708;border-radius:21px;padding:23px;margin-top:18px}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:19px}article{margin:0;padding:19px 21px}
+article .row{font-weight:600}article sub{vertical-align:baseline;font-size:13px;color:#54708c;font-weight:400;letter-spacing:0}article b{font-size:32px;letter-spacing:-1px;font-weight:600}
+.letter{display:inline-grid;place-items:center;width:28px;height:28px;background:var(--t);color:var(--c);font:700 15px 'Segoe UI';border-radius:9px}
+.track{height:6px;border-radius:40px;background:#ecf1f9;margin:8px 0 13px}.track i{display:block;height:100%;background:var(--c);border-radius:20px}
+#summary{margin-top:20px;padding:12px 16px;background:#ffffff96;border:1px solid #ffffff;border-radius:14px}
+#summary strong{margin-right:10px}.tabs{padding:4px;background:#f0f3fa;border-radius:13px;display:flex;gap:3px}.active,.tabs .active:hover{background:white;color:#1765d2;box-shadow:0 2px 6px #34538216;font-weight:600}
+#cases{display:flex;flex-wrap:wrap;font-size:13px;gap:4px;margin:15px 0 12px}#cases button{padding:5px 10px;color:#4c617e}
+#cases button.active{background:#e8f1ff;color:#155cce}#cases button.bad:after{content:"";display:inline-block;border-radius:50%;width:6px;height:6px;background:#e2853d;vertical-align:middle;margin-left:6px}
+#view{position:relative;width:100%;aspect-ratio:1.6;border-radius:15px;overflow:hidden;user-select:none;touch-action:none;cursor:ew-resize;background:#e8edf9}
+#view img,#view canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#view em{position:absolute;top:14px;left:14px;background:#14243ec9;backdrop-filter:blur(12px);padding:4px 12px;font:500 12px/1.6 "Segoe UI","Microsoft YaHei UI";color:white;border-radius:12px}
+#view em.right{left:auto;right:14px}#handle{position:absolute;top:0;bottom:0;width:2px;background:white;box-shadow:0 0 5px #183a7655}#handle:after{content:'‹   ›';font:600 20px/37px Arial;color:#3c60af;text-align:center;position:absolute;top:50%;width:37px;height:37px;margin:-19px;background:white;box-shadow:0 2px 14px #183a7644;border-radius:50%}
+.line{justify-content:space-between;gap:8px;margin-top:13px;color:#5b7290;font-size:13px}.line strong{color:#192b48}
+#diff[aria-pressed=true]{color:#3259c9;background:#e6edff}
+.table{overflow:auto}table{border-collapse:collapse;width:100%;margin-top:13px;text-align:right;white-space:nowrap}th,td{padding:10px 11px;border-bottom:1px solid #e7edf6}th{color:#526786;font-weight:500;font-size:13px;background:#f5f8fc}th:first-child,td:first-child{text-align:left}td:first-child{color:#526783}td.good{color:#087354;font-weight:600}td.no{color:#ac6018}
+summary{cursor:pointer;font-weight:600}summary span{font-weight:400;margin-left:12px}details p{font-size:13px}pre{font:12px/1.7 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;color:#5b6c87}
+#checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:7px;margin:12px 0}#checks div{padding:6px 11px;font-size:12px;border-radius:9px}
+#path{margin-top:12px;font-size:12px;color:#607693;overflow-wrap:anywhere}footer{text-align:center;font-size:12px;color:#647995;margin:22px auto}
+@media(max-width:730px){main{padding:18px 12px}header{margin-bottom:20px}.cards{grid-template-columns:1fr;gap:9px}article{padding:13px 16px}article b{font-size:25px}section,details{padding:13px}.tabs{margin-left:0}#cases{gap:0}#cases button{padding:4px 6px}#view em{top:6px;left:6px;font-size:10px}.row{gap:6px}.line{font-size:12px}}
+</style></head>
+<body><main>
+<header><svg width="33" height="28" viewBox="0 0 32 26"><path fill="#1671f5" d="M13.3 2a2.8 2.8 0 0 1 4.5 2.2v17.6a2.8 2.8 0 0 1-4.5 2.2L1.7 15.3a2.9 2.9 0 0 1 0-4.6z"/><path fill="#7552f2" d="M26 2a2.8 2.8 0 0 1 4.5 2.2v17.6A2.8 2.8 0 0 1 26 24l-11.6-8.7a2.9 2.9 0 0 1 0-4.6z"/></svg><strong>LifeOS</strong><i></i><span>渲染实验室 · 0.4.5</span><span class="end pill" id="source"></span></header>
+<h1>双屏回溯，三种渲染路径</h1>
+<p id="machine"></p><div id="summary"></div><div id="cards" class="cards"></div>
+<section><div><h2>逐场景对照</h2><div class="tabs end"><button id="ab">A ↔ B</button><button id="ac" class="active">A ↔ C</button></div><button id="diff" aria-pressed="false">像素差异</button></div>
+<div id="cases"></div>
+<div id="view" tabindex="0" role="slider" aria-label="左右拖动对照渲染器" aria-valuemin="0" aria-valuemax="100">
+<img id="base" alt="A 基准"><img id="compare" alt="对照画面"><canvas width="1440" height="900" id="heat" hidden></canvas><em>A · WebView2</em><em id="right" class="right"></em><div id="handle"></div></div>
+<div class="line" id="numbers"></div><p id="caption"></p>
+<small>拖动中线或按左右键对比。橙点标出需要复核的场景。数字来自原始像素，报告为减小体积嵌入了 JPEG 预览。原始 PNG 位于同目录的 A、B、C 子目录。</small>
+</section>
+<section><div><h2>性能与资源</h2><span class="weak end">每组使用相同输入，越低越好，吞吐除外</span></div>
+<div class="table"><table id="metrics"></table></div><div id="path"></div></section>
+<section><div><h2>交互与帧校验</h2><span id="result" class="end pill"></span></div>
+<div id="checks"></div><p id="errors"></p>
+<details><summary>逐步检查记录<span>屏幕、时间、缩放、放大、收藏、倍率、浮层、自启、索引、天数、命中数</span></summary><pre id="log"></pre></details>
+</section>
+<details open><summary>测试范围与判定规则</summary>
+<p>A 使用 0.4.5 的内嵌界面与 JPEG / Base64 传输。B 保留同一套 WebView2 控件，视频通过 DirectComposition 底层显示，截图由 WebView2 透明层和实际视频渲染目标合成。C 通过 Direct2D 和 DirectWrite 绘制矢量控件并用 DirectComposition 显示。三组共享同一 Media Foundation 解码器实现。显示素材来自合成短片循环，包含屏幕编号和帧号。</p>
+<p>原生首绘与就绪各计一次，从创建测试窗口开始。就绪包括解码和渲染提交。随机定位清空图片或纹理缓存，按真实 IDR 到目标帧解码 20 次。连续拖动双屏 40 步，每步前进 2 秒。计时至渲染器确认并调用 DwmFlush，包含消息往返。吞吐为顺序完成的双屏更新频率，不能直接代表显示器实刷 FPS。CPU 是定位与拖动区间的整机归一化进程树均值。工作集和专用显存为抽样峰值，工作集可能重复计入共享页。缺失值显示为横线。</p>
+<p>视觉筛查采用 8 × 8 亮度 SSIM。全图要求 ≥ 0.94，平均 RGB 绝对误差 ≤ 8，顶部与重点区域 SSIM 均 ≥ 0.90，重点区域通道平均误差大于 24 的像素占比 ≤ 8%。任一场景或交互失败都阻止替换。通过截图筛查后仍需对照动画、键鼠与中文输入体验。</p>
+<p>本实验固定 1440 × 900 画布，读取内存中的两路 1080p 素材，未访问个人历史、真实屏幕、OCR、托盘或系统设置。C 验证所列场景的原生实现，界面布局在构建时从 0.4.5 提取为矢量部件。真实键盘输入法、全局热键注册、后台功耗和完整产品包大小需另测。GPU 路径按实际纹理处理计数，无法据此证明视频解码引擎使用率。</p>
+</details>
+<footer id="foot"></footer>
+</main>
+<script>
+const data=__LAB_DATA__,images=__LAB_IMAGES__;
+const $=id=>document.getElementById(id),rows=data.rows,views=data.screens;
+const names=['WebView2','混合合成','全原生绘制'],letters=['A','B','C'],colors=['#4972da','#8258d8','#0a9880'];
+const labels={single:'主屏',secondary:'副屏',dual:'双屏',star:'收藏',zoom:'时间轴缩放',drag:'拖动',enlarged:'放大',calendar:'日期跳转',menu:'更多菜单',keys:'快捷键',settings:'设置',picker:'采集方式',hotkey:'录入热键',days:'保留天数',warning:'缩小范围',search:'搜索',filter:'应用筛选',result:'命中跳转',text:'提取文字',welcome:'首次启动',compatible:'兼容采集'};
+const f=(x,d=1)=>x==null||!Number.isFinite(x)||x<0?'—':x.toFixed(d),pct=(a,p)=>[...a].sort((a,b)=>a-b)[Math.ceil(a.length*p)-1];
+const issues=i=>views.filter(v=>!v.scores[i].pass||v.scores[i].marker===false);
+const safe=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;');
+const flag=data.ci||rows.some(x=>x.warp>0);
+$('source').textContent=data.ci?'Windows CI · 功能验证':flag?'WARP · 软件设备':'Windows · 本机实测';
+$('machine').textContent=(rows[2].adapter||rows[0].adapter||'图形设备不可用')+'     /     '+data.codec+'     /     双路 1920 × 1080     /     1440 × 900';
+const passC=data.ok&&rows[2].valid&&!issues(2).length;
+$('summary').innerHTML='<strong>'+(passC?'C 通过当前场景筛查':'C 暂不满足替换条件')+'</strong>'+(!data.ok?'有运行或帧校验失败，详见下方记录。':issues(2).length?'有 '+issues(2).length+' 个画面需要复核，优先检查橙色标记。':'仍需人工确认动效、输入与真实双屏操作。')+(flag?' 当前环境仅验证功能，不据此推断 4060 Ti 性能。':'');
+const p95=rows.map(r=>pct(r.seek,.95));
+$('cards').innerHTML=rows.map((r,i)=>'<article style="--c:'+colors[i]+';--t:'+colors[i]+'14"><div class="row"><span class="letter">'+letters[i]+'</span>'+names[i]+'<small class="end">定位 P95</small></div><b>'+f(p95[i])+' <sub>ms</sub></b><div class="track"><i style="width:'+Math.min(100,(p95[i]||0)*100/Math.max(1,...p95.filter(Number.isFinite)))+'%"></i></div><div class="row"><small>就绪 '+f(r.ready,0)+' ms</small><small class="end">视觉 '+(views.length-issues(i).length)+' / '+views.length+'</small></div></article>').join('');
+const items=[
+ ['原生首绘','first','ms'],['首帧就绪','ready','ms'],['随机定位 P50',r=>pct(r.seek,.50),'ms'],['随机定位 P95',r=>pct(r.seek,.95),'ms'],['双屏拖动 P95',r=>pct(r.drag,.95),'ms'],['双屏更新吞吐','hz','次/s'],['进程树 CPU','cpu','%',2],['工作集峰值','ws','MiB'],['私有提交峰值','commit','MiB'],['专用显存峰值','vram','MiB'],['进程数峰值','processes','',0],['解码与取帧总耗时','decode','ms'],['CPU 格式转换与传输准备','transfer','ms'],['Base64 画面传输量',r=>r.base64/1048576,'MiB',2],['D3D11 视频处理','direct','帧',0],['系统内存路径','staged','帧',0],['画面缓存命中','cache','次',0]];
+$('metrics').innerHTML='<thead><tr><th>指标</th>'+names.map((n,i)=>'<th>'+letters[i]+' · '+n+'</th>').join('')+'</tr></thead><tbody>'+items.map(([label,k,unit,d],j)=>{
+ const vals=rows.map(r=>typeof k==='string'?r[k]:k(r));
+ const best=(k==='hz'?Math.max:Math.min)(...vals.filter(v=>v>=0));
+ return '<tr><td>'+label+'</td>'+vals.map(v=>'<td class="'+(j<10&&best===v&&!flag?'good':'')+'">'+f(v,d)+(v>=0?' '+unit:'')+'</td>').join('')+'</tr>'
+}).join('')+'</tbody>';
+$('path').innerHTML=rows.map((r,i)=>'<div>'+letters[i]+' · '+safe(r.decoder||'无解码结果')+(r.fallback?' · '+safe(r.fallback):'')+(r.partial?' · 进程采样不完整':'')+'</div>').join('');
+let idx=Math.max(0,views.findIndex(x=>x.name==='dual')),which=2,split=50,diff=false,generation=0;
+function position(n){
+ split=Math.max(0,Math.min(n,100));$('view').setAttribute('aria-valuenow',Math.round(split));
+ $('compare').style.clipPath='inset(0 0 0 '+split+'%)';$('handle').style.left=split+'%';
+}
+async function display(){
+ const token=++generation,v=views[idx],m=v.scores[which],a=$('base'),b=$('compare');
+ $('cases').innerHTML=views.map((v,i)=>'<button data-i="'+i+'" class="'+(idx===i?'active ':'')+(v.scores[which].pass&&v.scores[which].marker!==false?'':'bad')+'">'+labels[v.name]+'</button>').join('');
+ $('ab').classList.toggle('active',which===1);$('ac').classList.toggle('active',which===2);
+ $('right').textContent=letters[which]+' · '+names[which];
+ a.src='data:image/jpeg;base64,'+images[idx][0];b.src='data:image/jpeg;base64,'+images[idx][which];
+ $('numbers').innerHTML='<span>全图 SSIM <strong>'+f(m.full?.ssim,4)+'</strong></span><span>重点区域 SSIM <strong>'+f(m.panel?.ssim,4)+'</strong></span><span>区域差异 <strong>'+f(m.panel?.diff,2)+'%</strong></span><span class="pill '+(m.pass?'pass':'warn')+'">'+(m.pass?'视觉筛查通过':'需人工复核')+'</span>';
+ $('caption').textContent=(m.marker===true?'屏号与帧码正确。':m.marker===false?'帧码错误，请核对内容。':'')+(diff?' 差异图按预览像素放大 4 倍，蓝框标出重点区域。':'');
+ $('diff').setAttribute('aria-pressed',diff);$('heat').hidden=!diff;$('handle').hidden=diff;
+ position(split);if(!diff||!m.roi)return;
+ await Promise.all([a.decode(),b.decode()]);if(token!==generation)return;
+ const c=$('heat').getContext('2d',{willReadFrequently:true});c.drawImage(a,0,0);
+ const left=c.getImageData(0,0,1440,900);c.drawImage(b,0,0);
+ const right=c.getImageData(0,0,1440,900);
+ for(let i=0;i<left.data.length;i++)if(i%4!==3)left.data[i]=4*Math.abs(left.data[i]-right.data[i]);
+ c.putImageData(left,0,0);c.strokeStyle='#4993ff';c.lineWidth=3;c.strokeRect(...m.roi)
+}
+$('cases').onclick=e=>{if(e.target.tagName==='BUTTON'){idx=+e.target.dataset.i;display()}};
+$('ab').onclick=()=>{which=1;display()};$('ac').onclick=()=>{which=2;display()};$('diff').onclick=()=>{diff=!diff;display()};
+const drag=e=>{const box=$('view').getBoundingClientRect();position((e.clientX-box.left)/box.width*100)};
+$('view').onpointerdown=e=>{$('view').setPointerCapture(e.pointerId);drag(e)};
+$('view').onpointermove=e=>{if($('view').hasPointerCapture(e.pointerId))drag(e)};
+$('view').onkeydown=e=>{if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();position(split+(e.key==='ArrowLeft'?-4:4))}};
+$('result').textContent=data.ok?'脚本和帧校验通过':'存在未通过项目';$('result').classList.add(data.ok?'pass':'fail');
+$('checks').innerHTML=rows.map((r,i)=>'<div class="'+(r.valid?'pass':'fail')+'">'+letters[i]+' · 状态 '+(r.check.length-r.mismatch.length)+' / '+r.check.length+' · 帧码 '+views.filter(x=>x.scores[i].marker===true).length+' / 7</div>').join('');
+$('errors').textContent=rows.flatMap((r,i)=>[r.error,...r.mismatch,...r.evidenceWarning].filter(Boolean).map(x=>letters[i]+' · '+x)).join('  ');
+$('log').textContent=rows.map((r,i)=>letters[i]+'     操作 | 预期 | 实际\n'+r.check.join('\n')).join('\n\n');
+$('foot').textContent='LifeOS 0.4.5 · 基线 '+data.base+' · 验证构建 '+data.build.slice(0,8)+' · 测试程序 '+f(data.exe/1048576,2)+' MiB · 仅本地数据';
+display();
+</script></body></html>

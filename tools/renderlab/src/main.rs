@@ -4,7 +4,7 @@ use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use serde_json::{json, Value};
 use std::{
     fs, io,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, Command},
     time::Instant,
 };
