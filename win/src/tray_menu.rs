@@ -594,6 +594,10 @@ pub unsafe fn tray_draw(raw: *const DrawItem) -> bool {
     true
 }
 
+pub fn is_active() -> bool {
+    !ACTIVE.get().is_invalid()
+}
+
 pub unsafe fn show(
     host: HWND,
     paused: bool,
@@ -602,7 +606,7 @@ pub unsafe fn show(
     toggle: &str,
     pause: &str,
 ) -> i32 {
-    if !ACTIVE.get().is_invalid() {
+    if is_active() {
         return 0;
     }
     let mut point = POINT::default();

@@ -204,6 +204,9 @@ pub struct AskState {
     pub chatListedMore: bool,
     pub chatLoaded: bool,
     pub chatNewer: bool,
+    // Resolve the inherited scope at the actual tail of a search result.
+    // An explicit user choice always wins over a late page.
+    pub restoreScopeAtTail: bool,
     pub chatBefore: i64,
     pub chatResume: i64,
     pub chatEditCid: i64,
@@ -259,6 +262,7 @@ impl Default for AskState {
             chatListedMore: false,
             chatLoaded: false,
             chatNewer: false,
+            restoreScopeAtTail: false,
             chatBefore: 0,
             chatResume: 0,
             chatEditCid: 0,
@@ -357,6 +361,9 @@ impl Model {
         };
         // Do not show usage from newer pages or from a failed branch parent.
         for t in rows[..end].iter().rev() {
+            if a.chatEdit != 0 && t.unsaved {
+                continue;
+            }
             if t.budget > 0 && (a.chatEdit == 0 || t.done) {
                 return Some(t);
             }
@@ -471,17 +478,28 @@ impl Model {
                 return;
             };
             let mid = branchParent(&rows[..i]);
-            if mid == 0 && self.ask.chatMore {
-                if !leaving && self.ask.chatLoad == 0 {
+            let unresolved = mid == 0 && self.ask.chatMore;
+            if unresolved && !leaving {
+                if self.ask.chatLoad == 0 {
                     self.chatFetch(self.ask.chatCid, 0, -1);
                 }
                 return;
             }
+            // On teardown the previous page cannot be fetched. The archive
+            // can locate the predecessor of a persisted edit atomically.
+            let before = if unresolved && rows[i].done && !rows[i].unsaved {
+                rows[i].mid
+            } else {
+                0
+            };
             if self.ask.chatEditCid == 0 {
                 self.ask.chatEditCid = self.nextChatKey();
             }
             cid = self.ask.chatEditCid;
             parent = format!(r#","parentCid":{},"parentMid":{mid}"#, self.ask.chatCid);
+            if before != 0 {
+                parent += &format!(r#","beforeMid":{before}"#);
+            }
         }
         let issued = self.nextChatKey();
         chatStore(
@@ -515,6 +533,7 @@ impl Model {
         a.chatImage = false;
         a.chatAttached = false;
         a.chatNewer = false;
+        a.restoreScopeAtTail = false;
         a.chatMore = false;
         a.chatScope = 0;
         a.chatScroll = 0;
@@ -558,6 +577,9 @@ impl Model {
             self.ask.chatState.clear();
         }
         let mut fields = format!(r#""request":{},"cid":{cid}"#, self.ask.chatLoad);
+        if direction != 0 && cid == self.ask.chatCid {
+            fields += &self.ask.chatParent;
+        }
         if direction < 0 {
             if let Some(t) = self.conversation().and_then(|rows| rows.first()) {
                 fields += &format!(",\"before\":{}", t.mid);
@@ -698,6 +720,11 @@ impl Model {
         let a = &mut self.ask;
         a.chatLoaded = true;
         a.chatCid = cid;
+        if let (Some(parent), Some(mid)) = (j["parentCid"].as_i64(), j["parentMid"].as_i64()) {
+            if parent > 0 && mid > 0 && parent != cid {
+                a.chatParent = format!(r#","parentCid":{parent},"parentMid":{mid}"#);
+            }
+        }
         a.chatLoadedDraft = j["draft"].str();
         a.chatDraft.clone_from(&a.chatLoadedDraft);
         if !typed.is_empty() || (!outside && !preedit.is_empty()) {
@@ -738,6 +765,8 @@ impl Model {
             let (scope, at, lane, text_only) = (t.scope, t.at, t.lane, t.textOnly);
             let a = &mut self.ask;
             a.chatScope = scope;
+            a.chatAttached = false;
+            a.chatNearbyText = false;
             if !a.chatNewer && scope == 1 && (self.first..=self.last).contains(&at) {
                 a.imageLane = lane;
                 a.imageAt = at;
@@ -825,6 +854,23 @@ impl Model {
         let older = j["before"].num(0) > 0;
         let newer = j["after"].num(0) > 0;
         let seek = self.ask.chatSeek;
+        // Returning straight to the latest page reloads the UI window. Keep
+        // an explicit choice local to this conversation across that reload.
+        let a = &self.ask;
+        let choice = (!older
+            && !newer
+            && seek == 0
+            && a.chatNewer
+            && a.chatCid == cid
+            && (!a.restoreScopeAtTail || a.chatAttached || a.chatImage))
+            .then_some((
+                a.chatScope,
+                a.chatAttached,
+                a.chatImage,
+                a.imageLane,
+                a.imageAt,
+                a.chatNearbyText,
+            ));
         if older || newer {
             if cid != self.ask.chatCid || self.turn().is_none() {
                 return;
@@ -878,10 +924,34 @@ impl Model {
         if seek != 0 && self.chatTurn(seek).is_none() && self.ask.chatMore && count > 0 {
             self.chatFetch(cid, seek, -1);
         }
+        if newer
+            && !self.ask.chatNewer
+            && std::mem::take(&mut self.ask.restoreScopeAtTail)
+            && !asking
+            && self.ask.chatEdit == 0
+            && !self.ask.chatAttached
+            && !self.ask.chatImage
+        {
+            self.restoreChatPin();
+        }
         if !older && !newer {
             if self.turn().is_some() {
                 self.ask.chatState = "done".into();
-                self.restoreChatPin();
+                self.ask.restoreScopeAtTail = self.ask.chatNewer;
+                if let Some(saved) = choice {
+                    let a = &mut self.ask;
+                    (
+                        a.chatScope,
+                        a.chatAttached,
+                        a.chatImage,
+                        a.imageLane,
+                        a.imageAt,
+                        a.chatNearbyText,
+                    ) = saved;
+                    a.restoreScopeAtTail = false;
+                } else {
+                    self.restoreChatPin();
+                }
             }
             let active = &j["active"];
             let id = active["id"].num(0);
@@ -892,7 +962,7 @@ impl Model {
                 let mut t = self.readChatRow(active, false, None);
                 t.started = ms();
                 if active["state"] == "confirm" && active["visualToken"].num(0) == 0 {
-                    if self.ask.chatDraft.is_empty() {
+                    if self.ask.chatDraft != t.q {
                         self.restoreAskInput(&t.q);
                     }
                     repaint();
@@ -992,6 +1062,11 @@ impl Model {
         if self.ask.chatDraft.is_empty() {
             if let Some(t) = self.turn() {
                 self.setDraft(t.questionText());
+            }
+        } else if let Some(t) = self.turn().filter(|t| t.awaitingConsent) {
+            let question = t.questionText();
+            if self.ask.chatDraft != question {
+                self.restoreAskInput(&question);
             }
         }
         for input in std::mem::take(&mut self.ask.chatPending) {
@@ -1128,6 +1203,7 @@ impl Model {
             a.chatEdit = 0;
             a.chatCid = std::mem::take(&mut a.chatEditCid);
             a.chatNewer = false;
+            a.restoreScopeAtTail = false;
             for row in rows {
                 row.follow = false;
             }
@@ -1224,6 +1300,9 @@ impl Model {
                 }
                 return;
             }
+            // advance() has persisted the previous answer to the child.
+            // Cancel/retry must now use this path, never the old parent.
+            self.ask.chatParent.clear();
             t = self.readChatRow(j, false, Some(&t));
             t.started = ms();
             // The active row is held locally until the snapshot is applied.
@@ -1681,6 +1760,7 @@ impl Model {
             "stop" => self.cancelAsk(),
             "local" => self.act("search", 0),
             "detach" => {
+                self.ask.restoreScopeAtTail = false;
                 if self.ask.chatAttached && self.ask.chatScope == 1 {
                     self.ask.chatScope = 0;
                 }
@@ -1928,6 +2008,7 @@ impl Model {
                     return;
                 }
                 self.ask.chatScope = itemIndex(op, 8).clamp(0, 3);
+                self.ask.restoreScopeAtTail = false;
             }
             "send" => self.sendAsk(false),
             "retry" if !self.asking() && mid.is_some() => {

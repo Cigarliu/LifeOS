@@ -57,6 +57,8 @@ jobs:
           if ($LASTEXITCODE) {exit 1}
           cargo test --release --locked --features acceptance --bin lifeos native_open_timeout -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
+          cargo test --release --locked --features acceptance --lib native_tray_uses_dpi_and_restores_gdi_state -- --nocapture
+          if ($LASTEXITCODE -or !(Test-Path target/tray.png)) {throw 'Native tray fixture missing'}
       - name: Check visual evidence
         run: |
           python -X utf8 qa/compare-parity.py --check-scenes target/parity

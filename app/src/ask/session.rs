@@ -85,7 +85,18 @@ pub(super) fn begin(v: &Value, ticket: u64, direct: bool) {
     }
     let mut state = json!({"state":"working","status":"准备回答"});
     for field in [
-        "id", "mid", "cid", "q", "issued", "lane", "at", "scope", "image", "textOnly",
+        "id",
+        "mid",
+        "cid",
+        "q",
+        "issued",
+        "lane",
+        "at",
+        "scope",
+        "image",
+        "textOnly",
+        "parentCid",
+        "parentMid",
     ] {
         state[field] = v[field].clone();
     }
@@ -296,6 +307,8 @@ pub(super) fn advance(s: &Search, v: &Value, item: Value, mut done: Option<Value
     push(state, "accepted", id.clone());
     if let Some(out) = done {
         push(state, "priorTurns", out);
+        state["parentCid"] = Value::Null;
+        state["parentMid"] = Value::Null;
         // A new queued prompt does not own the preceding request's receipt.
         for key in [
             "contextUsed",
@@ -354,6 +367,9 @@ pub(super) fn resume(request: &mut Value, ticket: u64) -> Option<Value> {
         return None;
     }
     request["cid"] = live.state["cid"].clone();
+    for key in ["parentCid", "parentMid"] {
+        request[key] = live.state[key].clone();
+    }
     Some(live.state.clone())
 }
 

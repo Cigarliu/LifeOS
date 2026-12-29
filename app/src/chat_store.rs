@@ -284,10 +284,16 @@ fn ensure_thread(db: &Db, v: &Value, cid: i64, issued: i64) -> Res<()> {
     // An existing thread's late save must never steal the foreground.
     // A draft typed while a branched answer is pending can create the new
     // thread before its first completed message.
-    if n(v, "parentMid") != 0 && db.one("SELECT 1 FROM chat_path WHERE cid=? LIMIT 1", &[cid])? == 0
+    let before = n(v, "beforeMid");
+    if (n(v, "parentMid") != 0 || before > 0)
+        && db.one("SELECT 1 FROM chat_path WHERE cid=? LIMIT 1", &[cid])? == 0
     {
         let parent = n(v, "parentCid");
-        let through = position(db, parent, n(v, "parentMid"))?;
+        let through = if before > 0 {
+            position(db, parent, before)? - 1
+        } else {
+            position(db, parent, n(v, "parentMid"))?
+        };
         db.exec("INSERT INTO chat_path(cid,seq,mid) SELECT ?,seq,mid FROM chat_path WHERE cid=? AND seq<=?", &[cid,parent,through])?;
     }
     Ok(())
@@ -620,21 +626,41 @@ fn load(db: &Db, v: &Value, out: &mut Value) -> Res<()> {
         }
         Ok(())
     })?;
+    // A branch can still be generating its first answer when the overlay
+    // reopens. Until the child is persisted, read only its inherited prefix.
+    // Keep the child's identity and draft, with no speculative database write.
     let count = db.one("SELECT max(seq) FROM chat_path WHERE cid=?", &[cid])?;
+    let parent = n(v, "parentCid");
+    let through = n(v, "parentMid");
+    let inherited = count == 0 && parent > 0 && parent != cid && through > 0;
+    let (source, count) = if inherited {
+        out["parentCid"] = json!(parent);
+        out["parentMid"] = json!(through);
+        (parent, position(db, parent, through)?)
+    } else {
+        (cid, count)
+    };
     let end = if n(v, "before") > 0 {
-        position(db, cid, n(v, "before"))? - 1
+        (position(db, source, n(v, "before"))? - 1).min(count)
     } else if n(v, "findMid") > 0 {
-        position(db, cid, n(v, "findMid"))?
+        position(db, source, n(v, "findMid"))?.min(count)
     } else {
         count
     };
     let start = if n(v, "after") > 0 {
-        position(db, cid, n(v, "after"))? + 1
+        position(db, source, n(v, "after"))? + 1
     } else {
         (end - TURNS as i64 + 1).max(1)
     };
     let end = end.min(start + TURNS as i64 - 1);
-    out["turns"] = Value::Array(read_turns(db, cid, start, end, true)?);
+    let mut turns = read_turns(db, source, start, end, true)?;
+    if inherited {
+        for turn in &mut turns {
+            turn["cid"] = json!(cid);
+            turn["follow"] = json!(false);
+        }
+    }
+    out["turns"] = Value::Array(turns);
     out["more"] = json!(start > 1);
     out["hasNewer"] = json!(end < count);
     Ok(())
@@ -841,6 +867,40 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+    #[test]
+    fn reopening_pending_branch_only_reads_the_inherited_prefix() {
+        let f = TestDb::new();
+        f.add(1, 10);
+        f.add(1, 11);
+        f.add(1, 12);
+        f.cmd(json!({"op":"follow","cid":1,"mid":10,"follow":true}));
+        let mut load = json!({"op":"load","cid":2,"parentCid":1,"parentMid":11});
+        let open = f.cmd(load.clone());
+        assert_eq!(open["cid"], 2);
+        assert_eq!(open["parentMid"], 11);
+        assert_eq!(open["turns"].as_array().unwrap().len(), 2);
+        assert_eq!(open["turns"][0]["follow"], false);
+        assert_eq!(open["turns"][1]["mid"], 11);
+        assert_eq!(open["hasNewer"], false);
+        assert_eq!(f.cmd(json!({"op":"load"}))["cid"], 1);
+        load["before"] = json!(11);
+        assert_eq!(f.cmd(load.clone())["turns"].as_array().unwrap().len(), 1);
+        load["before"] = json!(0);
+        load["after"] = json!(11);
+        assert_eq!(f.cmd(load.clone())["turns"], json!([]));
+        f.cmd(
+            json!({"op":"draft","cid":2,"parentCid":1,"parentMid":11,"issued":13,"draft":"edit"}),
+        );
+        f.add(2, 14);
+        let saved = f.cmd(load);
+        assert!(saved["parentMid"].is_null());
+        assert_eq!(saved["turns"][0]["mid"], 14);
+        f.cmd(json!({"op":"draft","cid":3,"parentCid":1,"beforeMid":11,"issued":15,"draft":"earliest"}));
+        let reopened = f.cmd(json!({"op":"load","cid":3}));
+        assert_eq!(reopened["draft"], "earliest");
+        assert_eq!(reopened["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(reopened["turns"][0]["mid"], 10);
     }
     #[test]
     fn fork_preserves_ancestors_but_never_siblings() {

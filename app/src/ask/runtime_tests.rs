@@ -141,6 +141,24 @@ fn local_compaction_keeps_latest_and_does_not_call_a_summary_model() {
 }
 
 #[test]
+fn resuming_a_live_fork_keeps_parent_only_for_its_own_request() {
+    let _guard = CONSENT_TEST.lock().unwrap();
+    let msg = json!({"id":4,"mid":4,"cid":3,"q":"重写","parentCid":1,"parentMid":2});
+    session::begin(&msg, 44, true);
+    let mut other = json!({"op":"load","cid":7});
+    assert!(session::resume(&mut other, 44).is_none());
+    assert!(other["parentCid"].is_null());
+    let mut load = json!({"op":"load"});
+    assert!(session::resume(&mut load, 43).is_none());
+    assert!(load["parentCid"].is_null());
+    assert!(session::resume(&mut load, 44).is_some());
+    assert_eq!(load["cid"], 3);
+    assert_eq!(load["parentCid"], 1);
+    assert_eq!(load["parentMid"], 2);
+    session::reset();
+}
+
+#[test]
 fn parallel_progress_keeps_visual_challenge_until_the_matching_decision() {
     let _permit = CONSENT_TEST.lock().unwrap();
     let mut req = json!({"op":"load","cid":150});

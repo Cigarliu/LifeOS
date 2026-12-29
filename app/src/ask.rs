@@ -841,22 +841,33 @@ pub fn with_archive<T>(action: impl FnOnce() -> T) -> T {
 // The serial archive worker knows which thread it actually chose (including
 // an in-flight session). Never look up "latest" again when the draft arrives.
 fn store_record(path: &std::path::Path, request: &mut Value) -> Res<Value> {
-    static RESTORE: Mutex<Option<(PathBuf, i64, i64)>> = Mutex::new(None);
+    struct Restore {
+        path: PathBuf,
+        ticket: i64,
+        cid: i64,
+        parent: Option<(i64, i64)>,
+    }
+    static RESTORE: Mutex<Option<Restore>> = Mutex::new(None);
     let op = request["op"].as_str().unwrap_or("");
     if op == "draft" && !request["restoreRequest"].is_null() {
         let ticket = request["restoreRequest"].as_i64().ok_or("无效的读取编号")?;
         let mut restore = RESTORE.lock().unwrap_or_else(|e| e.into_inner());
-        let (_, _, target) = restore
+        let target = restore
             .as_ref()
-            .filter(|(file, key, _)| file == path && *key == ticket && ticket > 0)
+            .filter(|r| r.path == path && r.ticket == ticket && ticket > 0)
             .ok_or("对话已经切换")?;
         let issued = request["issued"]
             .as_i64()
             .filter(|i| *i > 0)
             .ok_or("无效的草稿编号")?;
-        let cid = if *target > 0 { *target } else { issued };
+        let cid = if target.cid > 0 { target.cid } else { issued };
         let input = json!({"q":request["draft"],"inputId":issued});
-        crate::chat_store::return_pending(path, &json!({"cid":cid}), &[input])?;
+        let mut branch = json!({"cid":cid});
+        if let Some((source, through)) = target.parent {
+            branch["parentCid"] = json!(source);
+            branch["parentMid"] = json!(through);
+        }
+        crate::chat_store::return_pending(path, &branch, &[input])?;
         *restore = None;
         return Ok(json!({"op":"draft","cid":cid}));
     }
@@ -870,16 +881,26 @@ fn store_record(path: &std::path::Path, request: &mut Value) -> Res<Value> {
             .or_else(|| crate::chat_store::latest_thread(path).ok())
             .unwrap_or_default();
         let ticket = request["request"].as_i64().unwrap_or_default();
-        *RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.to_owned(), ticket, cid));
+        let parent = reply
+            .as_ref()
+            .ok()
+            .and_then(|v| Some((v["parentCid"].as_i64()?, v["parentMid"].as_i64()?)));
+        *RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Restore {
+            path: path.to_owned(),
+            ticket,
+            cid,
+            parent,
+        });
         if reply.is_err() && cid > 0 {
             request["cid"] = json!(cid); // Keep a retry on the same conversation.
         }
     } else if matches!(op, "delete" | "clear") && reply.is_ok() {
         let mut restore = RESTORE.lock().unwrap_or_else(|e| e.into_inner());
-        if restore
-            .as_ref()
-            .is_some_and(|(_, _, cid)| op == "clear" || request["cid"] == *cid)
-        {
+        if restore.as_ref().is_some_and(|r| {
+            op == "clear"
+                || request["cid"] == r.cid
+                || r.parent.is_some_and(|(cid, _)| request["cid"] == cid)
+        }) {
             *restore = None;
         }
     }
@@ -1361,6 +1382,24 @@ mod tests {
             send(json!({"op":"load","cid":202}))["draft"],
             "另一段\n继续"
         );
+        crate::chat_store::append(
+            &f.0.path,
+            &json!({"cid":404,"mid":9,"issued":9,"q":"分支来源","scope":"all","lane":0}),
+            &json!({"state":"done","text":"原始答案"}),
+        )
+        .unwrap();
+        session::begin(
+            &json!({"cid":505,"id":10,"q":"重写","parentCid":404,"parentMid":9}),
+            303,
+            true,
+        );
+        let live = send(json!({"op":"load","request":6}));
+        assert_eq!(live["turns"][0]["mid"], 9);
+        session::reset();
+        assert_eq!(send(draft(6))["cid"], 505);
+        let persisted = send(json!({"op":"load","cid":505}));
+        assert_eq!(persisted["draft"], "继续");
+        assert_eq!(persisted["turns"][0]["mid"], 9);
         f.close();
     }
     #[test]

@@ -25,6 +25,8 @@ use windows::{
 };
 mod ask;
 mod ask_paint;
+#[cfg(test)]
+mod ask_regression;
 mod config;
 mod config_paint;
 mod diagnosis;

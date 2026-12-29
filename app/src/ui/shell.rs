@@ -732,6 +732,30 @@ impl Ui {
             }
         }
     }
+    unsafe fn dispatchHotkey(&mut self, action: i32, tray: bool, now: u64, stamp: u32) {
+        if !(0..=1).contains(&action) || self.locked || (self.dialogOpen && !tray) {
+            return;
+        }
+        if !tray && self.listening >= 0 && self.open && self.entered {
+            self.changeKey(self.listening, self.bindings.key[action as usize]);
+            return;
+        }
+        if !self.gate.accept(action as u32, now, stamp) {
+            return;
+        }
+        if tray {
+            let _ = EndMenu();
+        }
+        if action == 1 && !self.welcoming {
+            self.notify(r#"{"cmd":"pause"}"#)
+        } else if self.open {
+            self.dismiss(0, true)
+        } else if tray {
+            let _ = PostMessageW(Some(self.host), SHOW, WPARAM(0), LPARAM(0));
+        } else {
+            self.launch()
+        }
+    }
     fn menu(&mut self) {
         let status = if self.lab != 0 {
             "双屏对比中"
@@ -748,6 +772,13 @@ impl Ui {
         };
         if self.dialogOpen || self.locked {
             return;
+        }
+        // The tray runs a nested modal loop with rendering suspended.
+        // Mask the key before entering it, not on the next animation tick.
+        if self.open && (self.model.sheet == "model" || self.model.cfg.provider.showKey) {
+            self.model.cfg.provider.showKey = false;
+            repaint();
+            self.render();
         }
         self.dialogOpen = true;
         self.modal = Some(Modal::Menu(
@@ -850,7 +881,10 @@ impl Ui {
     pub unsafe fn handle(&mut self, w: HWND, msg: u32, a: WPARAM, b: LPARAM) -> LRESULT {
         if msg == WM_KILLFOCUS
             && self.open
-            && (self.dialogOpen || !self.entered || self.changingArchive)
+            && (self.dialogOpen
+                || !self.entered
+                || self.changingArchive
+                || self.surface.chain.is_none())
         {
             self.model.cfg.provider.showKey = false;
             self.model.composition.clear();
@@ -997,26 +1031,12 @@ impl Ui {
                 } else {
                     self.bindings.lookup(a, b)
                 };
-                if action < 0 || self.locked || self.dialogOpen {
-                    return LRESULT(0);
-                }
-                if self.listening >= 0 && self.open && self.entered {
-                    self.changeKey(self.listening, self.bindings.key[action as usize]);
-                    return LRESULT(0);
-                }
-                if !self
-                    .gate
-                    .accept(action as u32, ticks(), GetMessageTime() as u32)
-                {
-                    return LRESULT(0);
-                }
-                if action == 1 && !self.welcoming {
-                    self.notify(r#"{"cmd":"pause"}"#)
-                } else if self.open {
-                    self.dismiss(0, true)
-                } else {
-                    self.launch()
-                }
+                self.dispatchHotkey(
+                    action,
+                    tray_menu::is_active(),
+                    ticks(),
+                    GetMessageTime() as u32,
+                );
             }
             SHOW => self.launch(),
             WM_DISPLAYCHANGE => {
@@ -1312,8 +1332,17 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, a: WPARAM, b: LPARAM) -> LRESU
             WM_DRAWITEM if tray_menu::tray_draw(b.0 as _) => return LRESULT(1),
             _ => (),
         }
-        if let Some(out) = access(|ui| ui.handle(w, msg, a, b)) {
+        let mut dispatched = false;
+        if let Some(out) = access(|ui| {
+            dispatched = true;
+            ui.handle(w, msg, a, b)
+        }) {
             return out;
+        }
+        if dispatched {
+            // A failed dispatch has already run fault recovery. Never replay a
+            // partially executed action as though it were a reentrant event.
+            return LRESULT(0);
         }
         if matches!(
             msg,
@@ -1456,5 +1485,26 @@ pub(crate) unsafe fn shell(
         result
     } else {
         2
+    }
+}
+
+#[test]
+fn pause_hotkey_respects_modal_owner_lock_and_repeat_guard() {
+    thread_local! {static CALLS: Cell<u32> = const {Cell::new(0)};}
+    let mut ui = Ui::default();
+    ui.dialogOpen = true;
+    ui.receive = Some(|payload| {
+        assert_eq!(payload["cmd"], "pause");
+        CALLS.set(CALLS.get() + 1);
+    });
+    unsafe {
+        ui.dispatchHotkey(1, false, 500, 500);
+        ui.locked = true;
+        ui.dispatchHotkey(1, true, 1000, 1000);
+        assert_eq!(CALLS.get(), 0);
+        ui.locked = false;
+        ui.dispatchHotkey(1, true, 1500, 1500);
+        ui.dispatchHotkey(1, true, 1560, 1560);
+        assert_eq!(CALLS.get(), 1);
     }
 }
