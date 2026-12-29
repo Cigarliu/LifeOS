@@ -80,10 +80,16 @@ static void qaStep(){
         act("screens");snap("screens");act("esc");
         act("diag");
         {
-            auto base=model.diagnostics;
-            model.diagnostics+=L"本段平均 CPU    4.013%\n后台 CPU    近 10 / 60 秒 1.25% / 2.03% · 秒样本 P95 4.80% · 本段峰值 8.10% · OCR 延后 3 次\n本地识别    屏 2 · 全屏 799 ms · 全屏 142 / 增量 201 / 复用 21\n采集    C · DXGI Desktop Duplication · 2 屏 · 2 秒\n屏幕 1    1920 × 1080 · HW MFT / HEVC Encoder / D3D11 NV12 / Q82 / GOP30\n屏幕 2    1920 × 1080 · HW MFT / HEVC Encoder / D3D11 NV12 / Q82 / GOP30\n";
+            auto base=model.diagnostics;auto backend=model.backend;
+            model.backend=3;
+            // Dedicated layout data, not measurements of this test host.
+            model.diagnostics=L"本段平均 CPU    2.125%\n后台 CPU    近 10 / 60 秒 1.25% / 2.03% · 秒样本 P95 4.80% · 本段峰值 8.10% · OCR 延后 3 次\n"
+                L"工作集 / 显存峰值    125.8 MiB / 64.0 MiB\n本地识别    屏 2 · 全屏 640 ms · 线程 CPU 540 ms · 全屏 142 / 增量 201 / 复用 21\n"
+                L"采集    C · DXGI Desktop Duplication · 2 屏 · 2 秒\n屏幕 1    1920 × 1080 · HW MFT / HEVC Encoder / D3D11 NV12 / Q82 / GOP30\n"
+                L"屏幕 2    1920 × 1080 · HW MFT / HEVC Encoder / D3D11 NV12 / Q82 / GOP30\n编码格式    HEVC · CQ 82\n提交 / 复用    36 / 34 帧\n"
+                L"回溯呼出    首绘 35 ms · 就绪 302 ms\n历史库    1.2 GiB · 3481 帧\n数据    本地 DPAPI · 7 天 / 2 GiB\n系统    Windows 26100 · x64\n版本    界面测试数据\n";
             snap("diag");ensure(model.scrollMax>0,"scrollable diagnostics");
-            model.scroll=model.scrollMax;snap("diag-bottom");model.diagnostics=base;
+            model.scroll=model.scrollMax;snap("diag-bottom");model.diagnostics=base;model.backend=backend;
         }
         act("esc");act("privacy");snap("privacy");act("esc");
         act("prefs");snap("settings");act("backend");snap("picker");act("select",0);

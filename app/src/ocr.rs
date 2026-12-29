@@ -253,6 +253,98 @@ impl<'a> Frame<'a> {
         }
         (hashes, dirty)
     }
+    // A CTC boundary can cross the first glyph, especially at low DPI.
+    // Snap only high-contrast, horizontal CJK rows where the source pixels
+    // independently separate every scalar and agree with the model order.
+    // There is no extra readback, recognition pass or saved pixel data.
+    fn refine_gaps(&self, r: Rect, text: &str, chars: &mut [[u16; 4]]) {
+        let (w, h) = (r.r - r.l, r.b - r.t);
+        if chars.len() < 2
+            || !(8..=100).contains(&h)
+            || w > 4096
+            || w < h
+            || !text.chars().all(|c| {
+                matches!(
+                    c,
+                    '一'
+                        ..='鿿'
+                            | '。'
+                            | '、'
+                            | '，'
+                            | '！'
+                            | '？'
+                            | '：'
+                            | '；'
+                            | ','
+                            | '.'
+                            | '!'
+                            | ':'
+                            | ';'
+                            | '?'
+                )
+            })
+            || !chars
+                .windows(2)
+                .all(|p| p[0][2] == p[1][0] && p[0][1] == p[1][1] && p[0][3] == p[1][3])
+        {
+            return;
+        }
+        let mut columns = vec![(255u8, 0u8); w];
+        for row in self.rows(r) {
+            for ((lo, hi), px) in columns.iter_mut().zip(row.chunks_exact(4)) {
+                let v = ((u16::from(px[0]) + 2 * u16::from(px[1]) + u16::from(px[2])) / 4) as u8;
+                *lo = (*lo).min(v);
+                *hi = (*hi).max(v);
+            }
+        }
+        let contrast = columns.iter().map(|&(lo, hi)| hi - lo).max().unwrap_or(0);
+        if contrast < 96 {
+            return;
+        }
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(chars.len());
+        for (i, (lo, hi)) in columns.into_iter().enumerate() {
+            if (hi - lo) < 64 {
+                continue;
+            }
+            let x = r.l + i;
+            if let Some(pair) = spans.last_mut().filter(|p| p.1 == x) {
+                pair.1 += 1;
+            } else if spans.len() < chars.len() {
+                spans.push((x, x + 1));
+            } else {
+                return;
+            }
+        }
+        if spans.len() != chars.len() {
+            return;
+        }
+        let scale = |x: usize| ((x * 10000 + self.all.r / 2) / self.all.r) as u16;
+        for (c, (&(left, right), b)) in text.chars().zip(spans.iter().zip(chars.iter())) {
+            // Punctuation can sit at one side of a wide CTC cell.
+            // Compare centers so its trailing space does not count as ink.
+            let drift = (usize::from(scale(left)) + usize::from(scale(right)))
+                .abs_diff(usize::from(b[0]) + usize::from(b[2]));
+            if drift * self.all.r > h * 15_000
+                || scale(left) >= scale(right)
+                || (('一'..='鿿').contains(&c)
+                    && ((right - left) * 3 < h || (right - left) * 2 > 3 * h))
+            {
+                return;
+            }
+        }
+        for (i, b) in chars.iter_mut().enumerate() {
+            b[0] = scale(if i == 0 {
+                spans[0].0
+            } else {
+                (spans[i - 1].1 + spans[i].0) / 2
+            });
+            b[2] = scale(if i + 1 == spans.len() {
+                spans[i].1
+            } else {
+                (spans[i].1 + spans[i + 1].0) / 2
+            });
+        }
+    }
     fn read(&self, engine: &mut Session, roi: Rect) -> Res<Vec<Line>> {
         let mut data = Vec::with_capacity(roi.area() * 3);
         for row in self.rows(roi) {
@@ -291,6 +383,7 @@ impl<'a> Frame<'a> {
                 if chars.len() != line.chars.len() || chars.len() != text.chars().count() {
                     chars.clear();
                 }
+                self.refine_gaps(r, &text, &mut chars);
                 Some(Line {
                     rect: r,
                     chars,
@@ -527,6 +620,33 @@ pub fn verify(gray: &[u8], expected: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn align_only_when_pixels_confirm_character_boundaries() {
+        let mut pixels = vec![255; 32 * 16 * 4];
+        let mut boxes = [[0, 0, 5400, 10000], [5400, 0, 10000, 10000]];
+        let original = boxes;
+        let align = |pixels: &[u8], s: &str, boxes: &mut [[u16; 4]]| {
+            let f = Frame::new((32, 16), pixels).unwrap();
+            f.refine_gaps(f.all, s, boxes);
+        };
+        align(&pixels, "中文", &mut boxes);
+        assert_eq!(boxes, original);
+        for row in pixels.chunks_exact_mut(32 * 4).take(12).skip(3) {
+            row[4..4 * 12].fill(0);
+            row[4 * 16..4 * 29].fill(0);
+        }
+        align(&pixels, "Aa", &mut boxes);
+        assert_eq!(boxes, original);
+        align(&pixels, "中文", &mut boxes);
+        assert_eq!(boxes[0][2], 4375);
+        assert_eq!(boxes[0][2], boxes[1][0]);
+        let mut tight = original;
+        for row in pixels.chunks_exact_mut(32 * 4).take(12).skip(3) {
+            row[4 * 12..4 * 16].fill(0);
+        }
+        align(&pixels, "中文", &mut tight);
+        assert_eq!(tight, original);
+    }
     #[test]
     fn hash_covers_last_pixel_and_ignores_alpha() {
         let mut data = vec![0; 49 * 49 * 4];

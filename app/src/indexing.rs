@@ -632,8 +632,8 @@ mod tests {
         };
         assert_eq!(find("验收报告"), 1);
         assert_eq!(find("卫通链路"), 2);
-        // The fixture places the four characters around (223, 92) to
-        // (283, 112) on a 512 x 384 desktop. The second display omits them.
+        // The fixture places the four characters around (213, 92) to
+        // (278, 112) on a 512 x 384 desktop. The second display omits them.
         let hits = |q| {
             db.find(q, "", &serde_json::Value::Null, "", || false)
                 .unwrap()
@@ -643,7 +643,10 @@ mod tests {
         assert_eq!(marks.len(), 1);
         let [lane, x, y, r, b] = marks[0];
         assert_eq!(lane, 0);
-        assert!((3700..5000).contains(&x) && (5000..6200).contains(&r));
+        assert!(
+            (4140..4195).contains(&x) && (5400..5455).contains(&r),
+            "keyword bounds {x}..{r}"
+        );
         assert!((2000..2700).contains(&y) && (2700..3350).contains(&b));
         assert!((700..1800).contains(&(r - x)));
         let suffix = hits("报告");

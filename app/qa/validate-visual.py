@@ -97,6 +97,15 @@ def main(root):
                        "scroll": (321, 409, 371, 444)}[name]
                 count = sum(1 for r,g,b in image.crop(box).getdata() if r>180 and r>b+45 and g>b+20)
                 entry["keywordPixels"]=count
+                # In this image the first glyph begins near x646, the last
+                # finishes near x756, and the comma starts near x762.
+                if name=="highlight-open":
+                    xs=[x for x in range(620,795) for y in range(240,286)
+                        if (lambda r,g,b:r>180 and r>b+45 and g>b+20)(*image.getpixel((x,y)))]
+                    if not xs or not (638<=min(xs)<=646 and 756<=max(xs)<=762):
+                        local.append("keyword border cuts a glyph or includes adjacent punctuation")
+                    else:
+                        entry["horizontalBounds"]=[min(xs),max(xs)]
                 if count < (130 if name=="highlight-open" else 16):
                     local.append(f"missing OCR highlight in {box}")
             if name == "settings":
