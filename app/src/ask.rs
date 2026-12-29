@@ -875,6 +875,10 @@ fn dispatch(
                         Ok(out)
                     })
                     .transpose()?;
+                if done.is_some() {
+                    eyes.next_question()?;
+                    s.discovery.next_question(text);
+                }
                 session::advance(s, v, next, done).map(Some)
             })?;
             if let Some(update) = next {
@@ -1041,8 +1045,14 @@ pub fn launch(
                         out["unsaved"] = json!(true);
                     }
                 }
-                if !unsent.is_empty(){
-                    let _=crate::chat_store::return_pending(&path,&v,&unsent);
+                // An already consumed follow-up can still fail after the overlay
+                // has been hidden. Keep that text without inventing an answer.
+                let recover=session::recover(&v,&out,&unsent);
+                if !recover.is_empty(){
+                    if crate::chat_store::return_pending(&path,&v,&recover).is_err(){
+                        out["unsaved"]=json!(true);
+                    }
+                    if recover.len()>unsent.len(){ out["recover"]=json!(true); }
                 }
                 for item in unsent {
                     post(json!({"type":"askRejected","q":item["q"],"inputId":item["inputId"],"id":id}));

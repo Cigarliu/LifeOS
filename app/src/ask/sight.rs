@@ -79,6 +79,7 @@ struct Batch {
 struct Ledger {
     queued: Vec<Batch>,
     sent: Vec<Value>,
+    previous: usize,
     bytes: usize,
     tokens: usize,
 }
@@ -86,9 +87,9 @@ pub(super) struct Session {
     s: Search,
     origin: String,
     access: Arc<AtomicU8>,
-    serial: u64,
+    initial: u8,
     transmitting: std::sync::atomic::AtomicBool,
-    prompt: Mutex<Option<String>>,
+    prompt: Mutex<Option<(u64, String)>>,
     quality: String,
     focus: Option<(i64, i64)>,
     lock: tokio::sync::Mutex<()>,
@@ -137,7 +138,7 @@ impl Eyes {
         Self(Arc::new(Session {
             s: s.clone(),
             origin: ep.origin.clone(),
-            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+            initial: state,
             transmitting: Default::default(),
             access: Arc::new(AtomicU8::new(state)),
             prompt: Mutex::new(None),
@@ -177,8 +178,8 @@ impl Eyes {
         }
     }
     pub(super) fn question(&self) -> Option<Value> {
-        let text = self.prompt.lock().ok()?.take()?;
-        Some(json!({"state":"confirm","visualToken":self.serial,"text":text}))
+        let (serial, text) = self.prompt.lock().ok()?.take()?;
+        Some(json!({"state":"confirm","visualToken":serial,"text":text}))
     }
     async fn permission(&self, first: &Value, ctx: &HostContext) -> Res<()> {
         if self.access.load(Ordering::Acquire) == ASK {
@@ -194,13 +195,14 @@ impl Eyes {
                 ""
             };
             let question=format!("模型想查看{} {} 的画面。允许后，本轮可向 {} 发送{}范围内最多 6 张历史画面或局部。{}\n{} 至 {}",if m==0{"主屏"}else{"副屏"},Local::label(t),self.origin,screens,warning,Local::label(self.s.scope.from),Local::label(self.s.scope.until-1));
+            let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
             self.access.store(PENDING, Ordering::Release);
             *APPROVAL.lock().map_err(|_| "确认不可用")? = Some(Pending {
-                serial: self.serial,
+                serial,
                 revision: self.s.ticket,
                 access: Arc::downgrade(&self.access),
             });
-            *self.prompt.lock().map_err(|_| "确认不可用")? = Some(question);
+            *self.prompt.lock().map_err(|_| "确认不可用")? = Some((serial, question));
         }
         while self.access.load(Ordering::Acquire) == PENDING {
             if self.s.expired() || ctx.cancel.is_cancelled() {
@@ -211,6 +213,19 @@ impl Eyes {
         if self.access.load(Ordering::Acquire) != ALLOWED {
             return Err("本轮未授权图片，请仅使用已有文字，不再请求图片。".into());
         }
+        Ok(())
+    }
+    // Called while the next provider request is gated. Scope and resource
+    // limits are shared, but receipts and one-time permissions never are.
+    pub(super) fn next_question(&self) -> Res<()> {
+        let mut ledger = self.ledger.lock().map_err(|_| "核对画面失败")?;
+        if !ledger.queued.is_empty() || self.access.load(Ordering::Acquire) == PENDING {
+            return Err("上一条的画面请求尚未结束".into());
+        }
+        ledger.previous += ledger.sent.len();
+        ledger.sent.clear();
+        self.access.store(self.initial, Ordering::Release);
+        self.transmitting.store(false, Ordering::Release);
         Ok(())
     }
     pub(super) fn receipts(&self) -> Res<Value> {
@@ -458,7 +473,7 @@ impl Inspect {
                 .iter()
                 .flat_map(|batch| batch.photos.iter().map(|p| &p.0));
             if queued.clone().count() + ids.len() > 3
-                || l.sent.len() + queued.clone().count() + ids.len() > MAX_VIEWS
+                || l.previous + l.sent.len() + queued.clone().count() + ids.len() > MAX_VIEWS
                 || l.tokens + cost > eyes.budget
             {
                 return Err("本轮图像配额不足，减少数量或清晰度，或根据已有证据回答。".into());
@@ -603,5 +618,18 @@ impl Eyes {
         }
         self.ledger.lock().map_err(|_| fail)?.sent.extend(sent);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Eyes {
+    pub(super) fn verify_one_shot_rotation(&self) {
+        assert_eq!(self.initial, ASK);
+        self.access.store(ALLOWED, Ordering::Release);
+        self.ledger.lock().unwrap().sent.push(json!({"id":1}));
+        self.next_question().unwrap();
+        assert_eq!(self.access.load(Ordering::Acquire), ASK);
+        assert_eq!(self.ledger.lock().unwrap().previous, 1);
+        assert_eq!(self.receipts().unwrap(), json!([]));
     }
 }

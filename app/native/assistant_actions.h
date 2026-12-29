@@ -161,6 +161,11 @@ void Model::readAsk(const Json& j){
     t->awaitingConsent=state=="confirm"&&!j["visualToken"].num();
     t->remeasure=true;
     if(j["q"].ptr&&!j["q"].str().empty())t->q=wide(j["q"].str());
+    if(j["recover"].boolean()){
+        restoreAskInput(t->q);
+        for(const auto& input:t->supplements)restoreAskInput(input.q);
+        tell(L"未完成的问题已放回输入框");
+    }
     t->visualToken=state=="confirm"?std::max<int64_t>(0,j["visualToken"].num()):0;
     if(state=="setup"){
         if(chatDraft.empty())setDraft(t->q);

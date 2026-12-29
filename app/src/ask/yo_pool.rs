@@ -11,6 +11,7 @@ static PARKED: Mutex<Option<Slot>> = Mutex::new(None);
 pub(super) struct Slot {
     pub agent: Agent,
     pub provider: Transport,
+    pub focus: yo_context::Focus,
     id: u64,
     key: Value,
     generation: u64,
@@ -23,13 +24,15 @@ pub(super) fn acquire(key: Value, cfg: ModelConfig) -> Slot {
             return old;
         }
     }
-    let provider = Transport::default();
-    let mut agent = Agent::from_provider(provider.clone(), cfg).with_turn_hook(yo_context::Focus);
+    let focus = yo_context::Focus::default();
+    let provider = focus.transport.clone();
+    let mut agent = Agent::from_provider(provider.clone(), cfg).with_turn_hook(focus.clone());
     agent.set_follow_up_mode(QueueMode::OneAtATime);
     agent.set_steering_mode(QueueMode::OneAtATime);
     Slot {
         agent,
         provider,
+        focus,
         id: ID.fetch_add(1, Ordering::Relaxed),
         key,
         generation,

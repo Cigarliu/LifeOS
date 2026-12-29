@@ -6,14 +6,19 @@ use super::*;
 #[derive(Clone, Default)]
 pub(super) struct Notebook {
     turn: Arc<Mutex<Value>>,
+    latest: Arc<Mutex<String>>,
 }
 impl Notebook {
+    pub fn question(&self, text: &str) {
+        if let Ok(mut value) = self.latest.lock() {
+            text.clone_into(&mut value)
+        }
+    }
     pub fn take(&self) -> Value {
         self.turn.lock().map(|mut v| v.take()).unwrap_or_default()
     }
 }
 struct Conversation {
-    latest: String,
     notebook: Notebook,
     index: Vec<Value>,
     reads: AtomicU64,
@@ -44,8 +49,8 @@ pub(super) fn mount(
                 "answer":cut(&pair.answer,400),"focus":focus,
                 "moments":row["refs"].as_array().into_iter().flatten().filter_map(|r|s.location(r).ok().map(|(m,t)|json!({"at":t,"screen":m+1}))).take(3).collect::<Vec<_>>()})
         }).collect();
+    s.discovery.notebook.question(&string(v, "q"));
     tools.push(Box::new(Conversation {
-        latest: string(v, "q"),
         index,
         reads: AtomicU64::new(0),
         notebook: s.discovery.notebook.clone(),
@@ -103,7 +108,12 @@ impl HostTool for Conversation {
                 "goal" | "constraint" | "correction" | "pending"
             ) || quote.is_empty()
                 || quote.chars().count() > 120
-                || !self.latest.contains(&quote)
+                || !self
+                    .notebook
+                    .latest
+                    .lock()
+                    .map_err(|_| invalid())?
+                    .contains(&quote)
             {
                 return Err(invalid());
             }

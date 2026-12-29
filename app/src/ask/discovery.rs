@@ -32,6 +32,12 @@ impl Access {
     pub(super) fn calls(&self) -> u64 {
         (self.sources as u64 / 2 + 2).clamp(6, 14)
     }
+    pub(super) fn next_question(&self, q: &str) {
+        self.notebook.question(q);
+        if let Ok(mut pending) = self.pending.lock() {
+            *pending = None;
+        }
+    }
     pub(super) fn proposal(&self) -> Option<String> {
         self.pending.lock().ok()?.clone()
     }

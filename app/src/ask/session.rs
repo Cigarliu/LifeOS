@@ -292,3 +292,15 @@ pub(super) fn resume(request: &mut Value, ticket: u64) -> Option<Value> {
     request["cid"] = live.state["cid"].clone();
     Some(live.state.clone())
 }
+
+pub(super) fn recover(v: &Value, out: &Value, unsent: &[Value]) -> Vec<Value> {
+    let mut inputs = vec![];
+    if (out["state"] == "error" || out["unsaved"] == true)
+        && v["accepted"].as_array().is_some_and(|v| !v.is_empty())
+    {
+        inputs.push(json!({"inputId":v["mid"],"q":v["q"]}));
+        inputs.extend(v["supplements"].as_array().into_iter().flatten().cloned());
+    }
+    inputs.extend_from_slice(unsent);
+    inputs
+}

@@ -243,6 +243,7 @@ async fn agent_run(
         (if ep.tools { 2800 } else { 256 }).min(context.max_context_tokens / 2);
     let metrics = yo_context::Metrics::default();
     let before = yoagent::context::total_tokens(&prior);
+    let mut cleanup = yo_context::ClearOnFailure(ep.summarize && v["cid"].is_number());
     let prior = yo_context::compact(v, &ep, &cfg, prior, &context);
     metrics.mark(&prior, before, context.system_prompt_tokens);
     let progress = |mut msg: Value| {
@@ -272,6 +273,8 @@ async fn agent_run(
     ]);
     let mut slot = yo_pool::acquire(key, cfg);
     let _instance = slot.identity();
+    let acknowledged = slot.focus.begin();
+    let mut injected = Vec::new();
     slot.provider.bind(Some(eyes.clone()));
     let mut agent = slot
         .agent
@@ -348,7 +351,13 @@ async fn agent_run(
                             used:metrics.used.load(Ordering::Relaxed),compacted:metrics.compressed.load(Ordering::Relaxed)
                         });
                         if previous.is_some(){view=StreamView::default();truncated=false;}
-                        boundary(timestamp,text,previous)?;
+                        if let Some(i)=injected.iter().position(|id|*id==timestamp){
+                            injected.remove(i);
+                            if let Err(e)=boundary(timestamp,text,previous){
+                                slot.provider.bind(None); agent.abort(); return Err(e)
+                            }
+                            acknowledged.send_modify(|n|*n+=1);
+                        }
                     }
                 }
                 Some(AgentEvent::MessageEnd{message:AgentMessage::Llm(Message::Assistant{content,stop_reason,usage,..})})=>{
@@ -370,7 +379,9 @@ async fn agent_run(
             },
             _=timer.tick()=>{
                 for next in session::drain(v,s.ticket){
-                    let msg=AgentMessage::Llm(Message::user(string(&next,"q")).with_timestamp(next["inputId"].as_u64().unwrap()));
+                    let id=next["inputId"].as_u64().unwrap();
+                    injected.push(id);
+                    let msg=AgentMessage::Llm(Message::user(string(&next,"q")).with_timestamp(id));
                     if next["mode"]=="follow"{agent.follow_up(msg)}else{agent.steer(msg)}
                 }
                 if let Some(question) = eyes.question() {progress(question);}
@@ -390,6 +401,7 @@ async fn agent_run(
     if keep && !s.expired() {
         slot.agent = agent;
         yo_pool::park(slot);
+        cleanup.0 = false;
     }
     Ok(runtime::Answer {
         text: answer,

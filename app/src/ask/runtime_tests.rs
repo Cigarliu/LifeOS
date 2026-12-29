@@ -239,3 +239,100 @@ async fn notebook_accepts_only_current_quotes_and_authorized_history() {
     assert!(f.0.discovery.notebook.take().is_null());
     f.close()
 }
+
+#[test]
+fn queued_question_requires_its_own_image_decision() {
+    let _guard = CONSENT_TEST.lock().unwrap();
+    let mut f = fixture();
+    let (tool, end) = call("one", "inspect_frames", json!({"current":true}));
+    let (mut ep, server) = provider_when_started(
+        true,
+        vec![
+            (json!([tool]), end),
+            reply("继续使用文字"),
+            call("two", "inspect_frames", json!({"current":true})),
+            reply("只用文字"),
+        ],
+        || {
+            assert!(interrupt(
+                &json!({"id":41,"inputId":42,"mode":"follow","q":"换个角度"}),
+                0
+            ))
+        },
+    );
+    ep.profile.vision = true;
+    ep.profile.visual = "ask".into();
+    ep.profile.confirm_text = false;
+    let mut v = json!({"cid":40,"mid":41,"id":41,"issued":3000,"q":"这里呢","at":2500,"scope":"all","lane":0});
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+    session::begin(&v, 0, true);
+    sight::Eyes::new(&f.0, &ep, &v).verify_one_shot_rotation();
+    let tokens = std::cell::RefCell::new(vec![]);
+    let reply = run(&f.0, Some(ep), &v, |event| {
+        if let Some(n) = event["visualToken"].as_u64() {
+            for stale in tokens.borrow().iter() {
+                sight::visual_decision(0, &json!({"token":stale,"allow":true}));
+            }
+            tokens.borrow_mut().push(n);
+            sight::visual_decision(0, &json!({"token":n,"allow":false}));
+        }
+    })
+    .unwrap();
+    assert!(session::end(0, &mut v).is_empty());
+    let tokens = tokens.into_inner();
+    assert_eq!(tokens.len(), 2);
+    assert_ne!(tokens[0], tokens[1]);
+    assert_eq!(v["mid"], 42);
+    assert_eq!(reply["views"], json!([]));
+    let calls = server.join().unwrap();
+    assert!(
+        calls[1].to_string().contains("未授权图片")
+            && calls[3].to_string().matches("未授权图片").count() >= 2
+    );
+    assert!(calls.iter().all(|m| !m.to_string().contains("data:image")));
+    reset();
+    f.close()
+}
+
+#[test]
+fn interrupted_follow_up_survives_as_draft_without_a_fake_reply() {
+    let _guard = CONSENT_TEST.lock().unwrap();
+    let f = fixture();
+    let mut v = json!({"id":4,"mid":4,"cid":1,"issued":1550,"lane":0,"scope":"all","q":"原问题"});
+    session::begin(&v, 0, true);
+    for (id, q, mode) in [
+        (5, "下一个问题", "follow"),
+        (6, "更正", "steer"),
+        (7, "尚未送达", "follow"),
+    ] {
+        assert!(interrupt(
+            &json!({"id":4,"inputId":id,"q":q,"mode":mode}),
+            0
+        ));
+    }
+    let pending = session::drain(&v, 0);
+    session::advance(
+        &f.0,
+        &v,
+        pending[0].clone(),
+        Some(json!({"text":"首个回答","state":"done"})),
+    )
+    .unwrap();
+    session::advance(&f.0, &v, pending[1].clone(), None).unwrap();
+    let mut progress = json!({"state":"working","partial":"继续"});
+    session::snapshot(0, &mut progress);
+    assert!(progress.get("priorTurns").is_none());
+    let unsent = session::end(0, &mut v);
+    let inputs = session::recover(&v, &json!({"state":"error"}), &unsent);
+    crate::chat_store::return_pending(&f.0.path, &v, &inputs).unwrap();
+    let loaded = crate::chat_store::handle(&f.0.path, &json!({"op":"load","cid":1})).unwrap();
+    assert_eq!(loaded["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(loaded["turns"][0]["text"], "首个回答");
+    assert_eq!(loaded["draft"], "下一个问题\n更正\n尚未送达");
+    assert_eq!(
+        session::recover(&v, &json!({"state":"done"}), &unsent),
+        unsent
+    );
+    reset();
+    f.close()
+}
