@@ -83,6 +83,7 @@ void Model::sendAsk(bool retry){
     auto& session=chats[chatIndex];
     if(session.size()>=64){session.erase(session.begin());chatMore=true;}
     chatLoad=chatSeek=0;chatLoaded=true;
+    entry.awaitingConsent=!directTextEnabled||entry.image;
     entry.mid=entry.issued=chatId=nextChatKey();
     chatPayload="\"id\":"+std::to_string(chatId)+",\"q\":"+quote(utf(entry.q))+
         ",\"cid\":"+std::to_string(chatCid)+",\"mid\":"+std::to_string(entry.mid)+
@@ -101,6 +102,7 @@ void Model::readAsk(const Json& j){
     auto state=j["state"].str();
     if(j["directText"].boolean())directTextEnabled=true;
     if(chatState!="working"&&!(chatState=="confirm"&&t->visualToken&&state=="error"))return;
+    t->awaitingConsent=state=="confirm"&&!j["visualToken"].num();
     t->remeasure=true;
     if(j["q"].ptr&&!j["q"].str().empty())t->q=wide(j["q"].str());
     t->visualToken=state=="confirm"?std::max<int64_t>(0,j["visualToken"].num()):0;
@@ -297,7 +299,7 @@ void Model::askAction(string op){
         send(modelCommand("visualDecision","\"token\":"+std::to_string(token)+",\"allow\":"+(op=="see"?"true":"false")));
     }else if((op=="allow"||op=="remember")&&chatState=="confirm"&&t&&!t->visualToken){
         if(op=="remember"&&(!t->canRemember||t->image))return;
-        chatState="working";chatTail=true;t->started=ms();t->canRemember=false;t->answer.clear();t->remeasure=true;chatScroll=0;
+        chatState="working";chatTail=true;t->started=ms();t->awaitingConsent=false;t->canRemember=false;t->answer.clear();t->remeasure=true;chatScroll=0;
         send(approvedAsk(chatPayload,op=="remember"));
     }else if(op=="new"){
         if(asking()){tell(L"请先停止当前回答，或等回答结束");return;}

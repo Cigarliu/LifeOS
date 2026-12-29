@@ -1217,6 +1217,14 @@ mod tests {
         tools: bool,
         replies: Vec<(Value, &'static str)>,
     ) -> (Endpoint, std::thread::JoinHandle<Vec<Value>>) {
+        provider_when_started(tools, replies, || {})
+    }
+    fn provider_when_started(
+        tools: bool,
+        replies: Vec<(Value, &'static str)>,
+        on_first: impl FnOnce() + Send + 'static,
+    ) -> (Endpoint, std::thread::JoinHandle<Vec<Value>>) {
+        let mut hook = Some(on_first);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let mut ep = Endpoint::new(base, "protocol".into(), String::new()).unwrap();
@@ -1234,6 +1242,9 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5))
                 };
                 let body = request(&mut stream);
+                if let Some(started) = hook.take() {
+                    started();
+                }
                 let sent = body.to_string();
                 assert!(
                     !sent.contains("ZX42 forbidden")

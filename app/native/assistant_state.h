@@ -9,7 +9,7 @@ struct ViewedFrame {
 struct AskTurn {
     int64_t visualToken=0,mid=0;
     vector<ViewedFrame> views;
-    bool textOnly=false;
+    bool textOnly=false,awaitingConsent=false;
     wstring q,answer,provider,keyword,status,proposal;
     vector<wstring> activity;
     vector<std::pair<size_t,int>> anchors;

@@ -31,12 +31,16 @@ pub fn visual_decision(revision: u64, v: &Value) {
             .is_some_and(|a| a.serial == n && a.revision == revision)
         {
             if let Some(a) = p.take().and_then(|a| a.access.upgrade()) {
-                let _ = a.compare_exchange(
+                if a.compare_exchange(
                     PENDING,
                     if allow { ALLOWED } else { DENIED },
                     Ordering::AcqRel,
                     Ordering::Acquire,
-                );
+                )
+                .is_ok()
+                {
+                    session::resolved(revision, n);
+                }
             }
         }
     }

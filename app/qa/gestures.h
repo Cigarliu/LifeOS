@@ -401,6 +401,7 @@ static void exerciseControls(){
     act("ask/suggest0");test(!x.turn()&&!x.chatDraft.empty(),"examples never auto-submit");
     x.setDraft(L"帮我找到「文档」");act("ask/send");
     auto first=x.chatId;
+    test(x.turn()&&x.turn()->awaitingConsent,"early hide can recover an as-yet-unapproved question");
     askReply(first,R"("state":"confirm","text":"仅在确认后发送","canRemember":true)");
     test(x.chatState=="confirm"&&!x.chatEditing()&&x.turn()->canRemember,"per-turn consent with optional remember");
     {
@@ -413,7 +414,7 @@ static void exerciseControls(){
         test(Json{persistent.get()}["consent"].boolean()&&Json{persistent.get()}["rememberText"].boolean()&&
             Json{persistent.get()}["id"].num()==first,"remember choice applies to matching question");
         auto trial=x;trial.act("ask/remember");
-        test(trial.chatState=="working"&&!trial.turn()->canRemember,"approve direct text only once");
+        test(trial.chatState=="working"&&!trial.turn()->canRemember&&!trial.turn()->awaitingConsent,"approve direct text only once");
         trial=x;trial.act("esc");
         test(trial.chatOpen&&trial.chatEditing()&&trial.chatDraft==L"帮我找到「文档」","escape keeps draft and conversation");
     }
@@ -489,7 +490,10 @@ static void exerciseControls(){
         act("ask/clear");store("clear",0,R"("cid":0)");
         test(!x.turn()&&x.chatDraft.empty()&&x.chatTitles.empty(),"confirmed clear invalidates in-memory content");
         x.suspendAsk();act("ask/toggle");
-        store("load",x.chatLoad,R"("cid":99,"active":{"state":"working","id":100,"q":"待续","partial":"正在处理"})");
+        store("load",x.chatLoad,"\"cid\":99,\"turns\":[{\"mid\":98,\"scope\":\"here\",\"at\":"+to_string(x.first)+
+            ",\"lane\":0,\"q\":\"旧\",\"text\":\"已完成\"}],\"active\":{\"scope\":\"here\",\"lane\":1,\"textOnly\":true,\"at\":"+to_string(x.last)+
+            R"(,"state":"working","id":100,"q":"待续","partial":"正在处理"})");
+        test(x.chatAttached&&x.imageLane==1&&x.imageAt==x.last&&x.chatNearbyText&&!x.chatImage,"active screen and text grant override prior session pin");
         test(x.asking()&&x.turn()&&x.turn()->answer==L"正在处理","reattach an in-flight turn after reopening");
         askReply(100,R"("state":"done","text":"已完成")");
         test(x.turn()->done&&x.turn()->answer==L"已完成","resume accepts completion without duplicates");

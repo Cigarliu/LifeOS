@@ -686,6 +686,30 @@ mod tests {
     }
 
     #[test]
+    fn preferences_and_summary_need_distinct_grants_and_expire_on_key_rotation() {
+        let t = Temp::new();
+        let mut request = json!({"cmd":"modelSave","enabled":true,"base":"https://example.invalid/v1","model":"sample",
+        "key":"temporary","tools":true,"vision":false,"memories":true,"summarize":true});
+        let first = t.dispatch(request.clone());
+        assert_eq!(first["memories"], false);
+        assert_eq!(first["summarize"], false);
+        request["memoryChosen"] = json!(true);
+        request["summaryChosen"] = json!(true);
+        let accepted = t.dispatch(request.clone());
+        assert_eq!(accepted["memories"], true);
+        assert_eq!(accepted["summarize"], true);
+        request["memoryChosen"] = json!(false);
+        request["summaryChosen"] = json!(false);
+        request["key"] = json!("");
+        let retained = t.dispatch(request.clone());
+        assert_eq!(retained["memories"], true);
+        assert_eq!(retained["summarize"], true);
+        request["key"] = json!("new");
+        let rotated = t.dispatch(request);
+        assert_eq!(rotated["memories"], false);
+        assert_eq!(rotated["summarize"], false);
+    }
+    #[test]
     fn visual_grants_need_explicit_consent_and_follow_the_target() {
         let temp = Temp::new();
         let mut v = json!({"cmd":"modelSave","base":"https://example.invalid/v1","model":"demo",

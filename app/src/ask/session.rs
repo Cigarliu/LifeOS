@@ -175,6 +175,11 @@ pub(super) fn snapshot(ticket: u64, msg: &mut Value) {
         return;
     };
     msg["q"] = live.state["q"].clone();
+    // A parallel text tool may finish during a visual permission prompt.
+    // Its progress must not replace the pending decision on re-attach.
+    if live.state["visualToken"].is_number() && msg["state"] == "working" {
+        return;
+    }
     for key in [
         "state",
         "status",
@@ -187,6 +192,18 @@ pub(super) fn snapshot(ticket: u64, msg: &mut Value) {
         "compacted",
     ] {
         live.state[key] = msg[key].clone();
+    }
+}
+pub(super) fn resolved(ticket: u64, token: u64) {
+    if let Ok(mut guard) = LIVE.lock() {
+        if let Some(live) = guard
+            .as_mut()
+            .filter(|a| a.ticket == ticket && a.state["visualToken"] == token)
+        {
+            live.state["visualToken"] = Value::Null;
+            live.state["state"] = json!("working");
+            live.state["text"] = json!("继续回答");
+        }
     }
 }
 pub(super) fn input(v: &Value, epoch: u64) -> bool {

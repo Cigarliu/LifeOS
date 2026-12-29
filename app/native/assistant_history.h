@@ -37,7 +37,7 @@ void Model::resetChat(){
 void Model::suspendAsk(){
     // No text was sent pending this dialog. Restore as a draft, never
     // synthesize a consent payload when the overlay is opened again.
-    if(chatState=="confirm"&&turn()&&!turn()->visualToken)cancelAsk();
+    if(asking()&&turn()&&!turn()->visualToken&&(chatState=="confirm"||turn()->awaitingConsent))cancelAsk();
     saveDraft();resetChat();chatFind.clear();chatTitles.clear();chatList=chatRemove=0;
     chatOpen=chatLoaded=false;provider.eraseKey();
 }
