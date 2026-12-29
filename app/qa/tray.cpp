@@ -56,6 +56,10 @@ extern "C" int test_tray_render(){
             d.hwndItem=reinterpret_cast<HWND>(flyout::active);d.hDC=dc;
             d.rcItem={0,y,w,y+it.height()};
             if(!flyout::draw(&d)||GetPixel(dc,it.px(14),y+it.px(20))!=flyout::paper){code=4;break;}
+            if(it.id==5||it.id==3){
+                int line=it.id==5?d.rcItem.bottom-it.px(4):y+it.px(3);
+                if(GetPixel(dc,w/2,line)!=flyout::rule||GetPixel(dc,w/2,line+1)!=flyout::paper){code=8;break;}
+            }
             if(it.id==1){
                 d.itemState=ODS_SELECTED;
                 const auto color=it.disabled?flyout::paper:flyout::hover;

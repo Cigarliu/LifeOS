@@ -6,7 +6,7 @@
 // window, browser or resident resources. Popup data lives on the invoking stack.
 namespace flyout {
 constexpr COLORREF paper=RGB(248,250,255), ink=RGB(25,35,56),
-    muted=RGB(89,105,135), hover=RGB(230,238,252);
+    muted=RGB(89,105,135), hover=RGB(230,238,252),rule=RGB(221,227,240);
 enum class Mark { Brand, History, Pause, Resume, Adjust, Exit };
 struct Item {
     UINT id;
@@ -17,13 +17,14 @@ struct Item {
     int px(int n) const {return MulDiv(n,int(dpi),96);}
     int height() const {return px(id==5?48:id==3?47:39);}
 };
-inline HFONT face(int size,bool title=false){
+inline HFONT face(int size,bool title=false,bool cjk=false){
     return CreateFontW(-size,0,0,0,title?FW_SEMIBOLD:FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+        OUT_TT_ONLY_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,cjk?L"Microsoft YaHei UI":L"Segoe UI");
 }
+inline bool chinese(LPCWSTR s){for(;*s;++s)if(*s>=0x3400&&*s<=0x9fff)return true;return false;}
 inline int keyWidth(const Item& it,HDC dc){
     if(!*it.shortcut)return 0;
-    HFONT f=face(it.px(12));
+    HFONT f=face(it.px(12),false,chinese(it.shortcut));
     HGDIOBJ prev=f?SelectObject(dc,f):nullptr;
     SIZE sz{};
     GetTextExtentPoint32W(dc,it.shortcut,lstrlenW(it.shortcut),&sz);
@@ -78,19 +79,31 @@ inline void symbol(HDC dc,Mark mark,int x,int y,int n,COLORREF fg,COLORREF bg){
         }
     };
     for(int j=0;j<n;j++)for(int i=0;i<n;i++){
-        int a=0,b=0;
+        int a=0,b=0,overlap=0;
         for(int sj=0;sj<3;sj++)for(int si=0;si<3;si++){
             float u=(i*3+si+.5f)*6/n,v=(j*3+sj+.5f)*6/n;
             if(mark==Mark::Brand){
-                float h=v>9?v-9:9-v;
-                if(u<10&&u>1.25f*h)a++;
-                else if(u<18&&u>8+1.25f*h)b++;
+                // Two rounded rewind marks in the overlay's 32 x 26 coordinates.
+                auto tile=[](float x,float y){
+                    if(x<.5f||x>17.8f)return false;
+                    float d=x<3.4f?3.4f-x:x>15?x-15:0;
+                    float h=y<0?-y:y;
+                    if(d*d+h*h<=7.84f)return true;
+                    if(x>=15){h=h>8.8f?h-8.8f:0;return d*d+h*h<=7.84f;}
+                    if(x>13.3f&&h>8.8f)return (15-x)*(15-x)+(h-8.8f)*(h-8.8f)<=7.84f;
+                    return x>=1.7f&&h<=.75f*x+1.04f;
+                };
+                float px=u*32/18,py=(v-9)*32/18;
+                bool left=tile(px,py),right=tile(px-12.7f,py);
+                if(left&&right)overlap++;
+                else if(left)a++;
+                else if(right)b++;
             }else a+=coverage(u,v);
         }
-        if(!a&&!b)continue;
-        auto mix=[=](int c,int p,int q){return (a*c+b*q+(9-a-b)*p+4)/9;};
-        SetPixelV(dc,x+i,y+j,RGB(mix(GetRValue(fg),GetRValue(bg),117),
-            mix(GetGValue(fg),GetGValue(bg),82),mix(GetBValue(fg),GetBValue(bg),242)));
+        if(!a&&!b&&!overlap)continue;
+        auto mix=[=](int c,int p,int q,int r){return (a*c+b*q+overlap*r+(9-a-b-overlap)*p+4)/9;};
+        SetPixelV(dc,x+i,y+j,RGB(mix(GetRValue(fg),GetRValue(bg),117,59),
+            mix(GetGValue(fg),GetGValue(bg),82,51),mix(GetBValue(fg),GetBValue(bg),242,183)));
     }
 }
 inline void paint(const Item& it,HDC dc,RECT r,bool hot){
@@ -102,8 +115,9 @@ inline void paint(const Item& it,HDC dc,RECT r,bool hot){
     FillRect(dc,&r,(HBRUSH)GetStockObject(DC_BRUSH));
     if(it.id==3||it.id==5){
         const int y=it.id==3?r.top+px(3):r.bottom-px(4);
-        SetDCBrushColor(dc,RGB(224,230,242));
-        Rectangle(dc,r.left+px(16),y,r.right-px(16),y+1);
+        SetDCBrushColor(dc,rule);
+        RECT divider{r.left+px(16),y,r.right-px(16),y+1};
+        FillRect(dc,&divider,(HBRUSH)GetStockObject(DC_BRUSH));
         if(it.id==3)r.top+=px(7);else r.bottom-=px(7);
     }
     hot=hot&&!it.disabled;
@@ -114,7 +128,7 @@ inline void paint(const Item& it,HDC dc,RECT r,bool hot){
     SetBkMode(dc,TRANSPARENT);
     auto text=[&](LPCWSTR s,int left,int right,int size,COLORREF color,bool title=false){
         RECT area{left,r.top,right,r.bottom};
-        HFONT f=face(px(size),title);
+        HFONT f=face(px(size),title,chinese(s));
         HGDIOBJ old=f?SelectObject(dc,f):nullptr;
         SetTextColor(dc,color);
         DrawTextW(dc,s,-1,&area,DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|DT_END_ELLIPSIS);
