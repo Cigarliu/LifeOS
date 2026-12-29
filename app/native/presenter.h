@@ -21,8 +21,14 @@ static void forgetFrames(){
     missing.clear();thumbId=0;decoder.clear();
     playback::clear();
 }
+#ifdef LIFEOS_ACCEPTANCE
+static bool parityRendering=false;
+#endif
 static Picture picture(int m,int64_t at,bool thumb){
     if(m<0||m>1||at<0)return {};
+#ifdef LIFEOS_ACCEPTANCE
+    if(thumb&&parityRendering)return displays[m].front;
+#endif
     return thumb?playback::get(m,at,true):displays[m].front;
 }
 static int64_t request(int m,int64_t at,bool small){

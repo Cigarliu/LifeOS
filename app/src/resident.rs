@@ -1023,3 +1023,85 @@ pub fn measure() -> i32 {
     }
     code
 }
+
+#[cfg(all(test, feature = "acceptance", windows))]
+#[test]
+#[ignore = "Synthetic encrypted history for the isolated Windows QA executable"]
+fn measurement_fixture() {
+    use crate::{archive::Sample, native::integration::idr};
+    use std::fs;
+
+    const START: i64 = 1_710_000_000_000;
+    const STEP: i64 = 2_000;
+    const COUNT: i64 = 31 * 60 / 2;
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("target/fixture/LifeOS/Rewind");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("history.db");
+    // Never follow a pre-existing location override or reuse an old fixture.
+    assert!(!root.join("location.db").exists());
+    drop(fs::File::create_new(&path).unwrap());
+    let packet = |m: i64, n: i64| idr((30 + 100 * m + n % 90) as u8);
+    {
+        let mut archive = Archive::open(&path).unwrap();
+        for m in 0..2 {
+            let app = archive
+                .label(format!("SecretFixtureApp_{m}"), String::new)
+                .unwrap();
+            for n in 0..COUNT {
+                let t = START + n * STEP;
+                let frame = Sample {
+                    m,
+                    t,
+                    until: t + STEP,
+                    app,
+                    size: (128, 96),
+                    hevc: false,
+                };
+                let prev = (n > 0).then_some(t - STEP);
+                archive.store(&frame, t, prev, &packet(m, n)).unwrap();
+            }
+            archive.annotate(m, START, "SecretFixtureOCR").unwrap();
+        }
+        archive
+            .db
+            .exec("PRAGMA wal_checkpoint(TRUNCATE)", &[])
+            .unwrap();
+    }
+    assert_eq!(storage::locate_readonly(&root).unwrap(), path);
+    let db = Archive::reader(&path).unwrap();
+    let timeline = db.timeline().unwrap();
+    assert_eq!(timeline["runs"].as_array().unwrap().len(), 2);
+    for m in 0..2 {
+        let times = timeline["times"][m as usize].as_array().unwrap();
+        assert_eq!(times.len(), COUNT as usize);
+        for (n, t) in times.iter().enumerate() {
+            assert_eq!(t.as_i64(), Some(START + n as i64 * STEP));
+        }
+        for n in [0, COUNT / 2, COUNT - 1] {
+            let t = START + n * STEP;
+            let c = db.clip(m, t + STEP - 1).unwrap();
+            assert_eq!((c.t, c.key, c.size, c.hevc), (t, t, (128, 96), false));
+            db.packets(m, &c, |data, last| {
+                assert!(last && lifeos::is_idr(data, false));
+                assert_eq!(data, packet(m, n));
+                Ok(())
+            })
+            .unwrap();
+            db.db
+                .query(
+                    "SELECT payload FROM frames WHERE m=? AND t=?",
+                    &[m, t],
+                    |r| {
+                        assert_ne!(r.bytes(0), packet(m, n));
+                        assert_eq!(lifeos::crypt(r.bytes(0), false).unwrap(), packet(m, n));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        }
+        assert!(db.clip(m, START + COUNT * STEP).is_err());
+    }
+    println!("Verified two 31-minute AVC tracks, 930 DPAPI-encrypted IDR samples each");
+}

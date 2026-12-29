@@ -93,6 +93,10 @@ constexpr int W=1440,H=900;
 constexpr UINT TRAY=WM_APP+1, SEND=WM_APP+2, TOGGLE=WM_APP+3, STATUS=WM_APP+4, SHOW=WM_APP+5;
 const wchar_t cls[]=L"LifeOS.Rewind.4";
 HWND host{};
+SRWLOCK delivery=SRWLOCK_INIT;
+bool accepting=false;
+constexpr UINT RETRY_SESSION=85;
+bool sessionReady=false;
 NOTIFYICONDATAW icon{sizeof(icon)};
 wstring testDir;
 void (*receive)(const char*);
@@ -161,6 +165,17 @@ void tray(bool add=false,const wchar_t* balloon=nullptr){
         wcscpy_s(icon.szInfo,balloon);icon.dwInfoFlags=NIIF_INFO;
     }
     Shell_NotifyIconW(add?NIM_ADD:NIM_MODIFY,&icon);
+}
+// The terminal service may not have initialized during Windows sign-in.
+// Fail closed, keep the tray available and start the recorder only once.
+void startSession(){
+    if(sessionReady)return;
+    if(WTSRegisterSessionNotification(host,NOTIFY_FOR_THIS_SESSION)){
+        KillTimer(host,RETRY_SESSION);sessionReady=true;
+        receive("{\"cmd\":\"start\"}");
+        return;
+    }
+    if(!SetTimer(host,RETRY_SESSION,3000,nullptr))throw std::runtime_error("session retry");
 }
 void changeKey(int slot,DWORD value){
     endListen();
@@ -443,7 +458,8 @@ LRESULT handle(HWND w,UINT msg,WPARAM a,LPARAM b){
         }
         return 0;}
     case WM_TIMER:
-        if(a==intro::tick)intro::update();
+        if(a==RETRY_SESSION&&testDir.empty())startSession();
+        else if(a==intro::tick)intro::update();
         else if(a==KEYWAIT){if(listening>=0){endListen();keyState(5);}}
         else if(a==WATCHDOG){
             if(open&&!entered&&GetTickCount64()-intro::started>=7950){
@@ -482,7 +498,9 @@ extern "C" void border_notice(int code){
 }
 extern "C" void post_json(void* json, unsigned page){
     OwnedMessage p(json,view_drop);
-    if(PostMessageW(host,SEND,page,(LPARAM)p.get()))p.release();
+    AcquireSRWLockShared(&delivery);
+    if(accepting&&PostMessageW(host,SEND,page,(LPARAM)p.get()))p.release();
+    ReleaseSRWLockShared(&delivery);
 }
 extern "C" void update_tray(int stopped,int error){PostMessageW(host,STATUS,stopped,error);}
 extern "C" void copy_text(const char* text){
@@ -505,20 +523,22 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
     host=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,cls,L"LifeOS",WS_POPUP,
         0,0,10,10,nullptr,nullptr,wc.hInstance,nullptr);
     if(!host)return 1;
+    AcquireSRWLockExclusive(&delivery);accepting=true;ReleaseSRWLockExclusive(&delivery);
     BOOL disable=TRUE;
     DwmSetWindowAttribute(host,DWMWA_TRANSITIONS_FORCEDISABLED,&disable,sizeof(disable));
     MSG msg{};
     try{
     if(testDir.empty()){
         taskbar=RegisterWindowMessageW(L"TaskbarCreated");
-        ensure(WTSRegisterSessionNotification(host,NOTIFY_FOR_THIS_SESSION)!=FALSE,"session notifications");
+
         HKEY reg{};
         RegCreateKeyExW(HKEY_CURRENT_USER,L"Software\\LifeOS\\Rewind",0,nullptr,0,
             KEY_QUERY_VALUE|KEY_SET_VALUE,nullptr,&reg,nullptr);
         bindings.init(host,reg);
         authorizing=true;
         tray(true,bindings.id[0]&&bindings.id[1]?nullptr:L"快捷键被占用。请从托盘打开设置，更换快捷键。");
-        receive("{\"cmd\":\"start\"}");
+        startSession();
+        if(!sessionReady)tray(false,L"正在等待 Windows 会话服务，未开始记录。");
     }else{
         if(testDir==L"bridge")bindings.init(host,nullptr);
         if(testDir==L"measure"){
@@ -537,7 +557,9 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
             auto wait=MsgWaitForMultipleObjectsEx(1,&surface.pace,90,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
             if(wait==WAIT_OBJECT_0+1&&ms()-lastDraw<14)continue;
         }
-        render();
+        // Device recreation may fail during sleep, a driver reset, or hotplug.
+        // Let the user reopen on a fresh device without killing the recorder.
+        try{render();}catch(const std::exception& e){fault(e.what());continue;}
 #ifdef LIFEOS_ACCEPTANCE
         if(testDir==L"measure")measureStep();else if(!testDir.empty())qaStep();
 #endif
@@ -556,6 +578,8 @@ extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Pi
     bindings.stop();
     if(bindings.root)RegCloseKey(bindings.root);
     int result=int(msg.wParam);
+    // Stop new Rust-owned messages before draining and destroying the HWND.
+    AcquireSRWLockExclusive(&delivery);accepting=false;ReleaseSRWLockExclusive(&delivery);
     MSG pending{};
     while(PeekMessageW(&pending,host,SEND,SEND,PM_REMOVE))if(pending.message==SEND)view_drop(reinterpret_cast<void*>(pending.lParam));
     DestroyWindow(host);RoUninitialize();return result;

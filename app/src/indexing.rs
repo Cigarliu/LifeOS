@@ -49,6 +49,17 @@ impl Pending {
     }
 }
 type Queue = Arc<(Mutex<Pending>, Condvar)>;
+// OCR runs low priority in the same process. Isolate a recoverable Rust
+// panic in inference from the archive and discard any partial tile state.
+fn guarded_scan<T>(scanner: &mut Scanner, job: impl FnOnce(&mut Scanner) -> Res<T>) -> Res<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(scanner))) {
+        Ok(result) => result,
+        Err(_) => {
+            *scanner = Scanner::default();
+            Err("本地识别中断，下次采样时重试".into())
+        }
+    }
+}
 fn worker(q: Queue, done: mpsc::Sender<Done>, notify: fn()) {
     #[cfg(windows)]
     unsafe {
@@ -99,7 +110,7 @@ fn worker(q: Queue, done: mpsc::Sender<Done>, notify: fn()) {
             pixels,
             manual,
         } = job;
-        let out = scanner.scan(m, size, &pixels, manual.is_some());
+        let out = guarded_scan(&mut scanner, |s| s.scan(m, size, &pixels, manual.is_some()));
         drop(pixels);
         match &out {
             Err(_) => {
@@ -337,6 +348,12 @@ impl Drop for Indexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn indexing_error_cannot_poison_following_scan() {
+        let mut scanner = Scanner::default();
+        assert!(guarded_scan::<()>(&mut scanner, |_| panic!("injected OCR failure")).is_err());
+        assert_eq!(guarded_scan(&mut scanner, |_| Ok(3)), Ok(3));
+    }
     #[test]
     fn quiet_tick_indexes_the_last_skipped_frame() {
         let mut l = Lane::default();

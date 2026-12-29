@@ -83,6 +83,13 @@ def main(root):
             lo, hi = image.convert("L").getextrema()
             if name != "enlarged" and hi-lo < 80:
                 local.append("flat or blank image")
+            if name == "settings":
+                gray = image.convert("L")
+                for x, y, w, h, low in ((489, 177, 44, 29, 15), (490, 251, 150, 22, 10)):
+                    rows = sum(gray.crop((x, i, x+w, i+1)).getextrema()[0] < 130
+                               for i in range(y, y+h))
+                    if rows < low:
+                        local.append(f"cropped DirectWrite label at {x},{y}: {rows} rows")
             if name in INK:
                 box = INK[name]
                 n = entry["foreground"] = foreground(image, box)

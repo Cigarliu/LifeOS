@@ -154,6 +154,9 @@ struct Surface {
  void readStyles(){
    std::istringstream fileIn{nativeStyle()};string line,part;
    while(std::getline(fileIn,line)){
+    // A CR left by a Windows checkout becomes a second line in DirectWrite.
+    // Centering that paragraph cuts the first line in half.
+    if(!line.empty()&&line.back()=='\r')line.pop_back();
     std::istringstream s(line);char k=0;
     if(!(s>>k))continue;
     if(k=='@'){s>>part;continue;}
@@ -400,6 +403,14 @@ struct Surface {
    auto t=a.value;auto id=a.id;
    UINT fill=a.fill;int align=0;
    float sz=a.font;
+   auto fitChord=[&]{
+     float space=r.right-r.left-2;
+     if(measure(t,sz,a.weight)<=space)return;
+     // Preserve every modifier and the final key, even with a long OEM name.
+     for(auto pos=t.find(L" + ");pos!=wstring::npos;pos=t.find(L" + ",pos+1))
+        t.replace(pos,3,L"+");
+     while(sz>8&&measure(t,sz,a.weight)>space)sz-=.5f;
+   };
    if(id=="time")t=wide(clockLabel(model.pos));
    if(id=="day"){t=dayLabel(model.pos);align=1;}
    if(id=="speed"){t=std::to_wstring(model.rate)+L"×";r.right=r.left+29;}
@@ -438,14 +449,14 @@ struct Surface {
        if(!model.watch||k!=model.hot)t=shortcuts::label(model.keys[k]);
        if(model.failed[k])fill=0xb34e2fff;
        r.left=782;r.right=910;align=1;
-       if(measure(t,sz,a.weight)>126)sz=11;
+       fitChord();
      }
      if(t==L"呼出或收回回溯"&&model.failed[0]){t+=L"    注册失败";r.right+=121;fill=0xb34e2fff;}
      if(t==L"暂停或恢复记录"&&model.failed[1]){t+=L"    注册失败";r.right+=121;fill=0xb34e2fff;}
    }
    if(name=="menu"){
      if(r.left<1200&&r.top>120){r.top+=1;r.bottom+=1;}
-     if(r.left>1220&&r.top>122&&r.top<148){t=shortcuts::label(model.keys[1]);r.left=1213;align=2;}
+     if(r.left>1220&&r.top>122&&r.top<148){t=shortcuts::label(model.keys[1]);r.left=1213;align=2;fitChord();}
      if(r.left>1250&&r.top>236&&r.top<266){t=std::to_wstring(model.stars.size())+L" 个";r.left=1218;align=2;}
      if(t==L"已开启"&&!model.ocr)t=L"已关闭";
      if(t==L"暂停自动记录"&&model.paused)t=L"恢复自动记录";
@@ -459,7 +470,7 @@ struct Surface {
      if(r.left>700&&r.top<305){
        int k=r.top>260;auto label=shortcuts::label(model.keys[k]);
        r.left=r.right-std::min(216.f,measure(label,sz,a.weight));
-       t=label;
+       t=label;if(measure(t,sz,a.weight)>216)fitChord();
      }
    }
    if(option>=0&&a.weight>=500)fill=(option==model.option)?0x165fdaff:0x253857ff;

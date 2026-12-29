@@ -1,0 +1,108 @@
+#pragma once
+// CI-only visual fixtures from the 0.4.5 RenderLab archive. The inputs are
+// raw desktop video frames, never rendered windows or reference UI pixels.
+// No controller actions, real archive messages, or playback cache mutations.
+static void parity(){
+    ensure(testDir==L"bridge"&&!parityRendering&&complete(),"isolated parity fixture");
+    ensure(surface.width==1440&&surface.height==900,"parity canvas");
+    struct Restore {
+        Model original=std::move(model);
+        Display old[2]={displays[0],displays[1]};
+        vector<Hit> hits=std::move(surface.hits);
+        decltype(surface.badges) badges=std::move(surface.badges);
+        decltype(surface.layouts) layouts=std::move(surface.layouts);
+        decltype(surface.formats) formats=std::move(surface.formats);
+        string hover=std::move(surface.hover),tip=std::move(surface.tipId);
+        double due=surface.tipDue;
+        ~Restore(){
+            parityRendering=false;
+            model=std::move(original);
+            for(int i=0;i<2;i++)displays[i]=std::move(old[i]);
+            surface.hits=std::move(hits);
+            surface.badges=std::move(badges);surface.layouts=std::move(layouts);
+            surface.formats=std::move(formats);
+            surface.hover=std::move(hover);surface.tipId=std::move(tip);surface.tipDue=due;
+        }
+    } restore;
+    parityRendering=true;
+    surface.hover.clear();surface.tipId.clear();
+    auto sample=[](const char* file){
+        constexpr UINT pitch=1920*4;
+        Bytes pixels(pitch*1080);
+        std::ifstream in(fs::path("qa/samples")/file,std::ios::binary);
+        ensure(bool(in.read(reinterpret_cast<char*>(pixels.data()),pixels.size()))&&in.peek()==EOF,
+               string("expected 1920x1080 BGRA: ")+file);
+        auto texture=surface.texture(1920,1080);
+        surface.ctx->UpdateSubresource(texture.Get(),0,nullptr,pixels.data(),pitch,0);
+        return texture;
+    };
+    auto left=sample("left.bgra"),right=sample("right.bgra");
+    displays[0].front=left;displays[1].front=right;
+    model=Model{};
+    auto& v=model;
+    const int64_t origin=asLocal(2026,12,28,15,0,0);
+    const int64_t center=origin+600000;
+    v.first=origin;v.last=origin+1199999;v.pos=center;
+    v.timelineReady=true;
+    v.folder=L"D:/LifeOS/History";v.history=L"12.8 MiB · 314 帧";
+    const string names[]={"msedge","Code","WeChat","explorer","Notepad","Photos"};
+    v.apps={"Code","Photos","msedge","Notepad","explorer","WeChat"};
+    for(int m=0;m<2;++m){
+        for(int i=0;i<12;++i){
+            auto t=origin+i*100000;
+            v.runs[m].push_back({t,t+100000,names[(i+2*m)%6]});
+        }
+        for(int i=0;i<600;++i)v.times[m].push_back(origin+i*2000);
+    }
+    auto shot=[](const char* name){snap(name,true);};
+    shot("single");
+    v.lane=1;shot("secondary");
+    v.lane=2;shot("dual");
+    v.stars={{2,center}};shot("star");v.stars.clear();
+    v.rate=60;v.zoom=0;shot("zoom");
+    v.zoom=1;v.pos=center+20000;
+    displays[0].front=sample("left10.bgra");displays[1].front=sample("right10.bgra");
+    shot("drag");
+    displays[0].front=left;displays[1].front=right;
+    v.pos=center;v.lane=0;v.large=true;shot("enlarged");v.large=false;
+    v.sheet="time";v.year=2026;v.month=12;v.day=28;
+    v.entered[0]=15;v.entered[1]=10;shot("calendar");
+    v.sheet="main";shot("menu");v.sheet="help";shot("keys");
+    v.sheet="settings";shot("settings");
+    v.picker="backend";v.option=0;shot("picker");v.picker="-";
+    v.watch=true;shot("hotkey");v.watch=false;
+    v.picker="days";v.option=2;shot("days");v.picker="-";
+    v.days=3;shot("warning");
+
+    // Same first six matching slots and per-result timestamp offsets as
+    // the RenderLab harness. Filtering applies before the six-result cap.
+    auto results=[&](const char* name,const string& application,const wstring& query){
+        v.app=application;v.query=query;v.caret=query.size();
+        v.sheet=application.empty()?"search":"filter";
+        v.results.clear();
+        for(int m=0;m<2;++m)for(const auto& run:v.runs[m]){
+            if(v.results.size()>=6)break;
+            if(!application.empty()&&run.app!=application)continue;
+            if(!query.empty()&&folded(run.app).find(folded(utf(query)))==string::npos)continue;
+            auto t=run.a+2000*(1+int64_t(v.results.size()));
+            v.results.push_back({m,t,wide(run.app),m});
+        }
+        ensure(v.results.size()==(application.empty()&&query.empty()?6u:4u),"parity search");
+        shot(name);
+        v.sheet="-";v.app.clear();v.query.clear();v.caret=0;v.results.clear();
+    };
+    results("search","",L"");results("filter","msedge",L"");
+    v.pos=origin+2000;displays[0].front=sample("left1.bgra");shot("result");
+    v.pos=center;displays[0].front=left;
+    v.days=7;v.lane=2;v.sheet="text";v.ocrText=L"山脊之上 · 航拍影像志";shot("text");
+    v.sheet="screens";shot("screens");
+    v.sheet="-";v.lane=0;v.pos=origin+504000;
+    displays[0].front=sample("left12.bgra");shot("jump");
+    v.pos=center;displays[0].front=left;
+    results("code","Code",L"");
+    v.sheet="settings";v.picker="gib";v.option=1;shot("gib");v.picker="-";
+    v.gib=4;v.keys[0]=0x378;v.hot=1;v.notice("duplicate");shot("conflict");
+    v.toast.clear();v.keys[0]=0x320;v.hot=0;
+    results("typed","",L"code");
+    v.sheet="welcome";v.lane=2;shot("welcome");v.wgc=true;shot("compatible");
+}

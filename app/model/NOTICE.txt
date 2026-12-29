@@ -8,3 +8,5 @@ Apache License, Version 2.0. See LICENSE.txt.
 Modified for LifeOS. Selected FP32 weights are stored as scaled blocks of
 64 signed bytes and reconstructed for FP32 inference. The Tiny dictionary
 was exported from inference.yml. No runtime downloads or telemetry.
+The Windows build further compresses the embedded model bytes losslessly
+with the inbox MSZIP codec. Weights are restored in memory.

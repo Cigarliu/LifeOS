@@ -122,7 +122,7 @@ static string folded(string value){
 wstring Model::title(const string& name){
     static const std::map<string,wstring> aliases={
         {"msedge",L"Microsoft Edge"},{"code",L"VS Code"},{"explorer",L"文件资源管理器"},
-        {"wechat",L"微信"},{"weixin",L"微信"},{"chrome",L"Chrome"},{"notepad",L"记事本"},
+        {"wechat",L"微信"},{"weixin",L"微信"},{"chrome",L"Chrome"},{"notepad",L"记事本"},{"photos",L"照片"},
         {"firefox",L"Firefox"}};
     auto i=aliases.find(folded(name));
     return i==aliases.end()?wide(name):i->second;

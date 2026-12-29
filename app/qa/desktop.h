@@ -1,12 +1,13 @@
 #pragma once
 // Called only in acceptance builds and only with the in-memory AVC archive.
 // These readbacks are from the application's own composition surface.
-static void snap(const string& name){
+static void snap(const string& name,bool reference=false){
     ensure(testDir==L"bridge","no capture of real history");
     surface.native();
     auto pixels=surface.read();
-    fs::create_directories("target/evidence");
-    auto path=fs::path("target/evidence")/(name+".png");
+    const char* where=reference?"target/parity":"target/evidence";
+    fs::create_directories(where);
+    auto path=fs::path(where)/(name+".png");
     ComPtr<IWICImagingFactory> f;
     ComPtr<IWICStream> file;
     ComPtr<IWICBitmapEncoder> enc;
@@ -22,8 +23,11 @@ static void snap(const string& name){
     OK(frame->Commit());OK(enc->Commit());
     fprintf(stderr,"Snapshot %s %ux%u\n",name.c_str(),w,h);
 }
+#include "parity.h"
 static void qaStep(){
     static int index=0;
+    static int last=-1;
+    if(index!=last){last=index;fprintf(stderr,"UI exercise step %d\n",index);}
     if(!entered||intro::cover||!complete()||thumbId||dirty)return;
     if(testDir==L"welcome"){
         if(index++)return;
@@ -49,6 +53,7 @@ static void qaStep(){
     case 0:
         ensure(intro::painted&&gate.ignored>=64,"entry burst");
         exerciseControls();
+        parity();
         ensure(displays[0].front&&model.lane==0,"first AVC decode: "+utf(model.frameError[0]));
         snap("single");act("tab");break;
     case 1:
