@@ -39,7 +39,7 @@ mod rich_text;
 #[cfg(any(windows, test))]
 mod storage;
 #[cfg(windows)]
-mod view;
+mod ui;
 #[cfg(windows)]
 mod vision;
 #[cfg(windows)]

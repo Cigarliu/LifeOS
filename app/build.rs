@@ -23,34 +23,8 @@ fn main() {
         let bytes = pack(&data, 2);
         std::fs::write(root.join(file), bytes).unwrap();
     }
-    let mut code = format!(
-        "static constexpr size_t styleLen={};\nstatic const unsigned char layoutBytes[]={{",
-        v.len()
-    );
-    for row in packed.chunks(48) {
-        code.push('\n');
-        for byte in row {
-            code.push_str(&format!("{byte},"));
-        }
-    }
-    code.push_str("};\n");
-    std::fs::write(root.join("layout.inc"), code).unwrap();
-    let mut b = cc::Build::new();
-    println!("cargo:rerun-if-changed=qa");
-    if std::env::var_os("CARGO_FEATURE_ACCEPTANCE").is_some() {
-        b.define("LIFEOS_ACCEPTANCE", None);
-    }
-    b.cpp(true)
-        .flag("/std:c++20")
-        .flag("/EHsc")
-        .flag("/utf-8")
-        .flag("/Zc:__cplusplus")
-        .define("NOMINMAX", None)
-        .define("WIN32_LEAN_AND_MEAN", None);
-    b.define("LIFEOS_PLAYBACK", None)
-        .include(std::env::var("OUT_DIR").unwrap())
-        .file("native/shell.cpp")
-        .compile("engine");
+    std::fs::write(root.join("layout.bin"), packed).unwrap();
+    println!("cargo:rustc-env=STYLE_LEN={}", v.len());
     for lib in [
         "d3d11",
         "imm32",

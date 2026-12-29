@@ -1,0 +1,2343 @@
+use super::*;
+
+pub const INK: u32 = 0x19294aff;
+pub const MUTED: u32 = 0x637698ff;
+pub const INDIGO: u32 = 0x4268deff;
+
+#[derive(Default)]
+pub struct AskEdit {
+    pub lines: Option<IDWriteTextLayout>,
+    pub x: f32,
+    pub y: f32,
+    pub offset: f32,
+    pub extra: f32,
+}
+
+impl Ui {
+    pub fn sparkle(&self, x: f32, y: f32, size: f32) {
+        let star = |cx: f32, cy: f32, radius: f32, fill: u32| unsafe {
+            let path = self
+                .surface
+                .factory
+                .as_ref()
+                .unwrap()
+                .CreatePathGeometry()
+                .unwrap();
+            let sink = path.Open().unwrap();
+            sink.BeginFigure(pt(cx, cy - radius), D2D1_FIGURE_BEGIN_FILLED);
+            let k = radius * 0.21;
+            for (a, b, c, d) in [
+                (k, -k, radius, 0.),
+                (k, k, 0., radius),
+                (-k, k, -radius, 0.),
+                (-k, -k, 0., -radius),
+            ] {
+                let p = pt(cx + a, cy + b);
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: p,
+                    point2: p,
+                    point3: pt(cx + c, cy + d),
+                });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().unwrap();
+            self.dc().FillGeometry(&path, self.brush(fill), None);
+        };
+        star(x - size * 0.13, y + size * 0.09, size * 0.46, 0x4c62ffff);
+        star(x + size * 0.24, y - size * 0.27, size * 0.24, 0x8357ffff);
+    }
+
+    pub fn askIcon(&self, x: f32, y: f32, glyph: &str, c: u32) {
+        let stroke = |a: f32, b: f32, d: f32, e: f32| self.line(x + a, y + b, x + d, y + e, c, 1.3);
+        match glyph {
+            "history" | "clock" | "retry" => {
+                self.round(rect(x - 6.5, y - 6.5, 13., 13.), 6.5, c, 1.15);
+                if glyph != "retry" {
+                    stroke(0., -4., 0., 0.);
+                    stroke(0., 0., 3., 2.);
+                }
+                if glyph != "clock" {
+                    stroke(-7., -7., -7., -3.);
+                    stroke(-7., -3., -3., -3.);
+                }
+            }
+            "toggle" => {
+                self.round(rect(x - 7., y - 6., 14., 12.), 1.6, c, 1.2);
+                stroke(1., -6., 1., 6.);
+                stroke(-4., -3., -1., 0.);
+                stroke(-1., 0., -4., 3.);
+            }
+            "latest" => {
+                stroke(0., -6., 0., 6.);
+                stroke(0., 6., -5., 1.);
+                stroke(0., 6., 5., 1.);
+            }
+            "trash" => {
+                stroke(-6., -4., 6., -4.);
+                stroke(-2., -6., 2., -6.);
+                stroke(-4., -2., -3.5, 6.);
+                stroke(4., -2., 3.5, 6.);
+                stroke(-3.5, 6., 3.5, 6.);
+            }
+            "new" | "edit" => {
+                stroke(-6., -5., 0., -5.);
+                stroke(-6., -5., -6., 7.);
+                stroke(-6., 7., 6., 7.);
+                stroke(6., 7., 6., 0.);
+                stroke(-2., 2., 6., -6.);
+                stroke(0., 3., 8., -5.);
+                stroke(6., -6., 8., -5.);
+                stroke(-2., 2., 0., 3.);
+            }
+            "copy" => {
+                self.round(rect(x - 3., y - 3., 9., 10.), 1., c, 1.2);
+                stroke(-6., 4., -6., -6.);
+                stroke(-6., -6., 2., -6.);
+            }
+            "check" => {
+                self.round(rect(x - 5.5, y - 5.5, 11., 11.), 5.5, c, 1.15);
+                stroke(-2., 0., 0., 2.);
+                stroke(0., 2., 6., -5.);
+            }
+            "attach" => {
+                stroke(-6., 0., 6., 0.);
+                stroke(0., -6., 0., 6.);
+            }
+            "photo" => {
+                self.round(rect(x - 7., y - 6., 14., 12.), 2., c, 1.2);
+                self.round(rect(x + 1., y - 4., 3., 3.), 1.5, c, 0.);
+                stroke(-6., 3., -2., -1.);
+                stroke(-2., -1., 2., 3.);
+                stroke(2., 3., 4., 1.);
+                stroke(4., 1., 7., 4.);
+            }
+            "remove" => {
+                stroke(-3.5, -3.5, 3.5, 3.5);
+                stroke(-3.5, 3.5, 3.5, -3.5);
+            }
+            "chevron" => {
+                stroke(-3., -1.5, 0., 1.5);
+                stroke(0., 1.5, 3., -1.5);
+            }
+            "scan" => {
+                for i in [-1., 1.] {
+                    for j in [-1., 1.] {
+                        stroke(i * 6., j * 5., i * 3., j * 5.);
+                        stroke(i * 6., j * 5., i * 6., j * 2.);
+                    }
+                }
+                stroke(-3., -1., 3., -1.);
+                stroke(-3., 1., 1., 1.);
+            }
+            "bell" => {
+                self.round(rect(x - 4., y - 6., 8., 9.), 4., c, 1.15);
+                stroke(-4., 0., -6., 4.);
+                stroke(4., 0., 6., 4.);
+                stroke(-6., 4., 6., 4.);
+                stroke(-1., 6., 1., 6.);
+            }
+            "send" => {
+                stroke(0., -7., 0., 7.);
+                stroke(0., -7., 6., -1.);
+                stroke(0., -7., -6., -1.);
+            }
+            _ => (),
+        }
+    }
+    pub fn askTag(&mut self, r: Rect, id: &str, label: &str, selected: bool) {
+        let id = format!("ask/{id}");
+        let hot = self.surface.hover == id;
+        let radius = (r.bottom - r.top) / 2.;
+        self.round(
+            r,
+            radius,
+            if hot {
+                0xffffffff
+            } else if selected {
+                0xe8eeffff
+            } else {
+                0xffffffb0
+            },
+            0.,
+        );
+        self.round(
+            r,
+            radius,
+            if selected { 0x97adffff } else { 0xdce5faff },
+            1.,
+        );
+        self.text(
+            r,
+            label,
+            12.5,
+            500,
+            if selected { INDIGO } else { 0x3d5890ff },
+            1,
+        );
+        self.hit(r, &id, false);
+    }
+    pub fn askButton(&mut self, x: f32, y: f32, action: &str) {
+        let r = rect(x - 15., y - 15., 30., 30.);
+        let id = format!("ask/{action}");
+        let hot = self.surface.hover == id;
+        if hot || self.model.ask.chatPop == action {
+            self.round(r, 9., 0x4268de12, 0.);
+        }
+        self.askIcon(x, y, action, if hot { INDIGO } else { 0x566e96ff });
+        self.hit(r, &id, false);
+    }
+    pub fn askLaunch(&mut self) {
+        let open = self.model.ask.chatOpen;
+        let w = if open { 38. } else { 120. };
+        let r = rect(1185. - w, 23., w, 38.);
+        self.round(
+            r,
+            19.,
+            if self.surface.hover == "ask/toggle" || open {
+                0xfffffff8
+            } else {
+                0xffffffb0
+            },
+            0.,
+        );
+        self.round(r, 19., if open { 0xafa6ff8f } else { 0xffffffe0 }, 1.);
+        self.sparkle(r.left + 20., 42., 20.);
+        if !open {
+            self.text(
+                rect(r.left + 36., 23., w - 38., 38.),
+                "Ask LifeOS",
+                14.,
+                600,
+                0x354f87ff,
+                0,
+            );
+        }
+        self.hit(r, "ask/toggle", false);
+    }
+    pub fn askReveal(&self) -> f32 {
+        if !self.model.askRevealing() {
+            return 1.;
+        }
+        let r = ((ms() - self.model.ask.chatStart) as f32 / 185.).clamp(0., 1.);
+        1. - (1. - r) * (1. - r) * (1. - r)
+    }
+    pub fn askMonitors(&mut self) {
+        let (x, limit) = (
+            self.surface.left + 48.,
+            W - self.surface.left - 48. - 486. * self.askReveal(),
+        );
+        let (y0, y1) = (self.surface.top + 93., H - self.surface.top - 191.);
+        for m in 0..2 {
+            if self.model.lane != 2 && self.model.lane != m {
+                continue;
+            }
+            let (mut a, mut b) = (y0, y1);
+            if self.model.lane == 2 {
+                if m == 0 {
+                    b = (a + b) / 2. - 24.;
+                } else {
+                    a = (a + b) / 2. + 24.;
+                }
+            }
+            let r = self.video(
+                Rect {
+                    left: x,
+                    top: a,
+                    right: limit,
+                    bottom: b,
+                },
+                m,
+                self.model.pos,
+                15.,
+                false,
+                None,
+            );
+            let y = r.bottom + 11.;
+            if let Some(app) = self.model.segment(m, self.model.pos).map(|s| s.app.clone()) {
+                self.icon(rect(r.left + 2., y + 7., 18., 18.), &app);
+                self.text(
+                    rect(r.left + 31., y, (r.right - r.left - 260.).max(80.), 32.),
+                    &(Model::title(&app)
+                        + if m != 0 {
+                            "    ·    副屏"
+                        } else {
+                            "    ·    主屏"
+                        }),
+                    13.,
+                    450,
+                    0x304861ff,
+                    0,
+                );
+                if r.right - r.left > 420. {
+                    let a = rect(r.right - 205., y, 98., 32.);
+                    let b = rect(r.right - 98., y, 98., 32.);
+                    for button in [a, b] {
+                        self.round(button, 16., 0xffffff99, 0.);
+                        self.round(button, 16., 0xffffffd0, 1.);
+                    }
+                    self.hit(a, &format!("ask/ocr{m}"), true);
+                    self.hit(b, &format!("ask/here{m}"), true);
+                    self.askIcon(a.left + 20., y + 16., "scan", 0x50678fff);
+                    self.sparkle(b.left + 20., y + 16., 15.);
+                    self.text(
+                        rect(a.left + 34., y, 60., 32.),
+                        "画面文字",
+                        12.5,
+                        500,
+                        INK,
+                        0,
+                    );
+                    self.text(
+                        rect(b.left + 34., y, 60., 32.),
+                        "问此画面",
+                        12.5,
+                        500,
+                        INK,
+                        0,
+                    );
+                }
+            }
+        }
+    }
+    pub fn askBackdrop(&self, bounds: Rect) {
+        for i in 0..8 {
+            let d = i as f32 * 2.;
+            self.round(
+                Rect {
+                    left: bounds.left - d,
+                    top: bounds.top - d + 5.,
+                    right: bounds.right + d,
+                    bottom: bounds.bottom + d + 6.,
+                },
+                22. + d,
+                0x29386700 + 16 - i * 2,
+                4.,
+            );
+        }
+        let stops = [(0., 0xfffffff9), (0.5, 0xfafafffa), (1., 0xeff2fffa)].map(|(position, c)| {
+            D2D1_GRADIENT_STOP {
+                position,
+                color: color(c),
+            }
+        });
+        unsafe {
+            let target: &ID2D1RenderTarget = self.dc();
+            let collection = target
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .unwrap();
+            let spec = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: pt(bounds.left, bounds.top),
+                endPoint: pt(bounds.right, bounds.bottom),
+            };
+            let brush = target
+                .CreateLinearGradientBrush(&spec, None, &collection)
+                .unwrap();
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: bounds,
+                    radiusX: 22.,
+                    radiusY: 22.,
+                },
+                &brush,
+            );
+        }
+        self.round(bounds, 22., 0xffffffdb, 1.);
+    }
+
+    // Caret drawing, pointer hit testing and the IME candidate window must
+    // all use the same wrapped DirectWrite layout and UTF-16 units.
+    pub fn askEdit(&self) -> AskEdit {
+        let mut edit = AskEdit::default();
+        let mut value = self.model.ask.chatDraft.clone();
+        let mut at = self.model.caret.min(utf16_len(&value));
+        if self.model.chatEditing() {
+            value.insert_str(byte_at(&value, at), &self.model.composition);
+            at += utf16_len(&self.model.composition);
+        }
+        if value.is_empty() {
+            return edit;
+        }
+        let lines = self.layout(&value, 14., 400, 396., 18000., true);
+        unsafe {
+            let (mut method, mut spacing, mut baseline) =
+                (DWRITE_LINE_SPACING_METHOD::default(), 0., 0.);
+            let _ = lines.GetLineSpacing(&mut method, &mut spacing, &mut baseline);
+            if method != DWRITE_LINE_SPACING_METHOD_UNIFORM || spacing != 21. || baseline != 16. {
+                let _ = lines.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 21., 16.);
+            }
+            let bounds = self.textMetrics(&lines);
+            let mut cursor = DWRITE_HIT_TEST_METRICS::default();
+            let _ =
+                lines.HitTestTextPosition(at as u32, false, &mut edit.x, &mut edit.y, &mut cursor);
+            edit.extra = (bounds.height - 21.).clamp(0., 63.);
+            edit.offset = (edit.y - edit.extra).max(0.);
+        }
+        edit.lines = Some(lines);
+        edit
+    }
+    pub fn askHasPin(&self) -> bool {
+        self.model.ask.chatImage || (self.model.ask.chatAttached && self.model.cfg.historyTools)
+    }
+    pub fn askCarry(row: &AskTurn) -> String {
+        if row.contextTurns < 0 {
+            return String::new();
+        }
+        let mut value = format!("前文  ·  {} 轮问答", row.contextTurns);
+        if row.contextQuestions > 0 {
+            value += &format!("  ·  {} 轮仅提问", row.contextQuestions);
+        }
+        if row.compacted {
+            value += "  ·  已压缩";
+        }
+        value
+    }
+    pub fn askUsage(&mut self, x: f32, y: f32) {
+        let Some(t) = self.model.chatMeter() else {
+            return;
+        };
+        let previous = !self.model.turn().is_some_and(|a| std::ptr::eq(t, a));
+        let limited = !t.contextNotice.is_empty() || t.contextQuestions > 0;
+        let caption = if previous {
+            if self.model.ask.chatEdit != 0 {
+                "分支前"
+            } else {
+                "上次"
+            }
+            .to_string()
+        } else if limited {
+            "前文受限".to_string()
+        } else if t.contextTurns > 0 {
+            format!("前文 {} 轮", t.contextTurns)
+        } else if t.compacted {
+            "已压缩".to_string()
+        } else {
+            String::new()
+        };
+        let width = self.measure(&caption, 11.5, 450).min(76.);
+        let ring = rect(x + 319. - width, y - 14., 73. + width, 28.);
+        if self.surface.hover == "ask/context"
+            || self.model.ask.chatPop == "context"
+            || self.model.focus == "ask/context"
+        {
+            self.round(ring, 10., 0x4268de12, 0.);
+        }
+        if !caption.is_empty() {
+            self.text(
+                rect(ring.left + 4., y - 14., width + 2., 28.),
+                &caption,
+                11.5,
+                450,
+                if limited && !previous {
+                    0xab612aff
+                } else {
+                    MUTED
+                },
+                2,
+            );
+        }
+        self.round(rect(x + 333., y - 6., 12., 12.), 6., 0xdce4faff, 2.);
+        let point = |percent: f32| {
+            let theta = percent * 0.06283185;
+            pt(x + 339. + 6. * theta.sin(), y - 6. * theta.cos())
+        };
+        let used = t.percent() as f32;
+        let mut i = 0.;
+        while i < used {
+            unsafe {
+                self.dc().DrawLine(
+                    point(i),
+                    point((i + 4.).min(used)),
+                    self.brush(if used >= 90. { 0xc2753aff } else { INDIGO }),
+                    2.,
+                    None,
+                );
+            }
+            i += 4.;
+        }
+        self.text(
+            rect(x + 349., y - 14., 43., 28.),
+            &t.usageLabel(),
+            11.5,
+            450,
+            MUTED,
+            0,
+        );
+        self.hit(ring, "ask/context", false);
+    }
+}
+
+impl Ui {
+    pub fn drawAskLayout(&self, x: f32, y: f32, lines: &IDWriteTextLayout, fill: u32) {
+        unsafe {
+            self.dc().DrawTextLayout(
+                pt(x, y),
+                lines,
+                self.brush(fill),
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+    }
+    fn askComposer(&mut self, x: f32, bottom: f32, composerTop: f32, edit: &AskEdit) {
+        let confirm = self.model.ask.chatState == "confirm" && self.model.turn().is_some();
+        let pinned = self.askHasPin() && !confirm;
+        let active = self.model.chatEditing();
+        let bounds = Rect {
+            left: x + 16.,
+            top: composerTop,
+            right: x + 442.,
+            bottom: bottom - 16.,
+        };
+        self.round(bounds, 17., 0xffffffff, 0.);
+        self.round(
+            bounds,
+            17.,
+            if active { 0xadc2ffff } else { 0xdce3f3ff },
+            1.,
+        );
+        if self.model.ask.chatEdit != 0 {
+            self.text(
+                rect(x + 33., bounds.top + 7., 305., 26.),
+                "编辑问题  ·  发送后将创建新对话",
+                12.5,
+                450,
+                INDIGO,
+                0,
+            );
+            self.askTag(
+                rect(x + 369., bounds.top + 8., 56., 24.),
+                "editCancel",
+                "取消",
+                false,
+            );
+        }
+        if pinned {
+            let a = &self.model.ask;
+            let label = format!(
+                "{}{}{}  {}",
+                match a.imageLane {
+                    2 => "双屏",
+                    0 => "主屏",
+                    _ => "副屏",
+                },
+                if a.chatImage {
+                    "截图  "
+                } else if a.chatNearbyText {
+                    " · 仅文字  "
+                } else {
+                    "画面  "
+                },
+                dayLabel(a.imageAt),
+                clockLabel(a.imageAt, true)
+            );
+            let chip = rect(
+                x + 28.,
+                bounds.top + 10. + if a.chatEdit != 0 { 31. } else { 0. },
+                self.measure(&label, 12., 450) + 55.,
+                27.,
+            );
+            let hot = self.surface.hover == "ask/detach" || self.model.focus == "ask/detach";
+            self.round(chip, 10., if hot { 0xe4ecffff } else { 0xeff3ffff }, 0.);
+            self.askIcon(
+                chip.left + 15.,
+                chip.top + 13.5,
+                if a.chatImage { "photo" } else { "scan" },
+                INDIGO,
+            );
+            self.text(
+                rect(chip.left + 29., chip.top, chip.right - chip.left - 52., 27.),
+                &label,
+                12.,
+                450,
+                0x355798ff,
+                0,
+            );
+            self.askIcon(
+                chip.right - 13.,
+                chip.top + 13.5,
+                "remove",
+                if hot { INDIGO } else { MUTED },
+            );
+            self.hit(chip, "ask/detach", false);
+            let a = &self.model.ask;
+            if self.model.canChangePinMode() {
+                let limited = a.chatNearbyText;
+                let action = if !limited {
+                    "改为仅文字"
+                } else if a.chatVisualPolicy == "always" {
+                    "同范围看图 · 可直接发送"
+                } else {
+                    "同范围看图 · 每轮询问"
+                };
+                let width = self.measure(action, 12.5, 500) + 21.;
+                self.askTag(
+                    rect(x + 430. - width, chip.top, width, 27.),
+                    if limited { "pinVision" } else { "pinText" },
+                    action,
+                    limited,
+                );
+            } else if !a.chatImage
+                && a.chatNearbyText
+                && !self.model.asking()
+                && self.model.cfg.visionEnabled
+                && a.chatVisualPolicy == "off"
+            {
+                self.text(
+                    Rect {
+                        left: chip.right + 8.,
+                        top: chip.top,
+                        right: x + 428.,
+                        bottom: chip.bottom,
+                    },
+                    "已禁止自主查看画面",
+                    12.,
+                    400,
+                    MUTED,
+                    2,
+                );
+            }
+        }
+        let field = rect(x + 31., bottom - 99. - edit.extra, 398., 41. + edit.extra);
+        if !confirm {
+            self.hit(field, "ask/input", false);
+        }
+        self.clip(Rect {
+            top: field.top + 9.,
+            bottom: field.bottom - 9.,
+            ..field
+        });
+        let origin = field.top + 10. - edit.offset;
+        if let Some(lines) = &edit.lines {
+            if active && (self.model.selecting || !self.model.composition.is_empty()) {
+                let select = self.model.selecting;
+                let mut ranges = [DWRITE_HIT_TEST_METRICS::default(); 16];
+                let mut count = 0;
+                let len = utf16_len(if select {
+                    &self.model.ask.chatDraft
+                } else {
+                    &self.model.composition
+                });
+                unsafe {
+                    let _ = lines.HitTestTextRange(
+                        if select { 0 } else { self.model.caret as u32 },
+                        len as u32,
+                        field.left,
+                        origin,
+                        Some(&mut ranges),
+                        &mut count,
+                    );
+                }
+                for part in ranges.iter().take(count as usize) {
+                    self.round(
+                        rect(
+                            part.left,
+                            part.top + if select { 0. } else { 20. },
+                            part.width,
+                            if select { 21. } else { 1. },
+                        ),
+                        1.,
+                        if select { 0x2176f729 } else { INDIGO },
+                        0.,
+                    );
+                }
+            }
+            self.drawAskLayout(field.left, origin, lines, INK);
+        } else {
+            self.text(
+                field,
+                if self.model.needsModel() {
+                    "写下问题，配置模型后再发送…"
+                } else if self.model.turn().is_some() {
+                    "继续追问…"
+                } else {
+                    "向 LifeOS 提问…"
+                },
+                14.,
+                400,
+                0x8294bbff,
+                0,
+            );
+        }
+        if active && (self.model.focus.is_empty() || self.model.focus == "ask/input") {
+            self.round(
+                rect(field.left + edit.x, origin + edit.y + 1., 1.3, 19.),
+                0.5,
+                INDIGO,
+                0.,
+            );
+        }
+        self.unclip();
+        let y = bottom - 42.;
+        if self.model.restoringChat() {
+            self.text(
+                rect(x + 31., y - 15., 260., 30.),
+                if self.model.ask.chatLoad != 0 {
+                    "正在恢复对话…"
+                } else {
+                    "请先重新读取对话"
+                },
+                12.,
+                450,
+                MUTED,
+                0,
+            );
+        } else if confirm {
+            let pending = self.model.turn().unwrap();
+            let scope = format!(
+                "{}{}",
+                SCOPE_LABELS[pending.scope as usize],
+                match pending.lane {
+                    2 => "  ·  全部屏幕",
+                    0 => "  ·  主屏",
+                    _ => "  ·  副屏",
+                }
+            );
+            self.text(
+                rect(x + 31., y - 15., 336., 30.),
+                if self.model.cfg.historyTools {
+                    &scope
+                } else if pending.image {
+                    "仅附加本次截图"
+                } else {
+                    "已关闭历史检索"
+                },
+                12.5,
+                450,
+                MUTED,
+                0,
+            );
+        } else if self.model.ask.chatState == "working" && !self.model.ask.chatDraft.is_empty() {
+            if self.model.cfg.directTextEnabled && self.model.turn().is_some_and(|t| !t.image) {
+                self.askTag(rect(x + 29., y - 14., 94., 28.), "steer", "立即补充", true);
+                self.askTag(
+                    rect(x + 131., y - 14., 100., 28.),
+                    "queue",
+                    "答完再问",
+                    false,
+                );
+            } else {
+                self.text(
+                    rect(x + 31., y - 15., 292., 30.),
+                    "本轮需要确认  ·  回答后可发送草稿",
+                    12.,
+                    400,
+                    MUTED,
+                    0,
+                );
+            }
+        } else if self.model.cfg.historyTools || self.model.cfg.visionEnabled {
+            if !self.model.asking() {
+                self.askButton(x + 43., y, "attach");
+            }
+            let left = x + if self.model.asking() { 30. } else { 65. };
+            if self.model.cfg.historyTools {
+                let adjustable = !self.model.asking() && !pinned;
+                let label = SCOPE_LABELS[if pinned {
+                    1
+                } else {
+                    self.model.ask.chatScope as usize
+                }];
+                let width = self.measure(label, 12.5, 450) + 56.;
+                let scope = rect(left - 4., y - 15., width, 30.);
+                let hot = adjustable
+                    && (self.surface.hover == "ask/scope" || self.model.ask.chatPop == "scope");
+                if hot {
+                    self.round(scope, 10., 0x4268de12, 0.);
+                }
+                let color = if hot { INDIGO } else { 0x52698fff };
+                self.askIcon(left + 10., y, "clock", color);
+                self.text(
+                    rect(left + 23., y - 15., width - 43., 30.),
+                    label,
+                    12.5,
+                    450,
+                    color,
+                    0,
+                );
+                if adjustable {
+                    self.askIcon(scope.right - 12., y, "chevron", color);
+                    self.hit(scope, "ask/scope", false);
+                }
+            } else {
+                self.text(
+                    rect(left, y - 15., 256., 30.),
+                    if pinned {
+                        "仅附加本次截图"
+                    } else {
+                        "已关闭历史检索"
+                    },
+                    12.,
+                    400,
+                    MUTED,
+                    0,
+                );
+            }
+        } else if self.model.cfg.providerLoaded {
+            self.text(
+                rect(x + 31., y - 15., 260., 30.),
+                if self.model.needsModel() {
+                    "尚未启用模型"
+                } else {
+                    "仅对话 · 历史检索与图片输入已关闭"
+                },
+                12.,
+                400,
+                MUTED,
+                0,
+            );
+        }
+        self.askUsage(x, y);
+        let stop = self.model.asking();
+        let enabled = !self.model.needsModel() && !self.model.restoringChat();
+        let ready = stop
+            || (enabled
+                && self.model.composition.is_empty()
+                && !self
+                    .model
+                    .ask
+                    .chatDraft
+                    .trim_matches([' ', '\n', '\r', '\t'])
+                    .is_empty());
+        let action = if stop { "ask/stop" } else { "ask/send" };
+        let send = rect(x + 398., y - 16., 32., 32.);
+        self.round(
+            send,
+            16.,
+            if !ready {
+                0xa5b4ffff
+            } else if self.surface.hover == action {
+                0x405de7ff
+            } else {
+                0x5b74faff
+            },
+            0.,
+        );
+        if stop {
+            self.round(rect(x + 409., y - 5., 10., 10.), 2., 0xffffffff, 0.);
+        } else {
+            self.askIcon(x + 414., y, "send", 0xffffffff);
+        }
+        if stop || enabled {
+            self.hit(send, action, false);
+        }
+    }
+
+    fn askContextMenu(&mut self, x: f32, y: f32, composerTop: f32, proposal: bool) {
+        let t = if proposal {
+            self.model.chatTurn(self.model.ask.chatProposal)
+        } else {
+            self.model.chatMeter()
+        };
+        let Some(t) = t else {
+            self.model.ask.chatPop.clear();
+            return;
+        };
+        let (title, summary) = if proposal {
+            ("保存为模型偏好？", t.proposal.clone())
+        } else {
+            let title = if !self.model.turn().is_some_and(|a| std::ptr::eq(t, a)) {
+                if self.model.ask.chatEdit != 0 {
+                    "分支前的上下文"
+                } else {
+                    "上次请求的上下文"
+                }
+            } else if self.model.asking() {
+                "本次请求的上下文"
+            } else if t.done {
+                "最近一次请求的上下文"
+            } else {
+                "未完成请求的上下文"
+            };
+            let source = if t.contextReported {
+                "最近一次模型上报    "
+            } else if t.contextTurns < 0 {
+                "历史记录    "
+            } else {
+                "本机估算    "
+            };
+            let mut summary = format!("{source}{} / {} tokens", t.used, t.budget);
+            if t.contextTurns >= 0 {
+                summary.push('\n');
+                summary += &Self::askCarry(t);
+            } else if t.compacted {
+                summary += "\n已压缩上下文";
+            }
+            if !t.contextNotice.is_empty() {
+                summary.push('\n');
+                summary += &t.contextNotice;
+            }
+            summary += "\n\n占比按单次请求计算，会随图片、工具结果和前文的长度变化。";
+            (title, summary)
+        };
+        let note = self.layout(&summary, 13.5, 400, 332., 16384., true);
+        unsafe {
+            let _ = note.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 21., 16.);
+        }
+        let metrics = self.textMetrics(&note);
+        let edge = composerTop - 14.;
+        let chrome = if proposal { 124. } else { 79. };
+        let view = metrics.height.min(252.).min(edge - y - 12. - chrome);
+        let size = view + chrome;
+        let menu = rect(x + 44., edge - size, 370., size);
+        self.shadow(menu, 15.);
+        self.round(menu, 15., 0xffffffff, 0.);
+        self.round(menu, 15., 0xdce5faff, 1.);
+        self.hit(menu, "ask/inert", false);
+        self.text(
+            rect(menu.left + 19., menu.top + 13., 326., 28.),
+            title,
+            15.,
+            600,
+            INK,
+            0,
+        );
+        self.model.ask.chatMenuLimit = ((metrics.height - view).ceil() as i32).max(0);
+        self.model.ask.chatMenuScroll = self
+            .model
+            .ask
+            .chatMenuScroll
+            .min(self.model.ask.chatMenuLimit);
+        let scroll = self.model.ask.chatMenuScroll as f32;
+        self.clip(rect(menu.left + 18., menu.top + 48., 335., view));
+        self.drawAskLayout(menu.left + 19., menu.top + 48. - scroll, &note, INK);
+        self.unclip();
+        if self.model.ask.chatMenuLimit != 0 {
+            let ratio = view / metrics.height;
+            self.round(
+                rect(
+                    menu.right - 10.,
+                    menu.top + 48. + ratio * scroll,
+                    3.,
+                    ratio * view,
+                ),
+                1.5,
+                0x637ba565,
+                0.,
+            );
+        }
+        if proposal {
+            self.askTag(
+                rect(menu.left + 19., menu.bottom - 49., 76., 32.),
+                "dismiss",
+                "取消",
+                false,
+            );
+            self.askTag(
+                rect(menu.right - 159., menu.bottom - 49., 140., 32.),
+                "saveProposal",
+                "保存到模型偏好",
+                true,
+            );
+        }
+    }
+
+    fn askAttachMenu(&mut self, x: f32, bottom: f32) {
+        let screens = if self.model.lane == 2 || !self.model.runs[1].is_empty() {
+            2
+        } else {
+            1
+        };
+        let count = i32::from(self.model.cfg.historyTools)
+            + if self.model.cfg.visionEnabled {
+                screens
+            } else {
+                0
+            };
+        let height = (12 + count * 37 + 31) as f32;
+        let menu = rect(x + 23., bottom - 63. - height, 259., height);
+        self.shadow(menu, 14.);
+        self.round(menu, 14., 0xffffffff, 0.);
+        self.round(menu, 14., 0xdce5faff, 1.);
+        self.hit(menu, "ask/inert", false);
+        let mut row = menu.top + 6.;
+        let mut item =
+            |ui: &mut Self, id: &str, glyph: &str, label: &str, hint: &str, enabled: bool| {
+                let r = rect(menu.left + 6., row, 247., 36.);
+                let hot = enabled && (ui.surface.hover == id || ui.model.focus == id);
+                if hot {
+                    ui.round(r, 9., 0x4268de12, 0.);
+                }
+                let color = if !enabled {
+                    0x8997afff
+                } else if hot {
+                    INDIGO
+                } else {
+                    INK
+                };
+                ui.askIcon(
+                    r.left + 18.,
+                    row + 18.,
+                    glyph,
+                    if hot { INDIGO } else { MUTED },
+                );
+                ui.text(
+                    rect(r.left + 36., row, 119., 36.),
+                    label,
+                    13.,
+                    450,
+                    color,
+                    0,
+                );
+                ui.text(rect(r.right - 96., row, 85., 36.), hint, 12., 400, MUTED, 2);
+                if enabled {
+                    ui.hit(r, id, false);
+                }
+                row += 37.;
+            };
+        if self.model.cfg.historyTools {
+            item(self, "ask/pin", "scan", "附近的文字", "前后 15 分钟", true);
+        }
+        if self.model.cfg.visionEnabled {
+            let stamp = clockLabel(self.model.pos, true);
+            for m in 0..screens {
+                let valid = self.model.frameAt(m, self.model.pos) >= 0;
+                item(
+                    self,
+                    &format!("ask/image{m}"),
+                    "photo",
+                    if m != 0 {
+                        "附加副屏截图"
+                    } else {
+                        "附加主屏截图"
+                    },
+                    if valid { &stamp } else { "此刻无画面" },
+                    valid,
+                );
+            }
+        }
+        self.round(
+            rect(menu.left + 14., row + 2., 231., 1.),
+            0.,
+            0x4567a21a,
+            0.,
+        );
+        self.text(
+            rect(menu.left + 16., row + 6., 231., 25.),
+            if self.model.cfg.visionEnabled {
+                "截图仅限本轮，发送前需确认"
+            } else {
+                "如需附图，请在模型配置中开启图片输入"
+            },
+            11.5,
+            400,
+            MUTED,
+            0,
+        );
+    }
+}
+
+impl Ui {
+    fn askMenu(&mut self, x: f32, y: f32, bottom: f32, composerTop: f32) {
+        let pop = self.model.ask.chatPop.clone();
+        if pop.is_empty() {
+            return;
+        }
+        let curtain = rect(x + 1., y, 456., bottom - y - 1.);
+        self.hit(curtain, "ask/dismiss", false);
+        match pop.as_str() {
+            "context" | "proposal" => {
+                return self.askContextMenu(x, y, composerTop, pop == "proposal")
+            }
+            "attach" => return self.askAttachMenu(x, bottom),
+            "scope" => {
+                let menu = rect(x + 59., bottom - 213., 174., 155.);
+                self.shadow(menu, 14.);
+                self.round(menu, 14., 0xffffffff, 0.);
+                self.hit(menu, "ask/inert", false);
+                for (i, label) in SCOPE_LABELS.iter().enumerate() {
+                    let r = rect(menu.left + 6., menu.top + 6. + 36. * i as f32, 162., 34.);
+                    let id = format!("ask/setScope{i}");
+                    let active = self.model.ask.chatScope == i as i32;
+                    if self.surface.hover == id || active {
+                        self.round(r, 9., 0x537dfb16, 0.);
+                    }
+                    self.text(
+                        rect(r.left + 12., r.top, 144., 34.),
+                        label,
+                        13.,
+                        450,
+                        if active { INDIGO } else { INK },
+                        0,
+                    );
+                    if active {
+                        self.askIcon(r.right - 17., r.top + 17., "check", INDIGO);
+                    }
+                    self.hit(r, &id, false);
+                }
+                return;
+            }
+            _ => (),
+        }
+        self.round(curtain, 20., 0xf7f9ffff, 0.);
+        let (help, tasks) = (pop == "help", pop == "tasks");
+        let (clipTop, clipBottom) = (y + if help { 68. } else { 111. }, bottom - 69.);
+        let mut row = clipTop - self.model.ask.chatMenuScroll as f32;
+        if help {
+            self.text(
+                rect(x + 24., y + 18., 394., 34.),
+                "检索与隐私",
+                17.,
+                600,
+                INK,
+                0,
+            );
+        } else {
+            self.askTag(
+                rect(x + 20., y + 17., 104., 33.),
+                "history",
+                "最近对话",
+                !tasks,
+            );
+            self.askTag(
+                rect(x + 132., y + 17., 102., 33.),
+                "tasks",
+                "跟进事项",
+                tasks,
+            );
+            if !tasks
+                && !self.model.ask.chatTitles.is_empty()
+                && self.model.ask.chatFind.is_empty()
+                && !self.model.asking()
+            {
+                let clear = rect(x + 292., y + 17., 139., 33.);
+                let warn = self.model.ask.chatRemove == -1;
+                self.text(
+                    clear,
+                    if warn {
+                        "确认清空所有对话"
+                    } else {
+                        "清空对话"
+                    },
+                    12.5,
+                    450,
+                    if warn || self.surface.hover == "ask/clear" {
+                        0xbc404bff
+                    } else {
+                        MUTED
+                    },
+                    2,
+                );
+                self.hit(clear, "ask/clear", false);
+            }
+            let field = rect(x + 20., y + 62., 418., 36.);
+            self.round(field, 12., 0xffffffff, 0.);
+            self.round(field, 12., 0xcddcffff, 1.);
+            let mut value = self.model.ask.chatFind.clone();
+            let pos = byte_at(&value, self.model.caret.min(utf16_len(&value)));
+            value.insert_str(pos, &self.model.composition);
+            let prefix = self.measure(&value[..pos + self.model.composition.len()], 14., 400);
+            let origin = x + 33. - (prefix - 357.).max(0.);
+            self.clip(rect(x + 32., y + 63., 360., 34.));
+            if self.model.selecting {
+                self.round(
+                    rect(origin, y + 69., self.measure(&value, 14., 400), 22.),
+                    3.,
+                    0x2176f729,
+                    0.,
+                );
+            }
+            if value.is_empty() {
+                self.text(
+                    rect(origin + 2., y + 62., 358., 36.),
+                    "搜索本机对话…",
+                    14.,
+                    400,
+                    0x8294bbff,
+                    0,
+                );
+            } else {
+                self.text(rect(origin, y + 62., 4000., 36.), &value, 14., 400, INK, 0);
+            }
+            self.round(rect(origin + prefix, y + 71., 1.2, 18.), 0.5, INDIGO, 0.);
+            self.unclip();
+            self.hit(rect(x + 33., y + 62., 372., 36.), "ask/find", false);
+            if !value.is_empty() {
+                self.askIcon(x + 418., y + 80., "remove", 0x50678fff);
+                self.hit(rect(x + 402., y + 64., 32., 32.), "ask/findClear", false);
+            }
+        }
+        self.clip(Rect {
+            left: x + 3.,
+            top: clipTop,
+            right: x + 454.,
+            bottom: clipBottom,
+        });
+        if help {
+            for (title,note) in [
+                ("本机搜索与对话","Ctrl + K 在本机搜索。Ctrl + J 呼出或收起对话。历史与草稿保存在本机，可搜索、跟进或删除。"),
+                ("查找历史","启用工具调用后，模型能在所选范围内检索。展开回答上方的活动可查看检索记录，点击引用时间可回到画面。"),
+                ("文字发送","模型可能收到问题、授权范围内的相关上下文、匹配的文字与应用名。可在设置里的模型配置中恢复逐次确认。"),
+                ("画面权限","模型可按设置请求查看历史画面和局部。展开活动可核对来源。加号里的手动截图仍逐次确认，附近文字只查文字。")
+            ]{
+                self.text(rect(x+25.,row,395.,23.),title,13.5,600,INK,0);
+                let body=self.layout(note,13.5,400,400.,800.,true);
+                unsafe{let _=body.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,22.,16.);}
+                self.drawAskLayout(x+25.,row+29.,&body,0x465979ff);
+                row+=self.textMetrics(&body).height+47.;
+            }
+        } else {
+            let link = |ui: &mut Self, mut area: Rect, key: &str| {
+                area.top = area.top.max(clipTop);
+                area.bottom = area.bottom.min(clipBottom);
+                if area.top < area.bottom {
+                    ui.hit(area, key, false);
+                }
+            };
+            for i in 0..self.model.ask.chatTitles.len() {
+                let item = &self.model.ask.chatTitles[i];
+                let r = rect(x + 19., row, 420., 53.);
+                if row < clipBottom && r.bottom > clipTop {
+                    let id = format!("ask/{}/{i}", if tasks { "task" } else { "history" });
+                    let remove = format!("ask/remove/{i}");
+                    let confirm = self.model.ask.chatRemove == item.cid;
+                    self.round(
+                        r,
+                        12.,
+                        if self.surface.hover == id || item.cid == self.model.ask.chatCid {
+                            0xe5edffff
+                        } else {
+                            0xffffffcb
+                        },
+                        0.,
+                    );
+                    self.text(
+                        rect(r.left + 13., row + 4., 305., 25.),
+                        &self.fitLabel(&item.title, 304., 13.5, 500),
+                        13.5,
+                        500,
+                        INK,
+                        0,
+                    );
+                    self.text(
+                        rect(r.left + 13., row + 28., 300., 21.),
+                        &format!(
+                            "{}   {}{}",
+                            dayLabel(item.issued),
+                            clockLabel(item.issued, false),
+                            if item.follow { "   ·   已跟进" } else { "" }
+                        ),
+                        11.5,
+                        400,
+                        MUTED,
+                        0,
+                    );
+                    link(
+                        self,
+                        rect(r.left, row, if confirm { 323. } else { 373. }, 53.),
+                        &id,
+                    );
+                    if !self.model.asking() {
+                        let action = rect(
+                            r.right - if confirm { 87. } else { 41. },
+                            row + 10.,
+                            if confirm { 78. } else { 33. },
+                            33.,
+                        );
+                        if self.surface.hover == remove || confirm {
+                            self.round(action, 10., 0xffe9ebff, 0.);
+                        }
+                        if confirm {
+                            self.text(action, "确认删除", 12., 450, 0xbb484aff, 1);
+                        } else {
+                            self.askIcon(
+                                r.right - 24.,
+                                row + 26.,
+                                "trash",
+                                if self.surface.hover == remove {
+                                    0xbb484aff
+                                } else {
+                                    MUTED
+                                },
+                            );
+                        }
+                        link(self, action, &remove);
+                    }
+                }
+                row += 59.;
+            }
+            let busy = self.model.ask.chatList != 0;
+            if busy || self.model.ask.chatListedMore {
+                let area = rect(x + 146., row, 166., 35.);
+                self.text(
+                    area,
+                    if busy {
+                        "正在读取本机对话…"
+                    } else {
+                        "继续查找"
+                    },
+                    13.,
+                    450,
+                    INDIGO,
+                    1,
+                );
+                if !busy && area.top >= clipTop && area.bottom <= clipBottom {
+                    self.hit(area, "ask/more", false);
+                }
+                row += 40.;
+            } else if self.model.ask.chatTitles.is_empty() && !self.model.ask.chatDebounce {
+                self.text(
+                    rect(x + 30., (clipTop + clipBottom) * 0.5 - 15., 398., 30.),
+                    if !self.model.ask.chatFind.is_empty() {
+                        "没有匹配的对话"
+                    } else if tasks {
+                        "还没有跟进事项"
+                    } else {
+                        "还没有对话"
+                    },
+                    14.,
+                    400,
+                    MUTED,
+                    1,
+                );
+            }
+        }
+        self.unclip();
+        let visible = clipBottom - clipTop;
+        let a = &mut self.model.ask;
+        a.chatMenuLimit = ((row + a.chatMenuScroll as f32 - clipBottom).ceil() as i32).max(0);
+        if a.chatMenuScroll > a.chatMenuLimit {
+            a.chatMenuScroll = a.chatMenuLimit;
+            repaint();
+        }
+        if a.chatMenuLimit != 0 {
+            let ratio = visible / (visible + a.chatMenuLimit as f32);
+            let top = clipTop + a.chatMenuScroll as f32 * ratio;
+            self.round(
+                rect(x + 449., top, 3., visible * ratio),
+                1.5,
+                0x637ba553,
+                0.,
+            );
+        }
+        self.askTag(
+            rect(x + 159., bottom - 56., 140., 35.),
+            "dismiss",
+            "返回对话",
+            false,
+        );
+    }
+}
+
+impl Ui {
+    fn askBody(&mut self, x: f32, y: f32, end: f32) {
+        let empty = self.model.turn().is_none();
+        self.model.ask.chatThumbs.clear();
+        if empty {
+            self.model.ask.chatLimit = 0;
+            self.model.ask.chatScroll = 0;
+            self.clearAskMarkdown();
+            self.model.ask.chatGlide = -999.;
+        }
+        if self.model.restoringChat() {
+            let a = (y + end) / 2.;
+            self.sparkle(x + 229., a - 40., 33.);
+            let busy = self.model.ask.chatLoad != 0;
+            self.text(
+                rect(x + 10., a - 10., 438., 30.),
+                if busy {
+                    "正在恢复对话…"
+                } else {
+                    "暂时无法读取对话"
+                },
+                16.,
+                550,
+                INK,
+                1,
+            );
+            if !busy {
+                self.button(
+                    rect(x + 169., a + 36., 120., 36.),
+                    "ask/reload",
+                    "重新读取",
+                    true,
+                );
+            }
+            return;
+        }
+        if self.model.needsModel() && empty {
+            let a = y + (end - y - 208.) / 2.;
+            let failed = self.model.cfg.providerReadFailed;
+            self.sparkle(x + 229., a + 24., 40.);
+            self.text(
+                rect(x + 10., a + 58., 438., 32.),
+                if failed {
+                    "无法读取模型配置"
+                } else {
+                    "模型尚未启用"
+                },
+                20.,
+                600,
+                INK,
+                1,
+            );
+            self.text(
+                rect(x + 10., a + 96., 438., 24.),
+                if failed {
+                    "请前往「设置 → 模型配置」检查后重试。"
+                } else {
+                    "在「设置 → 模型配置」中启用模型，即可开始对话。"
+                },
+                13.,
+                400,
+                MUTED,
+                1,
+            );
+            self.button(
+                rect(x + 157., a + 138., 144., 38.),
+                "prefs",
+                "打开设置",
+                true,
+            );
+            let local = rect(x + 142., a + 183., 174., 31.);
+            self.text(
+                local,
+                "本机搜索    Ctrl + K",
+                13.,
+                450,
+                if self.surface.hover == "ask/local" {
+                    INDIGO
+                } else {
+                    MUTED
+                },
+                1,
+            );
+            self.hit(local, "ask/local", false);
+            return;
+        }
+        if empty {
+            let choices = self.model.suggestions();
+            let a = y + ((end - y - if choices.is_empty() { 120. } else { 337. }) / 2.).max(10.);
+            self.sparkle(x + 229., a + 21., 37.);
+            self.text(
+                rect(x + 10., a + 52., 438., 31.),
+                "想聊点什么？",
+                20.,
+                600,
+                INK,
+                1,
+            );
+            self.text(
+                rect(x + 10., a + 89., 438., 23.),
+                if !self.model.cfg.providerLoaded {
+                    "正在读取模型配置…"
+                } else if self.model.cfg.historyTools {
+                    "可以直接提问，也可以请我帮你找回屏幕上的线索。"
+                } else {
+                    "当前可以对话。启用工具调用后，模型也能查找历史。"
+                },
+                13.,
+                400,
+                MUTED,
+                1,
+            );
+            for (i, choice) in choices.iter().enumerate() {
+                let r = rect(x + 42., a + 134. + 49. * i as f32, 374., 43.);
+                let id = format!("ask/suggest{i}");
+                self.round(
+                    r,
+                    13.,
+                    if self.surface.hover == id {
+                        0xffffffff
+                    } else {
+                        0xffffffaf
+                    },
+                    0.,
+                );
+                self.round(
+                    r,
+                    13.,
+                    if self.surface.hover == id {
+                        0xbacdffff
+                    } else {
+                        0xdce5fabe
+                    },
+                    1.,
+                );
+                if i == 2 && !self.model.apps.is_empty() {
+                    self.icon(
+                        rect(r.left + 14., r.top + 12., 18., 18.),
+                        &self.model.apps[0].clone(),
+                    );
+                } else {
+                    self.askIcon(
+                        r.left + 23.,
+                        r.top + 22.,
+                        match i {
+                            1 => "scan",
+                            3 => "clock",
+                            _ => "history",
+                        },
+                        0x50678fff,
+                    );
+                }
+                self.text(
+                    rect(r.left + 44., r.top, 287., 43.),
+                    choice,
+                    13.5,
+                    450,
+                    INK,
+                    0,
+                );
+                self.text(
+                    rect(r.right - 34., r.top, 21., 43.),
+                    "↗",
+                    16.,
+                    400,
+                    MUTED,
+                    1,
+                );
+                self.hit(r, &id, false);
+            }
+            return;
+        }
+
+        // Move the Vec handle, not the transcript. Restore it before the
+        // frame-level error handler runs if the drawing device is lost.
+        let index = self.model.ask.chatIndex as usize;
+        let mut current = std::mem::take(&mut self.model.ask.chats[index]);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.askRows(x, y, end, &mut current)
+        }));
+        self.model.ask.chats[index] = current;
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+        let a = &self.model.ask;
+        if a.chatLoad == 0 && a.chatPop.is_empty() && !self.model.asking() && a.chatEdit == 0 {
+            if a.chatMore && a.chatScroll < 150 {
+                self.model.chatFetch(a.chatCid, 0, -1);
+            } else if a.chatNewer && a.chatLimit - a.chatScroll < 150 {
+                self.model.chatFetch(a.chatCid, 0, 1);
+            }
+        }
+    }
+
+    fn askRows(&mut self, x: f32, y: f32, end: f32, current: &mut [AskTurn]) {
+        let a = &mut self.model.ask;
+        if a.chatGlide >= 0. {
+            let mut u = ((ms() - a.chatGlide) as f32 / 125.).clamp(0., 1.);
+            if !intro::motion() {
+                u = 1.;
+            }
+            a.chatScroll = a.chatTarget
+                - ((a.chatTarget - a.chatOrigin) as f32 * (1. - u) * (1. - u) * (1. - u)) as i32;
+            if u >= 1. {
+                a.chatGlide = -999.;
+                a.chatTail = a.chatTarget >= a.chatLimit && !a.chatNewer;
+            }
+        }
+        let visible = ((end - y - 23.) as i32).max(1);
+        let height = |row: &AskTurn| {
+            if row.height != 0. {
+                row.height as i32
+            } else {
+                200
+            }
+        };
+        let last = current.len() - 1;
+        let measureRow = |ui: &mut Self, row: &mut AskTurn, i: usize| {
+            if !row.remeasure && row.height > 0. {
+                return;
+            }
+            // An empty clip and a negative viewport exclude thumbnail work.
+            ui.clip(rect(x, y, 0., 0.));
+            ui.askRow(x, -2., -1., 0., row, true, i == last);
+            ui.unclip();
+        };
+        if a.chatTail {
+            let mut remaining = visible + 80;
+            for (i, row) in current.iter_mut().enumerate().rev() {
+                if remaining <= 0 {
+                    break;
+                }
+                measureRow(self, row, i);
+                remaining -= height(row);
+            }
+        }
+        let mut total = 0;
+        for (i, row) in current.iter_mut().enumerate() {
+            let a = &mut self.model.ask;
+            if a.chatSeek != 0 && row.mid == a.chatSeek {
+                a.chatSeek = 0;
+                a.chatTail = false;
+                a.chatScroll = total;
+            }
+            if !a.chatTail
+                && row.remeasure
+                && total <= a.chatScroll + visible + 80
+                && total + height(row) + 80 >= a.chatScroll
+            {
+                let prior = height(row);
+                measureRow(self, row, i);
+                let a = &mut self.model.ask;
+                if total + prior <= a.chatScroll {
+                    let shift = height(row) - prior;
+                    a.chatScroll += shift;
+                    a.chatOrigin += shift;
+                    a.chatTarget += shift;
+                }
+            }
+            total += height(row);
+        }
+        let a = &mut self.model.ask;
+        a.chatLimit = (total - visible).max(0);
+        a.chatScroll = if a.chatTail {
+            a.chatLimit
+        } else {
+            a.chatScroll.clamp(0, a.chatLimit)
+        };
+        let start = self.surface.hits.len();
+        let mut rowTop = y + 17. - a.chatScroll as f32;
+        self.clip(Rect {
+            left: x + 1.,
+            top: y,
+            right: x + 457.,
+            bottom: end,
+        });
+        let mut visibleRows = HashSet::new();
+        for (i, row) in current.iter_mut().enumerate() {
+            if rowTop >= end {
+                break;
+            }
+            if rowTop + height(row) as f32 > y {
+                visibleRows.insert(row.mid);
+                self.askRow(x, y, end, rowTop, row, false, i == last);
+            }
+            rowTop += height(row) as f32;
+        }
+        self.surface
+            .rich
+            .visibleMarkdown
+            .retain(|id, _| visibleRows.contains(id));
+        self.unclip();
+        let mut i = 0;
+        self.surface.hits.retain_mut(|h| {
+            i += 1;
+            if i <= start {
+                return true;
+            }
+            h.r.top = h.r.top.max(y);
+            h.r.bottom = h.r.bottom.min(end);
+            h.r.top < h.r.bottom
+        });
+        let a = &self.model.ask;
+        if a.chatLimit > 0 {
+            let h = ((end - y) * (end - y) / (end - y + a.chatLimit as f32)).max(22.);
+            self.round(
+                rect(
+                    x + 450.,
+                    y + (end - y - h) * a.chatScroll as f32 / a.chatLimit as f32,
+                    3.,
+                    h,
+                ),
+                1.5,
+                0x697eb34c,
+                0.,
+            );
+        }
+        if a.chatEdit == 0 && (a.chatNewer || a.chatScroll + 65 < a.chatLimit) && a.chatGlide < 0. {
+            let jump = rect(x + 212., end - 40., 34., 34.);
+            self.shadow(jump, 17.);
+            self.round(
+                jump,
+                17.,
+                if self.surface.hover == "ask/latest" {
+                    0xe5edffff
+                } else {
+                    0xffffffff
+                },
+                0.,
+            );
+            self.round(jump, 17., 0xdce5faff, 1.);
+            self.askIcon(x + 229., end - 23., "latest", INDIGO);
+            self.hit(jump, "ask/latest", false);
+        }
+    }
+
+    fn askBubble(&self, r: f32, mut a: f32, value: &str, mode: &str, waiting: bool) -> f32 {
+        let mut prompt = String::with_capacity(value.len());
+        for c in value.chars() {
+            if c == '\r' || (c == '\n' && prompt.ends_with("\n\n")) {
+                continue;
+            }
+            prompt.push(if waiting && c == '\n' { ' ' } else { c });
+        }
+        // While waiting, limit each queued message to a one-line preview.
+        if waiting {
+            prompt = self.fitLabel(&prompt, 328., 14., 450);
+        }
+        let w = (self.measure(&prompt, 14., 450) + 30.).min(360.);
+        let question = self.layout(&prompt, 14., 450, (w - 24.).max(20.), 36000., true);
+        unsafe {
+            let _ = question.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 23., 17.);
+        }
+        let bubble = rect(r - w, a, w, self.textMetrics(&question).height + 18.);
+        let fill = if waiting { 0xeef2ffff } else { 0xe5ebffff };
+        self.round(bubble, 16., fill, 0.);
+        self.round(rect(r - 16., bubble.bottom - 15., 16., 15.), 4., fill, 0.);
+        self.drawAskLayout(
+            bubble.left + 13.,
+            a + 9.,
+            &question,
+            if waiting { 0x425e9eff } else { 0x213767ff },
+        );
+        a = bubble.bottom + 14.;
+        if matches!(mode, "steer" | "follow") {
+            let label = match (mode, waiting) {
+                ("follow", true) => "等待上一条回答",
+                ("follow", false) => "追问",
+                (_, true) => "等待补充",
+                _ => "补充",
+            };
+            if waiting {
+                self.askIcon(
+                    r - 13. - self.measure(label, 11.5, 450),
+                    a - 1.,
+                    "clock",
+                    MUTED,
+                );
+            }
+            self.text(
+                rect(r - 166., a - 11., 164., 20.),
+                label,
+                11.5,
+                450,
+                MUTED,
+                2,
+            );
+            a += 18.;
+        }
+        a
+    }
+}
+
+impl Ui {
+    fn askActivity(
+        &mut self,
+        t: &AskTurn,
+        l: f32,
+        mut a: f32,
+        y: f32,
+        end: f32,
+        live: bool,
+    ) -> f32 {
+        let r = l + 418.;
+        let inspect = t.searched || !t.activity.is_empty();
+        if inspect && self.surface.hover == "ask/trace" {
+            self.round(rect(l - 5., a - 1., 425., 26.), 9., 0x416ce60c, 0.);
+        }
+        let label = if live {
+            let elapsed = (ms() - t.started).max(0.);
+            let wave = if self.model.askPulsing() {
+                (0.5 + 0.5 * (elapsed * 0.0048).sin()) as f32
+            } else {
+                0.5
+            };
+            self.round(
+                rect(l - 3., a + 1., 23., 23.),
+                11.5,
+                0x665cff00 + (wave * 21.) as u32,
+                0.,
+            );
+            self.sparkle(l + 8., a + 12., 14. + wave * 5.);
+            if elapsed >= 3000. {
+                self.text(
+                    rect(r - 63., a, 63., 24.),
+                    &format!("{} 秒", (elapsed / 1000.) as i32),
+                    12.,
+                    400,
+                    MUTED,
+                    2,
+                );
+            }
+            if !t.status.is_empty() {
+                t.status.clone()
+            } else if t.answer.is_empty() {
+                "正在连接模型".into()
+            } else {
+                "正在回答".into()
+            }
+        } else {
+            self.askIcon(
+                l + 8.,
+                a + 12.,
+                if t.done { "check" } else { "history" },
+                INDIGO,
+            );
+            if t.searched {
+                let mut label = "已检索历史".to_owned();
+                if t.searches > 0 {
+                    label += &format!("  ·  {} 次", t.searches);
+                }
+                if !t.views.is_empty() {
+                    label += &format!("   ·   {} 张图", t.views.len());
+                }
+                if !t.refs.is_empty() {
+                    label += &format!("   ·   {} 个引用", t.refs.len());
+                }
+                label
+            } else if t.done {
+                "查看活动".into()
+            } else {
+                "查看已执行的操作".into()
+            }
+        };
+        let label = self.fitLabel(&label, 310., 12.5, 450);
+        self.text(
+            rect(l + 24., a, 313., 24.),
+            &label,
+            12.5,
+            450,
+            if live { INDIGO } else { MUTED },
+            0,
+        );
+        if inspect {
+            self.chevron(
+                l + 36. + self.measure(&label, 12.5, 450),
+                a + 13.,
+                t.expanded,
+                MUTED,
+            );
+            self.hit(rect(l - 4., a, 420., 24.), "ask/trace", false);
+        }
+        a += 32.;
+        if t.expanded && inspect {
+            let mut item = |line: &str| {
+                let row = self.layout(line, 12.5, 400, 383., 1024., true);
+                unsafe {
+                    let _ = row.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 20., 15.);
+                }
+                let info = self.textMetrics(&row);
+                if a <= end && a + info.height + 8. >= y {
+                    self.round(rect(l + 7., a, 1., info.height + 8.), 0.5, 0x7893ce45, 0.);
+                    self.round(rect(l + 4.5, a + 7., 6., 6.), 3., 0x98afe9ff, 0.);
+                    self.drawAskLayout(l + 24., a, &row, 0x526a8eff);
+                }
+                a += info.height + 8.;
+            };
+            if t.contextTurns > 0 || t.contextQuestions > 0 {
+                item(&Self::askCarry(t));
+            }
+            if !t.contextNotice.is_empty() {
+                item(&t.contextNotice);
+            }
+            if t.searched || self.model.cfg.historyTools {
+                let mut range = format!(
+                    "{}{}",
+                    SCOPE_LABELS[t.scope as usize],
+                    match t.lane {
+                        2 => "  ·  全部屏幕",
+                        0 => "  ·  主屏",
+                        _ => "  ·  副屏",
+                    }
+                );
+                if t.activity.is_empty() && !t.keyword.is_empty() {
+                    range += "  ·  ";
+                    range += &t.keyword;
+                }
+                item(&range);
+            }
+            for step in &t.activity {
+                item(step);
+            }
+            for (i, f) in t.views.iter().enumerate() {
+                let left = l + 22. + (i % 3) as f32 * 133.;
+                if a < end && a + 98. > y {
+                    let id = format!("ask/seen/{i}");
+                    let target = rect(left, a, 125., 96.);
+                    self.round(
+                        target,
+                        11.,
+                        if self.surface.hover == id {
+                            0xe7edffff
+                        } else {
+                            0xffffffba
+                        },
+                        0.,
+                    );
+                    self.round(
+                        target,
+                        11.,
+                        if self.surface.hover == id {
+                            0xadc3ffff
+                        } else {
+                            0xe6ecf8ee
+                        },
+                        1.,
+                    );
+                    self.model.ask.chatThumbs.push((f.lane, f.at));
+                    let area = self.video(
+                        rect(left + 6., a + 5., 113., 63.),
+                        f.lane,
+                        f.at,
+                        6.,
+                        true,
+                        None,
+                    );
+                    if f.crop {
+                        let b = f.area;
+                        let (w, h) = (area.right - area.left, area.bottom - area.top);
+                        let part = Rect {
+                            left: area.left + w * b.x,
+                            top: area.top + h * b.y,
+                            right: area.left + w * b.right,
+                            bottom: area.top + h * b.bottom,
+                        };
+                        self.round(part, 1., 0xffffffff, 2.8);
+                        self.round(part, 1., INDIGO, 1.4);
+                    }
+                    let tag = format!(
+                        "{}  {}",
+                        if f.crop {
+                            "局部"
+                        } else if f.lane != 0 {
+                            "副屏"
+                        } else {
+                            "主屏"
+                        },
+                        clockLabel(f.at, true)
+                    );
+                    self.text(
+                        rect(left + 3., a + 68., 119., 26.),
+                        &tag,
+                        11.5,
+                        450,
+                        if f.crop { INDIGO } else { MUTED },
+                        1,
+                    );
+                    self.hit(target, &id, false);
+                }
+                if i % 3 == 2 || i + 1 == t.views.len() {
+                    a += 104.;
+                }
+            }
+            a += 7.;
+        }
+        a
+    }
+
+    fn askReferences(&mut self, t: &AskTurn, l: f32, mut a: f32, y: f32, end: f32) -> f32 {
+        let r = l + 418.;
+        self.text(
+            rect(l, a, 154., 26.),
+            &format!("相关时刻   ·  {}", t.refs.len()),
+            12.5,
+            450,
+            MUTED,
+            0,
+        );
+        if !t.keyword.is_empty() {
+            self.text(
+                rect(r - 110., a, 106., 26.),
+                "展开搜索  ›",
+                12.5,
+                450,
+                if self.surface.hover == "ask/expand" {
+                    INDIGO
+                } else {
+                    0x506997ff
+                },
+                2,
+            );
+            self.hit(rect(r - 110., a, 110., 26.), "ask/expand", false);
+        }
+        a += 30.;
+        for (i, item) in t.refs.iter().enumerate() {
+            let card = rect(l, a, 418., 60.);
+            if card.top < end && card.bottom > y {
+                let id = format!("ask/ref{i}");
+                let selected =
+                    t.pick == i as i32 && item.t == self.model.pos && self.model.lane == item.lane;
+                let hot = self.surface.hover == id;
+                self.round(
+                    card,
+                    13.,
+                    if selected {
+                        0xebf1ffff
+                    } else if hot {
+                        0xffffffff
+                    } else {
+                        0xffffffad
+                    },
+                    0.,
+                );
+                self.round(
+                    card,
+                    13.,
+                    if selected || hot {
+                        0x9bb5ffff
+                    } else {
+                        0xe8edf6ff
+                    },
+                    1.,
+                );
+                self.model.ask.chatThumbs.push((item.lane, item.t));
+                self.video(
+                    rect(l + 8., a + 7.5, 80., 45.),
+                    item.lane,
+                    item.t,
+                    6.,
+                    true,
+                    Some(item),
+                );
+                let app = Model::title(&item.app);
+                let s = if item.text.is_empty() {
+                    &app
+                } else {
+                    &item.text
+                };
+                let when = clockLabel(item.t, true);
+                let today = dateLabel(item.t) == dateLabel(now_ms());
+                self.text(
+                    rect(l + 99., a + 7., 222., 24.),
+                    &self.fitLabel(s, 218., 13.5, 600),
+                    13.5,
+                    600,
+                    INK,
+                    0,
+                );
+                if !item.app.is_empty() {
+                    self.icon(rect(l + 99., a + 36., 14., 14.), &item.app);
+                }
+                self.text(
+                    rect(l + 119., a + 32., 212., 21.),
+                    &(app
+                        + if item.lane != 0 {
+                            "  ·  副屏"
+                        } else {
+                            "  ·  主屏"
+                        }),
+                    12.,
+                    450,
+                    MUTED,
+                    0,
+                );
+                if !today {
+                    self.text(
+                        rect(r - 90., a + 8., 79., 20.),
+                        &dayLabel(item.t),
+                        11.5,
+                        400,
+                        MUTED,
+                        2,
+                    );
+                }
+                self.text(
+                    rect(
+                        r - 91.,
+                        a + if today { 0. } else { 27. },
+                        79.,
+                        if today { 60. } else { 23. },
+                    ),
+                    &when,
+                    12.5,
+                    450,
+                    INDIGO,
+                    2,
+                );
+                self.hit(card, &id, false);
+            }
+            a += 66.;
+        }
+        a
+    }
+
+    fn askRow(
+        &mut self,
+        x: f32,
+        y: f32,
+        end: f32,
+        mut a: f32,
+        t: &mut AskTurn,
+        measureOnly: bool,
+        latest: bool,
+    ) {
+        let pending = latest && self.model.asking();
+        let confirm = latest && self.model.ask.chatState == "confirm";
+        let (l, r) = (x + 20., x + 438.);
+        let start = self.surface.hits.len();
+        let origin = a;
+        let saved = self.surface.hover.clone();
+        let prefix = format!("ask/at/{}/", t.mid);
+        if !latest {
+            self.surface.hover = saved
+                .strip_prefix(&prefix)
+                .map_or_else(String::new, |key| format!("ask/{key}"));
+        }
+        a = self.askBubble(r, a, &t.q, &t.mode, false);
+        for input in &t.supplements {
+            a = self.askBubble(r, a, &input.q, &input.mode, false);
+        }
+        if t.image {
+            let label = format!(
+                "附图 · {}   {}  {}",
+                if t.lane != 0 { "副屏" } else { "主屏" },
+                dayLabel(t.at),
+                clockLabel(t.at, true)
+            );
+            self.text(rect(l, a - 6., 418., 24.), &label, 12., 450, INDIGO, 2);
+            a += 24.;
+        }
+        let live = latest && self.model.ask.chatState == "working";
+        if !confirm && (live || t.searched || !t.activity.is_empty()) {
+            a = self.askActivity(t, l, a, y, end, live);
+        }
+        if let Some(target) = t.refs.get(t.reveal as usize) {
+            let screen = target.lane;
+            let display = &self.presenter.displays[screen as usize];
+            let actual = self.model.frameAt(screen, target.t);
+            let here = self.model.lane == screen && self.model.pos == target.t;
+            let ready = here
+                && actual >= 0
+                && display.front.is_some()
+                && display.frontAt == actual
+                && display.pending == 0;
+            let failed = here
+                && (self.model.failedWindowAt == target.t
+                    || (!self.model.outside(target.t)
+                        && (actual < 0 || (display.pending == 0 && !display.failure.is_empty()))));
+            let id = format!("ask/ref{}", t.reveal);
+            let link = rect(l, a, 418., 36.);
+            self.round(
+                link,
+                10.,
+                if self.surface.hover == id {
+                    0xdde9ffff
+                } else {
+                    0xeaf1ffed
+                },
+                0.,
+            );
+            self.askIcon(
+                l + 17.,
+                a + 18.,
+                if ready { "check" } else { "clock" },
+                INDIGO,
+            );
+            let state = if ready {
+                "已显示"
+            } else if failed {
+                "未能显示"
+            } else if here {
+                "正在定位"
+            } else {
+                "查看画面"
+            };
+            let label = format!(
+                "{state}  ·  {}    {}  {}",
+                if screen != 0 { "副屏" } else { "主屏" },
+                dayLabel(target.t),
+                clockLabel(target.t, true)
+            );
+            self.text(rect(l + 35., a, 303., 36.), &label, 13., 500, INK, 0);
+            self.text(
+                rect(r - 73., a, 60., 36.),
+                if ready { "重新定位" } else { "定位  ›" },
+                12.,
+                450,
+                INDIGO,
+                2,
+            );
+            self.hit(link, &id, false);
+            a += 47.;
+        }
+        if confirm || (!t.done && !live) {
+            self.sparkle(l + 10., a + 12., 18.);
+            self.text(
+                rect(l + 27., a, 358., 24.),
+                if !confirm {
+                    "未能完成回答"
+                } else if t.visualToken != 0 {
+                    "允许查看历史画面？"
+                } else {
+                    "发送前确认"
+                },
+                14.,
+                550,
+                INDIGO,
+                0,
+            );
+            a += 33.;
+            // Provider names, permission prompts and errors are plain text.
+            let noteText = if confirm && !t.provider.is_empty() {
+                format!("模型  ·  {}\n{}", t.provider, t.answer)
+            } else {
+                t.answer.clone()
+            };
+            let note = self.layout(&noteText, 14., 400, 412., 4096., true);
+            unsafe {
+                let _ = note.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 23., 17.);
+            }
+            self.drawAskLayout(l, a, &note, INK);
+            a += self.textMetrics(&note).height + 16.;
+        } else if !t.answer.is_empty() {
+            a += self.askMarkdown(t, l, a, 416., y, end, measureOnly) + 12.;
+        }
+        if confirm && t.visualToken != 0 {
+            self.button(rect(l, a, 125., 36.), "ask/skipVision", "只用文字", false);
+            self.button(rect(r - 142., a, 142., 36.), "ask/see", "仅允许本轮", true);
+            a += 52.;
+        } else if confirm {
+            self.askTag(rect(l, a, 78., 34.), "stop", "取消", false);
+            if t.canRemember {
+                self.button(
+                    rect(r - 266., a, 112., 34.),
+                    "ask/allow",
+                    "仅本次发送",
+                    false,
+                );
+                self.button(
+                    rect(r - 144., a, 144., 34.),
+                    "ask/remember",
+                    "以后直接发送",
+                    true,
+                );
+                self.text(
+                    rect(l, a + 42., 418., 23.),
+                    "仅对当前模型的文字生效。可在设置中恢复确认。",
+                    12.,
+                    400,
+                    MUTED,
+                    0,
+                );
+                a += 76.;
+            } else {
+                self.button(
+                    rect(r - 144., a, 144., 34.),
+                    "ask/allow",
+                    "仅本次发送",
+                    true,
+                );
+                a += 48.;
+            }
+        }
+        if !t.refs.is_empty() {
+            a = self.askReferences(t, l, a, y, end);
+        }
+        if live {
+            for input in &self.model.ask.chatPending {
+                a = self.askBubble(r, a, &input.q, &input.mode, true);
+            }
+        }
+        if !pending {
+            if t.unsaved {
+                self.text(
+                    rect(l, a, 418., 24.),
+                    "未完整保存，下次可能缺少本轮内容。请先复制。",
+                    12.5,
+                    500,
+                    0xb14134ff,
+                    0,
+                );
+                a += 28.;
+            }
+            self.askButton(l + 10., a + 17., "copy");
+            if !self.model.asking() {
+                self.askButton(l + 42., a + 17., "retry");
+                self.askButton(l + 74., a + 17., "edit");
+            }
+            if t.issued > 0 {
+                self.text(
+                    rect(l + 96., a + 2., 130., 30.),
+                    &format!("{}  {}", dayLabel(t.issued), clockLabel(t.issued, false)),
+                    11.5,
+                    400,
+                    MUTED,
+                    0,
+                );
+            }
+            if !t.proposal.is_empty() {
+                self.askTag(
+                    rect(r - 176., a + 3., 84., 28.),
+                    "proposal",
+                    "记住偏好",
+                    false,
+                );
+            }
+            if t.done {
+                let color = if t.follow { INDIGO } else { MUTED };
+                self.askIcon(r - 64., a + 17., "bell", color);
+                self.text(
+                    rect(r - 52., a + 2., 54., 30.),
+                    if t.follow {
+                        "已跟进"
+                    } else {
+                        "添加跟进"
+                    },
+                    12.5,
+                    450,
+                    color,
+                    0,
+                );
+                self.hit(rect(r - 80., a + 2., 80., 31.), "ask/follow", false);
+            }
+            a += 40.;
+        }
+        if !latest {
+            self.round(rect(l, a + 5., 418., 1.), 0., 0x637ba51a, 0.);
+        }
+        t.height = (a - origin).ceil() + 20.;
+        t.remeasure = false;
+        if measureOnly {
+            self.surface.hits.truncate(start);
+        } else if !latest {
+            for hit in &mut self.surface.hits[start..] {
+                if let Some(action) = hit.id.strip_prefix("ask/") {
+                    hit.id = format!("{prefix}{action}");
+                }
+            }
+        }
+        self.surface.hover = saved;
+    }
+    pub fn askPane(&mut self) {
+        let x = W - self.surface.left - 506. + (1. - self.askReveal()) * 60.;
+        let y = self.surface.top + 84.;
+        let bottom = H - self.surface.top - 142.;
+        self.model.ask.chatLeft = x;
+        self.model.ask.chatTop = y;
+        self.model.ask.chatBottom = bottom;
+        self.askBackdrop(Rect {
+            left: x,
+            top: y,
+            right: x + 458.,
+            bottom,
+        });
+        self.sparkle(x + 33., y + 28., 22.);
+        self.text(
+            rect(x + 53., y + 9., 106., 38.),
+            "Ask LifeOS",
+            17.5,
+            600,
+            INK,
+            0,
+        );
+        let help = rect(x + 293., y + 13., 28., 30.);
+        if self.surface.hover == "ask/help" || self.model.ask.chatPop == "help" {
+            self.round(help, 9., 0x4268de12, 0.);
+        }
+        self.round(rect(x + 300., y + 21., 14., 14.), 7., MUTED, 1.15);
+        self.text(rect(x + 300., y + 20., 14., 16.), "i", 11., 600, MUTED, 1);
+        self.hit(help, "ask/help", false);
+        self.askButton(x + 348., y + 28., "new");
+        self.askButton(x + 381., y + 28., "history");
+        self.round(rect(x + 404., y + 20., 1., 16.), 0., 0x4567a221, 0.);
+        self.askButton(x + 428., y + 28., "toggle");
+        self.round(rect(x + 1., y + 56., 456., 1.), 0., 0x5472aa20, 0.);
+        let edit = self.askEdit();
+        let composerTop = bottom
+            - 102.
+            - edit.extra
+            - if self.model.ask.chatEdit != 0 {
+                31.
+            } else {
+                0.
+            }
+            - if self.askHasPin() && self.model.ask.chatState != "confirm" {
+                35.
+            } else {
+                0.
+            };
+        self.askBody(x, y + 57., composerTop - 7.);
+        self.askComposer(x, bottom, composerTop, &edit);
+        self.askMenu(x, y + 57., bottom, composerTop);
+    }
+}

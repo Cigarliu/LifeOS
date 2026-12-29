@@ -1,11 +1,5 @@
 //! Local wall-clock navigation and the rewind search grammar. Keep offsets
 //! in UTF-16 code units so literal terms, paths and mixed text stay intact.
-use std::{
-    ffi::c_void,
-    ptr, slice,
-    time::{SystemTime, UNIX_EPOCH},
-};
-
 #[cfg(windows)]
 use lifeos_win::protection::{local_instant, local_parts};
 #[cfg(windows)]
@@ -61,7 +55,6 @@ mod utc {
 #[cfg(all(test, not(windows)))]
 use utc::{day_boundary, local_instant, local_parts};
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {
     pub year: i32,
@@ -73,8 +66,7 @@ pub struct Clock {
     pub weekday: i32,
 }
 
-#[no_mangle]
-pub extern "C" fn ui_clock(ms: i64) -> Clock {
+pub fn ui_clock(ms: i64) -> Clock {
     let ms = ms.max(0);
     let [year, month, day, hour, minute, second, weekday] = (ms / 1000 <= 32_503_680_000)
         .then(|| local_parts(ms))
@@ -91,32 +83,7 @@ pub extern "C" fn ui_clock(ms: i64) -> Clock {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn ui_time_label(ms: i64, style: i32, out: *mut u8, capacity: usize) {
-    if out.is_null() || capacity == 0 {
-        return;
-    }
-    let Clock {
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        second,
-        ..
-    } = ui_clock(ms);
-    let label = match style {
-        0 => format!("{year:04}-{month:02}-{day:02}"),
-        1 => format!("{hour:02}:{minute:02}"),
-        _ => format!("{hour:02}:{minute:02}:{second:02}"),
-    };
-    let n = label.len().min(capacity - 1);
-    ptr::copy_nonoverlapping(label.as_ptr(), out, n);
-    *out.add(n) = 0;
-}
-
-#[export_name = "monthLength"]
-pub extern "C" fn month_length(year: i32, month: i32) -> i32 {
+pub fn month_length(year: i32, month: i32) -> i32 {
     match month {
         2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
         2 => 28,
@@ -125,8 +92,7 @@ pub extern "C" fn month_length(year: i32, month: i32) -> i32 {
     }
 }
 
-#[export_name = "asLocal"]
-pub extern "C" fn as_local(y: i32, m: i32, d: i32, hh: i32, mm: i32, ss: i32) -> i64 {
+pub fn as_local(y: i32, m: i32, d: i32, hh: i32, mm: i32, ss: i32) -> i64 {
     if !(1970..=2999).contains(&y)
         || !(1..=12).contains(&m)
         || !(1..=month_length(y, m)).contains(&d)
@@ -139,14 +105,7 @@ pub extern "C" fn as_local(y: i32, m: i32, d: i32, hh: i32, mm: i32, ss: i32) ->
     local_instant([y, m, d, hh, mm, ss]).unwrap_or(-1)
 }
 
-#[no_mangle]
-pub extern "C" fn ui_month_allowed(
-    year: i32,
-    month: i32,
-    step: i32,
-    first: i64,
-    last: i64,
-) -> bool {
+pub fn ui_month_allowed(year: i32, month: i32, step: i32, first: i64, last: i64) -> bool {
     let edge = ui_clock(if step < 0 { first } else { last });
     let bound = edge.year * 12 + edge.month - 1;
     let next = year as i64 * 12 + month as i64 - 1 + step as i64;
@@ -157,8 +116,7 @@ pub extern "C" fn ui_month_allowed(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn ui_change_month(
+pub fn ui_change_month(
     year: &mut i32,
     month: &mut i32,
     day: &mut i32,
@@ -178,13 +136,7 @@ pub unsafe extern "C" fn ui_change_month(
     *day = (*day).min(month_length(*year, *month));
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn ui_adjust_time(
-    entered: &mut [i32; 3],
-    field: i32,
-    digits: &mut i32,
-    delta: i32,
-) {
+pub fn ui_adjust_time(entered: &mut [i32; 3], field: i32, digits: &mut i32, delta: i32) {
     if let Some(value) = entered.get_mut(field as usize) {
         let count = if field == 0 { 24 } else { 60 };
         *value = (*value as i64 + delta as i64).rem_euclid(count) as i32;
@@ -192,8 +144,7 @@ pub unsafe extern "C" fn ui_adjust_time(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn ui_time_digit(
+pub fn ui_time_digit(
     entered: &mut [i32; 3],
     field: &mut i32,
     digits: &mut i32,
@@ -220,7 +171,6 @@ pub unsafe extern "C" fn ui_time_digit(
     true
 }
 
-#[repr(C)]
 pub struct Window {
     pub first: i64,
     pub last: i64,
@@ -230,14 +180,12 @@ pub struct Window {
     pub later: bool,
     pub count: [usize; 2],
 }
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Interval {
     pub start: i64,
     pub end: i64,
 }
 
-#[repr(i32)]
 #[derive(Debug, PartialEq)]
 pub enum DayState {
     Empty,
@@ -277,17 +225,6 @@ pub fn day_state(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn ui_day_state(
-    window: &Window,
-    a: i64,
-    b: i64,
-    model: *const c_void,
-    read: unsafe extern "C" fn(*const c_void, usize, usize) -> Interval,
-) -> DayState {
-    day_state(window, a, b, |lane, index| read(model, lane, index))
-}
-
 impl Interval {
     fn checked(start: i64, end: i64) -> Option<Self> {
         (start >= 0 && end > start).then_some(Self { start, end })
@@ -316,7 +253,7 @@ fn number(s: &mut &str, max: usize) -> Option<i32> {
     Some(value)
 }
 
-fn separator<'a>(s: &mut &'a str) -> Option<()> {
+fn separator(s: &mut &str) -> Option<()> {
     *s = s.strip_prefix(['-', '/'])?;
     Some(())
 }
@@ -395,7 +332,6 @@ fn inferred(prefix: &str, cursor: i64, now: i64) -> Option<Interval> {
 }
 
 #[derive(Default, Debug)]
-#[repr(C)]
 pub struct Selection {
     pub from: i64,
     pub until: i64,
@@ -465,32 +401,6 @@ pub fn search(query: &[u16], cursor: i64, period: i32, mut literal: bool, now: i
     out
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn ui_search_time(
-    query: *const u16,
-    len: usize,
-    cursor: i64,
-    period: i32,
-    literal: bool,
-    out: &mut Selection,
-) -> bool {
-    if query.is_null() && len != 0 {
-        return false;
-    }
-    let query = if len == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(query, len)
-    };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
-        * 1000;
-    *out = search(query, cursor, period, literal, now);
-    out.until > out.from
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,20 +443,12 @@ mod tests {
             assert_eq!(as_local(y, m, d, hh, mm, ss), -1);
         }
         let t = at(2024, 2, 29, 15, 2, 3);
-        assert_eq!(ui_clock(t + 999).weekday, 4);
-        let mut out = [0; 32];
-        for (style, expected) in [(0, "2024-02-29"), (1, "15:02"), (2, "15:02:03")] {
-            unsafe {
-                ui_time_label(t, style, out.as_mut_ptr(), out.len());
-            }
-            assert_eq!(
-                std::ffi::CStr::from_bytes_until_nul(&out)
-                    .unwrap()
-                    .to_str()
-                    .unwrap(),
-                expected
-            );
-        }
+        let clock = ui_clock(t + 999);
+        assert_eq!(
+            (clock.year, clock.month, clock.day, clock.weekday),
+            (2024, 2, 29, 4)
+        );
+        assert_eq!((clock.hour, clock.minute, clock.second), (15, 2, 3));
     }
 
     #[test]
@@ -676,21 +578,19 @@ mod tests {
     fn stepping_months_and_typing_time_fields_stays_in_bounds() {
         let (first, last) = (at(2024, 2, 1, 0, 0, 0), at(2024, 3, 31, 23, 59, 59));
         let (mut y, mut m, mut d) = (2024, 3, 31);
-        unsafe {
-            ui_change_month(&mut y, &mut m, &mut d, -1, first, last);
-            assert_eq!((y, m, d), (2024, 2, 29));
-            ui_change_month(&mut y, &mut m, &mut d, -1, first, last);
-            assert_eq!((y, m, d), (2024, 2, 29));
-            let (mut time, mut field, mut digits) = ([0, 0, 0], 0, 0);
-            for digit in [2, 9, 6, 7, 0, 1] {
-                assert!(ui_time_digit(&mut time, &mut field, &mut digits, digit));
-            }
-            assert_eq!((time, field, digits), ([23, 59, 1], 2, 0));
-            ui_adjust_time(&mut time, 0, &mut digits, 1);
-            ui_adjust_time(&mut time, 1, &mut digits, 1);
-            ui_adjust_time(&mut time, 2, &mut digits, -2);
-            assert_eq!(time, [0, 0, 59]);
+        ui_change_month(&mut y, &mut m, &mut d, -1, first, last);
+        assert_eq!((y, m, d), (2024, 2, 29));
+        ui_change_month(&mut y, &mut m, &mut d, -1, first, last);
+        assert_eq!((y, m, d), (2024, 2, 29));
+        let (mut time, mut field, mut digits) = ([0, 0, 0], 0, 0);
+        for digit in [2, 9, 6, 7, 0, 1] {
+            assert!(ui_time_digit(&mut time, &mut field, &mut digits, digit));
         }
+        assert_eq!((time, field, digits), ([23, 59, 1], 2, 0));
+        ui_adjust_time(&mut time, 0, &mut digits, 1);
+        ui_adjust_time(&mut time, 1, &mut digits, 1);
+        ui_adjust_time(&mut time, 2, &mut digits, -2);
+        assert_eq!(time, [0, 0, 59]);
     }
 
     #[test]

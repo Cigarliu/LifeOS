@@ -156,8 +156,3 @@ fn hotkey_burst_stale_messages_conflict_rollback_and_restart() {
     }
     assert_eq!(unsafe { test_shortcuts() }, 0);
 }
-
-// The library test target links the same C++ archive as the executable.
-// Supply its Rust message ownership functions when testing that archive.
-#[cfg(all(windows, test))]
-mod view;

@@ -1,3 +1,6 @@
+use crate::ui::shell::{
+    border_notice, copy_text, post_json, request_border, shell, unique_instance, update_tray,
+};
 use crate::{
     archive::Archive,
     border::{Border, ALLOWED, KEEP},
@@ -6,9 +9,9 @@ use crate::{
     storage::{self, Retention},
 };
 use lifeos::Res;
+use lifeos_win::{consent::has_identity, settings::startup_setting};
 use serde_json::{json, Value};
 use std::{
-    ffi::{CStr, CString},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -17,22 +20,6 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-extern "C" {
-    fn shell(
-        qa: *const u16,
-        cb: extern "C" fn(*const i8),
-        report: Option<extern "C" fn(u32, i32)>,
-        select: Option<extern "C" fn(*const u16, usize)>,
-    ) -> i32;
-    fn startup_setting(op: i32) -> i32;
-    fn has_identity() -> i32;
-    fn request_border(serial: u32, ask: i32) -> i32;
-    fn border_notice(code: i32);
-    fn unique_instance() -> i32;
-    fn post_json(text: *mut std::ffi::c_void, page: u32);
-    fn update_tray(paused: i32, failure: i32);
-    fn copy_text(text: *const i8) -> i32;
-}
 static TX: OnceLock<Sender<Value>> = OnceLock::new();
 // Only the serial history worker advances the active page. Native drops replies
 // from previous windows, even when a slow seek finishes after Esc and reopen.
@@ -59,7 +46,7 @@ fn post(v: Value) {
     post_to(v, PAGE.load(Ordering::Acquire) as u32)
 }
 fn post_to(v: Value, page: u32) {
-    unsafe { post_json(Box::into_raw(Box::new(v)).cast(), page) }
+    post_json(v, page)
 }
 pub fn ocr_ready() {
     if let Some(tx) = TX.get() {
@@ -74,122 +61,105 @@ extern "C" fn report_consent(serial: u32, status: i32) {
         let _ = tx.send(json!({"cmd":"_wgc","serial":serial,"status":status}));
     }
 }
-extern "C" fn folder_selected(p: *const u16, n: usize) {
-    if p.is_null() || n == 0 || n > 32767 {
+fn folder_selected(p: &[u16]) {
+    if p.is_empty() || p.len() > 32767 {
         return;
     }
-    if let (Some(tx), Ok(dir)) = (
-        TX.get(),
-        String::from_utf16(unsafe { std::slice::from_raw_parts(p, n) }),
-    ) {
+    if let (Some(tx), Ok(dir)) = (TX.get(), String::from_utf16(p)) {
         let _ = tx.send(json!({"cmd":"_folder","dir":dir}));
     }
 }
-extern "C" fn message(ptr: *const i8) {
-    if ptr.is_null() {
+fn message(mut v: Value) {
+    if v["cmd"] == "askInput" {
+        if !crate::ask::interrupt(&v, ask_epoch().load(Ordering::Acquire)) {
+            post(json!({"type":"askRejected","id":v["id"],"q":v["q"],"inputId":v["inputId"]}));
+        }
         return;
     }
-    if let Ok(mut v) = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(ptr) }.to_bytes()) {
-        if v["cmd"] == "askInput" {
-            if !crate::ask::interrupt(&v, ask_epoch().load(Ordering::Acquire)) {
-                post(json!({"type":"askRejected","id":v["id"],"q":v["q"],"inputId":v["inputId"]}));
-            }
+    if v["cmd"] == "visualDecision" {
+        crate::ask::visual_decision(ask_epoch().load(Ordering::Acquire), &v);
+        return;
+    }
+    // View actions must never supply the trusted native grant result.
+    if matches!(v["cmd"].as_str(), Some("_wgc" | "_folder" | "_ocrReady")) {
+        return;
+    }
+    if matches!(
+        v["cmd"].as_str(),
+        Some(
+            "ask"
+                | "cancelAsk"
+                | "lock"
+                | "exit"
+                | "erase"
+                | "moveApproved"
+                | "retention"
+                | "privacy"
+                | "modelSave"
+        )
+    ) || (v["cmd"] == "chatStore"
+        && matches!(
+            v["op"].as_str(),
+            Some("delete" | "clear" | "forget" | "clearMemories")
+        ))
+    {
+        let generation = ask_epoch().fetch_add(1, Ordering::AcqRel) + 1;
+        if v["cmd"] != "ask" {
+            crate::ask::reset();
+        } else if v["consent"] != true {
+            crate::ask::revoke();
+        }
+        if v["cmd"] == "cancelAsk" {
             return;
         }
-        if v["cmd"] == "visualDecision" {
-            crate::ask::visual_decision(ask_epoch().load(Ordering::Acquire), &v);
+        v["askRevision"] = json!(generation);
+    }
+    if matches!(
+        v["cmd"].as_str(),
+        Some("window" | "show" | "hide" | "lock" | "exit" | "erase" | "moveApproved" | "retention")
+    ) {
+        v["windowRevision"] = json!(WINDOW.fetch_add(1, Ordering::AcqRel) + 1);
+    }
+    if matches!(
+        v["cmd"].as_str(),
+        Some(
+            "find"
+                | "cancelFind"
+                | "hide"
+                | "lock"
+                | "exit"
+                | "erase"
+                | "moveApproved"
+                | "retention"
+        )
+    ) {
+        let n = SEARCH.fetch_add(1, Ordering::AcqRel) + 1;
+        if v["cmd"] == "cancelFind" {
             return;
         }
-        // View actions must never supply the trusted native grant result.
-        if matches!(v["cmd"].as_str(), Some("_wgc" | "_folder" | "_ocrReady")) {
+        v["revision"] = json!(n);
+    }
+    if matches!(v["cmd"].as_str(), Some("show" | "lock" | "pause" | "exit")) {
+        INTERRUPT.store(true, Ordering::Release);
+        lab::wake();
+    }
+    if matches!(
+        v["cmd"].as_str(),
+        Some("show" | "hide" | "lock" | "exit" | "erase" | "moveApproved" | "retention")
+    ) {
+        VIEW_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+    if v["cmd"] == "frame" {
+        let Some(m) = v["m"].as_u64().filter(|&x| x < 2) else {
             return;
+        };
+        if v["thumb"] != true {
+            DESIRED[m as usize].store(v["id"].as_u64().unwrap_or_default(), Ordering::Release);
         }
-        if matches!(
-            v["cmd"].as_str(),
-            Some(
-                "ask"
-                    | "cancelAsk"
-                    | "lock"
-                    | "exit"
-                    | "erase"
-                    | "moveApproved"
-                    | "retention"
-                    | "privacy"
-                    | "modelSave"
-            )
-        ) || (v["cmd"] == "chatStore"
-            && matches!(
-                v["op"].as_str(),
-                Some("delete" | "clear" | "forget" | "clearMemories")
-            ))
-        {
-            let generation = ask_epoch().fetch_add(1, Ordering::AcqRel) + 1;
-            if v["cmd"] != "ask" {
-                crate::ask::reset();
-            } else if v["consent"] != true {
-                crate::ask::revoke();
-            }
-            if v["cmd"] == "cancelAsk" {
-                return;
-            }
-            v["askRevision"] = json!(generation);
-        }
-        if matches!(
-            v["cmd"].as_str(),
-            Some(
-                "window"
-                    | "show"
-                    | "hide"
-                    | "lock"
-                    | "exit"
-                    | "erase"
-                    | "moveApproved"
-                    | "retention"
-            )
-        ) {
-            v["windowRevision"] = json!(WINDOW.fetch_add(1, Ordering::AcqRel) + 1);
-        }
-        if matches!(
-            v["cmd"].as_str(),
-            Some(
-                "find"
-                    | "cancelFind"
-                    | "hide"
-                    | "lock"
-                    | "exit"
-                    | "erase"
-                    | "moveApproved"
-                    | "retention"
-            )
-        ) {
-            let n = SEARCH.fetch_add(1, Ordering::AcqRel) + 1;
-            if v["cmd"] == "cancelFind" {
-                return;
-            }
-            v["revision"] = json!(n);
-        }
-        if matches!(v["cmd"].as_str(), Some("show" | "lock" | "pause" | "exit")) {
-            INTERRUPT.store(true, Ordering::Release);
-            lab::wake();
-        }
-        if matches!(
-            v["cmd"].as_str(),
-            Some("show" | "hide" | "lock" | "exit" | "erase" | "moveApproved" | "retention")
-        ) {
-            VIEW_EPOCH.fetch_add(1, Ordering::AcqRel);
-        }
-        if v["cmd"] == "frame" {
-            let Some(m) = v["m"].as_u64().filter(|&x| x < 2) else {
-                return;
-            };
-            if v["thumb"] != true {
-                DESIRED[m as usize].store(v["id"].as_u64().unwrap_or_default(), Ordering::Release);
-            }
-            v["epoch"] = json!(VIEW_EPOCH.load(Ordering::Acquire));
-        }
-        if let Some(tx) = TX.get() {
-            let _ = tx.send(v);
-        }
+        v["epoch"] = json!(VIEW_EPOCH.load(Ordering::Acquire));
+    }
+    if let Some(tx) = TX.get() {
+        let _ = tx.send(v);
     }
 }
 struct State {
@@ -267,7 +237,7 @@ impl State {
         })
     }
     fn tray(&self) {
-        unsafe {
+        {
             update_tray(
                 self.paused as _,
                 (!self.error.is_empty() && !self.paused) as _,
@@ -367,7 +337,7 @@ impl State {
         if self.backend == 0 {
             if !self.picking {
                 self.picking = true;
-                if unsafe { request_border(0, 2) } == 0 {
+                if request_border(0, 2) == 0 {
                     report_consent(0, 0)
                 }
             }
@@ -384,7 +354,7 @@ impl State {
         }
         if let Some((serial, ask)) = self.border.begin(manual) {
             self.announce_grant = ask;
-            if unsafe { request_border(serial, i32::from(ask)) } == 0 {
+            if request_border(serial, i32::from(ask)) == 0 {
                 report_consent(serial, 0x80004005u32 as i32);
             }
         }
@@ -489,7 +459,7 @@ impl State {
                     self.request(false);
                 }
                 if !self.picking && !self.border.awaiting() {
-                    unsafe { border_notice(0) }
+                    border_notice(0);
                 }
                 self.tray()
             }
@@ -498,7 +468,7 @@ impl State {
                 let status = v["status"].as_i64().ok_or("授权状态无效")? as i32;
                 if self.picking && serial == 0 {
                     self.picking = false;
-                    unsafe { border_notice(0) }
+                    border_notice(0);
                     self.paused = true;
                     if !self.locked && matches!(status, 2 | 3) {
                         self.switch(status)?;
@@ -514,7 +484,7 @@ impl State {
                 }
                 if self.border.finish(serial, status) {
                     self.retry = Instant::now();
-                    unsafe {
+                    {
                         border_notice(match status {
                             ALLOWED if self.announce_grant => 1,
                             ALLOWED => 0,
@@ -587,14 +557,20 @@ impl State {
             }
             "privacy"
                 if !self.locked
-                    && (!self.started || self.shown)
+                    && (!self.started || self.shown || self.picking)
                     && self.record.is_none()
                     && self.path.to_str() != Some(":memory:") =>
             {
                 if crate::privacy::edit(&self.root)? {
                     self.idx.reset();
                     self.opening = None;
-                    post(json!({"type":"privacy","excluded":crate::privacy::rules()?}));
+                    let page = v["page"]
+                        .as_u64()
+                        .unwrap_or_else(|| PAGE.load(Ordering::Acquire));
+                    post_to(
+                        json!({"type":"privacy","excluded":crate::privacy::rules()?}),
+                        page as u32,
+                    );
                 }
             }
             "chatStore" if !self.locked && (self.shown || v["op"] == "draft") => {
@@ -773,9 +749,7 @@ impl State {
                 post(json!({"message":"已删除指定范围内的历史"}))
             }
             "clip" => {
-                let c =
-                    CString::new(v["text"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-                if unsafe { copy_text(c.as_ptr()) } != 1 {
+                if unsafe { copy_text(v["text"].as_str().unwrap_or("")) } != 1 {
                     return Err("剪贴板暂时不可用，请重试".into());
                 }
                 if v["return"] == true {
@@ -848,7 +822,7 @@ impl State {
             let result = Recorder::open(&mut self.diag, &mut self.border, self.backend);
             if granted && !self.border.granted() {
                 self.save_border()?;
-                unsafe { border_notice(3) }
+                border_notice(3);
             }
             self.record = Some(result?);
             self.error.clear();
@@ -940,10 +914,10 @@ pub fn run() -> i32 {
         Err(e) => {
             while let Ok(v) = rx.recv() {
                 match v["cmd"].as_str() {
-                    Some("start") => unsafe {
+                    Some("start") => {
                         border_notice(0);
                         update_tray(1, 1)
-                    },
+                    }
                     Some("ready") => fatal(&e),
                     Some("exit") => break,
                     _ => {}
@@ -951,14 +925,7 @@ pub fn run() -> i32 {
             }
         }
     });
-    let result = unsafe {
-        shell(
-            [0u16].as_ptr(),
-            message,
-            Some(report_consent),
-            Some(folder_selected),
-        )
-    };
+    let result = unsafe { shell("", message, Some(report_consent), Some(folder_selected)) };
     INTERRUPT.store(true, Ordering::Release);
     lab::wake();
     SEARCH.fetch_add(1, Ordering::AcqRel);
@@ -1044,21 +1011,19 @@ fn native_ui_roundtrip() {
             1
         );
     });
-    let mode = "bridge".encode_utf16().chain([0]).collect::<Vec<_>>();
-    extern "C" fn exercise_loading(ptr: *const i8) {
+    let mode = "bridge";
+    fn exercise_loading(v: Value) {
         extern "C" {
             fn post_hotkey_burst() -> i32;
         }
-        if !ptr.is_null() {
-            let v: Value = serde_json::from_slice(unsafe { CStr::from_ptr(ptr) }.to_bytes())
-                .unwrap_or_default();
+        {
             if v["cmd"] == "ready" && unsafe { post_hotkey_burst() } == 0 {
                 eprintln!("Unable to queue the initial key burst");
             }
         }
-        message(ptr)
+        message(v)
     }
-    let code = unsafe { shell(mode.as_ptr(), exercise_loading, None, None) };
+    let code = unsafe { shell(mode, exercise_loading, None, None) };
     let _ = tx.send(json!({"cmd":"exit"}));
     worker.join().unwrap();
     assert_eq!(code, 0);
@@ -1089,7 +1054,7 @@ fn native_welcome() {
     use std::sync::atomic::AtomicI32;
     static ACTION: AtomicI32 = AtomicI32::new(-1);
     static LEAKED: AtomicBool = AtomicBool::new(false);
-    extern "C" fn unexpected(_: *const i8) {
+    fn unexpected(_: Value) {
         LEAKED.store(true, Ordering::SeqCst);
     }
     extern "C" fn result(serial: u32, action: i32) {
@@ -1103,8 +1068,8 @@ fn native_welcome() {
         "wgc" => 2,
         _ => 0,
     };
-    let qa = "welcome".encode_utf16().chain([0]).collect::<Vec<_>>();
-    let code = unsafe { shell(qa.as_ptr(), unexpected, Some(result), None) };
+    let qa = "welcome";
+    let code = unsafe { shell(qa, unexpected, Some(result), None) };
     assert_eq!(code, 0);
     assert!(!LEAKED.load(Ordering::SeqCst));
     assert_eq!(ACTION.load(Ordering::SeqCst), expected);
@@ -1153,10 +1118,10 @@ fn prefetch_clears_on_cancel_and_lock() {
 #[ignore = "Real Windows host. A page that never signals readiness must time out."]
 #[cfg(feature = "acceptance")]
 fn native_open_timeout() {
-    extern "C" fn ignore(_: *const i8) {}
-    let mode = "timeout".encode_utf16().chain([0]).collect::<Vec<_>>();
+    fn ignore(_: Value) {}
+    let mode = "timeout";
     let start = Instant::now();
-    let code = unsafe { shell(mode.as_ptr(), ignore, None, None) };
+    let code = unsafe { shell(mode, ignore, None, None) };
     assert_eq!(code, 12);
     assert!((7900..18000).contains(&start.elapsed().as_millis()));
     println!(
@@ -1294,10 +1259,8 @@ fn stress_archive_roundtrip_and_cleanup() {
 #[cfg(feature = "acceptance")]
 pub fn measure(stress: bool) -> i32 {
     // Refuse concurrent recording so the benchmark cannot be archived.
-    extern "C" {
-        fn measurement_guard() -> i32;
-        fn benchmark_stress();
-    }
+    use crate::ui::shell::measurement_guard;
+    use lifeos_win::measure::benchmark_stress;
     if unsafe { measurement_guard() } != 1 {
         return 4;
     }
@@ -1305,7 +1268,7 @@ pub fn measure(stress: bool) -> i32 {
         let Ok(tmp) = StressHistory::create() else {
             return 5;
         };
-        unsafe { benchmark_stress() };
+        benchmark_stress();
         Some(tmp)
     } else {
         None
@@ -1380,8 +1343,8 @@ pub fn measure(stress: bool) -> i32 {
             }
         }
     });
-    let mode = "measure".encode_utf16().chain([0]).collect::<Vec<_>>();
-    let code = unsafe { shell(mode.as_ptr(), message, None, None) };
+    let mode = "measure";
+    let code = unsafe { shell(mode, message, None, None) };
     let _ = tx.send(json!({"cmd":"exit"}));
     if worker.join().is_err() {
         return 1;

@@ -121,7 +121,6 @@ pub fn label(value: u32) -> String {
 
 // Use the timestamp of the original press, including DWORD tick rollover.
 // Delayed repeats must not reopen a closed window or toggle the first frame.
-#[repr(C)]
 #[derive(Default)]
 pub struct Gate {
     after: [u64; 2],
@@ -157,7 +156,6 @@ impl Gate {
     }
 }
 
-#[repr(C)]
 pub struct Bindings {
     pub owner: HWND,
     pub root: HKEY,
@@ -285,56 +283,6 @@ impl Bindings {
             "未注册".into()
         }
     }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn gate_hold(g: &mut Gate, action: u32, now: u64) {
-    g.hold(action, now)
-}
-#[no_mangle]
-pub unsafe extern "C" fn gate_start(g: &mut Gate) {
-    g.start()
-}
-#[no_mangle]
-pub unsafe extern "C" fn gate_settle(g: &mut Gate, now: u64) {
-    g.settle(now)
-}
-#[no_mangle]
-pub unsafe extern "C" fn gate_accept(g: &mut Gate, action: u32, now: u64, stamp: u32) -> bool {
-    g.accept(action, now, stamp)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bindings_init(b: &mut Bindings, owner: HWND, root: HKEY) {
-    b.init(owner, root)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bindings_stop(b: &mut Bindings) {
-    b.stop()
-}
-#[no_mangle]
-pub unsafe extern "C" fn bindings_change(
-    b: &mut Bindings,
-    index: i32,
-    value: u32,
-    temporary: bool,
-) -> i32 {
-    b.change(index, value, temporary)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bindings_lookup(b: &Bindings, id: WPARAM, data: LPARAM) -> i32 {
-    b.lookup(id, data)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bindings_text(b: &Bindings, index: u32, dst: *mut u16, cap: usize) {
-    if cap == 0 || dst.is_null() {
-        return;
-    }
-    let mut n = 0;
-    for ch in b.text(index as usize).encode_utf16().take(cap - 1) {
-        *dst.add(n) = ch;
-        n += 1;
-    }
-    *dst.add(n) = 0;
 }
 
 #[cfg(any(test, feature = "qa"))]
@@ -531,23 +479,4 @@ mod qa {
     fn registration_is_transactional() {
         assert_eq!(unsafe { test_shortcuts() }, 0);
     }
-}
-
-#[no_mangle]
-pub static shortcut_defaults: [u32; 2] = DEFAULTS;
-#[no_mangle]
-pub unsafe extern "C" fn shortcut_valid(value: u32) -> bool {
-    valid(value)
-}
-#[no_mangle]
-pub unsafe extern "C" fn shortcut_label(value: u32, dst: *mut u16, cap: usize) {
-    if dst.is_null() || cap == 0 {
-        return;
-    }
-    let mut n = 0;
-    for ch in label(value).encode_utf16().take(cap - 1) {
-        *dst.add(n) = ch;
-        n += 1;
-    }
-    *dst.add(n) = 0;
 }

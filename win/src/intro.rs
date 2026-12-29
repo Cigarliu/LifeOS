@@ -178,21 +178,13 @@ fn gradient(a: f32, b: f32, welcome: bool) -> Pixel {
     p | 0xff000000
 }
 
-/// Fill the Direct2D backdrop in a single call.
-///
-/// # Safety
-/// The output must hold at least `w * h` writable 32-bit pixels.
-#[no_mangle]
-pub unsafe extern "C" fn intro_gradient(out: *mut u32, w: i32, h: i32, welcome: i32) {
-    if out.is_null() || w <= 0 || h <= 0 {
-        return;
-    }
-    let pixels = std::slice::from_raw_parts_mut(out, w as usize * h as usize);
-    for (y, row) in pixels.chunks_exact_mut(w as usize).enumerate() {
-        for (x, pixel) in row.iter_mut().enumerate() {
-            *pixel = gradient(x as f32 / w as f32, y as f32 / h as f32, welcome != 0);
-        }
-    }
+/// Opaque BGRA pixels for the Direct2D backdrop.
+pub fn gradient_pixels(w: u32, h: u32, welcome: bool) -> Vec<u32> {
+    (0..h)
+        .flat_map(|y| {
+            (0..w).map(move |x| gradient(x as f32 / w as f32, y as f32 / h as f32, welcome))
+        })
+        .collect()
 }
 
 // The owner becomes interactive at reveal. DWM fades the cover for 145 ms.
@@ -270,11 +262,8 @@ mod tests {
 
     #[test]
     fn backdrop_and_welcome_match_full_reference_images() {
-        let mut pixels = vec![0; 240 * 150];
-        for (welcome, expected) in [(0, 0x91258201825fbbad), (1, 0x811e4c29a3ad98fd)] {
-            unsafe {
-                intro_gradient(pixels.as_mut_ptr(), 240, 150, welcome);
-            }
+        for (welcome, expected) in [(false, 0x91258201825fbbad), (true, 0x811e4c29a3ad98fd)] {
+            let pixels = gradient_pixels(240, 150, welcome);
             assert_eq!(checksum(&pixels), expected);
         }
     }
@@ -299,7 +288,7 @@ mod overlay {
         time::Instant,
     };
     use windows::{
-        core::{w, BOOL, PCWSTR},
+        core::{w, BOOL},
         Win32::{
             Foundation::*,
             Graphics::{
@@ -318,11 +307,10 @@ mod overlay {
 
     pub const TICK: usize = 82;
 
-    // The shell owns this process-lifetime block. Only its UI thread touches
-    // these cells, including when a Win32 call re-enters the window procedure.
-    #[repr(C)]
+    // Only the UI thread touches these cells, including when a Win32 call
+    // re-enters the window procedure.
     #[derive(Default)]
-    pub struct Status {
+    struct Status {
         cover: Cell<HWND>,
         started: Cell<u64>,
         reveal: Cell<u64>,
@@ -330,10 +318,9 @@ mod overlay {
         ready: Cell<u32>,
         feedback_ms: Cell<f64>,
         ready_ms: Cell<f64>,
-        motion: Cell<i32>,
-        painted: Cell<i32>,
+        motion: Cell<bool>,
+        painted: Cell<bool>,
     }
-    const _: () = assert!(size_of::<Status>() == 56);
 
     struct Picture {
         art: Art,
@@ -343,12 +330,11 @@ mod overlay {
 
     #[derive(Default)]
     struct Overlay {
-        state: Cell<Option<&'static Status>>,
-        local: Status,
+        state: Status,
         owner: Cell<HWND>,
         strip: Cell<RECT>,
         picture: RefCell<Option<Picture>>,
-        trigger: Cell<Option<(Instant, f64)>>,
+        trigger: Cell<Option<Instant>>,
         generation: Cell<u64>,
     }
     thread_local! { static OVERLAY: Overlay = Overlay::default(); }
@@ -434,14 +420,10 @@ mod overlay {
     }
 
     impl Overlay {
-        fn status(&self) -> &Status {
-            self.state.get().unwrap_or(&self.local)
-        }
-
         fn elapsed(&self) -> f64 {
-            self.trigger.get().map_or(0., |(start, offset)| {
-                offset + start.elapsed().as_secs_f64() * 1000.
-            })
+            self.trigger
+                .get()
+                .map_or(0., |start| start.elapsed().as_secs_f64() * 1000.)
         }
 
         unsafe fn paint(&self, hwnd: HWND, state: &Status) {
@@ -462,17 +444,13 @@ mod overlay {
                         draw(dc, bounds, Art::W, Art::H, &art.sky)
                     };
                     let age = GetTickCount64().saturating_sub(state.started.get());
-                    art.render(if state.motion.get() != 0 {
-                        age as f32
-                    } else {
-                        300.
-                    });
+                    art.render(if state.motion.get() { age as f32 } else { 300. });
                     if draw(dc, strip, art.w, art.h, &art.line)
                         && background
-                        && state.painted.get() == 0
+                        && !state.painted.get()
                     {
                         let elapsed = self.elapsed();
-                        state.painted.set(1);
+                        state.painted.set(true);
                         state.feedback_ms.set(elapsed);
                         state.feedback.set((elapsed + 0.5) as u32);
                     }
@@ -489,7 +467,7 @@ mod overlay {
             if self.owner.get().is_invalid() {
                 return;
             }
-            let state = self.status();
+            let state = &self.state;
             let _ = KillTimer(Some(self.owner.get()), TICK);
             let cover = state.cover.replace(HWND::default());
             if let Ok(mut art) = self.picture.try_borrow_mut() {
@@ -500,22 +478,14 @@ mod overlay {
             }
         }
 
-        unsafe fn begin(
-            &self,
-            host: HWND,
-            r: RECT,
-            at: u64,
-            progress: PCWSTR,
-            external: Option<&'static Status>,
-        ) {
+        unsafe fn begin(&self, host: HWND, r: RECT, at: u64, progress: Option<&str>) {
             let generation = self.generation.get().wrapping_add(1);
             self.generation.set(generation);
-            self.state.set(external);
-            let state = self.status();
+            let state = &self.state;
             self.owner.set(host);
             state.started.set(at);
             state.reveal.set(0);
-            state.painted.set(0);
+            state.painted.set(false);
             state.feedback.set(0);
             state.ready.set(0);
             state.feedback_ms.set(0.);
@@ -529,7 +499,7 @@ mod overlay {
             )
             .is_ok()
                 && animate.as_bool();
-            state.motion.set(motion as i32);
+            state.motion.set(motion);
             let Ok(instance) = GetModuleHandleW(None) else {
                 return;
             };
@@ -564,12 +534,11 @@ mod overlay {
                 right: x + art.w,
                 bottom: y + art.h,
             });
-            let explicit_hint = !progress.is_null();
-            let hint = if explicit_hint {
-                progress.as_wide().to_vec()
-            } else {
-                "正在打开回溯…   Esc 取消".encode_utf16().collect()
-            };
+            let explicit_hint = progress.is_some();
+            let hint = progress
+                .unwrap_or("正在打开回溯…   Esc 取消")
+                .encode_utf16()
+                .collect();
             *self.picture.borrow_mut() = Some(Picture {
                 art,
                 hint,
@@ -626,7 +595,7 @@ mod overlay {
             if self.owner.get().is_invalid() {
                 return;
             }
-            let state = self.status();
+            let state = &self.state;
             let cover = state.cover.get();
             let after = if cover.is_invalid() {
                 HWND_TOPMOST
@@ -648,7 +617,7 @@ mod overlay {
             if self.owner.get().is_invalid() {
                 return;
             }
-            let state = self.status();
+            let state = &self.state;
             let generation = self.generation.get();
             state.reveal.set(GetTickCount64());
             let elapsed = self.elapsed();
@@ -664,7 +633,7 @@ mod overlay {
             }
             let _ = SetForegroundWindow(self.owner.get());
             if self.generation.get() == generation
-                && (state.motion.get() == 0
+                && (!state.motion.get()
                     || cover.is_invalid()
                     || SetTimer(Some(self.owner.get()), TICK, 16, None) == 0)
             {
@@ -676,7 +645,7 @@ mod overlay {
             if self.owner.get().is_invalid() {
                 return;
             }
-            let state = self.status();
+            let state = &self.state;
             let cover = state.cover.get();
             if cover.is_invalid() {
                 return;
@@ -691,7 +660,7 @@ mod overlay {
                 }
             } else {
                 let _ = InvalidateRect(Some(cover), Some(&self.strip.get()), false);
-                if now.saturating_sub(state.started.get()) >= 1200 || state.motion.get() == 0 {
+                if now.saturating_sub(state.started.get()) >= 1200 || !state.motion.get() {
                     let _ = KillTimer(Some(self.owner.get()), TICK);
                 }
             }
@@ -708,7 +677,7 @@ mod overlay {
                 return LRESULT(1);
             }
             if msg == WM_PAINT {
-                let state = overlay.status();
+                let state = &overlay.state;
                 if state.cover.get() == hwnd {
                     overlay.paint(hwnd, state);
                     return LRESULT(0);
@@ -718,101 +687,54 @@ mod overlay {
         })
     }
 
-    #[no_mangle]
-    pub extern "C" fn intro_trigger(offset_ms: f64) {
-        OVERLAY.with(|overlay| overlay.trigger.set(Some((Instant::now(), offset_ms))));
-    }
-
-    #[no_mangle]
-    pub extern "C" fn intro_elapsed() -> f64 {
-        OVERLAY.with(Overlay::elapsed)
-    }
-
-    /// # Safety
-    /// The UI thread owns the host and the process-lifetime status block.
-    /// Bounds must be readable. A non-null hint must be NUL-terminated UTF-16.
-    #[no_mangle]
-    pub unsafe extern "C" fn intro_begin(
-        host: HWND,
-        r: *const RECT,
-        at: u64,
-        hint: PCWSTR,
-        state: *const Status,
-    ) {
-        if let (Some(r), Some(state)) = (r.as_ref(), state.as_ref()) {
-            OVERLAY.with(|overlay| overlay.begin(host, *r, at, hint, Some(state)));
-        }
-    }
-
-    #[no_mangle]
-    pub extern "C" fn intro_finish() {
-        OVERLAY.with(|overlay| unsafe { overlay.finish() });
-    }
-    #[no_mangle]
-    pub extern "C" fn intro_behind() {
-        OVERLAY.with(|overlay| unsafe { overlay.behind() });
-    }
-    #[no_mangle]
-    pub extern "C" fn intro_enter() {
-        OVERLAY.with(|overlay| unsafe { overlay.enter() });
-    }
-    #[no_mangle]
-    pub extern "C" fn intro_update() {
-        OVERLAY.with(|overlay| unsafe { overlay.update() });
-    }
-
     pub fn begin(host: HWND, bounds: RECT, at: u64, hint: Option<&str>) {
-        let wide = hint.map(|s| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>());
-        let hint = wide
-            .as_ref()
-            .map_or(PCWSTR::null(), |wide| PCWSTR(wide.as_ptr()));
-        OVERLAY.with(|overlay| unsafe { overlay.begin(host, bounds, at, hint, None) });
+        OVERLAY.with(|overlay| unsafe { overlay.begin(host, bounds, at, hint) });
     }
 
     pub fn trigger() {
-        intro_trigger(0.);
+        OVERLAY.with(|o| o.trigger.set(Some(Instant::now())));
     }
     pub fn elapsed() -> f64 {
-        intro_elapsed()
+        OVERLAY.with(Overlay::elapsed)
     }
     pub fn finish() {
-        intro_finish();
+        OVERLAY.with(|o| unsafe { o.finish() });
     }
     pub fn behind() {
-        intro_behind();
+        OVERLAY.with(|o| unsafe { o.behind() });
     }
     pub fn enter() {
-        intro_enter();
+        OVERLAY.with(|o| unsafe { o.enter() });
     }
     pub fn update() {
-        intro_update();
+        OVERLAY.with(|o| unsafe { o.update() });
     }
     pub fn motion() -> bool {
-        OVERLAY.with(|o| o.status().motion.get() != 0)
+        OVERLAY.with(|o| o.state.motion.get())
     }
     pub fn painted() -> bool {
-        OVERLAY.with(|o| o.status().painted.get() != 0)
+        OVERLAY.with(|o| o.state.painted.get())
     }
     pub fn cover() -> bool {
-        OVERLAY.with(|o| !o.status().cover.get().is_invalid())
+        OVERLAY.with(|o| !o.state.cover.get().is_invalid())
     }
     pub fn started() -> u64 {
-        OVERLAY.with(|o| o.status().started.get())
+        OVERLAY.with(|o| o.state.started.get())
     }
     pub fn reveal() -> u64 {
-        OVERLAY.with(|o| o.status().reveal.get())
+        OVERLAY.with(|o| o.state.reveal.get())
     }
     pub fn feedback() -> u32 {
-        OVERLAY.with(|o| o.status().feedback.get())
+        OVERLAY.with(|o| o.state.feedback.get())
     }
     pub fn ready() -> u32 {
-        OVERLAY.with(|o| o.status().ready.get())
+        OVERLAY.with(|o| o.state.ready.get())
     }
     pub fn feedback_ms() -> f64 {
-        OVERLAY.with(|o| o.status().feedback_ms.get())
+        OVERLAY.with(|o| o.state.feedback_ms.get())
     }
     pub fn ready_ms() -> f64 {
-        OVERLAY.with(|o| o.status().ready_ms.get())
+        OVERLAY.with(|o| o.state.ready_ms.get())
     }
 }
 

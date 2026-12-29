@@ -33,7 +33,7 @@ Windows x64。建议 Windows 11 24H2 或更新版本。缺少 Windows 媒体组�
 
 ## 从源码构建
 
-安装 Rust stable MSVC x64、Visual Studio C++ Build Tools、Windows SDK 10.0.26100 或更新版本。在本目录执行以下命令。
+安装 Rust stable MSVC x64、MSVC 链接器与运行库、Windows SDK 10.0.26100 或更新版本。在本目录执行以下命令。
 
 ```powershell
 $env:RUSTFLAGS = '-C target-feature=+crt-static'

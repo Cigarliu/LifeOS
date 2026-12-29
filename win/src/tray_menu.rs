@@ -563,14 +563,12 @@ impl Drop for Popup<'_> {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn tray_measure(raw: *mut MeasureItem) -> bool {
+pub unsafe fn tray_measure(raw: *mut MeasureItem) -> bool {
+    if ACTIVE.get().is_invalid() {
+        return false;
+    }
     let Some(m) = raw.as_mut() else { return false };
-    if ACTIVE.get().is_invalid()
-        || m.kind != ODT_MENU
-        || m.data == 0
-        || !ITEMS.get().contains(&m.data)
-    {
+    if m.kind != ODT_MENU || m.data == 0 || !ITEMS.get().contains(&m.data) {
         return false;
     }
     let item = &*(m.data as *const Item<'_>);
@@ -579,11 +577,12 @@ pub unsafe extern "C" fn tray_measure(raw: *mut MeasureItem) -> bool {
     true
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn tray_draw(raw: *const DrawItem) -> bool {
+pub unsafe fn tray_draw(raw: *const DrawItem) -> bool {
+    if ACTIVE.get().is_invalid() {
+        return false;
+    }
     let Some(d) = raw.as_ref() else { return false };
-    if ACTIVE.get().is_invalid()
-        || d.kind != ODT_MENU
+    if d.kind != ODT_MENU
         || d.window.0 != ACTIVE.get().0
         || d.data == 0
         || !ITEMS.get().contains(&d.data)
@@ -631,23 +630,6 @@ pub unsafe fn show(
     drop(popup);
     let _ = PostMessageW(Some(host), WM_NULL, WPARAM(0), LPARAM(0));
     result
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn tray_show(
-    host: HWND,
-    paused: bool,
-    welcome: bool,
-    status: *const u16,
-    toggle: *const u16,
-    pause: *const u16,
-) -> i32 {
-    if status.is_null() || toggle.is_null() || pause.is_null() {
-        return 0;
-    }
-    let [status, toggle, pause] =
-        [status, toggle, pause].map(|s| String::from_utf16_lossy(PCWSTR(s).as_wide()));
-    show(host, paused, welcome, &status, &toggle, &pause)
 }
 
 #[cfg(any(test, feature = "qa"))]

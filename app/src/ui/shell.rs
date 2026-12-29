@@ -1,0 +1,1460 @@
+//! Own the window, tray and render loop on one STA. Messages contain opaque
+//! sequence numbers, never pointers supplied by other processes.
+use super::*;
+use lifeos_win::{consent, protection, settings, tray_menu};
+use std::{
+    mem::size_of,
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::Mutex,
+};
+use windows::Win32::{
+    Graphics::{Dwm::*, Gdi::*},
+    System::{
+        DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Registry::*, RemoteDesktop::*,
+        SystemInformation::GetTickCount64, Threading::CreateMutexW, WinRT::*,
+    },
+    UI::{
+        HiDpi::*,
+        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetFocus},
+        Shell::*,
+    },
+};
+const CLASS: PCWSTR = w!("LifeOS.Rewind.4");
+const AUTHORIZE: u32 = WM_APP + 7;
+const NOTICE: u32 = WM_APP + 8;
+const LAB: u32 = WM_APP + 10;
+#[derive(Default)]
+struct Delivery {
+    host: usize,
+    regular: bool,
+    canRequest: bool,
+    next: usize,
+    pending: HashMap<usize, (u32, Value)>,
+}
+fn delivery() -> std::sync::MutexGuard<'static, Delivery> {
+    static QUEUE: OnceLock<Mutex<Delivery>> = OnceLock::new();
+    QUEUE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+impl Delivery {
+    fn post(&self, id: u32, a: usize, b: isize) -> bool {
+        self.host != 0
+            && unsafe { PostMessageW(Some(HWND(self.host as _)), id, WPARAM(a), LPARAM(b)).is_ok() }
+    }
+}
+pub(crate) fn post_json(value: Value, page: u32) {
+    let mut d = delivery();
+    d.next = d.next.wrapping_add(1);
+    let id = d.next;
+    if d.post(SEND, page as usize, id as isize) {
+        d.pending.insert(id, (page, value));
+    }
+}
+pub(crate) fn update_tray(paused: i32, failure: i32) {
+    delivery().post(STATUS, paused as _, failure as _);
+}
+pub(crate) fn lab_stage(code: i32) {
+    let d = delivery();
+    if d.regular {
+        d.post(LAB, code as _, 0);
+    }
+}
+pub(crate) fn request_border(serial: u32, ask: i32) -> i32 {
+    let d = delivery();
+    (d.regular && d.canRequest && d.post(AUTHORIZE, serial as _, ask as _)) as i32
+}
+pub(crate) fn border_notice(code: i32) {
+    let d = delivery();
+    if d.regular {
+        d.post(NOTICE, code as _, 0);
+    }
+}
+pub(crate) unsafe fn view_report(path: *const u16) -> i32 {
+    if path.is_null() || !delivery().regular {
+        return 0;
+    }
+    let p = PCWSTR(path);
+    let Ok(s) = p.to_string() else { return 0 };
+    let file = std::path::Path::new(&s);
+    if !file.is_absolute()
+        || !file
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("html"))
+    {
+        return 0;
+    }
+    ((ShellExecuteW(None, w!("open"), p, None, None, SW_SHOWNORMAL).0 as isize) > 32) as i32
+}
+pub(crate) unsafe fn copy_text(text: &str) -> i32 {
+    if text.contains('\0') {
+        return 0;
+    }
+    let s = wide(text);
+    let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, s.len() * 2) else {
+        return 0;
+    };
+    let dst = GlobalLock(h);
+    if !dst.is_null() {
+        std::ptr::copy_nonoverlapping(s.as_ptr(), dst.cast(), s.len());
+        let _ = GlobalUnlock(h);
+        let w = HWND(delivery().host as _);
+        if !w.is_invalid() && OpenClipboard(Some(w)).is_ok() {
+            let ok = EmptyClipboard().is_ok() && SetClipboardData(13, Some(HANDLE(h.0))).is_ok();
+            let _ = CloseClipboard();
+            if ok {
+                return 1;
+            }
+        }
+    }
+    let _ = GlobalFree(Some(h));
+    0
+}
+// This handle deliberately lives for the lifetime of the process.
+unsafe fn claim() -> bool {
+    let Ok(h) = CreateMutexW(None, false, w!("Local\\LifeOS.Rewind.4")) else {
+        return false;
+    };
+    if GetLastError() != ERROR_ALREADY_EXISTS {
+        return true;
+    }
+    let _ = CloseHandle(h);
+    false
+}
+pub(crate) unsafe fn unique_instance() -> i32 {
+    if claim() {
+        return 1;
+    }
+    if let Ok(w) = FindWindowW(CLASS, None) {
+        let _ = PostMessageW(Some(w), SHOW, WPARAM(0), LPARAM(0));
+    }
+    0
+}
+#[cfg(feature = "acceptance")]
+pub(crate) unsafe fn measurement_guard() -> i32 {
+    claim() as i32
+}
+fn ticks() -> u64 {
+    unsafe { GetTickCount64() }
+}
+fn label<const N: usize>(dst: &mut [u16; N], s: &str) {
+    dst.fill(0);
+    for (d, c) in dst.iter_mut().take(N - 1).zip(s.encode_utf16()) {
+        *d = c;
+    }
+}
+unsafe fn glyph(idle: bool) -> HICON {
+    let mut rgba = [0u32; 1024];
+    for y in 4i32..28 {
+        for x in 1..31 {
+            for i in 0..2 {
+                if x >= i * 12 + 1 + (y - 16).abs() * 13 / 12 && x < 18 + i * 12 {
+                    rgba[(y * 32 + x) as usize] = if idle {
+                        0xffffaf47
+                    } else if i == 1 {
+                        0xff7552fa
+                    } else {
+                        0xff1875fe
+                    }
+                }
+            }
+        }
+    }
+    let mask = [0u8; 128];
+    let info = ICONINFO {
+        fIcon: true.into(),
+        hbmMask: CreateBitmap(32, 32, 1, 1, Some(mask.as_ptr().cast())),
+        hbmColor: CreateBitmap(32, 32, 1, 32, Some(rgba.as_ptr().cast())),
+        ..Default::default()
+    };
+    let result = CreateIconIndirect(&info).unwrap_or_default();
+    let _ = DeleteObject(info.hbmMask.into());
+    let _ = DeleteObject(info.hbmColor.into());
+    result
+}
+impl Ui {
+    fn notify(&self, text: &str) {
+        if let Ok(value) = serde_json::from_str(text) {
+            self.submit(value)
+        }
+    }
+    fn submit(&self, value: Value) {
+        if let Some(cb) = self.receive {
+            cb(value)
+        }
+    }
+    fn post(&self, msg: u32, b: isize) {
+        unsafe {
+            let _ = PostMessageW(
+                Some(self.host),
+                msg,
+                WPARAM(self.generation as usize),
+                LPARAM(b),
+            );
+        }
+    }
+    fn labTip(&self) -> String {
+        if self.bindings.id[0] != 0 {
+            format!("按 {} 可中止。", self.bindings.text(0))
+        } else {
+            "打开托盘菜单可中止。".into()
+        }
+    }
+    fn tray(&mut self, add: bool, balloon: Option<&str>) {
+        if !self.testDir.is_empty() {
+            return;
+        }
+        let tip = if self.lab != 0 {
+            format!("LifeOS · 双屏对比中 · {}", self.labTip())
+        } else if self.authorizing {
+            "LifeOS · 等待记录方式确认，采集暂停".into()
+        } else if self.failed {
+            "LifeOS · 采集异常，请打开硬件诊断".into()
+        } else if self.paused {
+            "LifeOS · 已暂停".into()
+        } else if self.open || self.locked {
+            "LifeOS · 暂停采集".into()
+        } else {
+            format!(
+                "LifeOS · 自动记录中 · {}",
+                if self.bindings.id[0] != 0 {
+                    self.bindings.text(0)
+                } else {
+                    "单击打开回溯".into()
+                }
+            )
+        };
+        unsafe {
+            let i = &mut self.icon;
+            if !i.hIcon.is_invalid() {
+                let _ = DestroyIcon(i.hIcon);
+            }
+            i.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            i.hWnd = self.host;
+            i.uID = 1;
+            i.uCallbackMessage = TRAY;
+            i.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            i.hIcon =
+                glyph(self.paused || self.failed || self.open || self.locked || self.authorizing);
+            label(&mut i.szTip, &tip);
+            if let Some(b) = balloon {
+                i.uFlags |= NIF_INFO;
+                label(&mut i.szInfoTitle, "LifeOS · 时光回溯");
+                label(&mut i.szInfo, b);
+                i.dwInfoFlags = NIIF_INFO;
+            }
+            let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, i);
+        }
+    }
+    fn startSession(&mut self) {
+        if self.sessionReady {
+            return;
+        }
+        unsafe {
+            if WTSRegisterSessionNotification(self.host, NOTIFY_FOR_THIS_SESSION).is_ok() {
+                let _ = KillTimer(Some(self.host), RETRY_SESSION);
+                self.sessionReady = true;
+                self.notify(r#"{"cmd":"start"}"#);
+            } else {
+                assert_ne!(
+                    SetTimer(Some(self.host), RETRY_SESSION, 3000, None),
+                    0,
+                    "session retry"
+                )
+            }
+        }
+    }
+    pub fn endListen(&mut self) {
+        self.listening = -1;
+        unsafe {
+            let _ = KillTimer(Some(self.host), KEYWAIT);
+        }
+    }
+    pub fn keyState(&mut self, result: i32) {
+        if !self.open || (self.welcoming && !self.testDir.is_empty()) {
+            return;
+        }
+        self.model.update(&json!({"type":"keys","values":self.bindings.key,"active":self.bindings.id.map(|id|i32::from(id!=0)),"result":result,"ignored":self.gate.ignored}));
+    }
+    pub fn changeKey(&mut self, slot: i32, n: u32) {
+        self.endListen();
+        let code = unsafe { self.bindings.change(slot, n, self.testDir == "bridge") };
+        let now = ticks();
+        self.gate.hold(0, now);
+        self.gate.hold(1, now);
+        self.keyState(code);
+        if code == 0 {
+            self.tray(false, None)
+        }
+    }
+    pub fn keyCommand(&mut self, cmd: &str) -> bool {
+        if !self.open
+            || !self.entered
+            || self.locked
+            || self.dialogOpen
+            || self.welcoming
+            || (!self.testDir.is_empty() && self.testDir != "bridge")
+        {
+            return false;
+        }
+        match cmd {
+            "keyCancel" => self.endListen(),
+            "keyWatch0" | "keyWatch1" => {
+                self.listening = (cmd.as_bytes()[8] - b'0') as i32;
+                if unsafe { SetTimer(Some(self.host), KEYWAIT, 12000, None) } == 0 {
+                    self.endListen();
+                    self.keyState(5)
+                }
+            }
+            _ if cmd.starts_with("keySet0:") || cmd.starts_with("keySet1:") => self.changeKey(
+                (cmd.as_bytes()[6] - b'0') as i32,
+                cmd[8..].parse().unwrap_or(0),
+            ),
+            _ => return false,
+        }
+        true
+    }
+    pub fn drain(&mut self) {
+        while let Some(effect) = COMMANDS.with_borrow_mut(|q| q.pop_front()) {
+            match effect {
+                Effect::Send(cmd) => self.command(&cmd),
+                Effect::Forget => self.forgetFrames(),
+            }
+        }
+    }
+    fn chooseWelcome(&mut self, choice: i32) {
+        if self.welcomeChoice.is_none() {
+            self.welcomeChoice = Some((self.generation, choice));
+            self.post(FIRST, 0);
+        }
+    }
+    fn command(&mut self, cmd: &str) {
+        if self.isolated || !self.open || self.locked {
+            return;
+        }
+        if self.welcoming {
+            match cmd {
+                r#"{"cmd":"privacy"}"# => {
+                    self.submit(json!({"cmd":"privacy","page":self.generation}))
+                }
+                "close" => self.chooseWelcome(0),
+                "startDDA" | "startWGC" if self.entered => {
+                    self.chooseWelcome(if cmd == "startDDA" { 3 } else { 2 })
+                }
+                _ => (),
+            }
+            return;
+        }
+        match cmd {
+            "close" => self.post(CLOSEPAGE, 0),
+            "quit" => unsafe { PostQuitMessage(0) },
+            "chooseFolder" => {
+                if self.selected.is_some() && self.testDir.is_empty() && self.entered {
+                    self.post(PICK, 0)
+                }
+            }
+            s if s.starts_with("key") => {
+                self.keyCommand(s);
+            }
+            s if s.starts_with('{') => {
+                // JSON object order is not a contract. Parse once and transfer
+                // ownership directly to the serial worker.
+                let Ok(mut req) = serde_json::from_str::<Value>(s) else {
+                    return;
+                };
+                let moving = req["cmd"] == "moveApproved";
+                if moving || req["cmd"] == "erase" {
+                    self.model.forgetAsk();
+                    self.changingArchive = true;
+                    let mut r = RECT::default();
+                    unsafe {
+                        let _ = GetWindowRect(self.host, &mut r);
+                    }
+                    intro::finish();
+                    intro::trigger();
+                    intro::begin(
+                        self.host,
+                        r,
+                        ticks(),
+                        Some(if moving {
+                            "正在迁移本地历史…"
+                        } else {
+                            "正在更新本地历史…"
+                        }),
+                    );
+                    self.releaseGraphics(false);
+                    self.resetMonitor();
+                    self.model = Model {
+                        startup: self.model.startup,
+                        login: self.model.login,
+                        textId: self.model.textId + 1,
+                        findId: self.model.findId + 1,
+                        sheet: if moving { "settings" } else { "privacy" }.into(),
+                        ..Default::default()
+                    };
+                    self.keyState(-1);
+                    self.generation += 1;
+
+                    req["page"] = self.generation.into();
+                    self.submit(req);
+                    self.beginDevice();
+                    return;
+                }
+                if req["cmd"] == "retention" {
+                    self.model.forgetAsk();
+                    self.model.saved = SavedSearch::default();
+                    self.forgetFrames();
+                    self.surface.layouts.borrow_mut().clear();
+                    self.clearAskMarkdown();
+                    self.surface.badges.clear();
+                    self.model.timelineReady = false;
+                }
+                if !self.entered
+                    && self.opening.requested < 0.
+                    && req["cmd"] == "frame"
+                    && req["thumb"] == false
+                {
+                    self.opening.requested = intro::elapsed()
+                }
+                self.submit(req);
+            }
+            _ => (),
+        }
+    }
+    pub fn dismiss(&mut self, choice: i32, reuse: bool) {
+        if !self.open {
+            if !reuse {
+                self.releaseGraphics(false)
+            }
+            return;
+        }
+        let initial = self.welcoming;
+        if self.locked {
+            self.model.forgetAsk()
+        } else {
+            self.model.suspendAsk()
+        }
+        self.drain();
+        let retain = reuse
+            && self.entered
+            && !initial
+            && !self.locked
+            && self.rebuilds == 0
+            && self.model.timelineReady
+            && !self.changingArchive;
+        self.welcoming = false;
+        self.welcomeChoice = None;
+        self.open = false;
+        self.entered = false;
+        self.changingArchive = false;
+        self.generation += 1;
+        self.endListen();
+        self.gate.settle(ticks());
+        unsafe {
+            let _ = KillTimer(Some(self.host), WATCHDOG);
+            if GetCapture() == self.host {
+                let _ = ReleaseCapture();
+            }
+            intro::finish();
+            self.wantSettings = false;
+            let _ = ShowWindow(self.host, SW_HIDE);
+        }
+        self.releaseGraphics(retain);
+        self.resetMonitor();
+        self.model = Model::default();
+        DIRTY.set(false);
+        self.panel.clear();
+        if initial {
+            if let Some(cb) = self.consent {
+                cb(0, if self.locked { 0 } else { choice });
+            }
+            if self.testDir == "welcome" {
+                unsafe { PostQuitMessage(0) }
+            }
+        } else if self.testDir.is_empty() || self.testDir == "measure" {
+            self.notify(r#"{"cmd":"hide"}"#)
+        }
+        self.tray(false, None)
+    }
+    fn fault(&mut self) {
+        COMMANDS.with_borrow_mut(VecDeque::clear);
+        self.dismiss(0, false);
+        if self.testDir.is_empty() {
+            self.tray(
+                false,
+                Some("回溯界面已安全收回。请再次呼出，或检查图形设备。"),
+            )
+        } else {
+            unsafe { PostQuitMessage(2) }
+        }
+    }
+    fn present(&mut self) {
+        self.entered = true;
+        unsafe {
+            let _ = KillTimer(Some(self.host), WATCHDOG);
+        }
+        self.gate.settle(ticks());
+        self.keyState(-1);
+        intro::enter();
+        unsafe {
+            let _ = SetFocus(Some(self.host));
+        }
+        if !self.welcoming {
+            self.model.update(&json!({"type":"enter","feedback":intro::feedback(),"ready":intro::ready(),"settings":self.wantSettings as i32}));
+        }
+        self.wantSettings = false;
+        if !self.testDir.is_empty() {
+            eprintln!(
+                "Entry {} ms, ready {} ms",
+                intro::feedback(),
+                intro::ready()
+            )
+        }
+    }
+    pub fn launch(&mut self) {
+        if self.locked || self.open || self.dialogOpen {
+            return;
+        }
+        intro::trigger();
+        self.opening = OpenTiming::default();
+        let at = ticks();
+        self.entered = false;
+        self.open = true;
+        self.gate.start();
+        self.generation += 1;
+        self.rebuilds = 0;
+        self.reveal = -1000.;
+        self.model = Model::default();
+        if !self.welcoming {
+            self.notify(&format!(r#"{{"cmd":"show","page":{}}}"#, self.generation));
+            self.notify(r#"{"cmd":"ready"}"#)
+        } else {
+            self.model.sheet = "welcome".into();
+            self.keyState(-1);
+        }
+        self.beginDevice();
+        unsafe {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTOPRIMARY), &mut mi);
+            let r = if !self.testDir.is_empty() && self.testDir != "measure" {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: W as i32,
+                    bottom: H as i32,
+                }
+            } else {
+                mi.rcMonitor
+            };
+            intro::begin(self.host, r, at, None);
+            let _ = SetWindowPos(
+                self.host,
+                Some(HWND_TOPMOST),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE,
+            );
+            if self.testDir.is_empty() {
+                self.tray(false, None)
+            }
+            assert_ne!(
+                SetTimer(Some(self.host), WATCHDOG, 8000, None),
+                0,
+                "open watchdog"
+            );
+        }
+        repaint()
+    }
+    fn resetMonitor(&mut self) {
+        if self.instrument {
+            telemetry::telemetry_stop();
+        }
+        self.instrument = false;
+        self.baseDiagnostics.clear()
+    }
+    fn diagnostics(&mut self) {
+        if self.model.sheet != "diag" {
+            if self.instrument {
+                telemetry::telemetry_stop();
+                self.instrument = false;
+                self.model.diagnostics = std::mem::take(&mut self.baseDiagnostics)
+            }
+            return;
+        }
+        if !self.instrument {
+            telemetry::telemetry_start();
+            self.instrument = true;
+            self.lastStats = -10000.;
+            self.baseDiagnostics = self.model.diagnostics.clone();
+        }
+        if ms() - self.lastStats < 1000. {
+            return;
+        }
+        self.lastStats = ms();
+        let v = telemetry::poll();
+        let mut stats = playback::Stats::default();
+        unsafe {
+            playback::pb_stats(&mut stats);
+        }
+        let val = |x: f64| {
+            if x < 0. {
+                "缺测".to_owned()
+            } else {
+                ((x + 0.5) as i32).to_string()
+            }
+        };
+        let path = if stats.warps > 0 {
+            "软件 WARP"
+        } else {
+            "硬件 D3D11"
+        };
+        self.model.diagnostics=format!("{}\n原生回溯    {path} · Direct2D / DirectWrite / DComp\n{}\n独立 / 共享显存 (MiB)    {} / {}\n解码 / 视频处理 / 3D / 拷贝 (%)    {} / {} / {} / {}\nPDH 状态    {} · 取消过期请求 {}",self.baseDiagnostics,self.presenter.decoder,val(v.dedicated),val(v.shared),val(v.decode),val(v.processing),val(v.gpu3d),val(v.copy),v.status,stats.cancelled);
+        repaint();
+    }
+    fn animate(&self) -> bool {
+        self.open
+            && self.entered
+            && !self.dialogOpen
+            && self.model.timelineReady
+            && (self.model.playing
+                || self.model.gliding
+                || self.model.scrolling()
+                || self.model.askAnimating()
+                || ms() - self.reveal < 145.)
+    }
+    fn recoverDevice(&mut self) {
+        self.rebuilds += 1;
+        assert!(self.rebuilds <= 1, "composition device unavailable");
+        self.releaseGraphics(false);
+        self.resetMonitor();
+        self.opening.reused = false;
+        self.beginDevice();
+        repaint()
+    }
+    fn draw(&mut self) -> bool {
+        if self.surface.chain.is_none() {
+            self.openSurface();
+            if !self.entered {
+                self.opening.canvas = intro::elapsed()
+            }
+            if !self.entered || self.changingArchive {
+                intro::behind()
+            }
+        }
+        self.coalesceUntil = -1.;
+        if !self.complete() {
+            if !self.entered || self.changingArchive {
+                return false;
+            }
+            let since = self.presenter.pendingSince;
+            if self.model.sheet == "-"
+                && !self.model.playing
+                && !self.model.gliding
+                && since >= 0.
+                && ms() < since + 7.
+            {
+                self.coalesceUntil = since + 7.;
+                return false;
+            }
+        }
+        if self.panel != self.model.panel() {
+            self.panel = self.model.panel().to_string();
+            self.surface.hover.clear();
+            self.reveal = if self.entered && intro::motion() && self.panel != "-" {
+                ms()
+            } else {
+                -1000.
+            };
+        }
+        let t = (((ms() - self.reveal) / 145.) as f32).clamp(0., 1.);
+        self.native(1. - (1. - t) * (1. - t) * (1. - t));
+        true
+    }
+    fn render(&mut self) {
+        if !self.open
+            || self.gpu.is_none()
+            || self.dialogOpen
+            || (!self.welcoming && !self.model.timelineReady)
+        {
+            return;
+        }
+        self.diagnostics();
+        if self.model.scrolling()
+            || self.model.askAnimating()
+            || (self.model.askPulsing() && ms() - self.lastDraw >= 50.)
+        {
+            repaint()
+        }
+        if self.model.moving() && self.model.tick() {
+            repaint()
+        }
+        self.model.checkWindow();
+        if self.coalesceUntil >= 0. && ms() >= self.coalesceUntil {
+            repaint()
+        }
+        if !DIRTY.replace(false) && ms() - self.reveal >= 145. {
+            return;
+        }
+        if self.model.onSearch() {
+            self.model.clipBottom = (self.viewport().bottom - 18.)
+                .clamp(Model::clipTop + 320., Model::clipTop + Model::rowPitch * 3.);
+            self.model.advanceScroll();
+            self.model.moreResults()
+        }
+        self.scheduleFrames();
+        self.drain();
+        match catch_unwind(AssertUnwindSafe(|| self.draw())) {
+            Ok(true) => (),
+            Ok(false) => return,
+            Err(_) => {
+                self.recoverDevice();
+                return;
+            }
+        }
+        self.lastDraw = ms();
+        self.queueAhead();
+        if !self.entered {
+            self.opening.presented = intro::elapsed();
+            self.present()
+        } else if self.changingArchive {
+            self.changingArchive = false;
+            intro::enter();
+            unsafe {
+                let _ = SetFocus(Some(self.host));
+            }
+        }
+    }
+    fn menu(&mut self) {
+        let status = if self.lab != 0 {
+            "双屏对比中"
+        } else if self.authorizing {
+            "等待确认"
+        } else if self.failed {
+            "采集异常"
+        } else if self.paused {
+            "已暂停"
+        } else if self.locked || self.open {
+            "暂停采集"
+        } else {
+            "正在记录"
+        };
+        if self.dialogOpen || self.locked {
+            return;
+        }
+        self.dialogOpen = true;
+        self.modal = Some(Modal::Menu(
+            self.paused,
+            self.welcoming,
+            status,
+            [self.bindings.text(0), self.bindings.text(1)],
+        ));
+    }
+    fn menuChoice(&mut self, choice: i32) {
+        match choice {
+            3 => unsafe { PostQuitMessage(0) },
+            2 if self.welcoming => self.dismiss(0, true),
+            _ if self.welcoming => (),
+            4 if self.open && self.entered => self.model.update(&json!({"type":"settings"})),
+            4 => {
+                self.wantSettings = true;
+                self.launch()
+            }
+            1 => self.launch(),
+            2 => self.notify(r#"{"cmd":"pause"}"#),
+            _ => (),
+        }
+    }
+    fn message(&mut self, page: u32, j: &Value) {
+        if !self.open || self.locked || (page != 0 && page != self.generation as u32) {
+            return;
+        }
+        if self.welcoming && j["type"] != "privacy" {
+            return;
+        }
+        if j["type"] == "frame" {
+            if !self.model.measured(j) {
+                self.acceptFrame(j)
+            }
+        } else {
+            if j["type"] == "timeline" && self.instrument {
+                self.resetMonitor()
+            }
+            self.model.update(j);
+            if !self.entered && self.opening.timeline < 0. && self.model.timelineReady {
+                self.opening.timeline = intro::elapsed()
+            }
+            if self.entered && !self.model.timelineReady && !j["message"].str().is_empty() {
+                send(r#"{"cmd":"ready"}"#)
+            }
+        }
+    }
+    unsafe fn timer(&mut self, id: usize) {
+        match id {
+            RETRY_SESSION if self.testDir.is_empty() => self.startSession(),
+            EXPIRE_DEVICE => self.expireWarm(ticks()),
+            intro::TICK => intro::update(),
+            KEYWAIT if self.listening >= 0 => {
+                self.endListen();
+                self.keyState(5)
+            }
+            WATCHDOG
+                if self.open
+                    && !self.entered
+                    && ticks().saturating_sub(intro::started()) >= 7950 =>
+            {
+                self.dismiss(0, true);
+                self.tray(false, Some("回溯加载超时，已取消本次打开。请重新呼出。"));
+                if !self.testDir.is_empty() {
+                    PostQuitMessage(12)
+                }
+            }
+            1 if !self.testDir.is_empty() => PostQuitMessage(9),
+            _ => (),
+        }
+    }
+    fn session(&mut self, event: u32) {
+        match event {
+            WTS_SESSION_LOCK => self.sessionLocked = true,
+            WTS_SESSION_UNLOCK => self.sessionLocked = false,
+            WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => self.disconnected = true,
+            WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => self.disconnected = false,
+            _ => return,
+        }
+        let next = self.sessionLocked || self.disconnected;
+        if self.locked == next {
+            return;
+        }
+        self.locked = next;
+        if next {
+            if self.dialogOpen {
+                unsafe {
+                    let _ = EndMenu();
+                }
+                settings::cancel_history_picker();
+            }
+            self.notify(r#"{"cmd":"lock"}"#);
+            self.dismiss(0, false)
+        } else {
+            self.notify(r#"{"cmd":"unlock"}"#)
+        }
+        self.tray(false, None);
+    }
+    pub unsafe fn handle(&mut self, w: HWND, msg: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+        if msg == WM_KILLFOCUS
+            && self.open
+            && (self.dialogOpen || !self.entered || self.changingArchive)
+        {
+            self.model.cfg.provider.showKey = false;
+            self.model.composition.clear();
+            self.model.pendingHigh = 0;
+            self.model.dragging = false;
+            self.model.slidingBar = false;
+            self.model.pressed.clear();
+            repaint();
+        }
+        if self.testDir != "measure"
+            && self.open
+            && self.entered
+            && self.surface.chain.is_some()
+            && !self.locked
+            && !self.dialogOpen
+            && !self.changingArchive
+            && self.input(w, msg, a, b)
+        {
+            return LRESULT(0);
+        }
+        if self.taskbar != 0 && msg == self.taskbar {
+            self.tray(true, None);
+            return LRESULT(0);
+        }
+        let current = a.0 as i32 == self.generation;
+        match msg {
+            WM_SIZE => {
+                let width = (b.0 & 0xffff) as i32;
+                let height = ((b.0 >> 16) & 0xffff) as i32;
+                if self.open
+                    && self.gpu.is_some()
+                    && self.surface.chain.is_some()
+                    && a.0 != SIZE_MINIMIZED as usize
+                    && width > 0
+                    && height > 0
+                    && (self.surface.width != width || self.surface.height != height)
+                {
+                    self.openSurface();
+                    repaint()
+                }
+            }
+            WM_DPICHANGED => {
+                if self.open && self.entered {
+                    let mut mi = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi)
+                        .as_bool()
+                    {
+                        let r = mi.rcMonitor;
+                        let _ = SetWindowPos(
+                            w,
+                            None,
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+            FIRST => {
+                if self.welcoming && self.open && current {
+                    if let Some((page, choice)) = self.welcomeChoice.take() {
+                        if page == self.generation {
+                            self.dismiss(choice, true)
+                        }
+                    }
+                }
+            }
+            PICK => {
+                if !self.dialogOpen && !self.welcoming && self.open && !self.locked && current {
+                    if self.selected.is_some() {
+                        self.dialogOpen = true;
+                        self.modal = Some(Modal::Folder);
+                    }
+                }
+            }
+            AUTHORIZE => {
+                if let Some(cb) = self.consent.filter(|_| self.testDir.is_empty()) {
+                    if self.locked || self.dialogOpen || self.welcoming {
+                        cb(a.0 as _, E_ABORT.0);
+                        return LRESULT(0);
+                    }
+                    if self.open {
+                        self.dismiss(0, true)
+                    }
+                    self.authorizing = true;
+                    self.tray(false, None);
+                    if b.0 == 2 {
+                        self.welcoming = true;
+                        self.launch()
+                    } else {
+                        self.dialogOpen = true;
+                        self.modal = Some(Modal::Border(a.0 as u32, cb));
+                    }
+                }
+            }
+            LAB => {
+                let code = a.0 as i32;
+                self.lab = code.max(0);
+                let msg = format!("双屏对比即将开始，个人历史已暂停。{}", self.labTip());
+                self.tray(
+                    false,
+                    Some(match code {
+                        4 => &msg,
+                        1 => "A · WGC 基线，约 60 秒。请正常使用两块屏幕。",
+                        2 => "B · WGC 限频，约 60 秒。请重复相同操作。",
+                        3 => "C · DXGI 桌面复制，约 60 秒。请重复相同操作。",
+                        -1 => "已中止双屏采集对比。",
+                        -2 => "请在硬件诊断中查看对比结果或错误。",
+                        _ => "对比结束，已生成本地 HTML 报告。",
+                    }),
+                )
+            }
+            NOTICE => {
+                self.authorizing = false;
+                self.tray(
+                    false,
+                    match a.0 {
+                        1 => Some("Windows 已允许。新建采集会话时将为每屏请求无黄边。"),
+                        2 => Some("已保留采集边框，可在硬件诊断中修改。"),
+                        3 => Some("未取得无黄边权限，将保留黄边。请查看硬件诊断。"),
+                        _ => None,
+                    },
+                )
+            }
+            WM_CLOSE => self.dismiss(0, true),
+            WM_KEYDOWN => {
+                if a.0 == 27 {
+                    self.dismiss(0, true)
+                }
+            }
+            CLOSEPAGE => {
+                if self.open && current {
+                    self.dismiss(0, true)
+                }
+            }
+            WM_HOTKEY | TOGGLE => {
+                let action = if msg == TOGGLE {
+                    0
+                } else {
+                    self.bindings.lookup(a, b)
+                };
+                if action < 0 || self.locked || self.dialogOpen {
+                    return LRESULT(0);
+                }
+                if self.listening >= 0 && self.open && self.entered {
+                    self.changeKey(self.listening, self.bindings.key[action as usize]);
+                    return LRESULT(0);
+                }
+                if !self
+                    .gate
+                    .accept(action as u32, ticks(), GetMessageTime() as u32)
+                {
+                    return LRESULT(0);
+                }
+                if action == 1 && !self.welcoming {
+                    self.notify(r#"{"cmd":"pause"}"#)
+                } else if self.open {
+                    self.dismiss(0, true)
+                } else {
+                    self.launch()
+                }
+            }
+            SHOW => self.launch(),
+            WM_DISPLAYCHANGE => {
+                self.discardWarm();
+                if self.open && (self.testDir.is_empty() || self.testDir == "measure") {
+                    self.dismiss(0, false)
+                }
+            }
+            WM_DEVICECHANGE => {
+                self.discardWarm();
+                return DefWindowProcW(w, msg, a, b);
+            }
+            WM_POWERBROADCAST => {
+                if a.0 as u32 == PBT_APMSUSPEND {
+                    self.dismiss(0, false)
+                }
+                return LRESULT(1);
+            }
+            WM_ENDSESSION => {
+                if a.0 != 0 {
+                    self.dismiss(0, false);
+                    PostQuitMessage(0)
+                }
+            }
+            WM_WTSSESSION_CHANGE => self.session(a.0 as _),
+            TRAY => match b.0 as u32 {
+                WM_LBUTTONUP => self.launch(),
+                WM_RBUTTONUP => self.menu(),
+                _ => (),
+            },
+            STATUS => {
+                let notify = !self.failed && b.0 != 0;
+                self.paused = a.0 != 0;
+                self.failed = b.0 != 0;
+                self.tray(
+                    false,
+                    notify.then_some("采集未就绪。请打开回溯，查看右上角的硬件诊断。"),
+                )
+            }
+            SEND => {
+                let entry = delivery().pending.remove(&(b.0 as usize));
+                if let Some((page, j)) = entry {
+                    self.message(page, &j)
+                }
+            }
+            WM_TIMER => self.timer(a.0),
+            _ => return DefWindowProcW(w, msg, a, b),
+        }
+        LRESULT(0)
+    }
+    unsafe fn start(&mut self) {
+        if self.testDir.is_empty() {
+            self.taskbar = RegisterWindowMessageW(w!("TaskbarCreated"));
+            let mut key = HKEY::default();
+            let _ = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                w!("Software\\LifeOS\\Rewind"),
+                None,
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            );
+            self.bindings.init(self.host, key);
+            self.authorizing = true;
+            self.tray(
+                true,
+                self.bindings
+                    .id
+                    .contains(&0)
+                    .then_some("快捷键被占用。请从托盘打开设置，更换快捷键。"),
+            );
+            self.startSession();
+            if !self.sessionReady {
+                self.tray(false, Some("正在等待 Windows 会话服务，未开始记录。"))
+            }
+        } else {
+            if self.testDir == "bridge" {
+                self.bindings.init(self.host, HKEY::default());
+                #[cfg(feature = "acceptance")]
+                self.exerciseStandby();
+            }
+            if self.testDir == "measure" {
+                WTSRegisterSessionNotification(self.host, NOTIFY_FOR_THIS_SESSION)
+                    .expect("Session lock notification failed");
+                assert!(
+                    !FindWindowW(CLASS, None).is_ok_and(|w| w != self.host),
+                    "LifeOS is running"
+                )
+            }
+            self.welcoming = self.testDir == "welcome";
+            SetTimer(
+                Some(self.host),
+                1,
+                if self.testDir == "measure" {
+                    180000
+                } else {
+                    60000
+                },
+                None,
+            );
+            self.launch();
+        }
+    }
+    unsafe fn step(&mut self) {
+        if self.animate() && self.waitForPlay() {
+            return;
+        }
+        if self.animate() && !self.surface.pace.is_invalid() && !self.surface.clocked {
+            let wait = MsgWaitForMultipleObjectsEx(
+                Some(&[self.surface.pace]),
+                90,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+            if wait.0 == WAIT_OBJECT_0.0 + 1 && ms() - self.lastDraw < 14. {
+                return;
+            }
+        }
+        self.expireWarm(ticks());
+        if self.graphics.removal.lost() {
+            if self.open {
+                self.recoverDevice()
+            } else {
+                self.discardWarm()
+            }
+        }
+        self.finishDevice(false);
+        self.render();
+        self.drain();
+        #[cfg(feature = "acceptance")]
+        if self.testDir == "measure" {
+            self.measureStep()
+        } else if !self.testDir.is_empty() {
+            self.exerciseTransparency();
+            self.qaStep()
+        }
+        self.drain();
+        if self.open
+            && self.gpu.is_some()
+            && !self.dialogOpen
+            && DIRTY.get()
+            && (self.welcoming || self.model.timelineReady)
+            && (self.entered || self.complete())
+        {
+            return;
+        }
+        if self.animate() && !self.surface.pace.is_invalid() {
+            return;
+        }
+        let mut delay = if self.animate() {
+            (16. - (ms() - self.lastDraw)).max(1.) as u32
+        } else if self.open && self.model.moving() {
+            45
+        } else if self.open && self.instrument {
+            1000
+        } else {
+            u32::MAX
+        };
+        if self.open
+            && self.entered
+            && !self.dialogOpen
+            && self.model.timelineReady
+            && self.model.askPulsing()
+        {
+            delay = delay.min((50. - (ms() - self.lastDraw)).ceil().max(1.) as u32)
+        }
+        if self.open && !self.dialogOpen && self.coalesceUntil >= 0. {
+            delay = delay.min((self.coalesceUntil - ms()).ceil() as u32)
+        }
+        if self.graphics.standby.expiry != 0 {
+            delay = delay.min(self.graphics.standby.expiry.saturating_sub(ticks()) as u32)
+        }
+        if !self.testDir.is_empty() {
+            delay = delay.min(12)
+        }
+        if !DEFERRED.with_borrow(VecDeque::is_empty) {
+            return;
+        }
+        let mut wake = self.graphics.thread();
+        if wake.is_invalid() {
+            wake = self.graphics.removal.event
+        }
+        let handles = [wake];
+        let _ = MsgWaitForMultipleObjectsEx(
+            (!wake.is_invalid()).then_some(&handles[..]),
+            delay,
+            QS_ALLINPUT,
+            MWMO_INPUTAVAILABLE,
+        );
+    }
+    unsafe fn stop(&mut self) {
+        self.dismiss(0, false);
+        self.finishDevice(true);
+        if self.testDir.is_empty() {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &self.icon);
+            if !self.icon.hIcon.is_invalid() {
+                let _ = DestroyIcon(self.icon.hIcon);
+            }
+        }
+        if self.testDir.is_empty() || self.testDir == "measure" {
+            let _ = WTSUnRegisterSessionNotification(self.host);
+        }
+        self.bindings.stop();
+        if !self.bindings.root.is_invalid() {
+            let _ = RegCloseKey(self.bindings.root);
+        }
+    }
+}
+// A nested modal loop may dispatch messages while Ui is borrowed. Defer
+// value-only events. Never retain WM_DPICHANGED's suggested RECT pointer.
+thread_local! {
+static CURRENT:RefCell<Option<Box<Ui>>> =const{RefCell::new(None)};
+static DEFERRED:RefCell<VecDeque<(u32,WPARAM,LPARAM)>>=const{RefCell::new(VecDeque::new())};
+}
+// Windows runs its own message pump during these calls. Drop the Ui
+// borrow before entering it so lock/disconnect is processed immediately.
+pub(super) enum Modal {
+    Menu(bool, bool, &'static str, [String; 2]),
+    Folder,
+    Border(u32, Complete),
+}
+impl Modal {
+    fn run(self, w: HWND, generation: i32) {
+        let mut choice = None;
+        let mut folder = None;
+        unsafe {
+            match self {
+                Modal::Menu(paused, welcome, status, keys) => {
+                    choice = Some(tray_menu::show(
+                        w, paused, welcome, status, &keys[0], &keys[1],
+                    ))
+                }
+                Modal::Folder => folder = Some(settings::choose_history(w)),
+                Modal::Border(request, cb) => consent::border_dialog(request, cb),
+            }
+        }
+        access(|ui| {
+            ui.dialogOpen = false;
+            if ui.locked || ui.generation != generation {
+                return;
+            }
+            if let Some(choice) = choice {
+                ui.menuChoice(choice)
+            }
+            if ui.open {
+                match folder {
+                    Some(Ok(Some(path))) => {
+                        if let Some(selection) = ui.selected {
+                            selection(&path)
+                        }
+                    }
+                    Some(Err(_)) => ui
+                        .model
+                        .update(&json!({"message":"无法打开系统目录选择器，请重试。"})),
+                    _ => (),
+                }
+            }
+        });
+    }
+}
+fn access<T>(f: impl FnOnce(&mut Ui) -> T) -> Option<T> {
+    let (result, modal, w, generation) = CURRENT.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        let ui = slot.as_mut()?;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let out = f(ui);
+            ui.drain();
+            out
+        }));
+        match result {
+            Ok(result) => Some((result, ui.modal.take(), ui.host, ui.generation)),
+            Err(_) => {
+                ui.modal = None;
+                ui.dialogOpen = false;
+                ui.fault();
+                None
+            }
+        }
+    })?;
+    if let Some(job) = modal {
+        job.run(w, generation)
+    }
+    Some(result)
+}
+unsafe extern "system" fn proc(w: HWND, msg: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+    catch_unwind(AssertUnwindSafe(|| {
+        match msg {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_MEASUREITEM if tray_menu::tray_measure(b.0 as _) => return LRESULT(1),
+            WM_DRAWITEM if tray_menu::tray_draw(b.0 as _) => return LRESULT(1),
+            _ => (),
+        }
+        if let Some(out) = access(|ui| ui.handle(w, msg, a, b)) {
+            return out;
+        }
+        if matches!(
+            msg,
+            WM_SIZE
+                | WM_KILLFOCUS
+                | WM_DPICHANGED
+                | WM_HOTKEY
+                | WM_POWERBROADCAST
+                | WM_DISPLAYCHANGE
+                | WM_WTSSESSION_CHANGE
+                | WM_ENDSESSION
+                | WM_CLOSE
+                | WM_TIMER
+                | TRAY
+                | STATUS
+                | SHOW
+                | SEND
+                | PICK
+                | FIRST
+                | CLOSEPAGE
+                | AUTHORIZE
+                | NOTICE
+                | LAB
+                | TOGGLE
+        ) {
+            DEFERRED.with_borrow_mut(|q| {
+                q.push_back((msg, a, if msg == WM_DPICHANGED { LPARAM(0) } else { b }))
+            });
+            return LRESULT(0);
+        }
+        DefWindowProcW(w, msg, a, b)
+    }))
+    .unwrap_or_else(|_| {
+        PostQuitMessage(2);
+        LRESULT(0)
+    })
+}
+unsafe fn pump(w: HWND) -> i32 {
+    if access(|ui| ui.start()).is_none() {
+        return 2;
+    }
+    loop {
+        for _ in 0..48 {
+            if let Some((m, a, b)) = DEFERRED.with_borrow_mut(|q| q.pop_front()) {
+                access(|ui| ui.handle(w, m, a, b));
+                continue;
+            }
+            let mut msg = MSG::default();
+            if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                return msg.wParam.0 as i32;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        access(|ui| ui.step());
+    }
+}
+pub(crate) unsafe fn shell(
+    qa: &str,
+    cb: Callback,
+    report: Option<Complete>,
+    pick: Option<Picked>,
+) -> i32 {
+    let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if RoInitialize(RO_INIT_SINGLETHREADED).is_err() {
+        return 1;
+    }
+    let wc = WNDCLASSW {
+        style: CS_DBLCLKS,
+        hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+        lpfnWndProc: Some(proc),
+        lpszClassName: CLASS,
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        ..Default::default()
+    };
+    RegisterClassW(&wc);
+    let Ok(host) = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
+        CLASS,
+        w!("LifeOS"),
+        WS_POPUP,
+        0,
+        0,
+        10,
+        10,
+        None,
+        None,
+        Some(wc.hInstance),
+        None,
+    ) else {
+        RoUninitialize();
+        return 1;
+    };
+    let dir = qa.to_owned();
+    let regular = dir.is_empty();
+    let mut ui = Box::new(Ui::default());
+    ui.host = host;
+    ui.testDir = dir;
+    ui.receive = Some(cb);
+    ui.consent = report;
+    ui.selected = pick;
+    ui.listening = -1;
+    ui.lastPairReady = -1.;
+    ui.coalesceUntil = -1.;
+    ui.reveal = -1000.;
+    ui.lastDraw = -1000.;
+    ui.lastStats = -10000.;
+    CURRENT.with_borrow_mut(|slot| *slot = Some(ui));
+    DEFERRED.with_borrow_mut(VecDeque::clear);
+    COMMANDS.with_borrow_mut(VecDeque::clear);
+    setComplete(true);
+    DIRTY.set(false);
+    protection::privacy_set_owner(host);
+    *delivery() = Delivery {
+        host: host.0 as _,
+        regular,
+        canRequest: report.is_some(),
+        ..Default::default()
+    };
+    let _ = DwmSetWindowAttribute(
+        host,
+        DWMWA_TRANSITIONS_FORCEDISABLED,
+        (&1i32 as *const i32).cast(),
+        4,
+    );
+    let result = catch_unwind(AssertUnwindSafe(|| pump(host))).unwrap_or(2);
+    let clean = catch_unwind(AssertUnwindSafe(|| access(|ui| ui.stop())))
+        .ok()
+        .flatten()
+        .is_some();
+    *delivery() = Delivery::default();
+    CURRENT.with_borrow_mut(|slot| *slot = None);
+    protection::privacy_set_owner(HWND::default());
+    let _ = DestroyWindow(host);
+    RoUninitialize();
+    if clean {
+        result
+    } else {
+        2
+    }
+}

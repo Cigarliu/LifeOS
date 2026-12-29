@@ -19,11 +19,11 @@
   <sub>交互原型 · 拖动时间轴，切换双屏，搜索「山脊」回到 15:42:52</sub>
 </p>
 
-## 0.6 预览分支
+## 0.7.0 · Rust 原生预览
 
-上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-060) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
+上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-rust) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
 
-**Ctrl + J** 在回溯旁打开 Ask。在设置里启用 OpenAI 兼容模型后可直接对话。选择「以后直接发送」可记住当前模型的文字授权。开启工具调用后，模型可以按需检索历史、查看指定时刻的文字。只发送本次主动选择并确认的截图。点引用回到原画面。离线搜索用 **Ctrl + K**。测试版请使用历史副本。
+**Ctrl + J** 在回溯旁打开 Ask。在设置里启用 OpenAI 兼容模型后可直接对话。选择「以后直接发送」可记住当前模型的文字授权。开启工具调用后，模型可以按需检索历史、查看指定时刻的文字。视觉权限可设为禁止、每轮询问或始终允许当前模型。获准后模型可自主查看历史画面与局部放大图。点引用回到原画面。离线搜索用 **Ctrl + K**。测试版请使用历史副本。
 
 ## 刚才那条报错，在哪个窗口？
 
@@ -94,7 +94,7 @@ Rust 负责采集调度、离线识别、SQLite 历史和异步回放，界面�
 <details>
 <summary><strong>从源码构建</strong></summary>
 
-当前客户端在 [app/](app/)。根目录的 Cargo 工程保留早期 GPUI 实验。安装 Visual Studio C++ 构建工具、Windows SDK 26100 和 Rust stable MSVC 后，在仓库根目录打开 PowerShell。
+当前客户端在 [app/](app/)。根目录的 Cargo 工程保留早期 GPUI 实验。安装 MSVC 链接器与运行库、Windows SDK 26100 和 Rust stable MSVC 后，在仓库根目录打开 PowerShell。
 
 ```powershell
 Set-Location app

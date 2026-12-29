@@ -1,4 +1,5 @@
 //! Opt-in local A/B/C run. No handle to the user's history or its OCR worker.
+use crate::ui::shell::{lab_stage, view_report};
 use crate::{
     archive::Archive,
     border::Border,
@@ -15,10 +16,6 @@ use std::{
     sync::{Condvar, Mutex},
     time::{Duration, Instant},
 };
-extern "C" {
-    fn lab_stage(stage: i32);
-    fn view_report(path: *const u16) -> i32;
-}
 static EVENT: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 pub fn wake() {
     let _guard = EVENT.0.lock().unwrap();
@@ -53,7 +50,7 @@ pub fn view(path: &Path) -> Res<()> {
     }
 }
 pub fn complete(stage: i32) {
-    unsafe { lab_stage(stage) }
+    lab_stage(stage)
 }
 fn trial(path: i32, full: bool) -> Res<Value> {
     // An empty SQLite filename creates a private temporary database deleted

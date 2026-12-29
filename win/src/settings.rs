@@ -136,9 +136,17 @@ pub(crate) unsafe fn selected_path(picker: &IFileOpenDialog) -> Result<Vec<u16>>
     Ok(path)
 }
 
-type Selected = unsafe extern "C" fn(*const u16, usize);
-
-unsafe fn pick_history(owner: HWND, selected: Selected) -> Result<()> {
+thread_local! {static PICKER:std::cell::RefCell<Option<IFileOpenDialog>>=const {std::cell::RefCell::new(None)};}
+pub fn cancel_history_picker() {
+    if let Some(dialog) = PICKER.with_borrow(Clone::clone) {
+        unsafe {
+            let _ = dialog.Close(ERROR_CANCELLED.to_hresult());
+        }
+    }
+}
+/// # Safety
+/// Run on the owner window's STA, with no outstanding mutable UI borrow.
+pub unsafe fn choose_history(owner: HWND) -> Result<Option<Vec<u16>>> {
     let picker: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
     picker.SetOptions(
         picker.GetOptions()?
@@ -149,20 +157,18 @@ unsafe fn pick_history(owner: HWND, selected: Selected) -> Result<()> {
     )?;
     let _ = picker.SetTitle(w!("选择本地个人目录 · 迁移 LifeOS 历史"));
     let _ = picker.SetOkButtonLabel(w!("选择此目录"));
-    if let Err(error) = picker.Show(Some(owner)) {
+    PICKER.with_borrow_mut(|slot| *slot = Some(picker.clone()));
+    let result = picker.Show(Some(owner));
+    PICKER.with_borrow_mut(|slot| *slot = None);
+    if let Err(error) = result {
         if error.code() == ERROR_CANCELLED.to_hresult() {
-            return Ok(());
+            return Ok(None);
         }
         return Err(error);
     }
-    let path = selected_path(&picker)?;
-    selected(path.as_ptr(), path.len() - 1);
-    Ok(())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn choose_history(owner: HWND, selected: Selected) -> bool {
-    pick_history(owner, selected).is_ok()
+    let mut path = selected_path(&picker)?;
+    path.pop();
+    Ok(Some(path))
 }
 
 // Production login_entry exercised only under a fresh, volatile non-Run key.

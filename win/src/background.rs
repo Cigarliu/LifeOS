@@ -101,7 +101,7 @@ impl Run {
 <title>LifeOS · 后台占用实测</title>
 <style>body{max-width:940px;margin:32px auto;padding:0 18px;font:15px/1.7 system-ui,'Microsoft YaHei';color:#182940;background:#f6f8fc;font-variant-numeric:tabular-nums}
 h1{font-size:25px}h2,summary{font-weight:600;font-size:18px}small,p{color:#53667c}table{border-collapse:collapse;width:100%;background:white}th,td{padding:8px;border-bottom:1px solid #e3eaf2;text-align:right}th:first-child,td:first-child{text-align:left}th{background:#eaf0f7;position:sticky;top:0}svg{width:100%;background:white}text{fill:#53667c;font-size:12px}details{overflow:auto}summary{cursor:pointer}strong{color:#086f63}em,.over td:nth-child(4){color:#b14423;font-style:normal;font-weight:bold}</style>
-<h1>LifeOS 0.6.7 · 后台占用实测</h1>"#);
+<h1>LifeOS 0.7.0 · 后台占用实测</h1>"#);
         }
         if round > 0 {
             let _ = write!(out, "<h2>第 {round} 轮　/　3</h2>");
@@ -332,9 +332,9 @@ pub(crate) mod native {
             return false;
         }
         let name = if office {
-            "LifeOS-067-office.html"
+            "LifeOS-070-office.html"
         } else {
-            "LifeOS-067-background.html"
+            "LifeOS-070-background.html"
         };
         let target = folder.join(name);
         let temp = folder.join(format!("{name}.tmp-{}", std::process::id()));

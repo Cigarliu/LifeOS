@@ -130,60 +130,52 @@ fn textures() -> [u64; 3] {
     out
 }
 
-#[repr(C)]
-pub struct MeasurementUi {
-    now: extern "C" fn() -> f64,
-    frame_at: extern "C" fn(i32, i64) -> i64,
-    segment: extern "C" fn(i32, usize, *mut i64, *mut i64),
-    times: [*const i64; 2],
-    counts: [usize; 2],
-    runs: [usize; 2],
-    pos: i64,
-    front_at: [i64; 2],
-    reveal: u64,
-    present: u64,
-    trace: [u64; 4],
-    last_draw: f64,
-    pair_ready: f64,
-    ready: f64,
-    feedback: f64,
-    milestones: [f64; 6],
-    width: i32,
-    height: i32,
-    lane: i32,
-    open: bool,
-    locked: bool,
-    entered: bool,
-    timeline: bool,
-    cover: bool,
-    have: bool,
-    painted: bool,
-    reused: bool,
-    playing: bool,
-    complete: bool,
-    dirty: bool,
-    front: [bool; 2],
-    failure: [bool; 2],
+/// A synchronous, borrowed snapshot. No raw pointers outlive the UI collections.
+pub struct MeasurementUi<'a> {
+    pub now: fn() -> f64,
+    pub frame_at: &'a dyn Fn(i32, i64) -> i64,
+    pub segment: &'a dyn Fn(i32, usize) -> (i64, i64),
+    pub times: [&'a [i64]; 2],
+    pub runs: [usize; 2],
+    pub pos: i64,
+    pub front_at: [i64; 2],
+    pub reveal: u64,
+    pub present: u64,
+    pub trace: [u64; 4],
+    pub last_draw: f64,
+    pub pair_ready: f64,
+    pub ready: f64,
+    pub feedback: f64,
+    pub milestones: [f64; 6],
+    pub width: i32,
+    pub height: i32,
+    pub lane: i32,
+    pub open: bool,
+    pub locked: bool,
+    pub entered: bool,
+    pub timeline: bool,
+    pub cover: bool,
+    pub have: bool,
+    pub painted: bool,
+    pub reused: bool,
+    pub playing: bool,
+    pub complete: bool,
+    pub dirty: bool,
+    pub front: [bool; 2],
+    pub failure: [bool; 2],
 }
-const _: () = assert!(size_of::<MeasurementUi>() == 256);
-impl MeasurementUi {
+impl MeasurementUi<'_> {
     fn time(&self) -> f64 {
         (self.now)()
     }
     fn span(&self, m: i32, i: usize) -> (i64, i64) {
-        let (mut a, mut b) = (0, 0);
-        (self.segment)(m, i, &mut a, &mut b);
-        (a, b)
+        (self.segment)(m, i)
     }
     fn frames(&self, at: i64) -> [i64; 2] {
         [(self.frame_at)(0, at), (self.frame_at)(1, at)]
     }
     fn times(&self, i: usize) -> &[i64] {
-        if self.counts[i] == 0 {
-            return &[];
-        }
-        // The bridge lends these immutable vectors for one synchronous step.
-        unsafe { std::slice::from_raw_parts(self.times[i], self.counts[i]) }
+        self.times[i]
     }
 }
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -1043,11 +1035,11 @@ impl Session {
 
         let mut html = String::from(
             r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LifeOS 0.6.7 · 双屏回放</title><style>
+<title>LifeOS 0.7.0 · 双屏回放</title><style>
 body{margin:0 auto;max-width:850px;padding:44px 4vw;background:#f2f5fa;color:#18273d;font:15px/1.7 "Segoe UI","Microsoft YaHei",sans-serif}
 h1{font-size:30px;letter-spacing:-.6px;margin:12px 0}small,p,details{color:#50647e}table{border-collapse:collapse;width:100%;background:white;border-radius:13px;overflow:hidden;font-variant-numeric:tabular-nums}
 td,th{padding:10px 14px;text-align:right;border-bottom:1px solid #e7edf5}th{background:#233655;color:#fff}td:first-child,th:first-child{text-align:left}.ok{color:#007658}.na{color:#935909}.bad{color:#c23924}summary{cursor:pointer;margin-top:22px}details{overflow-wrap:anywhere}
-</style><small>LifeOS 0.6.7　/　Windows 原生回放　/　只读实测</small><h1>双屏回放表现</h1>"#,
+</style><small>LifeOS 0.7.0　/　Windows 原生回放　/　只读实测</small><h1>双屏回放表现</h1>"#,
         );
         html.push_str(if self.stress {
             "<p>隔离压力测试 · 合成 1080p AVC 双轨，每屏 930 帧，重复短 GOP。未读取个人历史。</p>"
@@ -1108,9 +1100,9 @@ td,th{padding:10px 14px;text-align:right;border-bottom:1px solid #e7edf5}th{back
         }
         html.push_str("</html>");
         let path = if self.stress {
-            "LifeOS-067-stress.html"
+            "LifeOS-070-stress.html"
         } else {
-            "LifeOS-067-results.html"
+            "LifeOS-070-results.html"
         };
         if std::fs::write(path, html).is_ok() {
             -1
@@ -1176,11 +1168,7 @@ pub extern "C" fn benchmark_issued(now: f64) {
         }
     });
 }
-#[no_mangle]
-pub unsafe extern "C" fn benchmark_step(ui: *const MeasurementUi, target: *mut i64) -> i32 {
-    let (Some(ui), Some(target)) = (ui.as_ref(), target.as_mut()) else {
-        return -2;
-    };
+pub fn benchmark_step(ui: &MeasurementUi, target: &mut i64) -> i32 {
     SESSION.with_borrow_mut(|slot| {
         let s = slot.get_or_insert_with(|| Session::new(ui.time()));
         let command = s.run(ui);

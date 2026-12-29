@@ -1,0 +1,999 @@
+//! Synthetic AVC fixture and opt-in, read-only playback measurements.
+//! Only the synthetic fixture can write images.
+use super::*;
+use lifeos_win::measure::{benchmark_issued, benchmark_step, MeasurementUi};
+use windows::Win32::{
+    Graphics::Imaging::*,
+    System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
+};
+
+#[derive(Default)]
+pub struct Scenario {
+    index: i32,
+    logged: Option<i32>,
+}
+impl Ui {
+    pub fn measureStep(&mut self) {
+        let m = &self.model;
+        let d = &self.presenter.displays;
+        let o = &self.opening;
+        let t = &self.presenter.playbackTrace;
+        let snapshot = MeasurementUi {
+            now: ms,
+            frame_at: &|lane, time| m.frameAt(lane, time),
+            segment: &|lane, i| {
+                let run = &m.runs[lane as usize][i];
+                (run.a, run.b)
+            },
+            times: [&m.times[0], &m.times[1]],
+            runs: m.runs.each_ref().map(Vec::len),
+            pos: m.pos,
+            front_at: d.each_ref().map(|v| v.frontAt),
+            reveal: intro::reveal(),
+            present: self.presentCount,
+            trace: [t.issued, t.published, t.late, t.skipped],
+            last_draw: self.lastDraw,
+            pair_ready: self.lastPairReady,
+            ready: intro::ready_ms(),
+            feedback: intro::feedback_ms(),
+            milestones: [
+                o.graphics,
+                o.timeline,
+                o.requested,
+                o.canvas,
+                o.decoded,
+                o.presented,
+            ],
+            width: self.surface.width,
+            height: self.surface.height,
+            lane: m.lane,
+            open: self.open,
+            locked: self.locked,
+            entered: self.entered,
+            timeline: m.timelineReady,
+            cover: intro::cover(),
+            have: m.haveFrames(),
+            painted: intro::painted(),
+            reused: o.reused,
+            playing: m.playing,
+            complete: self.complete(),
+            dirty: DIRTY.get(),
+            front: d.each_ref().map(|v| v.front.is_some()),
+            failure: d.each_ref().map(|v| !v.failure.is_empty()),
+        };
+        let mut target = 0;
+        match benchmark_step(&snapshot, &mut target) {
+            1 => {
+                self.dismiss(0, true);
+                self.launch()
+            }
+            mode @ (6 | 2 | 3) => {
+                if mode == 6 {
+                    self.model.lane = 2;
+                    self.model.zoom = 1;
+                    self.model.sheet = "-".into();
+                    self.model.large = false
+                }
+                if mode != 3 {
+                    self.forgetFrames()
+                }
+                benchmark_issued(ms());
+                self.model.moveTo(target);
+                repaint()
+            }
+            4 => {
+                self.model.rate = 60;
+                self.model.act("space", 0);
+                repaint()
+            }
+            5 => {
+                self.model.moveTo(target);
+                self.model.act("space", 0);
+                repaint()
+            }
+            code @ (-1 | -2) => {
+                self.model.playing = false;
+                unsafe { PostQuitMessage(if code == -1 { 0 } else { 14 }) }
+            }
+            _ => (),
+        }
+    }
+    pub fn snap(&mut self, name: &str, reference: bool) {
+        assert_eq!(self.testDir, "bridge", "no capture of real history");
+        self.native(1.);
+        let pixels = self.read(true);
+        let dir = if reference {
+            "target/parity"
+        } else {
+            "target/evidence"
+        };
+        std::fs::create_dir_all(dir).unwrap();
+        let path = wide(&format!("{dir}/{name}.png"));
+        let (w, h) = (self.surface.width as u32, self.surface.height as u32);
+        assert_eq!(pixels.len(), (w * h * 4) as usize);
+        unsafe {
+            let f: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            let file = f.CreateStream().unwrap();
+            file.InitializeFromFilename(PCWSTR(path.as_ptr()), GENERIC_WRITE.0)
+                .unwrap();
+            let enc = f
+                .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+                .unwrap();
+            enc.Initialize(&file, WICBitmapEncoderNoCache).unwrap();
+            let mut frame = None;
+            enc.CreateNewFrame(&mut frame, std::ptr::null_mut())
+                .unwrap();
+            let frame = frame.unwrap();
+            frame.Initialize(None).unwrap();
+            frame.SetSize(w, h).unwrap();
+            let mut fmt = GUID_WICPixelFormat32bppBGRA;
+            frame.SetPixelFormat(&mut fmt).unwrap();
+            assert_eq!(fmt, GUID_WICPixelFormat32bppBGRA);
+            frame.WritePixels(h, w * 4, &pixels).unwrap();
+            frame.Commit().unwrap();
+            enc.Commit().unwrap();
+        }
+        eprintln!("Snapshot {name} {w}x{h}");
+    }
+    pub fn uploadFixture(&self, w: u32, h: u32, pixels: &[u8]) -> Picture {
+        assert_eq!(pixels.len(), (w * h * 4) as usize);
+        let tex = self.surface.texture(w, h, false).unwrap();
+        unsafe {
+            self.surface.ctx.as_ref().unwrap().UpdateSubresource(
+                &tex,
+                0,
+                None,
+                pixels.as_ptr().cast(),
+                w * 4,
+                0,
+            )
+        }
+        std::sync::Arc::new(tex)
+    }
+    fn exercisePrefetch(&mut self) {
+        let t = self.model.first;
+        let right = self.presenter.displays[1].front.clone().unwrap();
+        let saved = self.model.clone();
+        let start = |ui: &mut Self| {
+            ui.model.rate = 60;
+            ui.model.moveTo(t);
+            ui.model.act("space", 0);
+            ui.queueAhead();
+            let a = &ui.presenter.ahead;
+            assert!(
+                a.active() && a.ready() && a.due == t + 2000,
+                "warm next pair"
+            );
+        };
+        start(self);
+        self.model.pos = t + 1999;
+        self.scheduleFrames();
+        assert!(
+            self.presenter.displays[0].frontAt == t && self.presenter.ahead.active(),
+            "no future frame"
+        );
+        self.model.act("space", 0);
+        self.scheduleFrames();
+        assert!(
+            !self.presenter.ahead.active() && self.presenter.displays[0].frontAt == t,
+            "pause discards prefetch"
+        );
+        start(self);
+        self.model.playRun += 1;
+        assert!(
+            !self.useAhead() && !self.presenter.ahead.active(),
+            "new play cancels previous run"
+        );
+        start(self);
+        self.model.lane = 1;
+        assert!(
+            !self.useAhead() && !self.presenter.ahead.active(),
+            "screen switch cancels pair"
+        );
+        self.model.lane = 2;
+        start(self);
+        self.model.pos = t + 2000;
+        self.scheduleFrames();
+        let d = &self.presenter.displays;
+        assert!(
+            !self.presenter.ahead.active()
+                && d[0].frontAt == t + 2000
+                && d[1].frontAt == t
+                && d[1].front.as_deref() == Some(&*right),
+            "pair due with one still display"
+        );
+        self.model = saved;
+        self.scheduleFrames();
+        assert!(
+            self.complete() && self.presenter.displays.iter().all(|d| d.frontAt == t),
+            "restore pair after prefetch"
+        );
+        eprintln!("Fast presenter: due, pause, run change, screen switch, static peer OK");
+    }
+    fn resizeFixture(&mut self, w: i32, h: i32) {
+        unsafe { SetWindowPos(self.host, None, 0, 0, w, h, SWP_NOACTIVATE | SWP_NOZORDER).unwrap() }
+        self.openSurface();
+        assert_eq!(
+            (self.surface.width, self.surface.height),
+            (w, h),
+            "resize failed"
+        );
+        let p = self.surface.point(w / 2, h / 2);
+        assert!(
+            (p.X - 720.).abs() < 1.1 && (p.Y - 450.).abs() < 1.1,
+            "pointer transform"
+        );
+    }
+    fn fixtureAct(&mut self, op: &str, n: i64) {
+        self.model.act(op, n);
+        self.drain();
+        repaint()
+    }
+    pub fn hasHit(&self, id: &str) -> bool {
+        self.surface.hits.iter().any(|h| h.id == id)
+    }
+    fn bounds(&self, id: &str) -> Rect {
+        self.surface
+            .hits
+            .iter()
+            .find(|h| h.id == id)
+            .unwrap_or_else(|| panic!("missing context control {id}"))
+            .r
+    }
+    fn configuration(&mut self, j: Value) {
+        self.model.update(&j)
+    }
+    fn reply(&mut self, mut j: Value) {
+        j["type"] = "ask".into();
+        j["id"] = self.model.ask.chatId.into();
+        self.configuration(j)
+    }
+    fn respond(&mut self, question: &str, answer: &str) {
+        self.model.setDraft(question);
+        self.model.act("ask/send", 0);
+        self.reply(json!({"state":"done","text":answer,"contextUsed":3850,"contextMax":16384,"contextReported":true,"contextTurns":self.model.ask.chats[0].len()-1}));
+    }
+    pub fn qaStep(&mut self) {
+        let index = self.qa.index;
+        if self.qa.logged != Some(index) {
+            self.qa.logged = Some(index);
+            eprintln!("UI exercise step {index}");
+        }
+        if !self.entered
+            || intro::cover()
+            || !self.complete()
+            || self.presenter.thumbId != 0
+            || DIRTY.get()
+        {
+            return;
+        }
+        if self.testDir == "welcome" {
+            if index != 0 {
+                return;
+            }
+            self.qa.index += 1;
+            send(r#"{"cmd":"ready"}"#);
+            send(r#"{"cmd":"backend","path":3}"#);
+            match std::env::var("LIFEOS_TEST_WELCOME")
+                .unwrap_or_default()
+                .as_str()
+            {
+                mode @ ("dda" | "wgc") => {
+                    self.model
+                        .act(if mode == "dda" { "mode3" } else { "mode2" }, 0);
+                    self.model.act("start", 0);
+                    self.model.act("start", 0)
+                }
+                "escape" => unsafe {
+                    self.handle(self.host, WM_KEYDOWN, WPARAM(27), LPARAM(0));
+                },
+                "close" => self.model.act("closeView", 0),
+                _ => {
+                    self.model.act("mode2", 0);
+                    self.model.act("cancel", 0)
+                }
+            }
+            return;
+        }
+        if self.testDir != "bridge" {
+            return;
+        }
+        match index {
+            0 => {
+                assert!(intro::painted() && self.gate.ignored >= 64, "entry burst");
+                self.exerciseControls();
+                self.parity();
+                assert!(
+                    self.presenter.displays[0].front.is_some() && self.model.lane == 0,
+                    "first AVC decode: {}",
+                    self.model.frameError[0]
+                );
+                self.snap("single", false);
+                self.surface.hover = "more".into();
+                self.snap("hover", false);
+                self.surface.hover.clear();
+                self.fixtureAct("tab", 0)
+            }
+            1 => {
+                assert!(
+                    self.presenter.displays[1].front.is_some() && self.model.lane == 1,
+                    "second AVC track"
+                );
+                self.snap("secondary", false);
+                self.fixtureAct("tab", 0)
+            }
+            2 => {
+                assert!(
+                    self.presenter.displays.iter().all(|d| d.front.is_some())
+                        && self.model.lane == 2,
+                    "synchronized tracks"
+                );
+                self.snap("dual", false);
+                self.resizeFixture(1920, 1080);
+                self.snap("wide", false);
+                self.resizeFixture(1080, 1920);
+                self.snap("portrait", false);
+                self.resizeFixture(W as i32, H as i32);
+                self.fixtureAct("fav", 0)
+            }
+            3 => {
+                if !self.model.starred() {
+                    return;
+                }
+                self.snap("star", false);
+                self.fixtureAct("out", 0);
+                self.snap("zoom", false);
+                for j in 0..24 {
+                    self.fixtureAct(if j % 2 == 1 { "oldest" } else { "latest" }, 0);
+                    self.scheduleFrames();
+                    self.drain()
+                }
+            }
+            4 => {
+                assert!(
+                    self.presenter
+                        .displays
+                        .iter()
+                        .all(|d| d.frontAt == self.model.first),
+                    "stale pair"
+                );
+                self.exercisePrefetch();
+                self.snap("drag", false);
+                self.fixtureAct("view", 0);
+                self.fixtureAct("dbl", 0);
+                self.snap("enlarged", false);
+                self.fixtureAct("esc", 0);
+                self.fixtureAct("when", 0);
+                self.snap("calendar", false);
+                self.fixtureAct("t1", 0);
+                self.snap("jump", false);
+                self.fixtureAct("esc", 0);
+                self.fixtureAct("more", 0);
+                self.snap("menu", false);
+                self.fixtureAct("keys", 0);
+                self.snap("keys", false);
+                self.fixtureAct("esc", 0);
+                self.fixtureAct("screens", 0);
+                self.snap("screens", false);
+                self.fixtureAct("esc", 0);
+                self.fixtureAct("diag", 0);
+                {
+                    let base = self.model.diagnostics.clone();
+                    let backend = self.model.backend;
+                    self.model.backend = 3;
+                    self.model.diagnostics=concat!("本段平均 CPU    2.125%\n后台 CPU    近 10 / 60 秒 1.25% / 2.03% · 秒样本 P95 4.80% · 本段峰值 8.10% · OCR 延后 3 次\n","工作集 / 显存峰值    125.8 MiB / 64.0 MiB\n本地识别    屏 2 · 全屏 640 ms · 线程 CPU 540 ms · 全屏 142 / 增量 201 / 复用 21\n","采集    C · DXGI Desktop Duplication · 2 屏 · 2 秒\n屏幕 1    1920 × 1080 · HW MFT / HEVC Encoder / D3D11 NV12 / Q82 / GOP30\n","屏幕 2    1920 × 1080 · HW MFT / HEVC Encoder / D3D11 NV12 / Q82 / GOP30\n编码格式    HEVC · CQ 82\n提交 / 复用    36 / 34 帧\n","回溯呼出    首绘 35 ms · 就绪 302 ms\n历史库    1.2 GiB · 3481 帧\n数据    本地 DPAPI · 7 天 / 2 GiB\n系统    Windows 26100 · x64\n版本    界面测试数据\n").into();
+                    self.snap("diag", false);
+                    assert!(self.model.scrollMax > 0, "scrollable diagnostics");
+                    self.model.scroll = self.model.scrollMax;
+                    self.snap("diag-bottom", false);
+                    self.model.diagnostics = base;
+                    self.model.backend = backend;
+                }
+                self.fixtureAct("esc", 0);
+                self.fixtureAct("privacy", 0);
+                self.snap("privacy", false);
+                self.fixtureAct("esc", 0);
+                self.fixtureAct("prefs", 0);
+                self.snap("settings", false);
+                self.fixtureAct("backend", 0);
+                self.snap("picker", false);
+                self.fixtureAct("select", 0);
+            }
+            5 => {
+                if self.model.backend != 3 {
+                    return;
+                }
+                self.model.toast.clear();
+                self.fixtureAct("hot0", 0);
+                self.snap("hotkey", false);
+                self.model.bindKey(0x378);
+                self.drain();
+                assert!(self.model.keys[0] == 0x378, "rebind");
+                self.fixtureAct("hot1", 0);
+                self.model.bindKey(0x378);
+                self.drain();
+                assert!(self.model.toast == "duplicate", "binding conflict");
+                self.snap("conflict", false);
+                self.fixtureAct("resetKey0", 0);
+                assert!(self.model.keys[0] == 0x320, "restore");
+                self.model.toast.clear();
+                self.fixtureAct("gib", 0);
+                self.snap("gib", false);
+                self.fixtureAct("esc", 0);
+                self.fixtureAct("days", 0);
+                self.snap("days", false);
+                self.fixtureAct("select", 1);
+                self.snap("warning", false);
+                self.fixtureAct("esc", 0);
+                self.fixtureAct("search", 0);
+            }
+            6 => {
+                if self.model.searching || self.model.results.is_empty() {
+                    return;
+                }
+                self.snap("search", false);
+                self.fixtureAct("app/0", 0);
+            }
+            7 => {
+                if self.model.searching || self.model.results.is_empty() {
+                    return;
+                }
+                self.snap("filter", false);
+                self.fixtureAct("appSelect", 0);
+                self.snap("code", false);
+                self.fixtureAct("appSelect", 0);
+                self.fixtureAct("all", 0);
+                self.model.query = "needle".into();
+                self.model.caret = 6;
+                self.model.find(true);
+                repaint();
+            }
+            8 => {
+                if self.model.searching {
+                    return;
+                }
+                assert!(
+                    self.model.results.len() == 1 && self.model.results[0].text.contains("needle"),
+                    "real OCR index query"
+                );
+                self.snap("typed", false);
+                self.fixtureAct("hit0", 0);
+            }
+            9 => {
+                assert!(
+                    self.model.lane == 0
+                        && self.presenter.displays[0].frontAt == self.model.first + 2000,
+                    "result seek"
+                );
+                self.snap("result", false);
+                // The overlay reads only the isolated synthetic seek fixture here.
+                // No provider is contacted, even if one is configured on the host.
+                {
+                    let restore = self.model.clone();
+                    let restoreDisplay = self.presenter.displays[0].clone();
+                    self.isolated = true;
+                    self.presenter.parityRendering = true;
+                    self.presenter.displays[0].next = self.presenter.displays[0].front.clone();
+                    self.model.act("ask/toggle", 0);
+                    self.model.ask.chatStart = -999.;
+                    self.native(1.);
+                    assert!(
+                        self.model.restoringChat() && !self.hasHit("ask/send"),
+                        "restoration blocks submission into an empty session"
+                    );
+                    self.configuration(json!({"type":"chatStore","op":"load","request":self.model.ask.chatLoad,"cid":0,"turns":[]}));
+                    self.configuration(json!({"type":"modelConfig","enabled":false}));
+                    self.snap("ask-setup", false);
+                    assert!(
+                        self.hasHit("prefs")
+                            && self.hasHit("ask/local")
+                            && !self.hasHit("cfg/open")
+                            && !self.hasHit("ask/send"),
+                        "setup links only to general settings and local search"
+                    );
+                    self.configuration(json!({"type":"modelConfig","enabled":true,"base":"https://example.invalid/v1","model":"验收样例","tools":true}));
+                    self.snap("ask-empty", false);
+                    assert!(
+                        !self.hasHit("cfg/open") && self.hasHit("ask/send"),
+                        "configured conversation without editor shortcut"
+                    );
+                    assert!(
+                        self.hasHit("ask/attach")
+                            && self.hasHit("ask/scope")
+                            && !self.hasHit("ask/image"),
+                        "single entry for attachments"
+                    );
+                    self.model.act("ask/attach", 0);
+                    self.native(1.);
+                    assert!(
+                        self.hasHit("ask/pin")
+                            && !self.hasHit("ask/image0")
+                            && !self.hasHit("ask/image1"),
+                        "text profile has no image actions"
+                    );
+                    self.model.act("ask/dismiss", 0);
+                    self.model.setDraft("你好");
+                    self.model.act("ask/send", 0);
+                    self.reply(json!({"state":"done","model":"验收样例","text":"你好！今天想聊点什么？","searched":false,"searches":0,"image":false}));
+                    self.snap("ask-greeting", false);
+                    assert!(
+                        self.hasHit("ask/copy")
+                            && !self.hasHit("ask/trace")
+                            && !self.hasHit("ask/ref0")
+                            && !self.hasHit("ask/suggest0"),
+                        "plain answer without search traces or suggestions"
+                    );
+                    self.model.act("ask/new", 0);
+                    self.model.setDraft("刚才在哪看到 needle？");
+                    self.model.act("ask/send", 0);
+                    self.reply(json!({"state":"confirm","model":"验收样例","canRemember":true,"text":"将问题发往 https://example.invalid。可查范围内的应用及最多 12 条记录。不发送截图。"}));
+                    assert!(
+                        self.model.ask.chatState == "confirm",
+                        "Ask explicit permission"
+                    );
+                    self.snap("ask-permission", false);
+                    assert!(
+                        self.hasHit("ask/remember")
+                            && self.hasHit("ask/allow")
+                            && self.hasHit("ask/stop"),
+                        "distinct choices for text"
+                    );
+                    {
+                        let turn = self.model.turnMut().unwrap();
+                        let full = turn.height;
+                        let name = std::mem::take(&mut turn.provider);
+                        turn.remeasure = true;
+                        self.native(1.);
+                        let turn = self.model.turnMut().unwrap();
+                        assert!(
+                            name == "验收样例" && full >= turn.height + 23.,
+                            "confirmation reserves a line for the receiving model"
+                        );
+                        turn.provider = name;
+                        turn.remeasure = true;
+                    }
+                    self.model.act("ask/remember", 0);
+                    self.reply(json!({"state":"working","text":"正在查找历史","partial":"","activity":["检索文字   needle"] }));
+                    self.snap("ask-wait", false);
+                    assert!(
+                        self.model.askPulsing() == intro::motion()
+                            && self.hasHit("ask/trace")
+                            && self.hasHit("ask/stop"),
+                        "visible stream indicator follows motion preferences"
+                    );
+                    self.model.act("ask/trace", 0);
+                    self.reply(json!({"state":"working","text":"正在回答","partial":"**找到了**一条记录。","activity":["检索文字   needle  ·  1 个结果  ·  36 ms","读取画面文字  ·  8 ms"]}));
+                    self.snap("ask-stream", false);
+                    assert!(
+                        self.model.turn().unwrap().expanded
+                            && self.model.turn().unwrap().answer == "**找到了**一条记录。",
+                        "stream preserves disclosure"
+                    );
+                    self.model.act("ask/trace", 0);
+                    self.reply(json!({"state":"done","model":"验收样例","text":"在记事本里找到了 needle。点击下方时刻可以回到原画面。","searched":true,"searches":2,"keyword":"needle","refs":[{"lane":0,"at":self.model.pos,"app":"notepad","text":"验收记录 · needle"}]}));
+                    assert!(
+                        self.model.turn().is_some() && self.model.turn().unwrap().refs.len() == 1,
+                        "Ask source"
+                    );
+                    self.snap("ask-answer", false);
+                    assert!(
+                        self.hasHit("ask/ref0")
+                            && self.hasHit("ask/trace")
+                            && !self.hasHit("cfg/open"),
+                        "clickable source after tool use"
+                    );
+                    {
+                        let prior = self.model.clone();
+                        self.model.act("ask/new", 0);
+                        self.respond("把记录整理成一句话", "已从今天的讨论中找到**两项决定**。");
+                        let firstKey = self.model.turn().unwrap().mid;
+                        self.respond("第一项是什么？", "第一项是保留原始资料，方便之后核对。");
+                        self.snap("ask-thread", false);
+                        assert!(
+                            self.hasHit(&format!("ask/at/{firstKey}/copy"))
+                                && self.hasHit("ask/copy")
+                                && self.hasHit("ask/context")
+                                && !self.hasHit("ask/prev")
+                                && !self.hasHit("ask/next"),
+                            "two complete turns share one scrollable view"
+                        );
+                        self.model.act("ask/context", 0);
+                        self.native(1.);
+                        assert!(
+                            self.model.ask.chatPop == "context"
+                                && self.hasHit("ask/dismiss")
+                                && self.model.chatMeter().unwrap().contextTurns == 1
+                                && self.model.chatMeter().unwrap().usageLabel() == "23.5%",
+                            "read the context receipt on a completed answer"
+                        );
+                        self.model.act("ask/dismiss", 0);
+                        {
+                            let thread = self.model.clone();
+                            self.model.setDraft("第二项呢？");
+                            self.model.act("ask/send", 0);
+                            self.reply(json!({"state":"done","text":"还需要核对原始记录。","contextUsed":3120,"contextMax":262144,"contextTurns":1,"contextQuestions":1,"contextNotice":"范围或权限收窄，部分轮次仅含提问"}));
+                            self.model.act("ask/attach", 0);
+                            self.model.act("ask/pin", 0);
+                            self.model.setDraft("请结合附近文字，\n按时间列出相关决定。\n标注各自的出处，\n找不到的请注明。");
+                            self.model.act("ask/context", 0);
+                            self.snap("ask-context", false);
+                            assert!(
+                                self.askEdit().extra == 63.
+                                    && self.bounds("ask/inert").bottom
+                                        < self.bounds("ask/detach").top
+                                    && self.bounds("ask/context").right
+                                        < self.bounds("ask/send").left,
+                                "context clears multiline input and attachment"
+                            );
+                            self.model.act("ask/dismiss", 0);
+                            self.model.act("ask/send", 0);
+                            self.model.toast.clear();
+                            self.reply(
+                                json!({"state":"done","cid":999,"text":"其他对话","unsaved":true}),
+                            );
+                            assert!(
+                                self.model.asking() && self.model.toast.is_empty(),
+                                "foreign save failure leaves the active conversation alone"
+                            );
+                            self.reply(json!({"state":"done","text":"有一项待核对。","unsaved":true,"contextTurns":1,"contextNotice":"部分来源已过期，已省略对应答复"}));
+                            assert!(
+                                self.model.turn().unwrap().unsaved
+                                    && self.model.turn().unwrap().contextNotice
+                                        == "部分来源已过期，已省略对应答复",
+                                "save failure preserves the scope notice"
+                            );
+                            self.model.act("ask/edit", 0);
+                            self.model.act("ask/attach", 0);
+                            self.model.act("ask/pin", 0);
+                            self.model.act("ask/context", 0);
+                            self.native(1.);
+                            assert!(
+                                self.bounds("ask/inert").bottom < self.bounds("ask/editCancel").top,
+                                "context clears the branch banner"
+                            );
+                            self.model = thread;
+                        }
+                        self.model.act(&format!("ask/at/{firstKey}/edit"), 0);
+                        self.snap("ask-branch", false);
+                        assert!(
+                            self.hasHit("ask/editCancel")
+                                && self.model.ask.chatDraft == "把记录整理成一句话",
+                            "inline branch composer"
+                        );
+                        self.model.act("ask/editCancel", 0);
+                        for _ in 0..12 {
+                            self.respond("然后呢？", "后续内容仍可在同一对话中查看。");
+                        }
+                        self.native(1.);
+                        assert!(
+                            self.model.ask.chatScroll == self.model.ask.chatLimit
+                                && self.model.ask.chatLimit > 0
+                                && self.surface.rich.visibleMarkdown.len() < 7,
+                            "long conversation retains only visible DirectWrite answers"
+                        );
+                        self.scrollAsk(-360);
+                        self.model.ask.chatGlide = ms() - 200.;
+                        self.snap("ask-scrolled", false);
+                        assert!(
+                            !self.model.ask.chatTail
+                                && self.hasHit("ask/latest")
+                                && self.model.ask.chatScroll < self.model.ask.chatLimit,
+                            "wheel detaches and offers jump to latest"
+                        );
+                        self.model.act("ask/latest", 0);
+                        self.native(1.);
+                        assert!(
+                            self.model.ask.chatTail
+                                && self.model.ask.chatScroll == self.model.ask.chatLimit
+                                && !self.hasHit("ask/latest"),
+                            "resume tail"
+                        );
+                        self.model.cfg.directTextEnabled = true;
+                        self.model.setDraft("再整理一下这两项决定");
+                        self.model.act("ask/send", 0);
+                        self.model.setDraft("按时间倒序排列");
+                        self.model.act("ask/steer", 0);
+                        assert!(
+                            self.model.ask.chatPending.len() == 1,
+                            "input visible immediately"
+                        );
+                        let correction = self.model.ask.chatPending[0].inputId;
+                        self.reply(json!({"state":"working","contextUsed":3120,"contextMax":262144,"contextTurns":14,"text":"正在整理回答","accepted":[correction],"supplements":[{"inputId":correction,"mode":"steer","q":"按时间倒序排列"}],"partial":"稍晚的一项是保留原始资料。"}));
+                        self.model.setDraft("哪些内容还要确认？");
+                        self.model.act("ask/queue", 0);
+                        assert!(
+                            self.model.turn().unwrap().supplements.len() == 1
+                                && self.model.ask.chatPending.len() == 1
+                                && self.model.ask.chatPending[0].mode == "follow",
+                            "correction and queued follow-up remain distinct"
+                        );
+                        self.model.setDraft("请列出对应的时间");
+                        self.snap("ask-steer", false);
+                        assert!(
+                            self.hasHit("ask/stop")
+                                && self.hasHit("ask/steer")
+                                && self.hasHit("ask/queue")
+                                && self.hasHit("ask/context"),
+                            "generation controls and current context coexist"
+                        );
+                        self.model = prior;
+                    }
+                    self.model.act("ask/history", 0);
+                    self.configuration(json!({"type":"chatStore","op":"list","request":self.model.ask.chatList,"threads":[{"cid":3,"mid":5,"issued":1720013034000i64,"title":"刚才在哪看到 needle？"},{"cid":1,"mid":2,"issued":1720012034000i64,"title":"你好"}]}));
+                    self.snap("ask-history", false);
+                    self.model.act("ask/dismiss", 0);
+                    self.model.act("prefs", 0);
+                    self.snap("ask-settings", false);
+                    assert!(self.hasHit("cfg/open"), "provider accessible in settings");
+                    self.model.act("cfg/open", 0);
+                    self.configuration(json!({"type":"modelConfig","enabled":true,"base":"https://example.invalid/v1","model":"example-vision","hasKey":true,"tools":true,"vision":true,"thinking":true,"effort":"high","context":262144,"output":65536}));
+                    assert!(
+                        self.model.cfg.provider.input[1].is_empty(),
+                        "no saved key in screenshot"
+                    );
+                    self.snap("model-editor", false);
+                    assert!(self.hasHit("cfg/memory"), "memory settings entry");
+                    self.model.act("cfg/memory", 0);
+                    self.configuration(json!({"type":"chatStore","op":"memories","memories":[{"id":1,"text":"默认使用简体中文，先给结论。"},{"id":2,"text":"时间统一使用 24 小时制。"}]}));
+                    self.snap("model-memory", false);
+                    assert!(
+                        self.hasHit("cfg/field6")
+                            && self.hasHit("cfg/memoItem0")
+                            && self.hasHit("cfg/memoDrop1")
+                            && !self.hasHit("cfg/test"),
+                        "preferences editor and independently removable notes"
+                    );
+                    self.model.act("cfg/memoItem0", 0);
+                    assert!(
+                        self.model.cfg.provider.field == 6 && self.model.caret > 0,
+                        "preference editor focus"
+                    );
+                    self.model.act("cfg/memoBack", 0);
+                    assert!(
+                        !self.model.cfg.provider.memoryPage
+                            && self.model.cfg.provider.notes.is_empty(),
+                        "close releases personal notes"
+                    );
+                    self.model.act("cfg/visual", 0);
+                    self.snap("model-visual", false);
+                    self.model.act("cfg/choice2", 0);
+                    self.model.act("cfg/quality", 0);
+                    self.snap("model-quality", false);
+                    self.model.act("cfg/choice3", 0);
+                    assert!(
+                        self.model.cfg.provider.visual == 2
+                            && self.model.cfg.provider.alwaysChosen
+                            && self.model.cfg.provider.quality == 3,
+                        "explicit visual grant"
+                    );
+                    self.model.act("cfg/visual", 0);
+                    self.model.act("cfg/choice1", 0);
+                    self.model.act("cfg/quality", 0);
+                    self.model.act("cfg/choice0", 0);
+                    self.native(1.);
+                    assert!(self.hasHit("cfg/soul"), "personal style in model settings");
+                    self.model.act("cfg/soul", 0);
+                    self.replaceQuery("用中文回答，先给结论和可信时间。\r\n\r\n我提出技术判断时，请直接指出问题。\n信息不足时，说明还缺哪些证据。");
+                    assert!(
+                        self.model.cfg.provider.soulPage
+                            && !self.model.cfg.provider.input[5].contains('\r'),
+                        "multiline prompt normalization"
+                    );
+                    self.snap("model-soul", false);
+                    assert!(
+                        self.hasHit("cfg/soulReset")
+                            && self.hasHit("cfg/field5")
+                            && !self.hasHit("cfg/test"),
+                        "no covered controls"
+                    );
+                    self.model.act("cfg/soulDone", 0);
+                    self.model.act("cfg/soul", 0);
+                    self.model.act("cfg/soulReset", 0);
+                    assert!(
+                        self.model.cfg.provider.input[5].is_empty(),
+                        "reset to empty"
+                    );
+                    self.model.act("esc", 0);
+                    assert!(
+                        !self.model.cfg.provider.input[5].is_empty()
+                            && !self.model.cfg.provider.soulPage,
+                        "cancel keeps prior style"
+                    );
+                    self.native(1.);
+                    assert!(
+                        self.hasHit("cfg/enabled") && self.hasHit("cfg/confirmText"),
+                        "independent model and confirmation switches"
+                    );
+                    self.model.act("cfg/confirmText", 0);
+                    self.snap("model-direct", false);
+                    assert!(
+                        self.model.cfg.provider.enabled
+                            && !self.model.cfg.provider.confirmText
+                            && self.model.cfg.provider.directTextChosen,
+                        "text direct mode keeps Ask enabled"
+                    );
+                    self.model.act("cfg/list", 0);
+                    self.configuration(json!({"type":"modelResult","id":self.model.cfg.providerId,"ok":true,"models":["example-local","example-vision","example-tools"]}));
+                    self.snap("model-list", false);
+                    self.model.act("cfg/choice1", 0);
+                    self.model.act("cfg/effort", 0);
+                    self.snap("model-effort", false);
+                    self.model.act("esc", 0);
+                    self.model.act("esc", 0);
+                    self.model.act("esc", 0);
+                    self.model.act("ask/attach", 0);
+                    self.snap("ask-attachments", false);
+                    assert!(
+                        self.hasHit("ask/image0")
+                            && self.hasHit("ask/pin")
+                            && !self.model.ask.chatImage,
+                        "chooser requires explicit screen"
+                    );
+                    self.model.act("ask/image0", 0);
+                    assert!(self.model.ask.chatImage, "explicit attachment");
+                    self.snap("ask-image", false);
+                    assert!(
+                        self.hasHit("ask/detach")
+                            && !self.hasHit("ask/scope")
+                            && !self.hasHit("ask/image"),
+                        "pinned scope with inline removal"
+                    );
+                    self.model.setDraft("帮我核对截图中的报错。\n先确认出错的模块，再列出建议的排查顺序。\n保留日志原文。\n如果无法确认，请指出还需要什么信息。\n请用中文回答。");
+                    self.snap("ask-multiline", false);
+                    let lines = self.askEdit();
+                    assert!(
+                        lines.extra == 63. && lines.offset >= 20.,
+                        "multiline input scrolls beyond four lines"
+                    );
+                    self.model.setDraft("帮我看一下这张图");
+                    self.model.act("ask/send", 0);
+                    self.reply(json!({"state":"confirm","model":"example-vision","canRemember":false,"text":"将问题发往 https://example.invalid。可查范围内的应用及最多 12 条记录。将发送屏幕 1 在 12月28日 15:10:00 的一张完整画面。多轮工具调用可能重发这张图。"}));
+                    self.snap("ask-image-permission", false);
+                    assert!(
+                        !self.hasHit("ask/remember")
+                            && self.hasHit("ask/allow")
+                            && self.hasHit("ask/stop"),
+                        "image has no persistent approval"
+                    );
+                    self.model.act("ask/stop", 0);
+                    assert!(
+                        self.model.chatEditing() && self.model.ask.chatDraft == "帮我看一下这张图",
+                        "decline returns to editable draft"
+                    );
+                    self.model.setDraft("这里是什么？");
+                    self.model.act("ask/send", 0);
+                    self.reply(json!({"state":"confirm","model":"example-vision","visualToken":44,"text":"模型想查看主屏 12月28日 15:10:00 的画面。允许后，本轮可向 https://example.invalid 发送双屏范围内最多 6 张历史画面或局部。"}));
+                    self.snap("ask-visual-permission", false);
+                    assert!(
+                        self.hasHit("ask/see")
+                            && self.hasHit("ask/skipVision")
+                            && !self.hasHit("ask/allow")
+                            && !self.hasHit("ask/remember"),
+                        "only this turn or text only"
+                    );
+                    self.model.act("ask/skipVision", 0);
+                    assert!(
+                        self.model.ask.chatState == "working"
+                            && self.model.turn().unwrap().visualToken == 0,
+                        "continue without pixels"
+                    );
+                    self.model.act("ask/stop", 0);
+                    self.model = restore;
+                    self.presenter.displays[0] = restoreDisplay;
+                    self.presenter.parityRendering = false;
+                    self.drain();
+                    self.isolated = false;
+                }
+                let original = self.model.clone();
+                self.model.sheet = "text".into();
+                self.model.ocrText = "needle".into();
+                self.snap("text", false);
+                self.model.sheet = "welcome".into();
+                self.snap("welcome", false);
+                self.model.act("mode2", 0);
+                self.snap("compatible", false);
+                self.model.keys[0] = 0x34a;
+                self.model.failed[0] = false;
+                self.model.failed[1] = true;
+                assert!(
+                    self.customWelcomeKeys()
+                        && self.registeredChord(0) == "Ctrl + Alt + J"
+                        && self.registeredChord(1) == "未注册",
+                    "custom and unavailable chords on welcome"
+                );
+                self.native(1.);
+                self.model = original.clone();
+                self.model.pos = self.model.last + 5000;
+                self.snap("gap", false);
+                self.model = original;
+                self.fixtureAct("search", 0);
+                self.model.query = "验收报告".into();
+                self.model.caret = 4;
+                self.model.find(true);
+                repaint();
+            }
+            10 => {
+                if self.model.searching {
+                    return;
+                }
+                assert!(
+                    self.model.results.len() == 1 && !self.model.results[0].marks.is_empty(),
+                    "model character coordinates"
+                );
+                let m = self.model.results[0].marks[0];
+                assert!(
+                    m.lane == 0 && m.x > 0.39 && m.x < 0.49 && m.right > 0.50 && m.right < 0.62,
+                    "keyword within recognized line"
+                );
+                let gray = std::fs::read("qa/samples/desk.gray").unwrap();
+                assert_eq!(gray.len(), 512 * 384);
+                let px = gray
+                    .into_iter()
+                    .flat_map(|c| [c, c, c, 255])
+                    .collect::<Vec<_>>();
+                let fixture = self.uploadFixture(512, 384, &px);
+                let saved = self.model.clone();
+                let original = self.presenter.displays[0].clone();
+                self.presenter.parityRendering = true;
+                self.presenter.displays[0].next = Some(fixture.clone());
+                self.surface.hover = "query".into();
+                self.snap("highlight", false);
+                self.surface.hover.clear();
+                self.model.results = vec![self.model.results[0].clone(); 60];
+                self.model.scrollBy(111., false);
+                assert!(
+                    self.model.scrollY > 0. && self.model.scrollY < Model::rowPitch,
+                    "continuous scroll"
+                );
+                self.snap("scroll", false);
+                for h in &self.surface.hits {
+                    if h.id.starts_with("hit") {
+                        assert!(
+                            h.r.top >= Model::clipTop && h.r.bottom <= self.model.clipBottom,
+                            "clip scrolling hits"
+                        )
+                    }
+                }
+                self.model = saved.clone();
+                self.model.act("hit0", 0);
+                self.presenter.displays[0].frontAt = self.model.first;
+                self.presenter.displays[0].front = Some(fixture);
+                assert!(!self.model.pinned.is_empty(), "highlight pin");
+                self.snap("highlight-open", false);
+                self.model.act("next2", 0);
+                assert!(self.model.pinned.is_empty(), "no stale highlight");
+                self.presenter.parityRendering = false;
+                self.presenter.displays[0] = original;
+                self.model = saved;
+                self.model.act("esc", 0);
+                self.fixtureAct("pause", 0)
+            }
+            11 => {
+                if !self.model.paused {
+                    return;
+                }
+                self.fixtureAct("privacy", 0);
+                self.fixtureAct("eraseAll", 0);
+                assert_eq!(self.model.sheet, "confirm", "erase confirmation");
+                self.fixtureAct("confirm", 0)
+            }
+            12 => {
+                if !self.model.timelineReady || self.model.haveFrames() {
+                    return;
+                }
+                let mut stats = playback::Stats::default();
+                unsafe {
+                    playback::pb_stats(&mut stats);
+                }
+                assert!(
+                    self.presenter.displays.iter().all(|d| d.front.is_none()) && stats.bytes == 0,
+                    "cache after erase"
+                );
+                unsafe { PostQuitMessage(0) }
+            }
+            _ => (),
+        }
+        self.qa.index += 1;
+    }
+}
