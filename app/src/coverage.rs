@@ -21,6 +21,7 @@ extern "C" {
     fn qa_open() -> i32;
     fn qa_draw(a: i32, b: i32, round: i32) -> i32;
     fn qa_active() -> i32;
+    fn qa_foreground() -> i32;
     fn qa_close();
     fn qa_match(data: *const u8, w: i32, h: i32, code: i32) -> f64;
 }
@@ -67,7 +68,14 @@ fn display(tx: Sender<Signal>, rx: Receiver<()>) {
                 next = Some(Instant::now() + Duration::from_secs(if i == ROUNDS { 32 } else { 8 }));
                 i += 1;
             } else {
-                let _ = tx.send(Signal::Done);
+                // Keep both cards visible until the owner has stopped DDA.
+                if tx.send(Signal::Done).is_ok() {
+                    while matches!(rx.try_recv(), Err(TryRecvError::Empty))
+                        && unsafe { qa_active() } == 1
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
                 return;
             }
         }
@@ -81,11 +89,13 @@ struct Event {
     start: i64,
     end: i64,
     checked: i64,
-    indexed: bool,
-    literal: bool,
+    annotations: Vec<(i64, bool)>,
     top: Vec<(i64, i64)>,
 }
 impl Event {
+    fn can_open(&self, t: i64) -> bool {
+        self.annotations.contains(&(t, true)) && self.top.contains(&(self.lane, t))
+    }
     fn query(&mut self, db: &Archive) -> Res<()> {
         let q = self.code.to_string();
         self.checked = now() - self.end;
@@ -98,15 +108,16 @@ impl Event {
             .filter_map(|v| Some((v[0].as_i64()?, v[1].as_i64()?)))
             .collect();
         db.db.query(
-            "SELECT body FROM words WHERE m=? AND t>=? AND t<?",
+            "SELECT f.t,w.body FROM frames f JOIN words w ON (w.m,w.t)=(f.m,f.t)
+               WHERE f.m=? AND f.stop>? AND f.t<?",
             &[self.lane, self.start, self.end],
             |r| {
-                self.indexed = true;
-                let plain = lifeos::crypt(r.bytes(0), false)?;
-                self.literal |= plain
+                let plain = lifeos::crypt(r.bytes(1), false)?;
+                let literal = plain
                     .split(|b| *b == 255)
                     .next()
                     .is_some_and(|s| s.windows(q.len()).any(|v| v == q.as_bytes()));
+                self.annotations.push((r.n(0), literal));
                 Ok(())
             },
         )
@@ -119,7 +130,7 @@ impl Event {
     ) -> Res<(f64, bool, &'static str)> {
         let mut times = vec![];
         db.db.query(
-            "SELECT t FROM frames WHERE m=? AND t>=? AND t<? ORDER BY t",
+            "SELECT t FROM frames WHERE m=? AND stop>? AND t<? ORDER BY t",
             &[self.lane, self.start, self.end],
             |r| {
                 times.push(r.n(0));
@@ -132,6 +143,7 @@ impl Event {
         let mut best = 0f64;
         let mut hit = false;
         let mut errors = 0;
+        let (mut indexed, mut literal) = (false, false);
         for t in times {
             let clip = db.clip(self.lane, t)?;
             if !matches!(dec,Some((_,s,h)) if *s==clip.size&&*h==clip.hevc) {
@@ -158,7 +170,11 @@ impl Event {
                 if best == 0. {
                     best = psnr
                 }
-                if self.top.contains(&(self.lane, t)) {
+                if let Some((_, matched)) = self.annotations.iter().find(|(at, _)| *at == t) {
+                    indexed = true;
+                    literal |= *matched;
+                }
+                if self.can_open(t) {
                     hit = true;
                     break;
                 }
@@ -170,9 +186,9 @@ impl Event {
             "解码失败"
         } else if best == 0. {
             "画面不符或不清晰"
-        } else if !self.indexed {
+        } else if !indexed {
             "未建索引"
-        } else if !self.literal {
+        } else if !literal {
             "文字不符"
         } else if self.top.is_empty() {
             "检索遗漏"
@@ -215,6 +231,9 @@ fn record(tx: &Sender<()>, rx: &Receiver<Signal>) -> Res<(Archive, Vec<Event>)> 
             Ok(Signal::Done) => break,
             Err(TryRecvError::Empty) => (),
             _ => return Err("stopped".into()),
+        }
+        if unsafe { qa_foreground() } != 1 {
+            return Err("foreground".into());
         }
         rec.cycle(&mut db, &mut idx, &mut diag, false)?;
         for e in events
@@ -376,10 +395,45 @@ fn coverage_reference_offscreen_ocr_search() {
         let ocr = scanner.scan_rgb(lane as usize, sample.size, rgb).unwrap();
         db.annotate_ocr(sample.m, t, &ocr, false).unwrap();
         event.query(&db).unwrap();
-        if event.literal && event.top.contains(&(sample.m, t)) {
+        if event.can_open(t) {
             correct[lane as usize] += 1
         }
     }
     eprintln!("Offscreen OCR to encrypted search, dual logical tracks: {correct:?} of 50 each");
     assert!(correct[0] + correct[1] >= 95);
+}
+
+#[test]
+fn coverage_reference_requires_exact_visible_ocr() {
+    use crate::archive::Sample;
+    let mut db = Archive::open(Path::new(":memory:")).unwrap();
+    let app = db.label(code(0).to_string(), String::new).unwrap();
+    let mut event = Event {
+        lane: 0,
+        start: 100,
+        end: 8000,
+        code: code(0),
+        ..Default::default()
+    };
+    for t in [85, 4000] {
+        let s = Sample {
+            m: 0,
+            t,
+            until: t + 4000,
+            app,
+            size: (640, 480),
+            hevc: false,
+        };
+        db.store(&s, t, None, &[1]).unwrap();
+    }
+    db.annotate(0, 85, &event.code.to_string()).unwrap();
+    db.annotate(0, 4000, "other").unwrap();
+    event.query(&db).unwrap();
+    assert!(event.annotations.contains(&(85, true)));
+    assert!(event.top.contains(&(0, 4000)));
+    assert!(!event.can_open(4000));
+    event.top = vec![(1, 85)];
+    assert!(!event.can_open(85));
+    event.top.push((0, 85));
+    assert!(event.can_open(85));
 }

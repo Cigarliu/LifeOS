@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <array>
+#include <atomic>
 #include <algorithm>
 #include <cstdio>
 #include <cmath>
@@ -43,6 +44,7 @@ struct Card {
 struct Board { RECT rect{};HWND hwnd{};int code=0,round=0; };
 std::array<Board,2> screens{};
 bool stopped=false;
+std::atomic<HWND> live[2]{};
 int count=0;
 BOOL CALLBACK screen(HMONITOR m,HDC,LPRECT,LPARAM){
     MONITORINFO mi{};mi.cbSize=sizeof mi;
@@ -75,6 +77,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
 }
 }
 extern "C" void qa_close(){
+    for(auto& ref:live)ref.store(nullptr);
     for(auto& b:screens)if(b.hwnd){DestroyWindow(b.hwnd);b.hwnd=nullptr;}
 }
 extern "C" int qa_open(){
@@ -93,6 +96,8 @@ extern "C" int qa_open(){
         if(!b.hwnd)return 7;
         ShowWindow(b.hwnd,SW_SHOW);UpdateWindow(b.hwnd);
     }
+    SetForegroundWindow(screens[0].hwnd);
+    for(int i=0;i<2;i++)live[i].store(screens[i].hwnd);
     return FAILED(DwmFlush())||stopped?7:0;
 }
 extern "C" int qa_draw(int a,int b,int round){
@@ -102,10 +107,22 @@ extern "C" int qa_draw(int a,int b,int round){
     }
     return SUCCEEDED(DwmFlush())&&!stopped;
 }
+// Run on both the message pump and the capture owner. The handles are
+// published only after consent and invalidated before either HWND is closed.
+extern "C" int qa_foreground(){
+    HWND front=GetForegroundWindow();
+    bool ours=false;
+    for(auto& ref:live){
+        HWND w=ref.load();
+        if(!w||!IsWindowVisible(w)||IsIconic(w))return 0;
+        if(front==w)ours=true;
+    }
+    return ours&&!(GetAsyncKeyState(VK_ESCAPE)&0x8000);
+}
 extern "C" int qa_active(){
     MSG m{};
     while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}
-    return !stopped&&!(GetAsyncKeyState(VK_ESCAPE)&0x8000);
+    return !stopped&&qa_foreground();
 }
 // Compare the actual decoded glyphs against a freshly rendered reference.
 // Foreground overlap avoids accepting a blank page with a high average PSNR.

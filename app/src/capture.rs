@@ -38,21 +38,90 @@ struct Stored {
     pending: VecDeque<Sample>,
     previous: Option<i64>,
     key: Option<i64>,
+    failed: bool,
     video_bytes: u64,
     committed: u64,
 }
 impl Stored {
     fn packet(&mut self, db: &Archive, pkt: &[u8]) -> Res<()> {
-        let s = self.pending.pop_front().ok_or("硬编输出与采样数不一致")?;
-        if is_idr(pkt, s.hevc) {
-            self.key = Some(s.t)
+        if self.failed {
+            return Err("编码流缺包，已停止写入".into());
         }
-        let key = self.key.ok_or("首包没有可独立解码的 IDR")?;
-        db.store(&s, key, self.previous, pkt)?;
+        // MFT has consumed this output. Until commit succeeds, the FIFO
+        // head is the first missing picture. Never pair it with later bytes.
+        self.failed = true;
+        let s = self.pending.front().ok_or("硬编输出与采样数不一致")?;
+        let key = if is_idr(pkt, s.hevc) {
+            s.t
+        } else {
+            self.key.ok_or("首包没有可独立解码的 IDR")?
+        };
+        db.store(s, key, self.previous, pkt)?;
+        self.failed = false;
+        self.key = Some(key);
         self.committed += 1;
         self.video_bytes += pkt.len() as u64;
         self.previous = Some(s.t);
+        self.pending.pop_front();
         Ok(())
+    }
+    fn close(&self, db: &Archive, lane: i64, end: i64) -> Res<()> {
+        if let Some(p) = self.previous {
+            let stop = self.pending.front().map_or(end, |s| end.min(s.t));
+            db.extend(lane, p, stop.max(p + 1))?;
+        }
+        Ok(())
+    }
+}
+#[test]
+fn failed_insert_never_bridges_missing_picture_or_commits_dependents() {
+    let src = crate::resident::stress_packets(0).unwrap();
+    for rejected in [src[0], src[1]] {
+        let db = Archive::open(std::path::Path::new(":memory:")).unwrap();
+        db.db
+            .exec(
+                "CREATE TRIGGER fail_one BEFORE INSERT ON frames WHEN NEW.m=0 AND NEW.t=3000
+             BEGIN SELECT RAISE(ABORT, 'injected write failure'); END",
+                &[],
+            )
+            .unwrap();
+        for lane in 0..=1 {
+            let mut stored = Stored::default();
+            for t in [1000, 3000, 5000] {
+                stored.pending.push_back(Sample {
+                    m: lane,
+                    t,
+                    until: t + 2000,
+                    app: 1,
+                    size: (1920, 1080),
+                    hevc: false,
+                });
+            }
+            stored.packet(&db, src[0]).unwrap();
+            if lane == 0 {
+                let err = stored.packet(&db, rejected).unwrap_err();
+                assert!(err.contains("injected write failure"));
+                assert!(stored.packet(&db, src[2]).is_err());
+                assert_eq!(stored.key, Some(1000));
+                assert_eq!(stored.pending.front().unwrap().t, 3000);
+                assert_eq!(stored.committed, 1);
+            } else {
+                stored.packet(&db, src[1]).unwrap();
+                stored.packet(&db, src[2]).unwrap();
+                assert_eq!(stored.committed, 3);
+            }
+            stored.close(&db, lane, 7000).unwrap();
+        }
+        assert_eq!(
+            db.db
+                .one("SELECT COUNT(*) FROM frames WHERE m=0", &[])
+                .unwrap(),
+            1
+        );
+        assert_eq!(db.clip(0, 2999).unwrap().t, 1000);
+        assert!(db.clip(0, 3000).is_err());
+        assert!(db.clip(0, 5000).is_err());
+        assert_eq!(db.clip(1, 6999).unwrap().t, 5000);
     }
 }
 #[test]
@@ -127,9 +196,24 @@ impl Stream {
         })
     }
     fn pump(&mut self, db: &Archive, drain: bool) -> Res<()> {
-        while let Some(packet) = self.codec.poll(drain)? {
-            self.stored.packet(db, packet.bytes())?
+        let mut result = Ok(());
+        loop {
+            let packet = match self.codec.poll(drain) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
+                Err(e) => return result.and(Err(e)),
+            };
+            // Even if the write failed during the final drain, release all
+            // remaining MFT outputs without publishing any dependent frames.
+            if drain && self.stored.failed {
+                continue;
+            }
+            result = self.stored.packet(db, packet.bytes());
+            if result.is_err() && !drain {
+                return result;
+            }
         }
+        result?;
         if drain && !self.stored.pending.is_empty() {
             return Err("编码器排空后缺包".into());
         }
@@ -621,11 +705,9 @@ impl Recorder {
             if let Err(e) = s.pump(db, true) {
                 result = result.and(Err(e));
             }
-            if let Some(p) = s.stored.previous {
-                // Attempt both drains even if closing the first interval
-                // fails. Keep the first error for the tray diagnosis.
-                result = result.and(db.extend(m as _, p, end.min(self.previous + 2000).max(p + 1)));
-            }
+            // Attempt both drains even if closing the first interval
+            // fails. Keep the first error for the tray diagnosis.
+            result = result.and(s.stored.close(db, m as _, end.min(self.previous + 2000)));
         }
         self.measure(diag);
         let (stored, pending) = self.counts();

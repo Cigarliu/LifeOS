@@ -777,7 +777,9 @@ mod tests {
             assert_eq!(v.text.contains("验收报告"), kind != "增量");
             assert!(v.text.contains("卫通链路"));
             if kind == "全屏" {
-                assert!(points >= 16 + v.boxes.len() && wait > 0);
+                assert!(
+                    points >= crate::inference::DETECTOR_ENDS.len() + v.boxes.len() && wait > 0
+                );
             } else if kind == "复用" {
                 assert_eq!(wait, 0);
             }

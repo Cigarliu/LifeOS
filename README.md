@@ -6,7 +6,7 @@
 
 界面以 Direct2D、DirectWrite、DirectComposition 绘制。Rust 管理采集、历史、异步回放请求和本地文字识别。视频经 Media Foundation 解码，优先交付 D3D11 纹理。原 A/B/C 比较实验保存在 [独立分支](https://github.com/Cigarliu/LifeOS/tree/lab/render-abc-045)。
 
-硬件验证包单独提供。正常记录时用同目录 BACKGROUND.cmd 测量 120 秒后台 CPU。退出托盘后可用 STRESS.cmd 测量合成双屏 100 次呼出和回放。退出托盘后在可写的本地目录双击 RUN.cmd，只读测量真实双屏历史。报告 `LifeOS-052-results.html` 只含指标。COVERAGE.cmd 经确认后用双屏临时测试库核对 100 个数字事件。GitHub Actions 验证功能，独显性能以本机实测为准。
+硬件验证包单独提供。正常记录时用同目录 OFFICE.cmd 连续测三轮，也可用 BACKGROUND.cmd 快速测 120 秒。退出托盘后可用 STRESS.cmd 测量合成双屏 100 次呼出和回放。退出托盘后在可写的本地目录双击 RUN.cmd，只读测量真实双屏历史。报告 `LifeOS-052-results.html` 只含指标。COVERAGE.cmd 经确认后用双屏临时测试库核对 100 个数字事件。GitHub Actions 验证功能，独显性能以本机实测为准。
 
 ---
 

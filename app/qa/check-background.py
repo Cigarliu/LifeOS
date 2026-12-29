@@ -9,18 +9,18 @@ import tempfile
 KIT = Path(__file__).resolve().parents[1] / "target" / "hardware"
 
 
-def launch(folder, page, status, message):
+def launch(folder, page, status, message, name="BACKGROUND"):
     # A separate console lets chcp exercise the real code page even on CI.
     result = subprocess.run(
         [os.environ["COMSPEC"], "/d", "/v:on", "/c",
-         f"chcp {page} >nul && BACKGROUND.cmd --quiet"],
+         f"chcp {page} >nul && {name}.cmd --quiet"],
         cwd=folder, capture_output=True, stdin=subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NEW_CONSOLE, timeout=155,
     )
     out = result.stdout.decode("ascii", errors="replace")
     if result.returncode != status or result.stderr or message not in out:
         raise RuntimeError(f"cmd CP{page}: {result.returncode}, {out!r}, {result.stderr!r}")
-    print(f"BACKGROUND.cmd CP{page} exit {status}: {message}", flush=True)
+    print(f"{name}.cmd CP{page} exit {status}: {message}", flush=True)
 
 
 def validate_html(html):
@@ -56,13 +56,16 @@ def check(folder):
         data = file.read_bytes()
         if not data.isascii() or b"\n" in data.replace(b"\r\n", b"") or b"chcp" in data.lower():
             raise RuntimeError(f"Expected code-page independent ASCII/CRLF: {file.name}")
-    shutil.copy2(KIT / "BACKGROUND.cmd", folder)
+    for name in ("BACKGROUND", "OFFICE"):
+        shutil.copy2(KIT / f"{name}.cmd", folder)
     report = folder / "LifeOS-052-background.html"
-    launch(folder, 936, 2, "Extract the full")
+    for name in ("BACKGROUND", "OFFICE"):
+        launch(folder, 936, 2, "Extract the full", name)
     shutil.copy2(KIT / "LifeOS-QA.exe", folder)
     report.write_bytes(b"prior report")
     for cp in (936, 65001, 437):
-        launch(folder, cp, 10, "Start LifeOS.exe from this folder first.")
+        for name in ("BACKGROUND", "OFFICE"):
+            launch(folder, cp, 10, "Start LifeOS.exe from this folder first.", name)
         if report.read_bytes() != b"prior report":
             raise RuntimeError("Failed run replaced an earlier report")
 

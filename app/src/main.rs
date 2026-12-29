@@ -51,6 +51,11 @@ fn main() {
             fn benchmark_background() -> i32;
         }
         std::process::exit(unsafe { benchmark_background() });
+    } else if mode.as_deref() == Some(std::ffi::OsStr::new("--office")) {
+        extern "C" {
+            fn benchmark_office() -> i32;
+        }
+        std::process::exit(unsafe { benchmark_office() });
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--background-test")) {
         extern "C" {
             fn benchmark_background_test() -> i32;

@@ -31,6 +31,7 @@ dependencies = [
  "cc",
  "qppocr",
  "qppocr-core",
+ "qppocr-kernels",
  "serde_json",
 ]
 
@@ -70,8 +71,6 @@ dependencies = [
 [[package]]
 name = "qppocr-kernels"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25f934c3c2d8c3f1310c2cc39ac366ebdaea9f97b4e06345909ab0d7774ea270"
 
 [[package]]
 name = "quote"

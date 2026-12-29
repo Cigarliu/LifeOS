@@ -7,6 +7,7 @@ publish = false
 serde_json = "1"
 qppocr = { version = "=0.5.0", default-features = false, features = ["std"] }
 qppocr-core = { version = "=0.5.0", default-features = false }
+qppocr-kernels = { version = "=0.5.0", default-features = false }
 [build-dependencies]
 cc = "1"
 [profile.release]
@@ -20,3 +21,6 @@ debug=0
 
 [features]
 acceptance = []
+
+[patch.crates-io]
+qppocr-kernels = { path = "vendor/qppocr-kernels" }

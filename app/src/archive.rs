@@ -1263,6 +1263,54 @@ mod tests {
             .is_empty());
     }
     #[test]
+    fn positioned_groups_finish_across_pages_and_keep_newest_geometry() {
+        let mut a = db();
+        // At limit one, the other screen's first hit appears before
+        // any older row can join the open group. Span SQL batches too.
+        for n in 0..=130 {
+            let t = 1 + n * 2_000;
+            for m in 0..2 {
+                frame(&mut a, m, t, t, None);
+                let top = (100 + m * 500 + n) as u16;
+                let code = if n == 0 { "RTK 1" } else { "RTK 2" };
+                let mut out = recognized(
+                    &format!("窗口 {n}\n{code}"),
+                    vec![[20, 10, 80, 40], [10, top, 160, top + 20]],
+                );
+                out.chars = vec![
+                    vec![],
+                    (0..5)
+                        .map(|i| [10 + 30 * i, top, 40 + 30 * i, top + 20])
+                        .collect(),
+                ];
+                a.annotate_ocr(m, t, &out, false).unwrap();
+            }
+        }
+        let apps = a.apps.keys().map(|k| (*k, false)).collect();
+        let mut scope = evidence::Scope::recent(-1);
+        for (m, at, count, code) in [
+            (1, 260001, 130, "RTK 2"),
+            (0, 260001, 130, "RTK 2"),
+            (1, 1, 1, "RTK 1"),
+            (0, 1, 1, "RTK 1"),
+        ] {
+            let (page, next) = a.evidence(scope, "rtk", &apps, 1, || false).unwrap();
+            assert_eq!(page.len(), 1);
+            let hit = &page[0];
+            let top = 100 + m * 500 + (at - 1) / 2000;
+            assert_eq!((hit.key.lane, hit.key.at, hit.count), (m, at, count));
+            assert_eq!(hit.oldest, if at == 1 { 1 } else { 2001 });
+            assert_eq!(hit.hit.0, code);
+            assert_eq!(hit.hit.1, vec![[m, 10, top, 100, top + 20]]);
+            assert_eq!(next.is_none(), m == 0 && at == 1);
+            scope.before = next;
+        }
+        let all = a.search("RTK", "all", &Value::Null).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 4);
+        assert_eq!(all[0][4], json!([[1, 10, 730, 100, 750]]));
+    }
+
+    #[test]
     fn evidence_groups_per_screen_and_stops_at_gaps() {
         let mut a = db();
         for n in 0..90 {

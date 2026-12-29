@@ -55,7 +55,7 @@ struct Run {
         for(const auto& r:rows){window(r.end);window(r.end-width);}
         return best;
     }
-    std::string html()const{
+    std::string html(int round=0)const{
         if(rows.size()!=120||total()<120000)return {};
         const auto cpu=summarize(&Row::percent), ws=summarize(&Row::ws), commit=summarize(&Row::commit);
         const auto ten=worst(10000), minute=worst(60000);
@@ -74,13 +74,15 @@ struct Run {
         auto share=[&](double part){return allMs>0?part*100/allMs:0.;};
         std::ostringstream out;
         out.imbue(std::locale::classic());
-        out<<std::fixed<<std::setprecision(3)<<R"(<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+        out<<std::fixed<<std::setprecision(3);
+        if(round<=1)out<<R"(<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <title>LifeOS · 后台占用实测</title>
 <style>body{max-width:940px;margin:32px auto;padding:0 18px;font:15px/1.7 system-ui,'Microsoft YaHei';color:#182940;background:#f6f8fc;font-variant-numeric:tabular-nums}
 h1{font-size:25px}h2,summary{font-weight:600;font-size:18px}small,p{color:#53667c}table{border-collapse:collapse;width:100%;background:white}th,td{padding:8px;border-bottom:1px solid #e3eaf2;text-align:right}th:first-child,td:first-child{text-align:left}th{background:#eaf0f7;position:sticky;top:0}svg{width:100%;background:white}text{fill:#53667c;font-size:12px}details{overflow:auto}summary{cursor:pointer}strong{color:#086f63}em,.over td:nth-child(4){color:#b14423;font-style:normal;font-weight:bold}</style>
 <h1>LifeOS 0.5.2 · 后台占用实测</h1>)";
+        if(round)out<<"<h2>第 "<<round<<" 轮　/　3</h2>";
         out<<(cpu.mean<=2&&minute<=2&&cpu.p95<=2?"<strong>CPU 达标</strong>":"<em>CPU 未达标</em>")
            <<"　平均、最差连续 60 秒和逐秒 P95 均须 ≤ 2%。<br>"
            <<(ws.mean<=120?"<strong>工作集达标</strong>":"<em>工作集未达标</em>")
@@ -107,7 +109,8 @@ h1{font-size:25px}h2,summary{font-weight:600;font-size:18px}small,p{color:#53667
            <<"<details><summary>逐秒数据（120 个样本）</summary><table><tr><th>累计秒<th>间隔 ms<th>CPU ms<th>CPU %<th>工作集 MiB<th>私有提交 MiB";
         for(const auto& r:rows)out<<(r.percent>2?"<tr class=over>":"<tr>")<<"<td>"<<r.end/1000
             <<"<td>"<<r.wall<<"<td>"<<r.cpuMs<<"<td>"<<r.percent<<"<td>"<<r.ws<<"<td>"<<r.commit;
-        out<<"</table></details></html>";
+        out<<"</table></details>";
+        if(!round||round==3)out<<"</html>";
         return out.str();
     }
 };
@@ -153,9 +156,9 @@ static bool snapshotTime(HANDLE h,uint64_t& ticks){
     ticks=raw(kernel)+raw(user);
     return true;
 }
-static bool save(const Path& folder,const std::string& text){
+static bool save(const Path& folder,const std::string& text,bool office){
     if(text.empty())return false;
-    auto path=folder/L"LifeOS-052-background.html",temp=path;
+    auto path=folder/(office?L"LifeOS-052-office.html":L"LifeOS-052-background.html"),temp=path;
     temp+=L".tmp-"+std::to_wstring(GetCurrentProcessId());
     HANDLE file=CreateFileW(temp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(file==INVALID_HANDLE_VALUE)return false;
@@ -166,7 +169,7 @@ static bool save(const Path& folder,const std::string& text){
     DeleteFileW(temp.c_str());
     return false;
 }
-static int measure(){
+static int measure(bool office=false){
     std::wstring image(32768,L'\0');
     DWORD size=GetModuleFileNameW(nullptr,image.data(),DWORD(image.size()));
     if(!size||size>=image.size())return 12;
@@ -174,34 +177,43 @@ static int measure(){
     const auto folder=Path(image).parent_path();
     Native process;
     if(auto code=locate(folder/L"LifeOS.exe",process))return code;
-    Run data{GetActiveProcessorCount(ALL_PROCESSOR_GROUPS),{}};
-    uint64_t prior=0;
-    if(!data.cores||!snapshotTime(process.h,prior))return 12;
-    using Clock=std::chrono::steady_clock;
-    const auto start=Clock::now();
-    for(int i=1;i<=120;++i){
-        const auto due=start+std::chrono::seconds(i);
-        while(Clock::now()<due){
-            auto ms=std::chrono::duration<double,std::milli>(due-Clock::now()).count();
-            auto wait=WaitForSingleObject(process.h,DWORD(std::max(1.,std::ceil(ms))));
-            if(wait!=WAIT_TIMEOUT)return wait==WAIT_OBJECT_0?13:12;
+    std::string report;
+    for(int round=1;round<=(office?3:1);++round){
+        Run data{GetActiveProcessorCount(ALL_PROCESSOR_GROUPS),{}};
+        uint64_t prior=0;
+        if(!data.cores||!snapshotTime(process.h,prior))return 12;
+        using Clock=std::chrono::steady_clock;
+        const auto start=Clock::now();
+        for(int i=1;i<=120;++i){
+            const auto due=start+std::chrono::seconds(i);
+            while(Clock::now()<due){
+                auto ms=std::chrono::duration<double,std::milli>(due-Clock::now()).count();
+                auto wait=WaitForSingleObject(process.h,DWORD(std::max(1.,std::ceil(ms))));
+                if(wait!=WAIT_TIMEOUT)return wait==WAIT_OBJECT_0?13:12;
+            }
+            uint64_t now=0;
+            if(!snapshotTime(process.h,now)||now<prior)return 12;
+            const double end=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+            PROCESS_MEMORY_COUNTERS_EX mem{};mem.cb=sizeof mem;
+            if(!GetProcessMemoryInfo(process.h,reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem),sizeof mem))return 12;
+            if(WaitForSingleObject(process.h,0)!=WAIT_TIMEOUT)return 13;
+            if(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)!=data.cores||
+               !data.append(end,(now-prior)/10000.,mem.WorkingSetSize/1048576.,mem.PrivateUsage/1048576.))return 14;
+            prior=now;
         }
-        uint64_t now=0;
-        if(!snapshotTime(process.h,now)||now<prior)return 12;
-        const double end=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
-        PROCESS_MEMORY_COUNTERS_EX mem{};mem.cb=sizeof mem;
-        if(!GetProcessMemoryInfo(process.h,reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem),sizeof mem))return 12;
-        if(WaitForSingleObject(process.h,0)!=WAIT_TIMEOUT)return 13;
-        if(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)!=data.cores||
-           !data.append(end,(now-prior)/10000.,mem.WorkingSetSize/1048576.,mem.PrivateUsage/1048576.))return 14;
-        prior=now;
+        auto section=data.html(office?round:0);
+        if(section.empty())return 14;
+        report+=section;
     }
-    return save(folder,data.html())?0:15;
+    return save(folder,report,office)?0:15;
 }
 #endif
 } // namespace background
 
 #ifdef _WIN32
+extern "C" int benchmark_office() noexcept {
+    try{return background::measure(true);}catch(...){return 16;}
+}
 extern "C" int benchmark_background() noexcept {
     try{return background::measure();}catch(...){return 16;}
 }
@@ -225,6 +237,9 @@ extern "C" int benchmark_background_test() noexcept {
         if(!nearValue(value.mean,175./120)||value.peak!=12||value.p95!=12||
            !nearValue(a.worst(10000),12)||!nearValue(a.worst(60000),145./60)||
            !nearValue(c.worst(10000),1)||!nearValue(c.worst(60000),1))return 4;
+        const auto triple=b.html(1)+a.html(2)+c.html(3);
+        if(triple.find("第 3 轮")==std::string::npos||triple.find("CPU 未达标")==std::string::npos||
+           triple.find("</html>")!=triple.size()-7||triple.find("<!doctype",1)!=std::string::npos)return 8;
         auto result=a.html();
         if(result.find("CPU 未达标")==std::string::npos||result.find("10 / 120")==std::string::npos||
            b.html().find("CPU 达标")==std::string::npos||result.find("<polyline")==std::string::npos)return 5;

@@ -16,8 +16,22 @@ use qppocr_core::{
 };
 use std::{collections::HashMap, sync::Arc};
 
+// Idle bytes are free tensor blocks only, not a process memory limit.
+// Return detector scratch before yielding between individual text lines.
+const IDLE_BYTES: usize = 8 << 20;
+struct ReleaseScratch;
+impl Drop for ReleaseScratch {
+    fn drop(&mut self) {
+        qppocr_kernels::buf::trim_free(IDLE_BYTES);
+    }
+}
 struct PacedCpu;
 struct Stages(Vec<Cpu>);
+
+// Keep the stem and the feature-pyramid branches intact. Exposing
+// their intermediate outputs across a checkpoint pins large tensors
+// that the CPU executor would otherwise recycle inside the same stage.
+pub(crate) const DETECTOR_ENDS: [usize; 8] = [5, 7, 32, 48, 95, 133, 137, 140];
 
 impl DeviceContext for PacedCpu {
     fn kind(&self) -> DeviceKind {
@@ -32,7 +46,9 @@ impl DeviceContext for PacedCpu {
         weights: HashMap<String, Tensor>,
         options: &SessionOptions,
     ) -> Result<Arc<dyn DeviceSession>> {
-        let stages = if options.model == ModelRole::Det && graph.nodes.len() == 140 {
+        let stages = if options.model == ModelRole::Det
+            && DETECTOR_ENDS.last() == Some(&graph.nodes.len())
+        {
             detector(graph, weights)
         } else {
             vec![Cpu::from_parts(graph, weights)]
@@ -41,24 +57,21 @@ impl DeviceContext for PacedCpu {
     }
 }
 
-// The embedded Tiny detector has 140 topologically ordered, already
+// The embedded Small detector has 140 topologically ordered, already
 // optimized nodes. Group heavy convolutions separately. Across boundaries
 // move live tensors, including skip connections, by name. Only tiny shared
 // constants are duplicated. No spatial tiling, resize or model changes.
 fn detector(mut graph: Graph, mut weights: HashMap<String, Tensor>) -> Vec<Cpu> {
-    let ends = [
-        1, 5, 7, 13, 18, 32, 48, 70, 95, 101, 115, 129, 133, 134, 137, 140,
-    ];
     let mut last = HashMap::new();
     for (i, node) in graph.nodes.iter().enumerate() {
         for name in &node.inputs {
             last.insert(name.clone(), i);
         }
     }
-    let mut stages = Vec::with_capacity(ends.len());
+    let mut stages = Vec::with_capacity(DETECTOR_ENDS.len());
     let mut live = graph.inputs;
     let mut start = 0;
-    for end in ends {
+    for end in DETECTOR_ENDS {
         let mut stage = Graph {
             inputs: live.clone(),
             nodes: graph.nodes.drain(..end - start).collect(),
@@ -107,6 +120,9 @@ impl DeviceSession for Stages {
             }
             let tensors = stage.run(inputs)?;
             if i + 1 == self.0.len() {
+                if self.0.len() > 1 {
+                    qppocr_kernels::buf::trim_free(IDLE_BYTES);
+                }
                 return Ok(tensors);
             }
             inputs = stage.graph.outputs.iter().cloned().zip(tensors).collect();
@@ -147,6 +163,7 @@ impl Session {
         .map_err(|e| format!("本地文字模型加载失败 · {e}"))
     }
     pub fn read(&self, image: &qppocr::Image) -> Res<Vec<qppocr::TextLine>> {
+        let _scratch = ReleaseScratch;
         let result = match self {
             Self::Local(engine) => engine.run(image).map_err(|e| e.to_string()),
             #[cfg(test)]
@@ -157,4 +174,24 @@ impl Session {
         lines.retain(|l| !l.text.trim().is_empty() && l.confidence.is_finite());
         Ok(lines)
     }
+}
+
+#[test]
+fn trimming_free_blocks_never_steals_live_weights() {
+    use qppocr_kernels::buf::{trim_free, F32Buf};
+    let live = F32Buf::from_vec(&[2., 3., 5., 7.]);
+    let mut scratch = Vec::new();
+    for _ in 0..4 {
+        scratch.push(F32Buf::with_zeroed(1 << 20));
+    }
+    drop(scratch);
+    let (before, after) = trim_free(IDLE_BYTES);
+    assert!(after <= IDLE_BYTES && before <= 48 << 20);
+    assert_eq!(trim_free(0).1, 0);
+    assert_eq!(live.as_slice(), &[2., 3., 5., 7.]);
+    eprintln!(
+        "OCR free pool (concurrent test): {} -> {} KiB",
+        before >> 10,
+        after >> 10
+    )
 }
