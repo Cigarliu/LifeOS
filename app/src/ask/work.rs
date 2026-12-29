@@ -14,6 +14,67 @@ impl Notebook {
             text.clone_into(&mut value)
         }
     }
+    // Keep tiny, structured discovery hints, never the tool transcript, raw
+    // failure reason, or screen text. A failed search is not proof of absence.
+    pub fn observe(&self, op: &str, args: &Value, result: &Res<Value>) {
+        let Ok(user) = self.latest.lock() else { return };
+        if user.is_empty() {
+            return;
+        }
+        let term = ["keyword", "app"]
+            .iter()
+            .map(|k| string(args, k))
+            .chain(
+                args["keywords"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.as_str().map(str::to_string)),
+            )
+            .find(|s| !s.is_empty() && s.chars().count() <= 48 && user.contains(s));
+        let mut item = json!({"operation":op,"outcome":"failed"});
+        if let Some(term) = term {
+            item["term"] = json!(term)
+        }
+        if let Ok(page) = result {
+            let rows = page["items"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            item["outcome"] = json!(if rows.is_empty() { "empty" } else { "found" });
+            item["partial"] = json!(page["partial"] == true);
+            let mut candidates = Vec::new();
+            for row in rows {
+                let app = string(row, "app");
+                if !app.is_empty()
+                    && app.chars().count() <= 64
+                    && !app.contains(['/', '\\', '\r', '\n'])
+                    && !candidates.contains(&app)
+                {
+                    candidates.push(app);
+                    if candidates.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            if !candidates.is_empty() {
+                item["unconfirmed_apps"] = json!(candidates)
+            }
+        }
+        let Ok(mut data) = self.turn.lock() else {
+            return;
+        };
+        if !data["attempts"].is_array() {
+            data["attempts"] = json!([])
+        }
+        let log = data["attempts"].as_array_mut().unwrap();
+        if log.last() != Some(&item) {
+            if log.len() == 5 {
+                log.remove(0);
+            }
+            log.push(item);
+        }
+    }
     pub fn take(&self) -> Value {
         self.turn.lock().map(|mut v| v.take()).unwrap_or_default()
     }
@@ -47,6 +108,7 @@ pub(super) fn mount(
             json!({"back":i+1,"at":pair.issued,"question":cut(&pair.question,400),
                 "supplements":pair.supplements.iter().map(|x|cut(x,160)).collect::<Vec<_>>(),
                 "answer":cut(&pair.answer,400),"focus":focus,
+                "attempts":row["working"]["attempts"],
                 "moments":row["refs"].as_array().into_iter().flatten().filter_map(|r|s.location(r).ok().map(|(m,t)|json!({"at":t,"screen":m+1}))).take(3).collect::<Vec<_>>()})
         }).collect();
     s.discovery.notebook.question(&string(v, "q"));
@@ -66,7 +128,7 @@ impl HostTool for Conversation {
         "会话工作记忆"
     }
     fn description(&self) -> &str {
-        "只在当前对话授权段内查找早先问答（含已压缩轮次）、补充及复查时刻。空参数返回最新目标、约束、更正、待办及最近消息；keyword 查找摘录，back 从倒数第几轮开始。可选 tag 与 quote 只能标记当前用户问题的一段原文，随回答保存到本分支，不是个人偏好。旧答案不构成屏幕证据。"
+        "只在当前对话授权段内查找早先问答（含已压缩轮次）、补充、复查时刻和最近检索尝试。unconfirmed_apps 只表示曾返回的候选，需重新确认。empty 可能只是局部无命中。空参数返回最新目标、约束、更正、待办及最近消息；keyword 查找摘录，back 从倒数第几轮开始。可选 tag 与 quote 只能标记当前用户问题的一段原文，随回答保存到本分支，不是个人偏好。旧答案不构成屏幕证据。"
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","additionalProperties":false,"properties":{
@@ -130,7 +192,7 @@ impl HostTool for Conversation {
         }
         let mut hits = self.index.iter().skip((from - 1) as usize).filter(|row| {
             term.is_empty()
-                || ["question", "answer", "supplements"]
+                || ["question", "answer", "supplements", "attempts"]
                     .iter()
                     .any(|&k| row[k].to_string().to_lowercase().contains(&term))
         });

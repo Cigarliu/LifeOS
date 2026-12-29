@@ -336,3 +336,81 @@ fn interrupted_follow_up_survives_as_draft_without_a_fake_reply() {
     reset();
     f.close()
 }
+
+#[tokio::test]
+async fn authorized_branch_can_revisit_misses_but_not_raw_screen_or_provider_data() {
+    let mut f = fixture();
+    let ep = Endpoint::new(
+        "https://example.invalid/v1".into(),
+        "memory".into(),
+        "secret-key".into(),
+    )
+    .unwrap()
+    .profile;
+    let mut v = json!({"cid":79,"mid":81,"q":"试试缩写 XYZ","lane":0,"scope":"all"});
+    f.0.scope = Scope::new(&v, 3500).unwrap();
+    prepare(&mut f.0, &mut v, &ep).unwrap();
+    let notebook = &f.0.discovery.notebook;
+    notebook.question("试试缩写 XYZ");
+    notebook.observe(
+        "search_history",
+        &json!({"keyword":"XYZ"}),
+        &Ok(json!({"items":[]})),
+    );
+    notebook.observe(
+        "search_history",
+        &json!({"keyword":"arbitrary"}),
+        &Err("private-failure".into()),
+    );
+    notebook.observe("list_apps",&json!({}),&Ok(json!({"items":[{"app":"Example","ocr":"raw-value"},{"app":"private/path"}],"partial":true})));
+    crate::chat_store::append(
+        &f.0.path,
+        &v,
+        &json!({"state":"done","text":"待确认","working":notebook.take()}),
+    )
+    .unwrap();
+    let ui = crate::chat_store::handle(&f.0.path, &json!({"op":"load","cid":79})).unwrap();
+    assert!(ui["turns"][0].get("working").is_none());
+    v["q"] = json!("继续");
+    v["mid"] = json!(82);
+    f.0.scope = Scope::new(&v, 3999).unwrap();
+    prepare(&mut f.0, &mut v, &ep).unwrap();
+    let mut profile = ep;
+    for rotated in [false, true] {
+        if rotated {
+            profile.key = "new-key".into();
+            prepare(&mut f.0, &mut v, &profile).unwrap();
+        }
+        let mut tools = vec![];
+        work::mount(&f.0, &v, &history(&v, &profile, &f.0.scope), &mut tools);
+        let rows = tools[0]
+            .execute(
+                json!({"keyword":"Example"}),
+                HostContext {
+                    tool_call_id: "t".into(),
+                    cancel: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.hits, Some(if rotated { 0 } else { 1 }));
+        if !rotated {
+            let data: Value = serde_json::from_str(&rows.text).unwrap();
+            let hints = &data["items"][0]["attempts"];
+            assert_eq!(hints[0]["term"], "XYZ");
+            assert_eq!(hints[0]["outcome"], "empty");
+            assert_eq!(hints[1]["outcome"], "failed");
+            assert_eq!(hints[2]["unconfirmed_apps"], json!(["Example"]));
+        }
+        for raw in [
+            "private-failure",
+            "arbitrary",
+            "private/path",
+            "raw-value",
+            "secret-key",
+        ] {
+            assert!(!rows.text.contains(raw));
+        }
+    }
+    f.close()
+}

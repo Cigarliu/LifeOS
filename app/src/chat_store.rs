@@ -136,6 +136,42 @@ fn turn(v: &Value, out: &Value) -> Res<Value> {
             row["working"][key] = json!(q);
         }
     }
+    let attempts = items(&out["working"]["attempts"])
+        .take(5)
+        .filter_map(|record| {
+            let op = s(record, "operation");
+            let outcome = s(record, "outcome");
+            if !matches!(op, "search_history" | "list_apps" | "sample_timeline")
+                || !matches!(outcome, "found" | "empty" | "failed")
+            {
+                return None;
+            }
+            let mut hint =
+                json!({"operation":op,"outcome":outcome,"partial":record["partial"]==true});
+            let term = s(record, "term");
+            if !term.is_empty() && term.chars().count() <= 48 && s(v, "q").contains(term) {
+                hint["term"] = json!(term)
+            }
+            if outcome == "found" {
+                let apps = items(&record["unconfirmed_apps"])
+                    .filter_map(Value::as_str)
+                    .filter(|name| {
+                        !name.is_empty()
+                            && name.chars().count() <= 64
+                            && !name.contains(['/', '\\', '\r', '\n'])
+                    })
+                    .take(2)
+                    .collect::<Vec<_>>();
+                if !apps.is_empty() {
+                    hint["unconfirmed_apps"] = json!(apps);
+                }
+            }
+            Some(hint)
+        })
+        .collect::<Vec<_>>();
+    if !attempts.is_empty() {
+        row["working"]["attempts"] = json!(attempts);
+    }
     if matches!(s(v, "mode"), "steer" | "follow") {
         row["mode"] = v["mode"].clone();
     }

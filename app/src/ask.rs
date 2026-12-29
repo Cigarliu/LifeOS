@@ -454,9 +454,11 @@ impl HostTool for Search {
         },"additionalProperties":false})
     }
     async fn execute(&self, args: Value, ctx: HostContext) -> Result<HostResult, HostError> {
-        self.discover(&args, || ctx.cancel.is_cancelled())
-            .map(HostResult::rows)
-            .map_err(discovery::failure)
+        let result = self.discover(&args, || ctx.cancel.is_cancelled());
+        self.discovery
+            .notebook
+            .observe("search_history", &args, &result);
+        result.map(HostResult::rows).map_err(discovery::failure)
     }
 }
 // Time lookup is independent of text matching. It exposes OCR at one point,

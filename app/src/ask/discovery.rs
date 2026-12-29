@@ -336,10 +336,12 @@ impl HostTool for Apps {
             "from":{"type":"integer"},"until":{"type":"integer"}},"additionalProperties":false})
     }
     async fn execute(&self, args: Value, ctx: HostContext) -> Result<HostResult, HostError> {
+        let result = self.0.list_apps(&args, || ctx.cancel.is_cancelled());
         self.0
-            .list_apps(&args, || ctx.cancel.is_cancelled())
-            .map(HostResult::rows)
-            .map_err(failure)
+            .discovery
+            .notebook
+            .observe("list_apps", &args, &result);
+        result.map(HostResult::rows).map_err(failure)
     }
 }
 

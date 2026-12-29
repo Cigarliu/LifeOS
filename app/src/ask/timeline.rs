@@ -348,17 +348,20 @@ impl HostTool for SampleTimeline {
         },"additionalProperties":false})
     }
     async fn execute(&self, args: Value, ctx: HostContext) -> Result<HostResult, HostError> {
-        let result = self
-            .sample(&args, || ctx.cancel.is_cancelled())
-            .map_err(|e| {
-                HostError(match e.as_str() {
-                    "已达到本轮检索上限"
-                    | "来源已满，请使用现有来源"
-                    | "屏幕超出授权范围"
-                    | "around 需要授权范围内的 at 或当前选中的时刻" => e,
-                    _ => "无法探索，请检查时间和授权范围".into(),
-                })
-            })?;
+        let result = self.sample(&args, || ctx.cancel.is_cancelled());
+        self.0
+            .discovery
+            .notebook
+            .observe("sample_timeline", &args, &result);
+        let result = result.map_err(|e| {
+            HostError(match e.as_str() {
+                "已达到本轮检索上限"
+                | "来源已满，请使用现有来源"
+                | "屏幕超出授权范围"
+                | "around 需要授权范围内的 at 或当前选中的时刻" => e,
+                _ => "无法探索，请检查时间和授权范围".into(),
+            })
+        })?;
         Ok(HostResult::rows(result))
     }
 }
