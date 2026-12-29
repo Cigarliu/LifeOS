@@ -1711,12 +1711,24 @@ mod tests {
         replies: Vec<(Value, &'static str)>,
         on_first: impl FnOnce() + Send + 'static,
     ) -> (Endpoint, std::thread::JoinHandle<Vec<Value>>) {
+        let (ep, start) = deferred_provider(tools, replies, on_first);
+        (ep, start())
+    }
+    // Reserve the URL for session grants without starting the accept timeout.
+    pub(super) fn deferred_provider(
+        tools: bool,
+        replies: Vec<(Value, &'static str)>,
+        on_first: impl FnOnce() + Send + 'static,
+    ) -> (
+        Endpoint,
+        impl FnOnce() -> std::thread::JoinHandle<Vec<Value>>,
+    ) {
         let mut hook = Some(on_first);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let mut ep = Endpoint::new(base, "protocol".into(), String::new()).unwrap();
         ep.profile.tools = tools;
-        let server = std::thread::spawn(move || {
+        let serve = move || {
             listener.set_nonblocking(true).unwrap();
             let mut bodies = vec![];
             for (delta, reason) in replies {
@@ -1783,8 +1795,8 @@ mod tests {
                 }
             }
             bodies
-        });
-        (ep, server)
+        };
+        (ep, move || std::thread::spawn(serve))
     }
     pub(super) fn reply(text: &str) -> (Value, &'static str) {
         (json!({"role":"assistant","content":text}), "stop")

@@ -6,6 +6,8 @@
 
 ## Rust 迁移验收
 
+- Windows 测试加载十个尺寸的应用图标并核对句柄和大小。打包时运行 `python qa/check-icon.py release/LifeOS.exe target/hardware/LifeOS-QA.exe`，逐字节核对两个 PE 的图标组与内嵌资源。手动验证资源管理器、不同缩放比例、暂停及异常状态时的托盘标记。
+
 - 版本管理覆盖的整个代码树禁止 C、C++ 头文件、翻译单元及原生项目文件。app/build.rs 仅处理资源、构建号和系统链接。Windows SDK、系统组件、Rust 依赖的内部实现和开发工具不属于自有源代码。
 - Windows 验收覆盖五种首次选择、窗口超时、64 条快捷键突发、332 项交互状态断言、70 张真实界面截图和 27 张固定数据对照图。另运行平台库独立测试并链接两种基准程序。
 - 从 0.6.7 的 [基线任务](https://github.com/Cigarliu/LifeOS/actions/runs/52566541709) 与当前任务分别下载 Native-UI-evidence.zip，在 app 下运行 `python qa/compare-migration.py baseline.zip candidate.zip diff.json`。校验基线压缩包 SHA-256 与场景集合后，比较完整分辨率的全部 RGB 像素。任一场景每通道平均绝对差大于 0.6、任一通道差值超过 20 的像素多于 0.7%，或 12 × 9 分格中任一格该比例超过 32%，均需追查。非完全相同的场景会生成四倍差异图。时间、版本文字与动画也在比较内。

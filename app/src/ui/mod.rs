@@ -31,6 +31,7 @@ mod config;
 mod config_paint;
 mod diagnosis;
 mod graphics;
+mod icon;
 mod input;
 mod paint;
 mod presenter;
@@ -245,6 +246,7 @@ struct Ui {
     sessionLocked: bool,
     disconnected: bool,
     icon: NOTIFYICONDATAW,
+    windowIcons: icon::WindowIcons,
     testDir: String,
     receive: Option<Callback>,
     consent: Option<Complete>,

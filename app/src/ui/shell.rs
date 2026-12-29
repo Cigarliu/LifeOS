@@ -144,35 +144,6 @@ fn label<const N: usize>(dst: &mut [u16; N], s: &str) {
         *d = c;
     }
 }
-unsafe fn glyph(idle: bool) -> HICON {
-    let mut rgba = [0u32; 1024];
-    for y in 4i32..28 {
-        for x in 1..31 {
-            for i in 0..2 {
-                if x >= i * 12 + 1 + (y - 16).abs() * 13 / 12 && x < 18 + i * 12 {
-                    rgba[(y * 32 + x) as usize] = if idle {
-                        0xffffaf47
-                    } else if i == 1 {
-                        0xff7552fa
-                    } else {
-                        0xff1875fe
-                    }
-                }
-            }
-        }
-    }
-    let mask = [0u8; 128];
-    let info = ICONINFO {
-        fIcon: true.into(),
-        hbmMask: CreateBitmap(32, 32, 1, 1, Some(mask.as_ptr().cast())),
-        hbmColor: CreateBitmap(32, 32, 1, 32, Some(rgba.as_ptr().cast())),
-        ..Default::default()
-    };
-    let result = CreateIconIndirect(&info).unwrap_or_default();
-    let _ = DeleteObject(info.hbmMask.into());
-    let _ = DeleteObject(info.hbmColor.into());
-    result
-}
 impl Ui {
     fn notify(&self, text: &str) {
         if let Ok(value) = serde_json::from_str(text) {
@@ -235,8 +206,10 @@ impl Ui {
             i.uID = 1;
             i.uCallbackMessage = TRAY;
             i.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-            i.hIcon =
-                glyph(self.paused || self.failed || self.open || self.locked || self.authorizing);
+            i.hIcon = icon::tray(
+                self.paused || self.open || self.locked || self.authorizing,
+                self.failed,
+            );
             label(&mut i.szTip, &tip);
             if let Some(b) = balloon {
                 i.uFlags |= NIF_INFO;
@@ -927,6 +900,10 @@ impl Ui {
                 }
             }
             WM_DPICHANGED => {
+                self.windowIcons.apply(w, (a.0 & 0xffff) as u32);
+                if self.testDir.is_empty() {
+                    self.tray(false, None);
+                }
                 if self.open && self.entered {
                     let mut mi = MONITORINFO {
                         cbSize: size_of::<MONITORINFO>() as u32,
@@ -1418,6 +1395,7 @@ pub(crate) unsafe fn shell(
         hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
         lpfnWndProc: Some(proc),
         lpszClassName: CLASS,
+        hIcon: lifeos_win::class_icon(),
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
         ..Default::default()
     };
@@ -1443,6 +1421,7 @@ pub(crate) unsafe fn shell(
     let regular = dir.is_empty();
     let mut ui = Box::new(Ui::default());
     ui.host = host;
+    ui.windowIcons.apply(host, GetDpiForWindow(host));
     ui.testDir = dir;
     ui.receive = Some(cb);
     ui.consent = report;
@@ -1477,9 +1456,10 @@ pub(crate) unsafe fn shell(
         .flatten()
         .is_some();
     *delivery() = Delivery::default();
-    CURRENT.with_borrow_mut(|slot| *slot = None);
+    let retired = CURRENT.with_borrow_mut(Option::take);
     protection::privacy_set_owner(HWND::default());
     let _ = DestroyWindow(host);
+    drop(retired);
     RoUninitialize();
     if clean {
         result

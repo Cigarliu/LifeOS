@@ -620,6 +620,7 @@ unsafe fn editor(owner: HWND, buffer: &mut [u16]) -> Result<i32> {
     };
     let instance: HINSTANCE = GetModuleHandleW(None)?.into();
     let class = WNDCLASSW {
+        hIcon: crate::class_icon(),
         lpfnWndProc: Some(policy_window),
         hInstance: instance,
         hCursor: LoadCursorW(None, IDC_ARROW)?,

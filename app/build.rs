@@ -16,6 +16,9 @@ fn main() {
     let v = std::fs::read("native/rewind.vec").unwrap();
     let packed = pack(&v, 4);
     let root = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let res = root.join("lifeos.res");
+    std::fs::write(&res, icon_resources(include_bytes!("native/LifeOS.ico"))).unwrap();
+    println!("cargo:rustc-link-arg={}", res.display());
     for file in ["det.bin", "rec.bin"] {
         let input = format!("model/{file}");
         println!("cargo:rerun-if-changed={input}");
@@ -63,6 +66,49 @@ fn main() {
     ] {
         println!("cargo:rustc-link-lib={lib}");
     }
+}
+
+// Native Win32 .res records use DWORD alignment. The group directory is the
+// ICO directory with file offsets replaced by 16-bit RT_ICON resource IDs.
+fn icon_resources(ico: &[u8]) -> Vec<u8> {
+    fn record(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
+        out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&32u32.to_le_bytes());
+        for word in [
+            0xffff,
+            kind,
+            0xffff,
+            id,
+            0,
+            0,
+            if kind == 0 { 0 } else { 0x1030 },
+            if kind == 0 { 0 } else { 0x0409 },
+            0,
+            0,
+            0,
+            0,
+        ] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    assert_eq!(&ico[..4], &[0, 0, 1, 0]);
+    let n = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    assert!(n > 0);
+    let mut out = Vec::with_capacity(ico.len() + 1024);
+    record(&mut out, 0, 0, &[]);
+    let mut group = ico[..6].to_vec();
+    for (i, e) in ico[6..6 + 16 * n].chunks_exact(16).enumerate() {
+        let id = (i + 1) as u16;
+        let size = u32::from_le_bytes(e[8..12].try_into().unwrap()) as usize;
+        let offset = u32::from_le_bytes(e[12..16].try_into().unwrap()) as usize;
+        record(&mut out, 3, id, &ico[offset..offset + size]);
+        group.extend_from_slice(&e[..12]);
+        group.extend_from_slice(&id.to_le_bytes());
+    }
+    record(&mut out, 14, 101, &group);
+    out
 }
 
 // Compress vector commands with the inbox Windows XPRESS Huffman codec.

@@ -231,8 +231,25 @@ fn report(rows: &[Value], range: &RangeInclusive<usize>, status: &str) -> Value 
 pub(crate) fn suite(
     read: impl Fn() -> Res<Option<Endpoint>>,
     range: RangeInclusive<usize>,
-    mut save: impl FnMut(&Value) -> Res<()>,
+    save: impl FnMut(&Value) -> Res<()>,
 ) -> Res<Value> {
+    run_suite(
+        read,
+        range,
+        save,
+        #[cfg(test)]
+        || {},
+    )
+}
+
+fn run_suite(
+    read: impl Fn() -> Res<Option<Endpoint>>,
+    range: RangeInclusive<usize>,
+    mut save: impl FnMut(&Value) -> Res<()>,
+    #[cfg(test)] before_first_dispatch: impl FnOnce(),
+) -> Res<Value> {
+    #[cfg(test)]
+    let mut before_first_dispatch = Some(before_first_dispatch);
     if *range.start() == 0 || *range.end() > 200 || range.is_empty() {
         return Err("invalid_range".into());
     }
@@ -321,6 +338,10 @@ pub(crate) fn suite(
                     task.prefill(&path, &v, p).map_err(|_| "fixture")?;
                 }
                 prepare(&mut search, &mut v, p).map_err(|_| "context")?;
+                #[cfg(test)]
+                if let Some(start) = before_first_dispatch.take() {
+                    start();
+                }
                 let audit = Audit::default();
                 METER.with(|m| m.set([0; 6]));
                 let t = Instant::now();
@@ -500,10 +521,12 @@ fn retry_scoring_requires_a_real_miss_and_forbids_guessing() {
 
 #[test]
 fn compressed_dialogue_replays_a_recent_correction_and_excludes_custom_instructions() {
-    use crate::ask::tests::{provider, reply};
+    use crate::ask::tests::{deferred_provider, reply};
     let task = cases::build(161, 10_000_000);
-    let (ep, server) = provider(true, vec![reply(&task.expected)]);
-    let report = suite(
+    // The 32 archived turns can take longer than the wire timeout on Windows CI.
+    let (ep, start) = deferred_provider(true, vec![reply(&task.expected)], || {});
+    let mut server = None;
+    let report = run_suite(
         || {
             let mut p = Endpoint::new(ep.profile.base.clone(), "protocol".into(), String::new())?;
             p.profile.soul = "EXCLUDE_CUSTOM_PROFILE".into();
@@ -511,9 +534,10 @@ fn compressed_dialogue_replays_a_recent_correction_and_excludes_custom_instructi
         },
         161..=161,
         |_| Ok(()),
+        || server = Some(start()),
     )
     .unwrap();
-    let requests = server.join().unwrap();
+    let requests = server.expect("case never dispatched").join().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].to_string().contains(&task.expected));
     assert!(!requests[0].to_string().contains("EXCLUDE_CUSTOM_PROFILE"));

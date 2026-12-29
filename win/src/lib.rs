@@ -31,3 +31,17 @@ pub mod telemetry;
 pub mod trace;
 pub mod tray_menu;
 pub mod vision;
+
+pub const APP_ICON: windows::core::PCWSTR = windows::core::PCWSTR(101u16 as _);
+
+// LoadIconW returns a shared icon. Window classes keep it for their lifetime.
+pub fn class_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
+    use windows::Win32::{
+        System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::LoadIconW,
+    };
+    unsafe {
+        GetModuleHandleW(None)
+            .and_then(|module| LoadIconW(Some(module.into()), APP_ICON))
+            .unwrap_or_default()
+    }
+}

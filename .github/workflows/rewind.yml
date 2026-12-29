@@ -115,6 +115,8 @@ jobs:
           New-Item -ItemType Directory -Force target/hardware | Out-Null
           Copy-Item release/LifeOS.exe,release/COMMIT,release/README.md,release/GATES.md,qa/RUN.cmd,qa/STRESS.cmd,qa/BACKGROUND.cmd,qa/COVERAGE.cmd,qa/OFFICE.cmd,qa/HEVC.cmd,qa/AGENT.cmd,qa/EVALUATE.cmd,model/NOTICE.txt,model/LICENSE.txt target/hardware/
           Copy-Item target/release/lifeos.exe target/hardware/LifeOS-QA.exe
+          python qa/check-icon.py release/LifeOS.exe target/hardware/LifeOS-QA.exe
+          if ($LASTEXITCODE) {exit 1}
           Get-ChildItem target/hardware -File | ForEach-Object { "$((Get-FileHash $_).Hash.ToLowerInvariant())  $($_.Name)" } | Set-Content -Encoding ascii target/hardware/SHA256SUMS.txt
       - name: Verify read-only measurement on an isolated dual-track archive
         run: ./qa/check-measure.ps1

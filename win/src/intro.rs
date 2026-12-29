@@ -504,6 +504,7 @@ mod overlay {
                 return;
             };
             let class = WNDCLASSW {
+                hIcon: crate::class_icon(),
                 hInstance: instance.into(),
                 lpfnWndProc: Some(proc),
                 lpszClassName: w!("LifeOS.Rewind.Entry"),
