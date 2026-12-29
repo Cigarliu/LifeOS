@@ -505,8 +505,8 @@ impl Playback {
         if !(2..=8192).contains(&w) || !(2..=8192).contains(&h) || (w | h) & 1 != 0 {
             return Err("画面尺寸无效".into());
         }
-        let max_edge = if thumb { 400 } else { 4096 };
-        let max_area = if thumb { 400 * 400 } else { 4096 * 2304 };
+        let max_edge = if thumb { 384 } else { 4096 };
+        let max_area = if thumb { 384 * 384 } else { 4096 * 2304 };
         let scale = (max_edge as f64 / w.max(h) as f64)
             .min((max_area as f64 / f64::from(w * h)).sqrt())
             .min(1.);
@@ -782,9 +782,13 @@ pub(crate) mod integration {
             Playback::output_size((1920, 1080), false).unwrap(),
             (1920, 1080)
         );
+        assert_eq!(
+            Playback::output_size((1920, 1080), true).unwrap(),
+            (384, 216)
+        );
         for (w, h) in [(1920, 1080), (2160, 3840), (8192, 8192), (6720, 2880)] {
             let (x, y) = Playback::output_size((w, h), true).unwrap();
-            assert!(x.max(y) <= 400 && (x | y) & 1 == 0);
+            assert!(x.max(y) <= 384 && (x | y) & 1 == 0);
             let (x, y) = Playback::output_size((w, h), false).unwrap();
             assert!(x * y * 4 * 2 <= 96 * 1024 * 1024);
         }

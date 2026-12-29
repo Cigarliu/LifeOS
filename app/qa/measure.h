@@ -116,9 +116,9 @@ struct Session {
         double initial=ready.empty()?-1:ready[0],hot=percentile(warm,.95),firstPaint=percentile(feedback,1);
         double p95=percentile(drags,.95),maxGap=percentile(delta,1);
         auto size=productionSize();
-        row("首次视觉反馈 · 最慢",firstPaint,"ms","≤ 50",feedback.size()==6,firstPaint<=50,0);
-        row("进程内首次打开 · 首帧",initial,"ms","≤ 300",!ready.empty(),initial<=300,0);
-        row("连续重开 · P95",hot,"ms","≤ 150",warm.size()==5,hot<=150,0);
+        row("首次视觉反馈 · 最慢",firstPaint,"ms","≤ 50",feedback.size()==6,firstPaint<=50);
+        row("进程内首次打开 · 首帧",initial,"ms","≤ 300",!ready.empty(),initial<=300);
+        row("连续重开 · P95",hot,"ms","≤ 150",warm.size()==5,hot<=150);
         row("进程与直接子进程 · 抽样",processes,"个","1",completed&&!processFailure,processes==1,0);
         row("工作集峰值",peakWs,"MiB","≤ 200",completed,peakWs<=200);
         info("私有提交 · 抽样峰值",privateBytes,"MiB");
@@ -211,9 +211,9 @@ td,th{padding:10px 14px;text-align:right;border-bottom:1px solid #e7edf5}th{back
             width=surface.width;height=surface.height;
             if(!model.haveFrames()){report("未找到可用历史，请先在 LifeOS 中记录双屏画面");return;}
             if(!displays[model.lane==1?1:0].front){report("首次回放未能取得有效画面");return;}
-            ready.push_back(intro::ready);
-            if(intro::painted)feedback.push_back(intro::feedback);
-            if(ready.size()>1)warm.push_back(intro::ready);
+            ready.push_back(intro::readyMs);
+            if(intro::painted)feedback.push_back(intro::feedbackMs);
+            if(ready.size()>1)warm.push_back(intro::readyMs);
             software|=playback::stats().warps!=0;
             processSample();
             if(ready.size()<6){dismiss();launch();return;}

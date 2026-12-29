@@ -269,6 +269,7 @@ void present(){
 }
 void launch(){
     if(locked||open||dialogOpen)return;
+    intro::triggered=std::chrono::steady_clock::now();
     auto at=GetTickCount64();entered=false;
     open=true;gate.start();int gen=++generation;rebuilds=0;reveal=-1000;
     model=Model{};

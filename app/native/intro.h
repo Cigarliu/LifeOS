@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <memory>
+#include <chrono>
 #include "ribbon.h"
 
 // Owned top-level cover stays above the composition target. Animate only its
@@ -13,6 +14,11 @@ inline std::unique_ptr<Art> art;
 inline RECT strip{};
 inline ULONGLONG started=0,reveal=0;
 inline unsigned feedback=0,ready=0;
+inline std::chrono::steady_clock::time_point triggered;
+inline double feedbackMs=0,readyMs=0;
+inline double elapsed(){
+    return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-triggered).count();
+}
 inline bool motion=false,painted=false;
 inline void opacity(int alpha){
     SetLayeredWindowAttributes(cover,0,BYTE(alpha),LWA_ALPHA);
@@ -43,7 +49,7 @@ inline LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b) {
     auto age=GetTickCount64()-started;
     art->render(motion?float(age):300.f);
     if(draw(strip,art->w,art->h,art->line.data())&&background&&!painted){
-        painted=true;feedback=unsigned(GetTickCount64()-started);
+        painted=true;feedbackMs=elapsed();feedback=unsigned(feedbackMs+.5);
     }
     if(age>=1000&&!reveal){
         RECT hint=strip;
@@ -63,7 +69,7 @@ inline void finish(){
     cover=nullptr;art.reset();
 }
 inline void begin(HWND host,RECT r,ULONGLONG at) {
-    owner=host;started=at;reveal=0;painted=false;feedback=ready=0;
+    owner=host;started=at;reveal=0;painted=false;feedback=ready=0;feedbackMs=readyMs=0;
     BOOL animate=TRUE;
     motion=SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animate,0)&&animate;
     WNDCLASSW cl{};cl.hInstance=GetModuleHandleW(nullptr);
@@ -90,7 +96,7 @@ inline void behind(){
     SetWindowPos(owner,cover?cover:HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }
 inline void enter(){
-    reveal=GetTickCount64();ready=unsigned(reveal-started);
+    reveal=GetTickCount64();readyMs=elapsed();ready=unsigned(readyMs+.5);
     if(cover)SetWindowLongPtrW(cover,GWL_EXSTYLE,GetWindowLongPtrW(cover,GWL_EXSTYLE)|WS_EX_TRANSPARENT);
     SetForegroundWindow(owner);
     if(!motion||!SetTimer(owner,tick,16,nullptr))finish();

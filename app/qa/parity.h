@@ -26,7 +26,7 @@ static void parity(){
     } restore;
     parityRendering=true;
     surface.hover.clear();surface.tipId.clear();
-    auto sample=[](const char* file){
+    auto sample=[](const char* file,int thumbLane=-1){
         constexpr UINT pitch=1920*4;
         Bytes pixels(pitch*1080);
         std::ifstream in(fs::path("qa/samples")/file,std::ios::binary);
@@ -34,9 +34,23 @@ static void parity(){
                string("expected 1920x1080 BGRA: ")+file);
         auto texture=surface.texture(1920,1080);
         surface.ctx->UpdateSubresource(texture.Get(),0,nullptr,pixels.data(),pitch,0);
+        if(thumbLane>=0){
+            // Match app/src/native.rs::resample on the decoded BGRA input:
+            // source coordinate = floor(destination * source / output).
+            // Avoid changing the phase with an extra bilinear resize here.
+            constexpr UINT tw=384,th=216;
+            Bytes reduced(tw*th*4);
+            for(UINT dy=0;dy<th;++dy)for(UINT dx=0;dx<tw;++dx){
+                const UINT sy=dy*1080/th,sx=dx*1920/tw;
+                std::copy_n(pixels.data()+sy*pitch+4*sx,4,reduced.data()+(dy*tw+dx)*4);
+            }
+            auto thumb=surface.texture(tw,th);
+            surface.ctx->UpdateSubresource(thumb.Get(),0,nullptr,reduced.data(),tw*4,0);
+            displays[thumbLane].next=std::move(thumb);
+        }
         return texture;
     };
-    auto left=sample("left.bgra"),right=sample("right.bgra");
+    auto left=sample("left.bgra",0),right=sample("right.bgra",1);
     displays[0].front=left;displays[1].front=right;
     model=Model{};
     auto& v=model;

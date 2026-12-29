@@ -261,9 +261,13 @@ struct Surface {
  }
  Rect viewport() const{return {left,top,left+width/scale,top+height/scale};}
  static UINT accent(const string& app){
-   static constexpr UINT colors[]={0x3188ebff,0x5864eeff,0x12b887ff,0xf5ab2cff,0x12bac4ff,0xc55bddff};
-   unsigned h=0;for(unsigned char c:app)h=h*31+c;
-   return colors[h%6];
+   // Retain the app colors already learned by 0.4 users. Avoid allocations
+   // in the per-frame timeline loop for common process names.
+   static constexpr UINT colors[]={0x5864eeff,0x12b887ff,0x3188ebff,0xf5ab2cff,0xc55bddff,0x12bac4ff,0xfb7d76ff};
+   static constexpr const char* known[]={"code","wechat","msedge","explorer","photos","notepad","weixin"};
+   for(int i=0;i<7;++i)if(!_stricmp(app.c_str(),known[i]))return colors[i==6?1:i];
+   unsigned h=0;for(unsigned char c:app)h+=c>='A'&&c<='Z'?c+32:c;
+   return colors[h%7];
  }
  ComPtr<ID2D1Bitmap1> decodeIcon(const string& value){
    // Only per-app 32px legacy icon blobs use WIC. No video pixels on CPU.
@@ -309,7 +313,11 @@ struct Surface {
    }
    auto snap=[&](float v){return std::round(v*scale)/scale;};
    r={snap(r.left),snap(r.top),snap(r.right),snap(r.bottom)};
-   if(radius>0){
+   if(radius>0&&thumb){
+     // Small cards share the soft search shadow. Never do this overdraw
+     // on full-resolution video during playback.
+     for(float i=45;i>0;i-=3)round({r.left-i,r.top-i*.7f+10,r.right+i,r.bottom+1.35f*i},radius+i,0x192a5302);
+   }else if(radius>0){
      // Stroke the penumbra only. Overdrawing entire display-sized rectangles
      // repeatedly is surprisingly expensive on integrated adapters.
      for(int n=0;n<8;++n){
@@ -369,7 +377,7 @@ struct Surface {
    bool stacked=height>width;
    for(int i=0;i<2;i++){
      auto area=stacked?Rect{32,i?439.f:top+84,W-32,i?H-top-182:376.f}:
-       Rect{i?729.72f:left+23,top+84,i?W-left-23:710.28f,H-top-183};
+       Rect{i?729.72f:left+23,top+105,i?W-left-23:710.28f,H-top-163};
      Rect r=video(area,i,model.pos,10);
      auto seg=model.segment(i,model.pos);
      const auto name=seg?model.title(seg->app):wstring{};
@@ -462,14 +470,14 @@ struct Surface {
      if(t==L"暂停自动记录"&&model.paused)t=L"恢复自动记录";
      if(t==L"回溯期间暂停"&&model.paused)t=L"记录已暂停";
    }
-   if(name=="keys"&&r.top>215){
+   if(name=="keys"){
      // Font fallback on mixed Latin/CJK lines needs a little more descent
      // than the lower-row English keycaps.
-     float dy=r.left<700?(r.top>675?3:r.top>500?1:0):(r.top<400?-1:r.top>635?2:r.top>585?1:0);
+     float dy=(r.left<700&&t.find(L'/')!=wstring::npos)?0.f:1.f;
      r.top+=dy;r.bottom+=dy;
      if(r.left>700&&r.top<305){
        int k=r.top>260;auto label=shortcuts::label(model.keys[k]);
-       r.left=r.right-std::min(216.f,measure(label,sz,a.weight));
+       r.left=r.right-1-std::min(216.f,measure(label,sz,a.weight));
        t=label;if(measure(t,sz,a.weight)>216)fitChord();
      }
    }
@@ -493,14 +501,14 @@ struct Surface {
        auto fill=a.fill;
        if(fill==0x12a777ff)fill=!model.error.empty()?0xe67355ff:model.paused?0x8392aeff:fill;
        if(r.right==W&&r.bottom==H)r=viewport();
+       if(name=="search"&&a.stroke&&r.left>370&&r.left<380)fill=0x5998ffa6;
        if(picker&&fill==0xd9e7ffff)continue;
        if(name=="keys"&&r.top>220){
+         if(r.left<700){r.top+=.5f;r.bottom+=.5f;}
          if(r.left>700&&r.top<300){
            int k=r.top>265;
            r.left=r.right-std::min(230.f,measure(shortcuts::label(model.keys[k]),12,500)+14);
          }
-         float dy=r.top<445?-1.5f:r.top>620?1.5f:r.top>540?.5f:-.5f;
-         r.top+=dy;r.bottom+=dy;
        }
        round(r,a.radius,fill,a.stroke);
      }else if(a.kind=='S')shadow(r,a.radius);
@@ -573,6 +581,7 @@ struct Surface {
      auto j=std::lower_bound(runs.begin(),runs.end(),low,[](const Segment& v,int64_t t){return v.b<=t;});
      float end=left-40;
      for(;j!=runs.end()&&j->a<high;++j){
+       if(j->app=="idle")continue;
        float x=at(j->a),x2=at(j->b);
        if(x<end&&x2<end+2)continue;
        end=x+1.4f;
@@ -580,10 +589,10 @@ struct Surface {
        if(b<a)continue;
        round(rect(a+1,yy,std::max(2.f,b-a-2),h),4,accent(j->app));
        if(b-a>8)round(rect(a+2,yy,b-a-4,1),1,0xffffff36);
-       float c=(x+x2)/2;
+       float c=(x+x2)/2+2;
        if(x2-x>=(dual?23:31)&&c>=left-12&&c<W-left+12){
          round(rect(c-13,yy+(h-26)/2,26,26),7,dual?0xffffff7a:0xfffffff0);
-         icon(rect(c-11,yy+(h-22)/2,22,22),j->app);
+         icon(rect(c-11,yy+(h-22)/2+1,22,22),j->app);
        }
      }
    }
@@ -624,13 +633,14 @@ struct Surface {
    int count=int(model.results.size());
    text(rect(1010,90,260,34),model.searching?L"正在搜索…":std::to_wstring(count)+L" 个时刻",13,400,0x505c77ff,2);
    auto chip=[&](float x,const wstring& label,const string& name,int index){
-      float w=std::min(182.f,measure(label,13,500)+54.f);
-      Rect r=rect(x,147,w,38);
+      float w=std::min(182.f,measure(label,13,500)+(index<0?53.f:54.f));
+      Rect r=rect(x,147.14f,w,38);
       bool on=model.app==name;
-      round(r,13,on?0xffffffff:0xffffff84);if(on)round(r,13,0x4f91ffff,1);
-      if(index>=0)icon(rect(x+12,156,20,20),name);
+      round(r,13,on?0xffffffff:0xffffff7d);
+      round(rect(x+.5f,147.5f,w-1,37),13,on?0x4f91ffff:0xffffff90,1);
+      if(index>=0)icon(rect(x+14,157.14f,18,18),name);
       else text(rect(x+13,156,17,20),L"▦",16,500,0x1463dbff,1);
-      text(rect(x+40,147,w-48,38),label,13,500,on?0x1463dbff:0x263958ff);
+      text(rect(x+(index<0?39:40),157.64f,w-48,17),label,13,500,on?0x1463dbff:0x263958ff);
       hit(r,index>=0?"app/"+std::to_string(index):"all");
       return x+w+8;
    };
@@ -644,7 +654,10 @@ struct Surface {
       if(x+std::min(182.f,measure(label,13,500)+54.f)>1126)break;
       x=chip(x,label,name,i);
    }
-   button(rect(1132,147,138,38),"appSelect",L"更多应用 · "+std::to_wstring(model.apps.size())+L"  ⌄");
+   auto more=rect(1148,147,122,38);
+   round(more,13,0xffffff7d);round(more,13,0xffffff90,1);
+   text(more,L"更多应用 · "+std::to_wstring(model.apps.size())+L"  ⌄",13,500,0x263958ff,1);
+   hit(more,"appSelect");
    model.visibleResults=6;model.cols=3;model.visibleApps=8;
    if(count==0&&!model.searching)text(rect(250,390,940,40),L"没有找到匹配的时刻",17,500,0x40567bff,1);
    for(int j=0;j<model.visibleResults&&model.resultOffset+j<count;++j){
@@ -652,16 +665,16 @@ struct Surface {
      auto& item=model.results[i];int lane=item.thumbLane;
      auto seg=model.segment(lane,item.t);
      string app=seg?seg->app:"";
-     float xx=170+373.f*(j%3),y=211+271.f*(j/3);
+     float xx=170+373.f*(j%3),y=211.14f+270.13f*(j/3);
      Rect r=rect(xx,y,354,249);
      string id="hit"+std::to_string(i);
      hit(r,id,false);
      auto view=video(rect(xx,y,354,199.125f),lane,item.t,12,true);
      if(hover==id||model.selected==i&&model.focus=="results")round(view,12,0x2779f6cf,2.5f);
-     icon(rect(xx+1,y+209,20,20),app);
-     text(rect(xx+27,y+207,192,23),model.title(app),13,550);
-     text(rect(xx+220,y+207,134,23),dayLabel(item.t)+L"  "+wide(clockLabel(item.t)),12,500,0x3b4c67ff,2);
-     text(rect(xx+27,y+230,314,18),wstring(item.lane==0?L"主屏 · ":item.lane==1?L"副屏 · ":L"双屏 · ")+
+     icon(rect(xx+1,y+209,18,18),app);
+     text(rect(xx+27,y+210.13f,192,17),model.title(app),13,550);
+     text(rect(xx+219,y+210.63f,134,16),dayLabel(item.t)+L" "+wide(clockLabel(item.t)),12,500,0x3b4c67ff,2);
+     text(rect(xx+27,y+232.13f,314,16),wstring(item.lane==0?L"主屏 · ":item.lane==1?L"副屏 · ":L"双屏 · ")+
           (item.text.empty()?wide(app):item.text.substr(0,120)),12,400,0x42516eff);
    }
    if(count>model.visibleResults){

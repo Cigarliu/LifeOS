@@ -27,7 +27,7 @@ static bool parityRendering=false;
 static Picture picture(int m,int64_t at,bool thumb){
     if(m<0||m>1||at<0)return {};
 #ifdef LIFEOS_ACCEPTANCE
-    if(thumb&&parityRendering)return displays[m].front;
+    if(thumb&&parityRendering)return displays[m].next;
 #endif
     return thumb?playback::get(m,at,true):displays[m].front;
 }

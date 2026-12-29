@@ -79,6 +79,8 @@ jobs:
           if ($LASTEXITCODE) {exit 1}
       - name: Check visual evidence
         run: |
+          python -X utf8 qa/compare-parity.py --check-scenes target/parity
+          if ($LASTEXITCODE) {exit 1}
           python -X utf8 qa/validate-visual.py target/evidence
           if ($LASTEXITCODE) {exit 1}
       - uses: actions/upload-artifact@v4
