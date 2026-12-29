@@ -763,7 +763,16 @@ impl Playback {
                         direct,
                     ));
                 }
-                Err(_) => {
+                Err(_reason) => {
+                    #[cfg(test)]
+                    {
+                        extern "C" {
+                            fn dec_issue(handle: P, out: *mut u8, cap: i32);
+                        }
+                        let mut issue = [0; 1024];
+                        unsafe { dec_issue(d, issue.as_mut_ptr(), 256) };
+                        eprintln!("AVC probe lane {i}: {_reason} {}", msg(&issue));
+                    }
                     // No pixels have been committed. Never continue a decoder
                     // after unexpected timing, unbounded delay or read failure.
                     work.retried = true;

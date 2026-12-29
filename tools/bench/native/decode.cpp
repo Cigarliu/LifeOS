@@ -50,6 +50,8 @@ struct Decoder {
     bool ordered = false;
     UINT wanted = 0;
     UINT64 inputs = 0;
+    HRESULT orderedStatus = S_OK;
+    LONGLONG actualPts = -1;
 #endif
 
     Decoder(void* dev, UINT w, UINT h) : device(static_cast<ID3D11Device*>(dev)), width(w), height(h) {}
@@ -193,11 +195,15 @@ struct Decoder {
                 // These are our own input times, not wall-clock archive timestamps.
                 // A missing/reordered sample, driver concealment, or unexpected
                 // discontinuity makes retention unsafe, even on nominal success.
-                LONGLONG time = -1;
-                if (FAILED(s->GetSampleTime(&time)) || time != (received-1)*10000000LL/30 ||
-                    MFGetAttributeUINT32(s.Get(), MFSampleExtension_FrameCorruption, 0) ||
-                    (received > 1 && MFGetAttributeUINT32(s.Get(), MFSampleExtension_Discontinuity, 0)))
-                    return E_FAIL;
+                actualPts = -1;
+                TRY_MF(s->GetSampleTime(&actualPts));
+                if (actualPts != (received-1)*10000000LL/30) { stage="PTS"; return E_FAIL; }
+                if (MFGetAttributeUINT32(s.Get(), MFSampleExtension_FrameCorruption, 0)) {
+                    stage="corruption"; return E_FAIL;
+                }
+                if (received > 1 && MFGetAttributeUINT32(s.Get(), MFSampleExtension_Discontinuity, 0)) {
+                    stage="discontinuity"; return E_FAIL;
+                }
                 if (wanted == received) {
                     last = s;
                     return S_OK; // Leave any following samples in the MFT.
@@ -439,12 +445,19 @@ extern "C" int dec_cancel(void* handle) {
 extern "C" UINT64 dec_inputs(void* handle) {
     return static_cast<Decoder*>(handle)->inputs;
 }
+extern "C" void dec_issue(void* handle, char* out, int cap) {
+    auto* d = static_cast<Decoder*>(handle);
+    std::snprintf(out, cap, "%s hr=0x%08lX in=%u out=%u want=%u pts=%lld", d->stage,
+        static_cast<ULONG>(d->orderedStatus), d->submitted, d->received, d->wanted, d->actualPts);
+}
 extern "C" int dec_step(void* handle, const BYTE* data, int size, UINT ordinal, UINT target,
                          BYTE* testPixels, void* sink, int (*publish)(void*,void*,unsigned)) {
     auto* d = static_cast<Decoder*>(handle);
     d->surface = sink;
     d->publish = publish;
+    d->stage = "ordinal";
     HRESULT hr = d->step(data, size, ordinal, target, testPixels);
+    d->orderedStatus = hr;
     d->surface = nullptr;
     d->publish = nullptr;
     return FAILED(hr) ? 0 : hr == S_FALSE ? 1 : 2;
