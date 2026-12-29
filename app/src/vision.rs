@@ -66,7 +66,7 @@ fn extract(
 
 // Pixel geometry is always computed relative to the original video, never
 // from a downsampled preview. Use visible dimensions, not padded NV12 rows.
-fn geometry((w, h): Size, edge: usize, region: Option<[f64; 4]>) -> Res<[u32; 6]> {
+pub(crate) fn geometry((w, h): Size, edge: usize, region: Option<[f64; 4]>) -> Res<[u32; 6]> {
     if !(2..=8192).contains(&w)
         || !(2..=8192).contains(&h)
         || (w | h) & 1 != 0
@@ -158,7 +158,7 @@ fn clear(bytes: &mut [u8]) {
 // Area-average NV12 directly into a bounded BGR surface. Integer overlaps
 // preserve fine text when the source and destination grids do not align.
 // The weights of one output pixel sum to w*h, including at the right edge.
-fn resize(src: &[u8], size: Size, crop: [u32; 6]) -> Vec<u8> {
+pub(crate) fn resize(src: &[u8], size: Size, crop: [u32; 6]) -> Vec<u8> {
     let [x0, y0, w, h, ow, oh] = crop.map(|v| v as usize);
     let stride = size.0 as usize;
     let (y, uv) = src.split_at(stride * size.1 as usize);
@@ -196,7 +196,7 @@ fn resize(src: &[u8], size: Size, crop: [u32; 6]) -> Vec<u8> {
     out
 }
 
-fn encode(bgr: &mut [u8], w: usize, h: usize) -> Res<Vec<u8>> {
+pub(crate) fn encode(bgr: &mut [u8], w: usize, h: usize) -> Res<Vec<u8>> {
     if w == 0 || w > MAX_EDGE || h == 0 || h > MAX_EDGE || bgr.len() != w * h * 3 {
         return Err("画面缩放失败".into());
     }

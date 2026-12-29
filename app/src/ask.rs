@@ -1373,6 +1373,12 @@ mod tests {
         f.close()
     }
     fn request(stream: &mut TcpStream) -> Value {
+        // Winsock may inherit nonblocking mode from our polling listener.
+        // Synchronous BufReader needs blocking I/O even for fragmented SSE requests.
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -1395,6 +1401,24 @@ mod tests {
         let mut body = vec![0; n];
         read.read_exact(&mut body).unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+    #[test]
+    fn protocol_fixture_waits_for_split_headers_and_body_on_nonblocking_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        client.write_all(b"POST /v1/chat").unwrap();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            client
+                .write_all(b"/completions HTTP/1.1\r\nContent-Length: 7\r\n\r\n{\"a\":")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            client.write_all(b"1}").unwrap();
+        });
+        assert_eq!(request(&mut stream), json!({"a":1}));
+        sender.join().unwrap();
     }
     // Local protocol fixture. This exercises the real provider, tool loop and
     // SQLite connection; it does not measure the quality of any live model.

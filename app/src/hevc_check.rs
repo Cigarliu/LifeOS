@@ -77,6 +77,75 @@ fn paint(frame: &mut [u8], lane: usize, n: i32) {
         }
     }
 }
+// These checks run only inside the fixed-quality hardware QA child, against
+// the archive it has just generated. No desktop, model or user history.
+fn markers_match(lane: usize, n: i32, rect: [u32; 6], bgr: &[u8]) -> bool {
+    let [x, y, w, h, ow, oh] = rect.map(|v| v as usize);
+    if !matches!(
+        rect,
+        [0, 0, 1920, 1080, 640, 360] | [32, 16, 192, 96, 192, 96]
+    ) || bgr.len() != ow * oh * 3
+    {
+        return false;
+    }
+    // The detail deliberately starts one bit into the source: a crop that
+    // silently fell back to the origin must fail even at the right size.
+    (x / 32..7).all(|bit| {
+        let col = (bit * 32 + 16 - x) * ow / w;
+        let row = (64 - y) * oh / h;
+        marker(lane, n, bit).abs_diff(bgr[(row * ow + col) * 3 + 1]) <= 36
+    })
+}
+fn vision_probe(device: &Device, db: &Archive) -> Res<Value> {
+    use crate::{native::Decoded, vision};
+    let mut samples = Vec::new();
+    let mut direct_count = 0;
+    let mut passed = true;
+    for lane in 0..2 {
+        for n in [29, 60] {
+            for detail in [false, true] {
+                mark(
+                    if detail {
+                        c"ask-detail"
+                    } else {
+                        c"ask-preview"
+                    },
+                    lane,
+                    n,
+                );
+                let begin = Instant::now();
+                let clip = db.clip(lane as i64, time(n))?;
+                if clip.t != time(n) || !clip.hevc || clip.size != SIZE {
+                    return Err("Invalid visual sample".into());
+                }
+                let region =
+                    detail.then_some([32. / 1920., 16. / 1080., 192. / 1920., 96. / 1080.]);
+                let rect = vision::geometry(SIZE, 640, region)?;
+                let mut decoder = Decoder::open(device, SIZE, true)?;
+                let image = decoder.read_target(db, lane as i64, &clip, Some(rect))?;
+                let decoder_info = decoder.info.clone();
+                drop(decoder);
+                let (mut pixels, direct) = match image {
+                    Decoded::CroppedBgr(v) => (v, true),
+                    Decoded::Nv12(v) => (vision::resize(&v, SIZE, rect), false),
+                };
+                let decode_us = begin.elapsed().as_micros() as u64;
+                let correct = markers_match(lane, n, rect, &pixels);
+                passed &= correct;
+                direct_count += usize::from(direct);
+                let jpeg = vision::encode(&mut pixels, rect[4] as _, rect[5] as _)?;
+                let total_us = begin.elapsed().as_micros() as u64;
+                samples.push(json!({"lane":lane,"frame":n,"detail":detail,"rect":rect,
+                  "d3d11VideoProcessor":direct,"markerPass":correct,"decoder":decoder_info,
+                  "toBgrUs":decode_us,"withJpegUs":total_us,"jpegBytes":jpeg.len()}));
+            }
+        }
+    }
+    Ok(
+        json!({"pass":passed,"samples":samples,"d3d11Count":direct_count,
+              "nv12FallbackCount":samples.len()-direct_count}),
+    )
+}
 fn probe(frames: i32, blocked: &mut [Value; 2]) -> Res<Value> {
     mark(c"device", 0, 0);
     let device = Device::open(false)?;
@@ -182,13 +251,18 @@ fn probe(frames: i32, blocked: &mut [Value; 2]) -> Res<Value> {
                 "grayMse":mse,"grayPsnrDb":psnr}));
         }
     }
+    let visual = if frames == 61 && std::env::var("LIFEOS_ADAPTIVE_HEVC").as_deref() == Ok("0") {
+        vision_probe(&device, &db).unwrap_or_else(|e| json!({"pass":false,"error":e}))
+    } else {
+        Value::Null
+    };
     mark(c"device-close", 0, frames - 1);
     let gpu = device.name.clone();
     drop(device);
     Ok(json!({"ok":shutdown[0]>=2 && shutdown[2]==0,"gpu":gpu,
         "mftClosed":shutdown[0],"mftConfirmed":shutdown[1],"mftTimeouts":shutdown[2],
         "mftUnverified":shutdown[0]-shutdown[1]-shutdown[2],
-        "dpapiRounds":4,"randomSeeks":probes.len(),"probes":probes,"lanes":lanes}))
+        "dpapiRounds":4,"randomSeeks":probes.len(),"askVision":visual,"probes":probes,"lanes":lanes}))
 }
 
 pub fn hevc_child() -> i32 {
@@ -370,7 +444,13 @@ pub fn hevc_check() -> i32 {
         extra = notimpl_summary(&runs[1], run);
     }
     let comparison = comparison(&runs[1], &runs[2]);
-    let report = json!({"build":env!("BUILD_ID"),"version":env!("CARGO_PKG_VERSION"),
+    // Keep hardware acceleration distinct from correct software output
+    // and from the pre-existing encoder stability gate.
+    let visual = runs[1]["result"]
+        .as_object_mut()
+        .and_then(|o| o.remove("askVision"))
+        .unwrap_or(Value::Null);
+    let report = json!({"askVision":visual,"build":env!("BUILD_ID"),"version":env!("CARGO_PKG_VERSION"),
         "test":"Synthetic dual 1080p / hardware MFT / in-memory archive / no desktop",
         "stabilityPass":stable,"adaptiveSwitchObserved":comparison["switchPass"],
         "comparison61":comparison,"notImplProbe61":extra,
@@ -390,6 +470,21 @@ pub fn hevc_check() -> i32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn visual_probe_recognizes_wrong_lane_shift_and_empty_pixels() {
+        let rect = [32, 16, 192, 96, 192, 96];
+        let mut pixels = vec![0u8; 192 * 96 * 3];
+        for (i, p) in pixels.chunks_exact_mut(3).enumerate() {
+            p.fill(marker(0, 29, 1 + (i % 192) / 32));
+        }
+        assert!(markers_match(0, 29, rect, &pixels));
+        assert!(!markers_match(1, 29, rect, &pixels));
+        assert!(!markers_match(0, 60, rect, &pixels));
+        assert!(!markers_match(0, 29, [0, 0, 192, 96, 192, 96], &pixels));
+        assert!(!markers_match(0, 29, rect, &[]));
+        pixels.rotate_right(32 * 3);
+        assert!(!markers_match(0, 29, rect, &pixels));
+    }
     #[test]
     fn stability_alone_does_not_imply_savings_or_switching() {
         let mut run = json!({"ok":true,"result":{"lanes":[
