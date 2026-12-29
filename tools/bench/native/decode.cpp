@@ -40,6 +40,10 @@ struct Decoder {
     const char* stage = "decoder initialization";
     char name[256] = "Windows Media Foundation";
     const char* output = "output untested";
+#ifdef LIFEOS_PLAYBACK
+    void* surface = nullptr;
+    int (*publish)(void*, void*, unsigned) = nullptr;
+#endif
 
     Decoder(void* dev, UINT w, UINT h) : device(static_cast<ID3D11Device*>(dev)), width(w), height(h) {}
     ~Decoder() { stop(); }
@@ -202,6 +206,14 @@ struct Decoder {
         if (desc.Format != DXGI_FORMAT_NV12 || desc.Width < width || desc.Height < height) {
             stage = "unexpected DXGI surface"; return MF_E_INVALIDMEDIATYPE;
         }
+#ifdef LIFEOS_PLAYBACK
+        // Consume the target synchronously while its MFT sample still owns it.
+        // The independent BGRA destination remains valid after sample release.
+        if (publish && publish(surface, tex.Get(), index)) {
+            output = "DXGI NV12 to D3D11";
+            return S_OK;
+        }
+#endif
         ComPtr<ID3D11Device> owner;
         tex->GetDevice(&owner);
         if (staging) staging->GetDesc(&old);
@@ -319,3 +331,27 @@ extern "C" int dec_frame(void* handle, const unsigned char* data, int size,
 extern "C" void dec_close(void* handle) {
     delete static_cast<Decoder*>(handle);
 }
+
+#ifdef LIFEOS_PLAYBACK
+// Only the final packet in an archive seek has a texture destination. Leave
+// OCR and the older standalone codec benchmark on their explicit CPU paths.
+extern "C" int dec_surface(void* handle, const unsigned char* data, int size,
+                           unsigned char* fallback, char* err, int cap,
+                           void* sink, int (*publish)(void*,void*,unsigned)) {
+    auto* d = static_cast<Decoder*>(handle);
+    if (!d || !fallback) return 0;
+    d->surface = sink;
+    d->publish = publish;
+    int result = dec_frame(handle, data, size, fallback, err, cap);
+    d->surface = nullptr;
+    d->publish = nullptr;
+    return result;
+}
+
+extern "C" int dec_cancel(void* handle) {
+    auto* d = static_cast<Decoder*>(handle);
+    if (!d || FAILED(d->mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0))) return 0;
+    d->submitted = d->received = 0;
+    return 1;
+}
+#endif

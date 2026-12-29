@@ -5,7 +5,7 @@
 namespace shortcuts {
 // The low byte is a Windows VK, the next byte is the modifier mask.
 constexpr DWORD defaults[2]={0x320,0x350};
-// Mirror shortcutCodes/shortcutNames in the WebView. Keep Windows VK
+// Keep Windows VK
 // values all the way through persistence, including OEM and non-text keys.
 inline const wchar_t* namedKey(UINT key){
     switch(key){

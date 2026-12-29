@@ -1,4 +1,4 @@
-//! A live DXGI/WGC session and its independent E pipelines. Never share textures across threads.
+//! A live DXGI/WGC session and its independent E pipelines. Capture textures stay on the engine thread.
 use crate::{
     archive::{Archive, Sample, Size},
     border::Border,
@@ -467,79 +467,55 @@ impl Recorder {
     }
 }
 pub struct Replay {
-    dec: Option<Decoder>,
-    device: Device,
-    cache: VecDeque<((i64, i64, bool), String)>,
+    playback: Option<native::Playback>,
     pub info: String,
     durations: VecDeque<f64>,
 }
 impl Replay {
     pub fn new() -> Res<Self> {
         Ok(Self {
-            dec: None,
-            device: Device::open(cfg!(test))?,
-            cache: VecDeque::new(),
+            playback: None,
             info: String::new(),
             durations: VecDeque::new(),
         })
     }
-    fn decode(&mut self, db: &Archive, m: i64, c: &crate::archive::Clip) -> Res<Vec<u8>> {
-        if !self
-            .dec
-            .as_ref()
-            .is_some_and(|d| d.size == c.size && d.hevc == c.hevc)
-        {
-            self.dec = Some(Decoder::open(&self.device, c.size, c.hevc)?)
+    fn worker(&mut self) -> Res<&mut native::Playback> {
+        if self.playback.is_none() {
+            self.playback = Some(native::Playback::new()?);
         }
-        let d = self.dec.as_mut().unwrap();
-        match d.read(db, m, c) {
-            Ok(p) => {
-                self.info = d.info.clone();
-                Ok(p)
-            }
-            Err(e) => {
-                self.dec = None;
-                Err(e)
-            }
-        }
+        Ok(self.playback.as_mut().unwrap())
     }
     pub fn text(&mut self, db: &Archive, m: i64, t: i64, id: i64, idx: &mut Indexer) -> Res<()> {
         let c = db.clip(m, t)?;
-        let pixels = self.decode(db, m, &c)?;
+        let pixels = self.worker()?.read(db, m, &c)?;
         idx.manual(m as usize, c.t, c.size, pixels, id)
     }
     pub fn frame(&mut self, db: &Archive, m: i64, t: i64, thumb: bool, id: i64) -> Res<Value> {
         let start = Instant::now();
         let c = db.clip(m, t)?;
-        let k = (m, c.t, thumb);
-        let data = if let Some((_, v)) = self.cache.iter().find(|v| id >= 0 && v.0 == k) {
-            v.clone()
-        } else {
-            let pixels = self.decode(db, m, &c)?;
-            let img = native::image(&pixels, c.size.0 as _, c.size.1 as _, thumb)?;
-            while !self.cache.is_empty()
-                && (self.cache.len() >= 12
-                    || self.cache.iter().map(|(_, v)| v.len()).sum::<usize>() + img.len()
-                        > 12000000)
-            {
-                self.cache.pop_front();
-            }
-            if id >= 0 {
-                self.cache.push_back((k, img.clone()));
-            }
-            img
-        };
+        let label = self.worker()?.frame(db, m, &c, thumb, id, start)?;
+        if let Some(path) = label {
+            self.info = path;
+        }
         self.durations
             .push_back(start.elapsed().as_secs_f64() * 1000.);
         if self.durations.len() > 300 {
             self.durations.pop_front();
         }
+        let stats = native::replay_stats();
         let info = format!(
-            "{} · 取帧 P95 {:.1} ms / {} 次",
+            "{} · 取帧 P95 {:.1} ms · 直通 {} / 回读 {} / 命中 {} · 纹理 {:.1} MiB",
             self.info,
             pct(&self.durations),
-            self.durations.len()
+            stats.direct,
+            stats.staged,
+            stats.hits,
+            stats.bytes as f64 / 1048576.
         );
-        Ok(json!({"type":"frame","id":id,"at":c.t,"image":data,"decoder":info}))
+        Ok(
+            json!({"type":"frame","id":id,"m":m,"at":c.t,"thumb":thumb,"decoder":info,
+                 "direct":stats.direct,"staged":stats.staged,"hits":stats.hits,"bytes":stats.bytes,
+                 "cancelled":stats.cancelled,"decodeMs":stats.decode_ms,"warp":stats.warps,"failure":stats.failure}),
+        )
     }
 }

@@ -358,13 +358,16 @@ pub struct Decoder {
     pub info: String,
 }
 impl Decoder {
-    pub fn open(device: &Device, (w, h): Size, hevc: bool) -> Res<Self> {
+    pub fn open(device: &Device, size: Size, hevc: bool) -> Res<Self> {
+        Self::on_device(device.dev, size, hevc)
+    }
+    fn on_device(dev: P, (w, h): Size, hevc: bool) -> Res<Self> {
         if !(2..=8192).contains(&w) || !(2..=8192).contains(&h) || (w | h) & 1 != 0 {
             return Err("画面宽高无效".into());
         }
         let mut e = [0; 1024];
         let handle = own(
-            unsafe { dec_open(device.dev, w, h, hevc as _, e.as_mut_ptr(), 1024) },
+            unsafe { dec_open(dev, w, h, hevc as _, e.as_mut_ptr(), 1024) },
             dec_close,
             &e,
         )?;
@@ -401,7 +404,238 @@ impl Decoder {
         Ok(unpack(&out, w as _, h as _))
     }
 }
-// Only the overlay transport and application icons use JPEG. The archive stores MF packets.
+// Replay is confined to the resident database thread. The native sink owns
+// the shared device and CPU staging is used only for OCR or decoder fallback.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct ReplayStats {
+    pub direct: u64,
+    pub staged: u64,
+    pub hits: u64,
+    pub bytes: u64,
+    pub cancelled: u64,
+    pub warps: u64,
+    pub decode_ms: f64,
+    pub failure: i32,
+}
+
+extern "C" {
+    fn pb_open(device: *mut P) -> P;
+    fn pb_close(handle: P);
+    fn pb_valid(handle: P) -> i32;
+    fn pb_cancel(handle: P);
+    fn pb_begin(
+        handle: P,
+        lane: i32,
+        at: i64,
+        id: i64,
+        thumb: i32,
+        w: i32,
+        h: i32,
+        tw: i32,
+        th: i32,
+    ) -> i32;
+    fn pb_target(
+        handle: P,
+        decoder: P,
+        data: *const u8,
+        n: i32,
+        fallback: *mut u8,
+        err: *mut u8,
+        cap: i32,
+    ) -> i32;
+    fn pb_commit(handle: P, fallback: *const u8, ms: f64) -> i32;
+    fn pb_stats(stats: *mut ReplayStats);
+    fn dec_cancel(handle: P) -> i32;
+}
+pub fn replay_stats() -> ReplayStats {
+    let mut info = ReplayStats::default();
+    unsafe { pb_stats(&mut info) };
+    info
+}
+
+pub struct Playback {
+    // Rust drops fields in declaration order. Stop the decoder before MFShutdown.
+    decoder: Option<Decoder>,
+    sink: Handle,
+    device: P,
+    scratch: Vec<u8>,
+}
+impl Playback {
+    pub fn new() -> Res<Self> {
+        let mut device = null_mut();
+        let sink = unsafe { pb_open(&mut device) };
+        if sink.is_null() {
+            return Err("回放设备尚未就绪或已关闭".into());
+        }
+        Ok(Self {
+            decoder: None,
+            sink: Handle(sink, pb_close),
+            device,
+            scratch: Vec::new(),
+        })
+    }
+    fn ensure_decoder(&mut self, c: &Clip) -> Res<()> {
+        if !self
+            .decoder
+            .as_ref()
+            .is_some_and(|d| d.size == c.size && d.hevc == c.hevc)
+        {
+            // Release a no-longer-compatible decoder before allocating a new pool.
+            self.decoder = None;
+            self.decoder = Some(Decoder::on_device(self.device, c.size, c.hevc)?);
+        }
+        Ok(())
+    }
+    pub fn read(&mut self, db: &Archive, lane: i64, c: &Clip) -> Res<Vec<u8>> {
+        self.ensure_decoder(c)?;
+        let result = self.decoder.as_mut().unwrap().read(db, lane, c);
+        if result.is_err() {
+            self.decoder = None;
+        }
+        result
+    }
+    // A full 4096 x 2304 dual-screen pair fits in the bounded GPU cache.
+    // Keep thumbnails small even when the underlying packets are 4K.
+    fn output_size((w, h): Size, thumb: bool) -> Res<Size> {
+        if !(2..=8192).contains(&w) || !(2..=8192).contains(&h) || (w | h) & 1 != 0 {
+            return Err("画面尺寸无效".into());
+        }
+        let max_edge = if thumb { 400 } else { 4096 };
+        let max_area = if thumb { 400 * 400 } else { 4096 * 2304 };
+        let scale = (max_edge as f64 / w.max(h) as f64)
+            .min((max_area as f64 / f64::from(w * h)).sqrt())
+            .min(1.);
+        let dim = |x| ((f64::from(x) * scale) as i32 & !1).max(2);
+        Ok((dim(w), dim(h)))
+    }
+    pub fn frame(
+        &mut self,
+        db: &Archive,
+        lane: i64,
+        c: &Clip,
+        thumb: bool,
+        id: i64,
+        start: Instant,
+    ) -> Res<Option<String>> {
+        let (w, h) = c.size;
+        let size = Self::output_size(c.size, thumb)?;
+        let sink = self.sink.0;
+        if !(0..=1).contains(&lane) {
+            return Err("无效屏幕".into());
+        }
+        match unsafe {
+            pb_begin(
+                sink,
+                lane as i32,
+                c.t,
+                id,
+                thumb as i32,
+                w,
+                h,
+                size.0,
+                size.1,
+            )
+        } {
+            2 => return Ok(None),
+            1 => {}
+            -1 => {
+                unsafe { pb_cancel(sink) };
+                return Err("回放请求已取消".into());
+            }
+            _ => return Err("无法创建回放纹理".into()),
+        }
+        let result = self.submit(db, lane, c, size, start);
+        if result.is_err() {
+            // Cancelled GOPs must never be resumed as if they had drained.
+            // Flush is cheaper than reopening the MFT on every rapid seek.
+            let cancelled = unsafe { pb_valid(sink) == 0 };
+            if !cancelled
+                || self
+                    .decoder
+                    .as_ref()
+                    .is_some_and(|d| unsafe { dec_cancel(d.handle.0) == 0 })
+            {
+                self.decoder = None;
+            }
+            unsafe { pb_cancel(sink) };
+        }
+        result.map(Some)
+    }
+    fn submit(
+        &mut self,
+        db: &Archive,
+        lane: i64,
+        c: &Clip,
+        size: Size,
+        start: Instant,
+    ) -> Res<String> {
+        self.ensure_decoder(c)?;
+        let sink = self.sink.0;
+        let decoder = self.decoder.as_ref().unwrap().handle.0;
+        let (w, h) = c.size;
+        let mut info = [0; 1024];
+        let mut direct = false;
+        db.packets(lane, c, |data, last| {
+            if unsafe { pb_valid(sink) } == 0 {
+                return Err("回放请求已取消".into());
+            }
+            let n = i32::try_from(data.len()).map_err(|_| "视频包过大")?;
+            let status = if last {
+                self.scratch.resize(w as usize * h as usize * 3 / 2, 0);
+                unsafe {
+                    pb_target(
+                        sink,
+                        decoder,
+                        data.as_ptr(),
+                        n,
+                        self.scratch.as_mut_ptr(),
+                        info.as_mut_ptr(),
+                        1024,
+                    )
+                }
+            } else {
+                unsafe {
+                    dec_frame(
+                        decoder,
+                        data.as_ptr(),
+                        n,
+                        null_mut(),
+                        info.as_mut_ptr(),
+                        1024,
+                    )
+                }
+            };
+            if status == 0 {
+                return Err(msg(&info));
+            }
+            direct = status == 2;
+            Ok(())
+        })?;
+        if unsafe { pb_valid(sink) } == 0 {
+            return Err("回放请求已取消".into());
+        }
+        let pixels = if direct {
+            None
+        } else {
+            Some(resample(
+                &self.scratch,
+                w as _,
+                h as _,
+                size.0 as _,
+                size.1 as _,
+            ))
+        };
+        let data = pixels.as_ref().map_or(null(), |v| v.as_ptr());
+        match unsafe { pb_commit(sink, data, start.elapsed().as_secs_f64() * 1000.) } {
+            1 => Ok(msg(&info)),
+            -1 => Err("回放请求已取消".into()),
+            _ => Err("回放设备已失效".into()),
+        }
+    }
+}
+
+// Application icons only. The overlay samples native textures directly.
 pub fn image(bgra: &[u8], w: usize, h: usize, thumb: bool) -> Res<String> {
     if bgra.len() != 4 * w * h {
         return Err("图像尺寸不匹配".into());
@@ -433,10 +667,14 @@ pub fn image(bgra: &[u8], w: usize, h: usize, thumb: bool) -> Res<String> {
 pub fn unpack(nv12: &[u8], w: usize, h: usize) -> Vec<u8> {
     assert!(w > 0 && h > 0 && (w | h) & 1 == 0);
     assert_eq!(nv12.len(), w * h * 3 / 2);
+    resample(nv12, w, h, w, h)
+}
+fn resample(nv12: &[u8], w: usize, h: usize, out_w: usize, out_h: usize) -> Vec<u8> {
     let (luma, chroma) = nv12.split_at(w * h);
-    let mut bgra = vec![0; w * h * 4];
+    let mut bgra = vec![0; out_w * out_h * 4];
     let sat = |v: i32| ((v + 128) >> 8).clamp(0, 255) as u8;
-    for y in 0..h {
+    for dy in 0..out_h {
+        let y = dy * h / out_h;
         let uv = &chroma[(y / 2) * w..][..w];
         let row = &mut bgra[y * w * 4..][..w * 4];
         for (x, (px, &v)) in row.chunks_exact_mut(4).zip(&luma[y * w..][..w]).enumerate() {
@@ -493,6 +731,144 @@ pub(crate) mod integration {
     extern "system" {
         fn IsOS(kind: u32) -> i32;
     }
+    #[test]
+    fn replay_dimensions_and_software_thumbnail_are_bounded() {
+        assert_eq!(std::mem::size_of::<ReplayStats>(), 64);
+        assert_eq!(
+            Playback::output_size((1920, 1080), false).unwrap(),
+            (1920, 1080)
+        );
+        for (w, h) in [(1920, 1080), (2160, 3840), (8192, 8192), (6720, 2880)] {
+            let (x, y) = Playback::output_size((w, h), true).unwrap();
+            assert!(x.max(y) <= 400 && (x | y) & 1 == 0);
+            let (x, y) = Playback::output_size((w, h), false).unwrap();
+            assert!(x * y * 4 * 2 <= 96 * 1024 * 1024);
+        }
+        assert!(Playback::output_size((1919, 1080), false).is_err());
+        assert!(Playback::output_size((0, 0), true).is_err());
+        let mut nv = vec![16; 4 * 4];
+        nv[0] = 235;
+        nv.extend([128u8; 8]);
+        let pixels = resample(&nv, 4, 4, 2, 2);
+        assert_eq!(pixels.len(), 16);
+        assert_eq!(&pixels[..4], &[255; 4]);
+        assert_eq!(&pixels[4..8], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn native_surface_seek_cache_cancel_and_pinned_pair() {
+        extern "C" {
+            fn pb_test_attach(device: P) -> i32;
+            fn pb_test_expect(lane: i32, id: i64);
+            fn pb_test_pin(lane: i32, at: i64, thumb: i32) -> P;
+            fn pb_test_clear();
+        }
+        struct Detach;
+        impl Drop for Detach {
+            fn drop(&mut self) {
+                unsafe {
+                    pb_test_attach(null_mut());
+                }
+            }
+        }
+        let device = Device::open(true).unwrap();
+        assert_eq!(unsafe { pb_test_attach(device.dev) }, 1);
+        let _guard = Detach;
+        let mut playback = Playback::new().unwrap();
+        let mut a = Archive::open(std::path::Path::new(":memory:")).unwrap();
+        let app = a.label("Synthetic".into(), String::new).unwrap();
+        for (m, t, payload) in [(0, 1, idr(36)), (0, 2001, patch(195)), (1, 1, idr(126))] {
+            let s = Sample {
+                m,
+                t,
+                until: t + 2000,
+                app,
+                size: (128, 96),
+                hevc: false,
+            };
+            a.store(&s, 1, None, &payload).unwrap();
+        }
+        let left = a.clip(0, 2001).unwrap();
+        let right = a.clip(1, 1).unwrap();
+        if let Err(err) = playback.ensure_decoder(&left) {
+            if unsafe { IsOS(29) } != 0
+                && (err.contains("0xC00D5212") || err.contains("0x80040154"))
+            {
+                eprintln!("::warning::System AVC decoder unavailable on Server: {err}");
+                return;
+            }
+            panic!("{err}");
+        }
+        unsafe {
+            pb_test_expect(0, 30);
+            pb_test_expect(1, 40);
+        }
+        assert!(playback
+            .frame(&a, 0, &left, false, 29, Instant::now())
+            .is_err());
+        assert_eq!(replay_stats().cancelled, 1);
+        assert_eq!(replay_stats().bytes, 0);
+        // Cancel an already submitted IDR before the following P frame. The
+        // next successful seek must restart from the keyframe, even in this MFT.
+        assert_eq!(
+            unsafe { pb_begin(playback.sink.0, 0, 2001, 30, 0, 128, 96, 128, 96) },
+            1
+        );
+        let dec = playback.decoder.as_ref().unwrap().handle.0;
+        let mut error = [0; 1024];
+        let packet = idr(36);
+        assert_eq!(
+            unsafe {
+                dec_frame(
+                    dec,
+                    packet.as_ptr(),
+                    packet.len() as _,
+                    null_mut(),
+                    error.as_mut_ptr(),
+                    1024,
+                )
+            },
+            1
+        );
+        unsafe {
+            pb_test_expect(0, 31);
+        }
+        assert_eq!(unsafe { pb_valid(playback.sink.0) }, 0);
+        assert_eq!(unsafe { dec_cancel(dec) }, 1);
+        unsafe {
+            pb_cancel(playback.sink.0);
+        }
+        let show = |p: &mut Playback, lane, c: &Clip, thumb, id| {
+            p.frame(&a, lane, c, thumb, id, Instant::now()).unwrap()
+        };
+        assert!(show(&mut playback, 0, &left, false, 31).is_some());
+        assert!(show(&mut playback, 1, &right, false, 40).is_some());
+        assert!(show(&mut playback, 0, &left, false, 31).is_none());
+        assert!(show(&mut playback, 0, &left, true, 90).is_some());
+        let pin = |lane, t| {
+            let tex = unsafe { pb_test_pin(lane, t, 0) };
+            assert!(!tex.is_null());
+            Texture(Handle(tex, texture_free))
+        };
+        let l = pin(0, 2001);
+        let r = pin(1, 1);
+        let stats = replay_stats();
+        assert_eq!(stats.direct + stats.staged, 3);
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.bytes, 3 * 128 * 96 * 4);
+        assert_eq!(stats.cancelled, 2);
+        unsafe {
+            pb_test_clear();
+        }
+        assert_eq!(replay_stats().bytes, 0);
+        assert!(unsafe { pb_test_pin(0, 2001, 0) }.is_null());
+        let left = l.pixels((128, 96)).unwrap();
+        let right = r.pixels((128, 96)).unwrap();
+        assert!(left[0] > 180 && left[4 * 18] < 45);
+        assert!((100..=150).contains(&right[0]));
+        eprintln!("Verified H.264 archive → BGRA → pinned dual surfaces, mid-GOP cancellation, stale suppression and eviction.");
+    }
+
     #[test]
     fn windows_seek_from_encrypted_packet_group() {
         let device = Device::open(true).unwrap();

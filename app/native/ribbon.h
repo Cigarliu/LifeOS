@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <vector>
 
-// The same lightweight artwork runs before WebView2 exists. No desktop read,
+// The same lightweight artwork runs before device initialization. No desktop read,
 // bundled media, or persistent timer. Only the band around the playhead moves.
 namespace intro {
 using Pixel=std::uint32_t;

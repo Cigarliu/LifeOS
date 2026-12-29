@@ -1,31 +1,98 @@
-// Native resident process. Only construct WebView2 while the rewind surface is visible.
+// Single native shell; GPU resources are scoped to one foreground session.
 #include <windows.h>
+#include <windowsx.h>
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <wtsapi32.h>
 #include <roapi.h>
 #include <wrl.h>
-#include "WebView2.h"
-#include "intro.h"
-#include "shortcuts.h"
+#include <d3d11.h>
+#include <dxgi1_4.h>
+#include <dcomp.h>
+#include <initguid.h>
+#include <d2d1_1.h>
+#include <d2d1effects.h>
+#include <dwrite.h>
+#include <wincodec.h>
+#include <wincrypt.h>
+#include <imm.h>
+#include <compressapi.h>
+#include <chrono>
+#include <cstdio>
 #include <string>
 #include <memory>
+#include <deque>
+#include <array>
 #include <vector>
-#include <cstdio>
+#include <map>
+#include <set>
+#include <tuple>
+#include <algorithm>
+#include <utility>
+#include <functional>
+#include <cmath>
+#include <cwctype>
+#include <ctime>
+#include <stdexcept>
+#include <sstream>
+#include <fstream>
+#include <iomanip>
+#include <filesystem>
+#include <psapi.h>
+#include "intro.h"
+#include "shortcuts.h"
 #include "tray_menu.h"
-using namespace Microsoft::WRL;
+#include "playback.h"
+#include "telemetry.h"
+#undef DrawText
+using Microsoft::WRL::ComPtr;
+using std::string;
+using std::wstring;
+using std::vector;
+using Bytes=vector<BYTE>;
 using Complete=void(*)(unsigned,int);
 using Picked=void(*)(const wchar_t*,size_t);
 bool choose_history(HWND,Picked);
 extern "C" void border_dialog(unsigned request,Complete complete) noexcept;
+#include "view.h"
 namespace {
+namespace fs=std::filesystem;
+using Clock=std::chrono::steady_clock;
+const auto epoch=Clock::now();
+double ms(){return std::chrono::duration<double,std::milli>(Clock::now()-epoch).count();}
+void ensure(bool value,const string& why){if(!value)throw std::runtime_error(why);}
+void checkHr(HRESULT value,const char* label,int n){
+    if(FAILED(value)){char s[450];sprintf_s(s,"L%d %.340s 0x%08lx",n,label,(unsigned long)value);throw std::runtime_error(s);}
+}
+#define OK(x) checkHr((x),#x,__LINE__)
+wstring wide(const string& s){
+    int n=MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),nullptr,0);
+    wstring w(n,0);if(n)MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),w.data(),n);
+    return w;
+}
+string utf(const wstring& w){
+    int n=WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),nullptr,0,nullptr,nullptr);
+    string s(n,0);if(n)WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),s.data(),n,nullptr,nullptr);
+    return s;
+}
+#include "layout.inc"
+const string& nativeStyle(){
+    static const auto commands=[]{
+        if(styleLen==sizeof layoutBytes)return string(reinterpret_cast<const char*>(layoutBytes),styleLen);
+        string text(styleLen,0);
+        DECOMPRESSOR_HANDLE h{};SIZE_T n=0;
+        ensure(CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF,nullptr,&h),"layout codec");
+        BOOL ok=Decompress(h,const_cast<BYTE*>(layoutBytes),sizeof layoutBytes,text.data(),text.size(),&n);
+        CloseDecompressor(h);ensure(ok&&n==styleLen,"layout length");return text;
+    }();
+    return commands;
+}
+constexpr int W=1440,H=900;
 constexpr UINT TRAY=WM_APP+1, SEND=WM_APP+2, TOGGLE=WM_APP+3, STATUS=WM_APP+4, SHOW=WM_APP+5;
 const wchar_t cls[]=L"LifeOS.Rewind.4";
 HWND host{};
-ComPtr<ICoreWebView2Controller> controller;
-ComPtr<ICoreWebView2> view;
 NOTIFYICONDATAW icon{sizeof(icon)};
-std::wstring html,profile,testDir;
+wstring testDir;
 void (*receive)(const char*);
 Complete consent{};
 Picked selected{};
@@ -33,36 +100,35 @@ bool welcoming=false,wantSettings=false,dialogOpen=false,entered=false;
 constexpr UINT PICK=WM_APP+9, FIRST=WM_APP+11, WATCHDOG=83;
 bool open=false,paused=false,locked=false,failed=false,authorizing=false;
 int generation=0,lab=0;
-constexpr UINT WEBFAIL=WM_APP+12, CLOSEPAGE=WM_APP+13, KEYWAIT=84;
+constexpr UINT CLOSEPAGE=WM_APP+13, KEYWAIT=84;
 shortcuts::Bindings bindings;
 shortcuts::Gate gate;
 int listening=-1;
+ComPtr<ID3D11Device> gpu;
+int rebuilds=0;
+string panel;
+double reveal=-1000;
+bool isolated=false;
+#include "model.h"
+#include "presenter.h"
+#include "paint.h"
+#include "input.h"
+void dispatch(const string& text){
+    OwnedMessage p(view_parse(text.c_str()),view_drop);
+    model.update(Json{p.get()});
+}
 void endListen(){listening=-1;KillTimer(host,KEYWAIT);}
 void keyState(int result=-1){
-    if(!view||(!testDir.empty()&&testDir!=L"bridge"))return;
-    wchar_t data[256]{};
-    swprintf_s(data,L"{\"type\":\"keys\",\"values\":[%lu,%lu],\"active\":[%d,%d],\"result\":%d,\"ignored\":%u}",
+    if(!open||welcoming)return;
+    char data[256]{};
+    sprintf_s(data,"{\"type\":\"keys\",\"values\":[%lu,%lu],\"active\":[%d,%d],\"result\":%d,\"ignored\":%u}",
         bindings.key[0],bindings.key[1],int(bindings.id[0]!=0),int(bindings.id[1]!=0),result,gate.ignored);
-    view->PostWebMessageAsJson(data);
+    dispatch(data);
 }
 std::wstring labTip(){
     return bindings.id[0]?L"按 "+bindings.text(0)+L" 可中止。":L"打开托盘菜单可中止。";
 }
 UINT taskbar=0;
-std::wstring wide(const char* s){
-    int n=MultiByteToWideChar(CP_UTF8,0,s,-1,nullptr,0);
-    std::wstring w(n,L'\0');
-    if(n)MultiByteToWideChar(CP_UTF8,0,s,-1,w.data(),n);
-    if(n)w.pop_back();
-    return w;
-}
-void invoke(const wchar_t* s){
-    int n=WideCharToMultiByte(CP_UTF8,0,s,-1,nullptr,0,nullptr,nullptr);
-    if(n<=0||n>262144)return;
-    std::string u(n,0);
-    WideCharToMultiByte(CP_UTF8,0,s,-1,u.data(),n,nullptr,nullptr);
-    receive(u.c_str());
-}
 HICON glyph(bool idle) {
     DWORD rgba[32*32]{};
     for(int y=4;y<28;y++) for(int x=1;x<31;x++)
@@ -118,211 +184,142 @@ bool keyCommand(const wchar_t* p){
     }
     return false;
 }
-void bounds(){
-    RECT r{};GetClientRect(host,&r);if(controller)controller->put_Bounds(r);
+void send(const string& cmd){
+    if(isolated||!open||locked)return;
+    if(welcoming){
+        if(cmd=="close")PostMessageW(host,FIRST,generation,0);
+        else if(entered&&(cmd=="startDDA"||cmd=="startWGC"))PostMessageW(host,FIRST,generation,cmd=="startDDA"?3:2);
+        return;
+    }
+    if(cmd=="close"){PostMessageW(host,CLOSEPAGE,generation,0);return;}
+    if(cmd=="quit"){PostQuitMessage(0);return;}
+    if(cmd=="chooseFolder"){
+        if(selected&&testDir.empty()&&entered)PostMessageW(host,PICK,generation,0);
+        return;
+    }
+    if(cmd.starts_with("key")){keyCommand(wide(cmd).c_str());return;}
+    if(cmd.empty()||cmd[0]!='{')return;
+    if(cmd.starts_with("{\"cmd\":\"erase\"")||cmd.starts_with("{\"cmd\":\"retention\"")||cmd.starts_with("{\"cmd\":\"moveApproved\"")){
+        forgetFrames();model.timelineReady=false;
+    }
+    receive(cmd.c_str());
 }
+void releaseGraphics(){
+    telemetry::stop();
+    forgetFrames();playback::detach();
+    surface.close();gpu.Reset();
+}
+void openGraphics(){
+    auto make=[](D3D_DRIVER_TYPE type,UINT flags){
+        return D3D11CreateDevice(nullptr,type,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT|flags,
+            nullptr,0,D3D11_SDK_VERSION,&gpu,nullptr,nullptr);
+    };
+    if(FAILED(make(D3D_DRIVER_TYPE_HARDWARE,D3D11_CREATE_DEVICE_VIDEO_SUPPORT))&&
+       FAILED(make(D3D_DRIVER_TYPE_HARDWARE,0)))OK(make(D3D_DRIVER_TYPE_WARP,0));
+    ensure(playback::attach(gpu.Get()),"multithreaded graphics device");
+    surface.open(host,gpu.Get());
+}
+void resetMonitor();
 void dismiss(int choice=0){
     if(!open)return;
     const bool initial=welcoming;
     welcoming=false;open=false;entered=false;++generation;
     endListen();gate.settle(GetTickCount64());
     KillTimer(host,WATCHDOG);
+    if(GetCapture()==host)ReleaseCapture();
     intro::finish();wantSettings=false;
     ShowWindow(host,SW_HIDE);
-    if(controller)controller->Close();
-    view.Reset(); controller.Reset();
-    gate.settle(GetTickCount64());
+    releaseGraphics();resetMonitor();model=Model{};dirty=false;panel.clear();
     if(initial){
         if(consent)consent(0,locked?0:choice);
         if(testDir==L"welcome")PostQuitMessage(0);
     }else if(testDir.empty())receive("{\"cmd\":\"hide\"}");
     tray();
 }
-void failed_at(int line,HRESULT hr=E_FAIL){
-    if(!testDir.empty())fprintf(stderr,"WebView2 startup failure at %d, 0x%08lx\n",line,(unsigned long)hr);
+void fault(const char* error){
+    fprintf(stderr,"LifeOS native error: %s\n",error);
     dismiss();
-    if(!testDir.empty()){PostQuitMessage(2);return;}
-    tray(false,L"界面无法启动，请检查 Microsoft Edge WebView2 Runtime。");
-}
-void snapshot(const std::wstring& name){
-    if(testDir.empty()||!view)return;
-    if(name==L"done"){
-        if(!entered||intro::cover||intro::art||!intro::painted){fprintf(stderr,"Entry lifecycle failure\n");PostQuitMessage(10);}
-        else PostQuitMessage(0);
-        return;
-    }
-    if(name!=L"single"&&name!=L"dual"&&name!=L"search"&&name!=L"settings"&&name!=L"gap"&&name!=L"compare"&&name!=L"picker"&&name!=L"calendar"&&name!=L"welcome"&&name!=L"report"){fwprintf(stderr,L"UI test: %.140ls\n",name.c_str());PostQuitMessage(3);return;}
-    BOOL vis=FALSE;controller->get_IsVisible(&vis);
-    fwprintf(stderr,L"QA capture %.10ls, controller visible %d\n",name.c_str(),vis);
-    ComPtr<IStream> out;
-    auto path=testDir+L"\\"+name+L".png";
-    if(FAILED(CreateStreamOnHGlobal(nullptr,TRUE,&out))){
-        PostQuitMessage(4);return;
-    }
-    if(FAILED(view->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,out.Get(),
-        Callback<ICoreWebView2CapturePreviewCompletedHandler>([out,path](HRESULT hr)->HRESULT{
-            STATSTG st{}; HGLOBAL handle=nullptr;
-            if(FAILED(hr)||FAILED(out->Stat(&st,STATFLAG_NONAME))||st.cbSize.QuadPart<16384||
-               FAILED(GetHGlobalFromStream(out.Get(),&handle))){
-                fprintf(stderr,"Preview error 0x%08lx, bytes %lu\n",hr,st.cbSize.LowPart);
-                PostQuitMessage(5);return S_OK;
-            }
-            auto png=GlobalLock(handle);
-            HANDLE f=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
-            DWORD n=0;
-            bool saved=png&&f!=INVALID_HANDLE_VALUE&&WriteFile(f,png,st.cbSize.LowPart,&n,nullptr)&&n==st.cbSize.LowPart;
-            if(f!=INVALID_HANDLE_VALUE)CloseHandle(f);
-            GlobalUnlock(handle);
-            if(!saved)PostQuitMessage(5);
-            else if(view)view->PostWebMessageAsJson(L"{\"type\":\"saved\"}");
-            return S_OK;
-        }).Get())))PostQuitMessage(6);
+    if(!testDir.empty())PostQuitMessage(2);
+    else tray(false,L"回溯界面已安全收回。请再次呼出，或检查图形设备。");
 }
 void present(){
-    if(entered||!open||!controller||!view)return;
-    entered=true;KillTimer(host,WATCHDOG);
-    gate.settle(GetTickCount64());
+    entered=true;KillTimer(host,WATCHDOG);gate.settle(GetTickCount64());
     keyState();
-    intro::enter();
-    controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-    wchar_t info[192]{};
-    swprintf_s(info,L"{\"type\":\"enter\",\"feedback\":%u,\"ready\":%u,\"settings\":%d}",intro::feedback,intro::ready,int(wantSettings));
-    view->PostWebMessageAsJson(info);
+    intro::enter();SetFocus(host);
+    if(!welcoming)dispatch("{\"type\":\"enter\",\"feedback\":"+std::to_string(intro::feedback)+",\"ready\":"+std::to_string(intro::ready)+",\"settings\":"+std::to_string(int(wantSettings))+"}");
     wantSettings=false;
-    if(!testDir.empty())fprintf(stderr,"QA entry native paint=%ums, ready=%ums, painted=%d\n",intro::feedback,intro::ready,int(intro::painted));
-}
-void attach(ICoreWebView2Controller* c){
-    controller=c;
-    ComPtr<ICoreWebView2Controller2> c2;
-    if(SUCCEEDED(controller.As(&c2)))c2->put_DefaultBackgroundColor({255,212,227,250});
-    if(FAILED(c->get_CoreWebView2(&view))||!view){failed_at(__LINE__);return;}
-    bounds();
-    c->put_ZoomFactor(1.0);
-    c->put_IsVisible(TRUE);
-    ComPtr<ICoreWebView2Settings> settings;
-    view->get_Settings(&settings);
-    settings->put_AreDevToolsEnabled(FALSE);
-    settings->put_AreDefaultContextMenusEnabled(FALSE);
-    settings->put_IsStatusBarEnabled(FALSE);
-    settings->put_IsZoomControlEnabled(FALSE);
-    settings->put_AreDefaultScriptDialogsEnabled(FALSE);
-    ComPtr<ICoreWebView2Settings3> s3;
-    if(SUCCEEDED(settings.As(&s3)))s3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
-    ComPtr<ICoreWebView2Controller4> c4;
-    if(SUCCEEDED(controller.As(&c4)))c4->put_AllowExternalDrop(FALSE);
-    EventRegistrationToken token{};
-    view->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
-        [initial=std::make_shared<bool>(true)](auto*,ICoreWebView2NavigationStartingEventArgs* a)->HRESULT{
-            LPWSTR uri=nullptr;a->get_Uri(&uri);
-            // NavigateToString may surface the in-memory document as a data URL.
-            // The controller is private and navigation is enabled exactly once.
-            const bool page=*initial&&uri&&(!wcscmp(uri,L"about:blank")||
-                !wcsncmp(uri,L"data:text/html",14));
-            *initial=false;
-            if(!page)a->put_Cancel(TRUE);
-            CoTaskMemFree(uri);return S_OK;}).Get(),&token);
-    view->add_ProcessFailed(Callback<ICoreWebView2ProcessFailedEventHandler>(
-        [gen=generation](ICoreWebView2* sender,ICoreWebView2ProcessFailedEventArgs* a)->HRESULT{
-            COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
-            if(view.Get()==sender&&SUCCEEDED(a->get_ProcessFailedKind(&kind))&&
-               (kind==COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED||
-                kind==COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED||
-                kind==COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE))
-                PostMessageW(host,WEBFAIL,gen,0);
-            return S_OK;
-        }).Get(),&token);
-    view->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
-        [](auto*,ICoreWebView2NewWindowRequestedEventArgs* a)->HRESULT{a->put_Handled(TRUE);return S_OK;}).Get(),&token);
-    view->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(
-        [](ICoreWebView2* sender,ICoreWebView2WebMessageReceivedEventArgs* a)->HRESULT{
-            if(sender!=view.Get())return S_OK;
-            LPWSTR p=nullptr;
-            if(SUCCEEDED(a->TryGetWebMessageAsString(&p))&&p){
-                if(!wcscmp(p,L"painted"))present();
-                // Do not expose any of the history/settings commands to the welcome screen.
-                // Dispose of WebView only after this callback has unwound.
-                else if(welcoming){
-                    if(!wcscmp(p,L"close"))PostMessageW(host,FIRST,generation,0);
-                    else if(entered&&!locked&&!wcscmp(p,L"startDDA"))PostMessageW(host,FIRST,generation,3);
-                    else if(entered&&!locked&&!wcscmp(p,L"startWGC"))PostMessageW(host,FIRST,generation,2);
-                }
-                else if(keyCommand(p)){}
-                else if(!wcscmp(p,L"chooseFolder")){
-                    if(selected&&testDir.empty()&&entered)PostMessageW(host,PICK,generation,0);
-                }
-                else if(!testDir.empty()&&!(testDir==L"bridge"&&p[0]==L'{')) {
-                    std::wstring name(p);
-                    if(name.starts_with(L"log ")){fwprintf(stderr,L"%.160ls\n",p);}
-                    else {
-                       auto item=std::make_unique<std::wstring>(name);
-                       if(PostMessageW(host,WM_APP+6,0,(LPARAM)item.get()))item.release();
-                    }
-                }
-                else if(!wcscmp(p,L"close"))PostMessageW(host,CLOSEPAGE,generation,0);
-                else invoke(p);
-            }
-            CoTaskMemFree(p);return S_OK;}).Get(),&token);
-    view->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
-        [](ICoreWebView2* sender,ICoreWebView2NavigationCompletedEventArgs* args)->HRESULT{
-            BOOL success=FALSE;args->get_IsSuccess(&success);
-            if(sender==view.Get()&&open){
-                if(!success&&entered)return S_OK;
-                if(!success){COREWEBVIEW2_WEB_ERROR_STATUS status{};args->get_WebErrorStatus(&status);failed_at(__LINE__,HRESULT(status));return S_OK;}
-
-                controller->put_IsVisible(TRUE);
-                bounds();
-                if(!testDir.empty())fprintf(stderr,"QA navigation complete, visible=%d\n",IsWindowVisible(host));
-
-            }
-            return S_OK;}).Get(),&token);
-    intro::behind();
-    std::wstring start;
-    if(welcoming){
-        const auto pos=html.find(L"<html ");
-        if(pos==std::wstring::npos){failed_at(__LINE__);return;}
-        start=html;start.insert(pos+5,L" data-welcome");
-    }
-    if(FAILED(view->NavigateToString(welcoming?start.c_str():html.c_str())))failed_at(__LINE__);
+    if(!testDir.empty())fprintf(stderr,"Entry %u ms, ready %u ms\n",intro::feedback,intro::ready);
 }
 void launch(){
     if(locked||open||dialogOpen)return;
     auto at=GetTickCount64();entered=false;
-    open=true;gate.start();int gen=++generation;
-    if(testDir.empty()&&!welcoming){
-        char cmd[80]{};
-        sprintf_s(cmd,"{\"cmd\":\"show\",\"page\":%d}",gen);
-        receive(cmd);
-    }
+    open=true;gate.start();int gen=++generation;rebuilds=0;reveal=-1000;
+    model=Model{};
+    if(!welcoming){
+        send("{\"cmd\":\"show\",\"page\":"+std::to_string(gen)+"}");
+        send("{\"cmd\":\"ready\"}");
+    }else model.sheet="welcome";
     POINT pt{};GetCursorPos(&pt);
     MONITORINFO mi{sizeof(mi)};
     GetMonitorInfoW(MonitorFromPoint(pt,MONITOR_DEFAULTTOPRIMARY),&mi);
     RECT r=mi.rcMonitor;
-    if(!testDir.empty())r={0,0,1440,900};
+    if(!testDir.empty()&&testDir!=L"measure")r={0,0,W,H};
     SetWindowPos(host,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE);
     intro::begin(host,r,at);
-    if(!testDir.empty()||!welcoming)tray();
-    if(!SetTimer(host,WATCHDOG,8000,nullptr)){failed_at(__LINE__);return;}
-    HRESULT launchHr=CreateCoreWebView2EnvironmentWithOptions(nullptr,profile.c_str(),nullptr,
-        Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-        [gen](HRESULT hr,ICoreWebView2Environment* env)->HRESULT{
-            if(!open||generation!=gen)return S_OK;
-            if(FAILED(hr)||!env){failed_at(__LINE__,hr);return S_OK;}
-            auto cb=Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                [gen](HRESULT hr,ICoreWebView2Controller* c)->HRESULT{
-                    if(!open||generation!=gen){if(c)c->Close();return S_OK;}
-                    if(FAILED(hr)||!c)failed_at(__LINE__,hr);else attach(c);
-                    return S_OK;
-                });
-            ComPtr<ICoreWebView2Environment10> e;
-            ComPtr<ICoreWebView2ControllerOptions> opts;
-            if(SUCCEEDED(env->QueryInterface(IID_PPV_ARGS(&e)))&&SUCCEEDED(e->CreateCoreWebView2ControllerOptions(&opts))){
-                opts->put_IsInPrivateModeEnabled(TRUE);
-                hr=e->CreateCoreWebView2ControllerWithOptions(host,opts.Get(),cb.Get());
-            }else hr=env->CreateCoreWebView2Controller(host,cb.Get());
-            if(FAILED(hr))failed_at(__LINE__,hr);
-            return S_OK;
-        }).Get());
-    if(FAILED(launchHr))failed_at(__LINE__,launchHr);
+    if(testDir.empty())tray();
+    ensure(SetTimer(host,WATCHDOG,8000,nullptr)!=0,"open watchdog");
+    openGraphics();intro::behind();repaint();
+}
+static bool instrument=false;
+static double lastStats=-10000;
+static wstring baseDiagnostics;
+void resetMonitor(){instrument=false;baseDiagnostics.clear();}
+static void diagnostics(){
+    if(model.sheet!="diag"){
+        if(instrument){telemetry::stop();instrument=false;model.diagnostics=baseDiagnostics;}
+        return;
+    }
+    if(!instrument){
+        telemetry::start();instrument=true;lastStats=-10000;
+        baseDiagnostics=model.diagnostics;
+    }
+    if(ms()-lastStats<1000)return;
+    lastStats=ms();
+    const auto v=telemetry::poll();
+    auto val=[](double d){return d<0?L"缺测":std::to_wstring(int(d+.5));};
+    auto stats=playback::stats();
+    auto label=stats.warps?L"软件 WARP":L"硬件 D3D11";
+    model.diagnostics=baseDiagnostics+L"\n原生回溯    "+label+L" · Direct2D / DirectWrite / DComp\n"+
+        wide(decoder)+L"\n独立 / 共享显存 (MiB)    "+val(v.dedicated)+L" / "+val(v.shared)+
+        L"\n解码 / 视频处理 / 3D / 拷贝 (%)    "+val(v.decode)+L" / "+val(v.processing)+L" / "+val(v.gpu3d)+L" / "+val(v.copy)+
+        L"\nPDH 状态    "+std::to_wstring(v.status)+L" · 取消过期请求 "+std::to_wstring(stats.cancelled);
+    repaint();
+}
+double lastDraw=-1000;
+bool animate(){return open&&entered&&(model.playing||ms()-reveal<145);}
+void render(){
+    if(!open||!gpu||dialogOpen)return;
+    if(!welcoming&&!model.timelineReady)return;
+    diagnostics();
+    if(model.moving()&&model.tick())repaint();
+    if(!dirty&&ms()-reveal>=145)return;
+    dirty=false;
+    scheduleFrames();
+    if(!entered&&!complete())return;
+    if(panel!=model.panel()){
+        panel=model.panel();surface.hover.clear();
+        reveal=entered&&intro::motion&&panel!="-"?ms():-1000;
+    }
+    float t=std::clamp(float((ms()-reveal)/145.),0.f,1.f);
+    try{
+        surface.native(1-(1-t)*(1-t)*(1-t));
+    }catch(const std::exception& e){
+        if(++rebuilds>1)throw;
+        fprintf(stderr,"Recreate composition device: %s\n",e.what());
+        releaseGraphics();instrument=false;openGraphics();repaint();return;
+    }
+    lastDraw=ms();
+    if(!entered)present();
 }
 void pause(){receive("{\"cmd\":\"pause\"}");}
 void menu(){
@@ -332,15 +329,25 @@ void menu(){
     const int choice=flyout::show(host,paused,welcoming,status,toggleKey.c_str(),pauseKey.c_str());
     if(welcoming){if(choice==2)dismiss();if(choice==3)PostQuitMessage(0);return;}
     if(choice==4){
-        if(open&&entered&&view)view->PostWebMessageAsJson(L"{\"type\":\"settings\"}");
+        if(open&&entered)dispatch("{\"type\":\"settings\"}");
         else {wantSettings=true;launch();}
     }
     if(choice==1)launch();if(choice==2)pause();if(choice==3)PostQuitMessage(0);
 }
-LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
+LRESULT handle(HWND w,UINT msg,WPARAM a,LPARAM b){
+    if(open&&entered&&!locked&&!dialogOpen&&input(w,msg,a,b))return 0;
     if(taskbar&&msg==taskbar){tray(true);return 0;}
     switch(msg){
-    case WM_SIZE: bounds();return 0;
+    case WM_ERASEBKGND:return TRUE;
+    case WM_SIZE: if(open&&gpu&&a!=SIZE_MINIMIZED&&LOWORD(b)>0&&HIWORD(b)>0){
+        if(surface.width!=LOWORD(b)||surface.height!=HIWORD(b)){surface.open(host,gpu.Get());repaint();}
+    }return 0;
+    case WM_DPICHANGED: if(open&&entered){
+        MONITORINFO mi{sizeof(mi)};
+        if(GetMonitorInfoW(MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST),&mi)){
+            auto r=mi.rcMonitor;SetWindowPos(w,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
+        }
+    }return 0;
     case WM_MEASUREITEM: if(flyout::measure(reinterpret_cast<MEASUREITEMSTRUCT*>(b)))return TRUE;break;
     case WM_DRAWITEM: if(flyout::draw(reinterpret_cast<DRAWITEMSTRUCT*>(b)))return TRUE;break;
     case FIRST:
@@ -349,8 +356,7 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
     case PICK:
         if(!dialogOpen&&!welcoming&&selected&&open&&!locked&&int(a)==generation){
             dialogOpen=true;
-            if(!choose_history(host,selected)&&view)
-                view->PostWebMessageAsJson(L"{\"message\":\"无法打开系统目录选择器，请重试。\"}");
+            if(!choose_history(host,selected)&&open)dispatch("{\"message\":\"无法打开系统目录选择器，请重试。\"}");
             dialogOpen=false;
         }
         return 0;
@@ -390,19 +396,9 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
                    a==3?L"未取得无黄边权限，将保留黄边。请查看硬件诊断。":nullptr);
         return 0;
     }
-    case WM_APP+6:{
-        std::unique_ptr<std::wstring> name(reinterpret_cast<std::wstring*>(b));
-        snapshot(*name);return 0;
-    }
     case WM_CLOSE: dismiss();return 0;
     case WM_KEYDOWN: if(a==VK_ESCAPE)dismiss();return 0;
     case CLOSEPAGE: if(open&&int(a)==generation)dismiss();return 0;
-    case WEBFAIL:
-        if(open&&int(a)==generation){
-            dismiss();tray(false,L"回溯界面无响应，已关闭。请重新呼出。");
-            if(!testDir.empty())PostQuitMessage(11);
-        }
-        return 0;
     case WM_HOTKEY: case TOGGLE:{
         const int action=msg==TOGGLE?0:bindings.lookup(a,b);
         if(action<0||locked||dialogOpen)return 0;
@@ -428,8 +424,16 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
         bool notify=!failed&&b;paused=a!=0;failed=b!=0;
         tray(false,notify?L"采集未就绪。请打开回溯，查看右上角的硬件诊断。":nullptr);return 0;}
     case SEND:{
-        std::unique_ptr<std::wstring> p(reinterpret_cast<std::wstring*>(b));
-        if(open&&!welcoming&&view&&(!a||a==WPARAM(generation)))view->PostWebMessageAsJson(p->c_str());return 0;}
+        OwnedMessage p(reinterpret_cast<void*>(b),view_drop);
+        if(!open||welcoming||locked||(a&&a!=WPARAM(generation)))return 0;
+        Json j{p.get()};
+        if(j["type"].str()=="frame")acceptFrame(j);
+        else {
+            if(j["type"].str()=="timeline"&&instrument){instrument=false;telemetry::stop();}
+            model.update(j);
+            if(entered&&!model.timelineReady&&!j["message"].str().empty())send("{\"cmd\":\"ready\"}");
+        }
+        return 0;}
     case WM_TIMER:
         if(a==intro::tick)intro::update();
         else if(a==KEYWAIT){if(listening>=0){endListen();keyState(5);}}
@@ -439,11 +443,20 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
                 if(!testDir.empty())PostQuitMessage(12);
             }
         }
-        else if(!testDir.empty())PostQuitMessage(9);
+        else if(a==1&&!testDir.empty())PostQuitMessage(9);
         return 0;
     }
     return DefWindowProcW(w,msg,a,b);
 }
+LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
+    try{return handle(w,msg,a,b);}
+    catch(const std::exception& e){fault(e.what());return 0;}
+}
+#ifdef LIFEOS_ACCEPTANCE
+#include "../qa/gestures.h"
+#include "../qa/desktop.h"
+#endif
+
 }
 extern "C" int request_border(unsigned serial,int ask){
     return consent&&testDir.empty()&&PostMessageW(host,WM_APP+7,serial,ask);
@@ -458,8 +471,8 @@ extern "C" int view_report(const wchar_t* path){
 extern "C" void border_notice(int code){
     if(testDir.empty())PostMessageW(host,WM_APP+8,code,0);
 }
-extern "C" void post_json(const char* json, unsigned page){
-    auto p=std::make_unique<std::wstring>(wide(json));
+extern "C" void post_json(void* json, unsigned page){
+    OwnedMessage p(json,view_drop);
     if(PostMessageW(host,SEND,page,(LPARAM)p.get()))p.release();
 }
 extern "C" void update_tray(int stopped,int error){PostMessageW(host,STATUS,stopped,error);}
@@ -472,21 +485,21 @@ extern "C" void copy_text(const char* text){
     if(OpenClipboard(host)){EmptyClipboard();if(SetClipboardData(CF_UNICODETEXT,h))h=nullptr;CloseClipboard();}
     if(h)GlobalFree(h);
 }
-extern "C" int shell(const char* page,const wchar_t* folder,const wchar_t* qa,void(*cb)(const char*),Complete report,Picked pick){
+extern "C" int shell(const wchar_t* qa,void(*cb)(const char*),Complete report,Picked pick){
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if(FAILED(RoInitialize(RO_INIT_SINGLETHREADED)))return 1;
-    html=wide(page);profile=folder;testDir=qa;receive=cb;consent=report;selected=pick;
-    // Set before creating the first browser environment, including old runtimes.
-    SetEnvironmentVariableW(L"WEBVIEW2_DEFAULT_BACKGROUND_COLOR",L"FFD4E3FA");
+    testDir=qa;receive=cb;consent=report;selected=pick;
     WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=proc;
     wc.lpszClassName=cls;wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
-    wc.hbrBackground=CreateSolidBrush(RGB(212,227,250));
+    wc.style=CS_DBLCLKS;
     RegisterClassW(&wc);
     host=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,cls,L"LifeOS",WS_POPUP,
         0,0,10,10,nullptr,nullptr,wc.hInstance,nullptr);
     if(!host)return 1;
     BOOL disable=TRUE;
     DwmSetWindowAttribute(host,DWMWA_TRANSITIONS_FORCEDISABLED,&disable,sizeof(disable));
+    MSG msg{};
+    try{
     if(testDir.empty()){
         taskbar=RegisterWindowMessageW(L"TaskbarCreated");
         WTSRegisterSessionNotification(host,NOTIFY_FOR_THIS_SESSION);
@@ -501,11 +514,37 @@ extern "C" int shell(const char* page,const wchar_t* folder,const wchar_t* qa,vo
         if(testDir==L"bridge")bindings.init(host,nullptr);
         welcoming=testDir==L"welcome";SetTimer(host,1,42000,nullptr);launch();
     }
-    MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
+    for(bool quit=false;!quit;){
+        for(int i=0;i<48&&PeekMessageW(&msg,nullptr,0,0,PM_REMOVE);i++){
+            if(msg.message==WM_QUIT){quit=true;break;}
+            TranslateMessage(&msg);DispatchMessageW(&msg);
+        }
+        if(quit)break;
+        if(animate()&&surface.pace){
+            auto wait=MsgWaitForMultipleObjectsEx(1,&surface.pace,90,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            if(wait==WAIT_OBJECT_0+1&&ms()-lastDraw<14)continue;
+        }
+        render();
+#ifdef LIFEOS_ACCEPTANCE
+        if(!testDir.empty())qaStep();
+#endif
+        if(open&&dirty&&(entered||model.timelineReady&&complete()))continue;
+        if(animate()&&surface.pace)continue;
+        DWORD delay=animate()?DWORD(std::max(1.,16.-(ms()-lastDraw))):
+                    open&&model.moving()?45:open&&instrument?1000:INFINITE;
+#ifdef LIFEOS_ACCEPTANCE
+        if(!testDir.empty())delay=std::min(delay,12UL);
+#endif
+        MsgWaitForMultipleObjectsEx(0,nullptr,delay,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+    }
+    }catch(const std::exception& e){fault(e.what());msg.wParam=2;}
     dismiss();if(testDir.empty()){Shell_NotifyIconW(NIM_DELETE,&icon);WTSUnRegisterSessionNotification(host);}
     bindings.stop();
     if(bindings.root)RegCloseKey(bindings.root);
-    DestroyWindow(host);RoUninitialize();return (int)msg.wParam;
+    int result=int(msg.wParam);
+    MSG pending{};
+    while(PeekMessageW(&pending,host,SEND,SEND,PM_REMOVE))if(pending.message==SEND)view_drop(reinterpret_cast<void*>(pending.lParam));
+    DestroyWindow(host);RoUninitialize();return result;
 }
 extern "C" int unique_instance(){
     HANDLE m=CreateMutexW(nullptr,FALSE,L"Local\\LifeOS.Rewind.4");

@@ -21,6 +21,8 @@ mod resident;
 #[cfg(any(windows, test))]
 mod storage;
 #[cfg(windows)]
+mod view;
+#[cfg(windows)]
 use resident::{cancelled, now};
 fn main() {
     let mut args = std::env::args_os().skip(1);

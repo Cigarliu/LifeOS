@@ -38,7 +38,7 @@ checksum = "b454d911ac55068f53495488d8ccd0646eaa540c033a28ee15b07838afafb01f"
 
 [[package]]
 name = "lifeos"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "base64",
  "cc",

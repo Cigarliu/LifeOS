@@ -1,0 +1,785 @@
+#pragma once
+#include <wincrypt.h>
+#include <tuple>
+
+// LifeOS native renderer. All geometry uses logical 1440 x 900 coordinates.
+// The canvas extends on either side on wide panels; the video retains its
+// actual aspect ratio. Pointer conversion is the inverse of the paint matrix.
+using Rect=D2D1_RECT_F;
+using Color=D2D1_COLOR_F;
+static Rect rect(float x,float y,float w,float h){return {x,y,x+w,y+h};}
+static Color color(unsigned v){return {float(v>>24)/255.f,float(v>>16&255)/255.f,float(v>>8&255)/255.f,float(v&255)/255.f};}
+struct Shape {
+ char kind='?';Rect r{};string id;wstring value;
+ float radius=0,stroke=0,font=0;int weight=0;unsigned fill=0,edge=0;
+ ComPtr<ID2D1PathGeometry> path;
+};
+struct Hit {Rect r;string id;};
+struct Surface {
+ ComPtr<IDCompositionDevice> comp;
+ ComPtr<IDCompositionTarget> target;
+ ComPtr<IDCompositionVisual> root;
+ ComPtr<IDXGISwapChain1> chain;
+ HANDLE pace=nullptr;
+ ComPtr<ID2D1Device> d2;
+ ComPtr<ID2D1DeviceContext> dc;
+ ComPtr<ID2D1Factory> factory;
+ ComPtr<IDWriteFactory> write;
+ ComPtr<ID2D1SolidColorBrush> pen;
+ ComPtr<ID3D11Texture2D> frame;
+ ComPtr<ID2D1Bitmap1> buffer,wash,warm;
+ std::map<string,vector<Shape>> style;
+ std::map<std::pair<int,int>,ComPtr<IDWriteTextFormat>> formats;
+ vector<Hit> hits;
+ string hover;
+ ComPtr<ID2D1Bitmap1> bitmap(ID3D11Texture2D* t,bool dst=false){
+   ComPtr<IDXGISurface> s;OK(t->QueryInterface(IID_PPV_ARGS(&s)));
+   auto p=D2D1::BitmapProperties1(dst?D2D1_BITMAP_OPTIONS_TARGET:D2D1_BITMAP_OPTIONS_NONE,
+     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_IGNORE));
+   ComPtr<ID2D1Bitmap1> v;OK(dc->CreateBitmapFromDxgiSurface(s.Get(),&p,&v));return v;
+ }
+ int width=0,height=0;
+ float scale=1,left=0,top=0,offsetY=0;
+ using Mat=D2D1::Matrix3x2F;
+ Mat base=Mat::Identity();
+ ComPtr<ID3D11Device> gpu;
+ ComPtr<ID3D11DeviceContext> ctx;
+ ComPtr<IWICImagingFactory> wic;
+ std::map<string,ComPtr<ID2D1Bitmap1>> badges;
+ using LayoutKey=std::tuple<wstring,int,int,int,int>;
+ std::map<LayoutKey,ComPtr<IDWriteTextLayout>> layouts;
+ D2D1_POINT_2F point(int px,int py) const{
+   return {left+px/scale,top+py/scale};
+ }
+ void close(){
+   if(pace)CloseHandle(pace);
+   if(dc)dc->SetTarget(nullptr);
+   if(target)target->SetRoot(nullptr);
+   if(comp)comp->Commit();
+   *this=Surface{};
+ }
+ ComPtr<ID3D11Texture2D> texture(UINT w,UINT h,bool staging=false){
+   D3D11_TEXTURE2D_DESC d{};
+   d.Width=w;d.Height=h;d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
+   d.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+   if(staging){d.Usage=D3D11_USAGE_STAGING;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;}
+   else d.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
+   ComPtr<ID3D11Texture2D> t;OK(gpu->CreateTexture2D(&d,nullptr,&t));return t;
+ }
+ void open(HWND window,ID3D11Device* device){
+   if(comp)close();
+   RECT bounds{};GetClientRect(window,&bounds);
+   width=bounds.right;height=bounds.bottom;
+   ensure(width>0&&height>0&&device,"Empty native surface");
+   scale=std::min(float(width)/W,float(height)/H);
+   float x=std::round((width-W*scale)*.5f),y=std::round((height-H*scale)*.5f);
+   left=-x/scale;top=-y/scale;
+   base=Mat::Scale(scale,scale)*Mat::Translation(x,y);
+   gpu=device;gpu->GetImmediateContext(&ctx);
+   ComPtr<IDXGIAdapter> adapter;
+   ComPtr<IDXGIDevice> dx;OK(gpu.As(&dx));OK(dx->GetAdapter(&adapter));
+   OK(DCompositionCreateDevice(dx.Get(),IID_PPV_ARGS(&comp)));
+   OK(comp->CreateTargetForHwnd(window,FALSE,&target));OK(comp->CreateVisual(&root));
+   ComPtr<IDXGIFactory2> f;OK(adapter->GetParent(IID_PPV_ARGS(&f)));
+   DXGI_SWAP_CHAIN_DESC1 desc{};
+   desc.Width=width;desc.Height=height;desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;desc.SampleDesc.Count=1;
+   desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;desc.BufferCount=2;
+   desc.Scaling=DXGI_SCALING_STRETCH;desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+   desc.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
+   desc.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+   if(FAILED(f->CreateSwapChainForComposition(gpu.Get(),&desc,nullptr,&chain))){
+     desc.Flags=0;
+     OK(f->CreateSwapChainForComposition(gpu.Get(),&desc,nullptr,&chain));
+   }else{
+     ComPtr<IDXGISwapChain2> sync;
+     if(SUCCEEDED(chain.As(&sync))&&SUCCEEDED(sync->SetMaximumFrameLatency(1)))
+       pace=sync->GetFrameLatencyWaitableObject();
+   }
+   OK(root->SetContent(chain.Get()));OK(target->SetRoot(root.Get()));OK(comp->Commit());
+   ComPtr<ID2D1Factory1> f2;
+   OK(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,__uuidof(ID2D1Factory1),nullptr,reinterpret_cast<void**>(f2.GetAddressOf())));
+   OK(f2->CreateDevice(dx.Get(),&d2));
+   OK(d2->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,&dc));
+   dc->GetFactory(&factory);dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+   OK(dc->CreateSolidColorBrush(D2D1::ColorF(0),&pen));
+   OK(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),reinterpret_cast<IUnknown**>(write.GetAddressOf())));
+   frame=texture(width,height);buffer=bitmap(frame.Get(),true);dc->SetTarget(buffer.Get());
+   wash=gradient(false);warm=gradient(true);
+   readStyles();
+ }
+ ComPtr<ID2D1Bitmap1> gradient(bool welcome){
+   // Procedural gradient, independent of pictures from the test scenes.
+   constexpr int w=240,h=150;
+   vector<UINT> bg(w*h);
+   for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+    float a=float(x)/w,b=float(y)/h;
+    using intro::mix;
+    auto radial=[&](float x0,float y0,float k){
+      return intro::ramp(1-std::hypot((a-x0)/std::max(x0,1-x0),(b-y0)/std::max(y0,1-y0))/k);
+    };
+    float t=.775f*a+.225f*b;
+    UINT p=t<.43f?mix(0xb1cef7,0xe3defc,t/.43f):mix(0xe3defc,0xffddd5,(t-.43f)/.52f);
+    p=mix(p,0xa4eaff,radial(.02f,.87f,.57f));
+    p=mix(p,0xded7fc,radial(1,.85f,.57f));
+    p=mix(p,t<.43f?mix(0x7898bd,0xb6aab8,t/.43f):mix(0xb6aab8,0x7f8ba1,(t-.43f)/.57f),.24f);
+    p=mix(p,0xffffff,std::max((.35f-b)*.41f,(b-.71f)*.75f));
+    p=mix(p,0xfff6ef,.44f*radial(.96f,.06f,.37f));p=mix(p,0xf7fcff,.69f*radial(.49f,.99f,.57f));
+    if(welcome){
+      t=.65f*a+.35f*b;
+      p=t<.51f?mix(0xb2cff7,0xe5e4fe,t/.51f):mix(0xe5e4fe,0xe2d9fc,(t-.51f)/.49f);
+      p=mix(p,0xffe1d5,radial(.93f,0,.55f));
+      p=mix(p,0x9ce8ff,.67f*radial(.12f,.86f,.54f));
+    }
+    bg[y*w+x]=p|0xff000000;
+   }
+   ComPtr<ID2D1Bitmap1> bmp;
+   auto prop=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_IGNORE));
+   OK(dc->CreateBitmap(D2D1::SizeU(w,h),bg.data(),w*4,&prop,&bmp));return bmp;
+ }
+ void readStyles(){
+   std::istringstream fileIn{nativeStyle()};string line,part;
+   while(std::getline(fileIn,line)){
+    std::istringstream s(line);char k=0;
+    if(!(s>>k))continue;
+    if(k=='@'){s>>part;continue;}
+    auto& item=style[part].emplace_back();item.kind=k;
+    if(k=='P'){
+      int n=0;s>>std::hex>>item.fill>>item.edge>>std::dec>>item.stroke>>n;
+      ensure(n>=2&&n<10000,"invalid vector");
+      OK(factory->CreatePathGeometry(&item.path));ComPtr<ID2D1GeometrySink> g;
+      OK(item.path->Open(&g));
+      for(int j=0;j<n;j++){
+       D2D1_POINT_2F p{};s>>p.x>>p.y;
+       if(!j)g->BeginFigure(p,D2D1_FIGURE_BEGIN_FILLED);else g->AddLine(p);
+      }
+      g->EndFigure(D2D1_FIGURE_END_OPEN);OK(g->Close());
+    }else{
+     float x=0,y=0,w=0,h=0;s>>x>>y>>w>>h;item.r=rect(x,y,w,h);
+     if(k=='H')s>>item.id;
+     if(k=='S')s>>item.radius;
+     if(k=='R')s>>item.radius>>std::hex>>item.fill>>std::dec>>item.stroke;
+
+     if(k=='T'){
+      s>>item.font>>item.weight>>std::hex>>item.fill>>std::dec>>item.id;
+      string t;std::getline(s,t);item.value=wide(t.size()?t.substr(1):"");
+     }
+    }
+    ensure(!s.fail(),"style parse "+part+" "+line.substr(0,60));
+   }
+ }
+ ID2D1SolidColorBrush* brush(UINT c){pen->SetColor(color(c));return pen.Get();}
+ void round(Rect r,float radius,UINT fill,float border=0){
+   D2D1_ROUNDED_RECT rr{r,radius,radius};
+   if(border>0)dc->DrawRoundedRectangle(&rr,brush(fill),border);else dc->FillRoundedRectangle(&rr,brush(fill));
+ }
+ void shadow(Rect r,float radius){
+   for(float i=28;i>0;i-=2)round({r.left-i,r.top-i*.48f,r.right+i,r.bottom+1.45f*i},radius+i,0x23376204);
+ }
+ void hero(Rect r){
+   float x=(r.left+r.right)/2,y=r.top+78;
+   for(int j=-25;j<=25;j++)round(rect(x+j*8,y+24-(j%5?0:4),1,19),0,0x597dc650);
+   D2D1_MATRIX_3X2_F prev;dc->GetTransform(&prev);
+   for(int i:{-1,1,0}){
+    float m=x+i*55;
+    auto mx=D2D1::Matrix3x2F::Rotation(i*13.f,{m,y});dc->SetTransform(mx*base);
+    if(i){
+     round(rect(m-36,y-36,72,72),19,i==1?0x986af6ff:0x589bfcff);
+     for(float dy:{-23.f,22.f})round(rect(m-27,y+dy,54,2),1,0xffffff9f);
+    }else{
+     shadow(rect(x-47,y-47,94,94),24);
+     round(rect(x-47,y-47,94,94),25,0xfbfcffff);
+     for(float j=0;j<2;j++){
+      ComPtr<ID2D1PathGeometry> g;OK(factory->CreatePathGeometry(&g));ComPtr<ID2D1GeometrySink> b;OK(g->Open(&b));
+      b->BeginFigure({x-26+22*j,y},D2D1_FIGURE_BEGIN_FILLED);
+      b->AddLine({x+3+22*j,y-20});b->AddLine({x+3+22*j,y+20});b->EndFigure(D2D1_FIGURE_END_CLOSED);OK(b->Close());
+      dc->FillGeometry(g.Get(),brush(j?0x7552f2ff:0x1671f5ff));
+     }
+    }
+   }
+   dc->SetTransform(prev);
+ }
+ // Repeated labels, ticks and hotkeys share layouts. The bound also limits
+ // transient search input, app captions and high speed playback timestamps.
+ ComPtr<IDWriteTextLayout> layout(const wstring& t,float sz,int weight,float w,float h,bool wrap=false){
+   if(layouts.size()>=320)layouts.clear();
+   auto& fmt=formats[{int(sz*10),weight}];
+   if(!fmt){
+     OK(write->CreateTextFormat(L"Segoe UI",nullptr,(DWRITE_FONT_WEIGHT)weight,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,sz,L"zh-CN",&fmt));
+     fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+     fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+   }
+   auto& p=layouts[{t,int(sz*10),weight,int(w*10),wrap?-int(h*10):int(h*10)}];
+   if(!p){
+     OK(write->CreateTextLayout(t.data(),(UINT32)t.size(),fmt.Get(),std::max(1.f,w),std::max(1.f,h),&p));
+     if(wrap){
+       p->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+       p->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+     }
+   }
+   return p;
+ }
+ float measure(const wstring& s,float sz=13,int weight=400){
+   DWRITE_TEXT_METRICS m{};auto l=layout(s,sz,weight,2048,30);
+   l->GetMetrics(&m);return m.widthIncludingTrailingWhitespace;
+ }
+ void text(Rect r,const wstring& t,float sz=13,int weight=400,UINT fill=0x192338ff,int align=0){
+   if(t.empty())return;
+   float w=r.right-r.left,h=r.bottom-r.top;
+   auto l=layout(t,sz,weight,w+10,h);
+   if(align){
+     DWRITE_TEXT_METRICS m{};l->GetMetrics(&m);
+     r.left+=std::max(0.f,(w-m.width)*(align==1?.5f:1.f));
+   }
+   dc->DrawTextLayout({r.left,r.top},l.Get(),brush(fill),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+ }
+ void hit(Rect r,const string& id,bool feedback=true){
+   hits.push_back({{r.left,r.top+offsetY,r.right,r.bottom+offsetY},id});
+   if(hover==id&&feedback)round(r,10,0x3377ff25);
+ }
+ void button(Rect r,const string& id,const wstring& title,bool primary=false){
+   round(r,11,primary?0x236ef6ff:0xffffffaf);
+   hit(r,id);
+   text(r,title,13,550,primary?0xffffffff:0x245eaaff,1);
+ }
+ Rect viewport() const{return {left,top,left+width/scale,top+height/scale};}
+ static UINT accent(const string& app){
+   static constexpr UINT colors[]={0x3188ebff,0x5864eeff,0x12b887ff,0xf5ab2cff,0x12bac4ff,0xc55bddff};
+   unsigned h=0;for(unsigned char c:app)h=h*31+c;
+   return colors[h%6];
+ }
+ ComPtr<ID2D1Bitmap1> decodeIcon(const string& value){
+   // Only per-app 32px legacy icon blobs use WIC. No video pixels on CPU.
+   if(value.empty()||value.size()>32768)return {};
+   BYTE data[24576]{};DWORD bytes=sizeof(data);
+   if(!CryptStringToBinaryA(value.data(),DWORD(value.size()),CRYPT_STRING_BASE64,data,&bytes,nullptr,nullptr))return {};
+   if(!wic&&FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&wic))))return {};
+   ComPtr<IWICStream> stream;ComPtr<IWICBitmapDecoder> decoder;
+   ComPtr<IWICBitmapFrameDecode> im;ComPtr<IWICFormatConverter> converter;
+   UINT w=0,h=0;
+   if(FAILED(wic->CreateStream(&stream))||FAILED(stream->InitializeFromMemory(data,bytes))||
+      FAILED(wic->CreateDecoderFromStream(stream.Get(),nullptr,WICDecodeMetadataCacheOnLoad,&decoder))||
+      FAILED(decoder->GetFrame(0,&im))||FAILED(im->GetSize(&w,&h))||w!=32||h!=32||
+      FAILED(wic->CreateFormatConverter(&converter))||
+      FAILED(converter->Initialize(im.Get(),GUID_WICPixelFormat32bppPBGRA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom)))return {};
+   ComPtr<ID2D1Bitmap1> bmp;
+   dc->CreateBitmapFromWicBitmap(converter.Get(),nullptr,&bmp);
+   return bmp;
+ }
+ void icon(Rect r,const string& app){
+   if(badges.size()>=256)badges.clear();
+   auto it=badges.find(app);
+   if(it==badges.end()){
+     auto j=model.icons.find(app);
+     it=badges.emplace(app,j==model.icons.end()?ComPtr<ID2D1Bitmap1>{}:decodeIcon(j->second)).first;
+   }
+   if(it->second)dc->DrawBitmap(it->second.Get(),&r,1,D2D1_INTERPOLATION_MODE_LINEAR);
+   else{
+     round(r,5,accent(app));
+     auto s=model.title(app);
+     if(s.size())text(r,s.substr(0,1),(r.bottom-r.top)*.57f,650,0xffffffff,1);
+   }
+ }
+ // Fit, don't distort mixed-DPI, rotated or uneven monitor images.
+ Rect video(Rect area,int lane,int64_t moment,float radius,bool thumb=false){
+   auto at=model.frameAt(lane,moment);
+   auto tex=at>=0?picture(lane,at,thumb):ComPtr<ID3D11Texture2D>{};
+   auto r=area;
+   if(tex){
+     D3D11_TEXTURE2D_DESC d{};tex->GetDesc(&d);
+     auto k=std::min((r.right-r.left)/d.Width,(r.bottom-r.top)/d.Height);
+     r=rect((r.left+r.right-k*d.Width)*.5f,(r.top+r.bottom-k*d.Height)*.5f,k*d.Width,k*d.Height);
+   }
+   auto snap=[&](float v){return std::round(v*scale)/scale;};
+   r={snap(r.left),snap(r.top),snap(r.right),snap(r.bottom)};
+   if(radius>0){
+     for(float i=0;i<28;i+=4)
+       round({r.left-i,r.top-i*.65f+5,r.right+i,r.bottom+i*1.2f+4},radius+i,0x192a5305);
+   }
+   if(!thumb)hit(r,"video"+std::to_string(lane),false);
+   if(tex){
+     auto pic=bitmap(tex.Get());
+     if(radius>0){
+       D2D1_ROUNDED_RECT rr{r,radius,radius};
+       ComPtr<ID2D1RoundedRectangleGeometry> shape;OK(factory->CreateRoundedRectangleGeometry(&rr,&shape));
+       auto props=D2D1::LayerParameters1();props.geometricMask=shape.Get();
+       dc->PushLayer(&props,nullptr);
+     }
+     dc->DrawBitmap(pic.Get(),&r,1,D2D1_INTERPOLATION_MODE_LINEAR);
+     if(radius>0)dc->PopLayer();
+   }else{
+     round(r,radius,0xf5f8ffdd);
+     const float x=(r.left+r.right)/2,y=(r.top+r.bottom)/2;
+     const auto& error=model.frameError[lane];
+     auto title=!model.timelineReady?L"正在打开回溯…":at<0?model.gap(lane,moment):
+       thumb||error.empty()?L"正在载入画面…":error;
+     text(rect(r.left+12,y-32,r.right-r.left-24,32),title,thumb?13:18,550,0x233659ff,1);
+     if(!thumb&&at<0&&model.timelineReady){
+       text(rect(x-150,y+2,300,24),wide(dateLabel(moment)+"   "+clockLabel(moment)),13,450,0x41577dff,1);
+       if(!model.runs[lane].empty()){
+         if(model.runs[lane].front().a<moment)button(rect(x-116,y+37,110,32),"gapPrev"+std::to_string(lane),L"上一个片段");
+         if(model.runs[lane].back().b>moment)button(rect(x+6,y+37,110,32),"gapNext"+std::to_string(lane),L"下一个片段");
+       }
+     }
+   }
+   if(radius>0)round({r.left-.5f,r.top-.5f,r.right+.5f,r.bottom+.5f},radius,0xffffffff,1);
+   return r;
+ }
+ void monitors(){
+   if(model.large&&model.lane<2){video(viewport(),model.lane,model.pos,0);return;}
+   if(model.lane!=2){video({left+35,top+84,W-left-35,H-top-142},model.lane,model.pos,14.4f);return;}
+   bool stacked=height>width;
+   for(int i=0;i<2;i++){
+     auto area=stacked?Rect{32,i?439.f:top+84,W-32,i?H-top-182:376.f}:
+       Rect{i?729.72f:left+23,top+84,i?W-left-23:710.28f,H-top-183};
+     Rect r=video(area,i,model.pos,10);
+     auto seg=model.segment(i,model.pos);
+     const auto name=seg?model.title(seg->app):wstring{};
+     float w=std::min(300.f,measure(name,13,500)),x=(r.left+r.right-w-(seg?80.f:36.f))*.5f,y=r.bottom+20;
+     text(rect(x,y,40,22),i?L"副屏 2":L"主屏 1",12,500,0x263750ff);
+     if(seg){icon(rect(x+52,y+1,20,20),seg->app);text(rect(x+80,y,w,22),name,13,500,0x283857ff);}
+   }
+ }
+ static wstring dayLabel(int64_t moment){
+   auto v=clockParts(moment);
+   return std::to_wstring(v.tm_mon+1)+L"月"+std::to_wstring(v.tm_mday)+L"日";
+ }
+ void searchField(Rect r,const Shape& a){
+   auto value=model.query;
+   auto i=std::min(model.caret,value.size());
+   value.insert(i,model.composition);
+   auto offset=measure(value.substr(0,i),14);
+   auto after=offset+measure(model.composition,14);
+   auto x=r.left-std::max(0.f,after-(r.right-r.left)+6);
+   dc->PushAxisAlignedClip(r,D2D1_ANTIALIAS_MODE_ALIASED);
+   if(value.empty())text(r,a.value,a.font,a.weight,a.fill);
+   else{
+     if(model.selecting)round(rect(x,r.top+9,measure(value,14),23),2,0x2176f729);
+     text(rect(x,r.top,8192,41),value,14);
+     if(after>offset)round(rect(x+offset,r.top+32,after-offset,1),0,0x2176f7ff);
+   }
+   round(rect(x+after,r.top+11,1.4f,19),.5f,0x2176f7ff);
+   dc->PopAxisAlignedClip();
+ }
+ void binding(const string& name,const Shape& a,Rect r,int option){
+   auto t=a.value;auto id=a.id;
+   UINT fill=a.fill;int align=0;
+   float sz=a.font;
+   if(id=="time")t=wide(clockLabel(model.pos));
+   if(id=="day"){t=dayLabel(model.pos);align=1;}
+   if(id=="speed"){t=std::to_wstring(model.rate)+L"×";r.right=r.left+29;}
+   if(id=="query"&&model.onSearch()){searchField(r,a);return;}
+   if(id=="scale"){
+     static const wchar_t* labels[]={L"10 分钟",L"30 分钟",L"1 小时",L"全部",L"30 秒",L"2 分钟",L"5 分钟",L"10 分钟"};
+     t=labels[model.zoom+(model.shortHistory()?4:0)];align=1;
+   }
+   if(name=="calendar"){
+     if(id=="month"){t=std::to_wstring(model.year)+L" 年 "+std::to_wstring(model.month)+L" 月";align=1;}
+     if(id=="t1"||id=="t2"||id=="t0"){
+       auto i=id[1]-'0';
+       if(i==model.field)round(r,7,0x176affff,1.5f);
+       t=std::to_wstring(100+model.entered[i]).substr(1);align=1;
+     }
+     if(r.left>795&&r.top>670){r.left-=24;align=2;t=r.top>700?wide(clockLabel(model.last)):dayLabel(model.first);}
+   }
+   if(name=="settings"||name=="expanded"||name=="warning"||name.starts_with("hotkey")){
+     if(id=="pathNote"){
+       t=model.backend==3?L"所有屏幕，无黄边":model.border=="allowed"?L"已申请无黄边":L"默认显示系统黄边";
+       r.right=658;
+     }
+     if(id=="folder"){
+       t=model.folder;r.right=868;
+       if(measure(t,12)>365&&t.size()>32)t=t.substr(0,7)+L"…"+t.substr(t.size()-25);
+     }
+     if(t.find(L"MiB")!=wstring::npos||id=="history"){r.left=620;align=2;t=model.history;}
+     if(id=="days"||t.ends_with(L" 天")){t=std::to_wstring(model.days)+L" 天";r.right=r.left+40;}
+     if(id=="gib"||t.ends_with(L" GiB")){t=std::to_wstring(model.gib)+L" GiB";r.right=r.left+52;}
+     if(id=="backend"||t.starts_with(L"DDA")){
+        t=model.backend==3?L"DDA · 桌面复制":model.backend==2?L"WGC · 限频":L"WGC · 原速";
+        r.right=r.left+105;
+     }
+     if(id=="hot0"||id=="hot1"){
+       int k=id.back()-'0';
+       if(!model.watch||k!=model.hot)t=shortcuts::label(model.keys[k]);
+       if(model.failed[k])fill=0xb34e2fff;
+       r.left=782;r.right=910;align=1;
+       if(measure(t,sz,a.weight)>126)sz=11;
+     }
+     if(t==L"呼出或收回回溯"&&model.failed[0]){t+=L"    注册失败";r.right+=121;fill=0xb34e2fff;}
+     if(t==L"暂停或恢复记录"&&model.failed[1]){t+=L"    注册失败";r.right+=121;fill=0xb34e2fff;}
+   }
+   if(name=="menu"){
+     if(r.left>1220&&r.top>122&&r.top<148){t=shortcuts::label(model.keys[1]);r.left=1213;align=2;}
+     if(r.left>1250&&r.top>236&&r.top<266){t=std::to_wstring(model.stars.size())+L" 个";r.left=1218;align=2;}
+     if(t==L"已开启"&&!model.ocr)t=L"已关闭";
+     if(t==L"暂停自动记录"&&model.paused)t=L"恢复自动记录";
+     if(t==L"回溯期间暂停"&&model.paused)t=L"记录已暂停";
+   }
+   if(name=="keys"&&r.top>215){
+     // Font fallback on mixed Latin/CJK lines needs a little more descent
+     // than the lower-row English keycaps.
+     float dy=r.left<700?(r.top>675?3:r.top>500?1:0):(r.top<400?-1:r.top>635?2:r.top>585?1:0);
+     r.top+=dy;r.bottom+=dy;
+     if(r.left>700&&r.top<305){
+       int k=r.top>260;auto label=shortcuts::label(model.keys[k]);
+       r.left=r.right-std::min(216.f,measure(label,sz,a.weight));
+       t=label;
+     }
+   }
+   if(option>=0&&a.weight>=500)fill=(option==model.option)?0x165fdaff:0x253857ff;
+   if(id=="toast"){r.top++;r.bottom++;}
+   text(r,t,sz,a.weight,fill,align);
+ }
+ void widget(const string& name){
+   auto it=style.find(name);ensure(it!=style.end(),"unknown widget "+name);
+   const bool picker=name=="picker"||name=="days"||name=="gib";
+   int option=-1;
+   for(auto& a:it->second){
+     auto r=a.r;auto id=a.id;
+     if(name=="search"&&r.top>=87)break;
+     if(name=="calendar"&&r.top>435&&r.top<607)continue;
+     if(a.kind=='P'){
+       if(picker&&a.edge==0x165fdaff)continue;
+       if(a.fill&255)dc->FillGeometry(a.path.Get(),brush(a.fill));
+       if(a.edge&255)dc->DrawGeometry(a.path.Get(),brush(a.edge),a.stroke);
+     }else if(a.kind=='R'){
+       auto fill=a.fill;
+       if(fill==0x12a777ff)fill=!model.error.empty()?0xe67355ff:model.paused?0x8392aeff:fill;
+       if(r.right==W&&r.bottom==H)r=viewport();
+       if(picker&&fill==0xd9e7ffff)continue;
+       if(name=="keys"&&r.top>220){
+         if(r.left>700&&r.top<300){
+           int k=r.top>265;
+           r.left=r.right-std::min(230.f,measure(shortcuts::label(model.keys[k]),12,500)+14);
+         }
+         float dy=r.top<445?-1.5f:r.top>620?1.5f:r.top>540?.5f:-.5f;
+         r.top+=dy;r.bottom+=dy;
+       }
+       round(r,a.radius,fill,a.stroke);
+     }else if(a.kind=='S')shadow(r,a.radius);
+     else if(a.kind=='L')hero(r);
+     else if(a.kind=='H'){
+       if(id=="earlier")id="monthPrev";
+       if(id=="later")id="monthNext";
+       if(id=="copyText")id="textCopy";
+       if(picker&&id.starts_with("opt")){
+         option=id.back()-'0';
+         if(option==model.option){
+           round(r,11,0xd9e7ffff);
+           text(rect(r.right-29,(r.top+r.bottom)/2-12,24,24),L"✓",14,600,0x165fdaff,1);
+         }
+       }
+       hit(r,id);
+     }else if(a.kind=='T')binding(name,a,r,option);
+   }
+ }
+ void calendar(){
+   widget("calendar");
+   int y=model.year,m=model.month;
+   int start=(clockParts(asLocal(y,m,1,12,0,0)).tm_wday+6)%7;
+   int total=monthLength(y,m);
+   float h=start+total>35?28.f:34.f;
+   for(int i=0;i<total;i++){
+     int n=start+i;
+     auto r=rect(576+41.42f*(n%7),436.44f+h*(n/7),39.42f,h-2);
+     int64_t a=asLocal(y,m,i+1,0,0,0),b=i+1==total?asLocal(y+(m==12),m==12?1:m+1,1,0,0,0):asLocal(y,m,i+2,0,0,0);
+     bool active=false;
+     for(auto& lane:model.runs){
+       auto j=std::lower_bound(lane.begin(),lane.end(),a,[](const Segment& v,int64_t t){return v.b<=t;});
+       if(j!=lane.end()&&j->a<b)active=true;
+     }
+     if(model.day==i+1)round(r,10,0x166bf3ff);
+     if(active)hit(r,"date"+std::to_string(i+1));
+     text(r,std::to_wstring(i+1),13,400,model.day==i+1?0xffffffff:active?0x182744ff:0x18274461,1);
+   }
+ }
+ void settings(){
+   bool changed=model.days!=model.originalDays||model.gib!=model.originalGib;
+   bool reduced=model.days<model.originalDays||model.gib<model.originalGib;
+   widget(model.watch?(model.hot?"hotkey1":"hotkey"):!changed?"settings":reduced?"warning":"expanded");
+   float y=345;
+   for(auto& h:hits){
+     if(h.id=="login"||h.id=="indexing"){
+       bool v=h.id=="login"?model.login:model.ocr;
+       round(h.r,12,v?0x2176f7ff:0xaebbd0ff);round(rect(h.r.left+(v?19:3),h.r.top+3,18,18),9,0xffffffff);
+     }
+     if(h.id=="backend")y=h.r.top;
+   }
+   if(model.backend!=3)button(rect(678,y,116,31),"access",model.border=="allowed"?L"恢复黄边":model.border=="pending"?L"正在申请":L"申请无黄边");
+   if(model.picker!="-"){
+     hits.clear();widget(model.picker=="backend"?"picker":model.picker);
+   }
+ }
+ void rail(){
+   const bool dual=model.lane==2;
+   const float y=826.f-top;
+   int64_t span=std::max<int64_t>(1,model.span());
+   float unit=float(W-2*left)/span;
+   int64_t delta=int64_t((W/2-left+50)/unit);
+   auto low=model.pos-delta,high=model.pos+delta;
+   auto at=[&](int64_t t){return W*.5f+float(t-model.pos)*unit;};
+   for(int m=0;m<2;++m)if(dual||m==model.lane){
+     auto& runs=model.runs[m];
+     float yy=y+(dual?6+19.f*m:14),h=dual?7.f:10.f;
+     round(rect(left,yy,W-2*left,h),4,0x6b759d21);
+     auto j=std::lower_bound(runs.begin(),runs.end(),low,[](const Segment& v,int64_t t){return v.b<=t;});
+     float end=left-40;
+     for(;j!=runs.end()&&j->a<high;++j){
+       float x=at(j->a),x2=at(j->b);
+       if(x<end&&x2<end+2)continue;
+       end=x+1.4f;
+       float a=std::max(left-12,x),b=std::min(W-left+12,x2);
+       if(b<a)continue;
+       round(rect(a+1,yy,std::max(2.f,b-a-2),h),4,accent(j->app));
+       if(b-a>8)round(rect(a+2,yy,b-a-4,1),1,0xffffff36);
+       float c=(x+x2)/2;
+       if(x2-x>=(dual?23:31)&&c>=left-12&&c<W-left+12){
+         round(rect(c-13,yy+(h-26)/2,26,26),7,dual?0xffffff7a:0xfffffff0);
+         icon(rect(c-11,yy+(h-22)/2,22,22),j->app);
+       }
+     }
+   }
+   int64_t major=model.shortHistory()?(model.zoom==0?5000:model.zoom==1?15000:model.zoom==2?30000:60000):
+      model.zoom==0?60000:model.zoom==1?180000:model.zoom==2?300000:((span+599999)/600000)*60000;
+   int64_t part=major/10;
+   for(int64_t t=std::max(low,model.first)/part*part;t<=std::min(model.last,high);t+=part){
+      if(t<model.first)continue;
+      float x=at(t);
+      round(rect(x,y+39,1,t%major?4:7),0,0x39456350);
+      if(!(t%major)){
+        auto label=wide(clockLabel(t,span<600000));
+        if(span>86400000)label=dayLabel(t)+L"  "+label;
+        text(rect(x-58,y+50,116,17),label,12,500,0x374564c9,1);
+      }
+   }
+   round(rect(W/2-2,y-7,4,39),2,0x27426026);
+   round(rect(W/2-1,y-7,2,39),1,0xffffffff);
+   round(rect(W/2-4,y-10,8,8),4,0xffffffff);
+   if(model.hoverTime>=0&&model.sheet=="-"&&!model.playing){
+      float x=std::clamp(model.hoverX,left+130,W-left-130);
+      Rect r=rect(x-124,y-198,248,177);
+      shadow(r,15);round(r,15,0xf6f9fffa);
+      video(rect(x-116,y-190,232,130.5f),model.hoverLane,model.hoverTime,11,true);
+      text(rect(x-110,y-54,220,25),dayLabel(model.hoverTime)+L"    "+wide(clockLabel(model.hoverTime)),13,500,0x263958ff,1);
+   }
+ }
+ void search(){
+   widget("search");
+   static const wchar_t* labels[]={L"全部",L"主屏",L"副屏",L"收藏"};
+   int active=model.filter=="0"?1:model.filter=="1"?2:model.filter.empty()?0:3;
+   for(int n=0;n<4;n++){
+     Rect r=rect(170.f+62*n,90,54,34);
+     round(r,17,active==n?0x22304cff:0xffffff69);
+     text(r,labels[n],13,400,active==n?0xffffffff:0x192338ff,1);
+     hit(r,"filter"+std::to_string(n));
+   }
+   int count=int(model.results.size());
+   text(rect(1010,90,260,34),model.searching?L"正在搜索…":std::to_wstring(count)+L" 个时刻",13,400,0x505c77ff,2);
+   auto chip=[&](float x,const wstring& label,const string& name,int index){
+      float w=std::min(182.f,measure(label,13,500)+54.f);
+      Rect r=rect(x,147,w,38);
+      bool on=model.app==name;
+      round(r,13,on?0xffffffff:0xffffff84);if(on)round(r,13,0x4f91ffff,1);
+      if(index>=0)icon(rect(x+12,156,20,20),name);
+      else text(rect(x+13,156,17,20),L"▦",16,500,0x1463dbff,1);
+      text(rect(x+40,147,w-48,38),label,13,500,on?0x1463dbff:0x263958ff);
+      hit(r,index>=0?"app/"+std::to_string(index):"all");
+      return x+w+8;
+   };
+   float x=chip(170,L"全部应用","",-1);
+   // Always show a selected app chip, even when picked from the overflow list.
+   auto it=std::find(model.apps.begin(),model.apps.end(),model.app);
+   if(it!=model.apps.end())x=chip(x,model.title(*it),*it,int(it-model.apps.begin()));
+   for(int i=0;i<int(model.apps.size())&&i<5;++i){
+      auto& name=model.apps[i];if(name==model.app)continue;
+      auto label=model.title(name);
+      if(x+std::min(182.f,measure(label,13,500)+54.f)>1126)break;
+      x=chip(x,label,name,i);
+   }
+   button(rect(1132,147,138,38),"appSelect",L"更多应用 · "+std::to_wstring(model.apps.size())+L"  ⌄");
+   model.visibleResults=6;model.cols=3;model.visibleApps=8;
+   if(count==0&&!model.searching)text(rect(250,390,940,40),L"没有找到匹配的时刻",17,500,0x40567bff,1);
+   for(int j=0;j<model.visibleResults&&model.resultOffset+j<count;++j){
+     int i=model.resultOffset+j;
+     auto& item=model.results[i];int lane=item.thumbLane;
+     auto seg=model.segment(lane,item.t);
+     string app=seg?seg->app:"";
+     float xx=170+373.f*(j%3),y=211+271.f*(j/3);
+     Rect r=rect(xx,y,354,249);
+     string id="hit"+std::to_string(i);
+     hit(r,id,false);
+     auto view=video(rect(xx,y,354,199.125f),lane,item.t,12,true);
+     if(hover==id||model.selected==i&&model.focus=="results")round(view,12,0x2779f6cf,2.5f);
+     icon(rect(xx+1,y+209,20,20),app);
+     text(rect(xx+27,y+207,192,23),model.title(app),13,550);
+     text(rect(xx+220,y+207,134,23),dayLabel(item.t)+L"  "+wide(clockLabel(item.t)),12,500,0x3b4c67ff,2);
+     text(rect(xx+27,y+230,314,18),wstring(item.lane==0?L"主屏 · ":item.lane==1?L"副屏 · ":L"双屏 · ")+
+          (item.text.empty()?wide(app):item.text.substr(0,120)),12,400,0x42516eff);
+   }
+   if(count>model.visibleResults){
+      if(model.resultOffset>0)button(rect(546,799,90,34),"prevPage",L"上一页");
+      text(rect(640,799,160,34),std::to_wstring(model.resultOffset+1)+L" – "+std::to_wstring(std::min(count,model.resultOffset+6))+
+          L"  /  "+std::to_wstring(count),13,500,0x263958ff,1);
+      if(model.resultOffset+6<count)button(rect(804,799,90,34),"nextPage",L"下一页");
+   }
+   if(model.appsOpen){
+      hits.clear();
+      auto r=rect(990,195,280,36.f*std::min(model.visibleApps,int(model.apps.size()))+65);
+      shadow(r,18);round(r,18,0xf6f9fffc);round(r,18,0xffffffff,1);
+      text(rect(1010,205,230,30),L"应用    "+std::to_wstring(model.apps.size()),13,600,0x41557aff);
+      hit(rect(1230,203,30,30),"appSelect");
+      text(rect(1230,203,30,30),L"×",17,400,0x41557aff,1);
+      for(int n=0;n<model.visibleApps&&model.appOffset+n<int(model.apps.size());++n){
+        int i=model.appOffset+n;
+        auto& key=model.apps[i];
+        Rect row=rect(999,243+n*36.f,260,36);
+        if(key==model.app)round(row,10,0xd9e7ffff);
+        hit(row,"app/"+std::to_string(i));
+        icon(rect(1010,row.top+8,20,20),key);
+        text(rect(1043,row.top,189,36),model.title(key));
+      }
+      if(int(model.apps.size())>model.visibleApps){
+        float k=36.f*model.visibleApps/float(model.apps.size());
+        round(rect(1260,243+model.appOffset*k,3,std::max(4.f,model.visibleApps*k)),2,0x39456350);
+      }
+   }
+ }
+ void paragraph(Rect r,const wstring& body,float size=14,bool scroll=true){
+   if(body.empty())return;
+   auto p=layout(body,size,400,r.right-r.left-9,800000,true);
+   DWRITE_TEXT_METRICS m{};p->GetMetrics(&m);
+   float h=r.bottom-r.top,dy=0;
+   if(scroll){
+     model.scrollMax=std::max(0,int(std::ceil((m.height-h)/20)));
+     model.scroll=std::clamp(model.scroll,0,model.scrollMax);
+     dy=std::min(std::max(0.f,m.height-h),20.f*model.scroll);
+     if(model.scrollMax>0)round(rect(r.right-3,r.top+dy*h/m.height,3,std::max(4.f,h*h/m.height)),1.5f,0x37477750);
+   }
+   dc->PushAxisAlignedClip(r,D2D1_ANTIALIAS_MODE_ALIASED);
+   dc->DrawTextLayout({r.left,r.top-dy},p.Get(),brush(0x283954ff));
+   dc->PopAxisAlignedClip();
+ }
+ void card(Rect r,const wstring& title,bool modal=true){
+   if(modal)round(viewport(),0,0x2a325524);
+   shadow(r,24);
+   round(r,24,0xf6f9fff6);
+   round(r,24,0xffffffee,1);
+   text(rect(r.left+27,r.top+20,r.right-r.left-100,32),title,19,620);
+   if(model.sheet!="confirm"){
+     auto close=rect(r.right-53,r.top+21,30,30);
+     round(close,15,0x2539640c);hit(close,"esc");text(close,L"×",17,400,0x41557aff,1);
+   }
+ }
+ void dialog(){
+   if(model.sheet=="diag"){
+     card(rect(394,103,652,694),L"硬件诊断");
+     paragraph(rect(421,180,598,526),model.diagnostics,14);
+     button(rect(421,732,110,36),"diagCopy",L"复制诊断",true);
+     if(model.report)button(rect(778,732,111,36),"labOpen",L"上次报告");
+     button(rect(900,732,119,36),"lab",L"采集对比");
+   }else if(model.sheet=="privacy"){
+     card(rect(495,310,450,280),L"本地历史");
+     text(rect(523,380,390,22),model.history,15,500);
+     text(rect(523,410,390,24),L"使用 Windows DPAPI 在本机加密保存",13,400,0x45587aff);
+     button(rect(523,460,190,40),"eraseRecent",L"删除最近 15 分钟");
+     button(rect(723,460,193,40),"eraseAll",L"删除全部历史");
+     text(rect(523,523,390,24),L"手动删除也会清理对应的收藏，操作无法撤销。",13,400,0x984e20ff);
+   }else if(model.sheet=="confirm"){
+     card(rect(460,307,520,286),L"请确认");
+     paragraph(rect(487,380,466,120),model.confirmation,14);
+     button(rect(731,527,105,37),"cancel",L"取消");
+     button(rect(848,527,105,37),"confirm",L"确认",true);
+   }else if(model.sheet=="text"){
+     widget("text");
+     paragraph(rect(533,307,374,277),model.ocrText);
+   }
+ }
+ // The Gaussian blur runs on a reduced GPU surface. Neither painting nor
+ // transitions require a readback to staging.
+ void blur(){
+   OK(dc->EndDraw());
+   int sw=std::max(1,width/4),sh=std::max(1,height/4);
+   auto small=bitmap(texture(sw,sh).Get(),true);
+   dc->SetTransform(Mat::Identity());
+   dc->SetTarget(small.Get());dc->BeginDraw();
+   auto dest=rect(0,0,float(sw),float(sh));
+   dc->DrawBitmap(buffer.Get(),&dest,1,D2D1_INTERPOLATION_MODE_LINEAR);
+   OK(dc->EndDraw());
+   ComPtr<ID2D1Effect> effect;OK(dc->CreateEffect(CLSID_D2D1GaussianBlur,&effect));
+   effect->SetInput(0,small.Get());
+   OK(effect->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,4.25f*scale));
+   OK(effect->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,D2D1_BORDER_MODE_HARD));
+   dc->SetTarget(buffer.Get());dc->BeginDraw();
+   dc->SetTransform(Mat::Scale(float(width)/sw,float(height)/sh));
+   dc->DrawImage(effect.Get());
+   dc->SetTransform(base);
+ }
+ void notice(){
+   if(model.toast.empty()||ms()>=model.expiry)return;
+   if(model.toast=="duplicate"||model.toast=="reserved"||model.toast=="saved"){widget(model.toast);return;}
+   const auto& t=model.message;
+   float w=std::clamp(measure(t)+36,134.f,820.f);
+   Rect r=rect(720-w/2,711,w,39);
+   shadow(r,18);round(r,18,0x23304af1);text(r,t,13,450,0xffffffff,1);
+ }
+ void native(float show=1){
+   hits.clear();dc->BeginDraw();dc->SetTransform(base);dc->Clear(D2D1::ColorF(0x101421));
+   const auto& s=model.sheet;
+   if(!model.large||s!="-"){
+     auto dest=viewport();
+     dc->DrawBitmap(s=="welcome"?warm.Get():wash.Get(),&dest,1,D2D1_INTERPOLATION_MODE_LINEAR);
+   }
+   if(s=="welcome"){
+     widget(model.wgc?"compatible":"welcome");
+     hit(rect(511,607,166,44),"cancel");
+     hit(rect(687,607,242,44),"start");
+   }else if(model.onSearch())search();
+   else{
+     auto lane=std::to_string(model.lane);
+     monitors();
+     if(!model.large){
+       offsetY=top;
+       dc->SetTransform(Mat::Translation(0,offsetY)*base);
+       widget("head"+lane);
+       offsetY=-top;
+       dc->SetTransform(Mat::Translation(0,offsetY)*base);
+       widget("controls");widget(model.starred()?"marked":"star");widget(model.playing?"pause":"play");
+       offsetY=0;dc->SetTransform(base);rail();
+     }
+     if(s!="-"){
+       if(model.modal()||s=="privacy")blur();
+       hits.clear();
+       offsetY=(s=="main"||s=="screens")?top:s=="time"?-top:0;
+       const float z=.98f+.02f*std::clamp(show,0.f,1.f);
+       dc->SetTransform(Mat::Scale(z,z,{720,450})*Mat::Translation(0,offsetY)*base);
+       if(s=="main")widget("menu");
+       else if(s=="screens")widget("screens"+lane);
+       else if(s=="help")widget("keys");
+       else if(s=="time")calendar();
+       else if(s=="settings")settings();
+       else dialog();
+       offsetY=0;dc->SetTransform(base);
+     }
+   }
+   if(!model.focus.empty()){
+     for(const auto& h:hits)if(h.id==model.focus)round(h.r,8,0x3487fcb0,1.4f);
+   }
+   notice();
+   OK(dc->EndDraw());ComPtr<ID3D11Texture2D> dst;
+   OK(chain->GetBuffer(0,IID_PPV_ARGS(&dst)));
+   ctx->CopyResource(dst.Get(),frame.Get());
+   OK(chain->Present(1,0));
+ }
+ // Explicit evidence capture only, never called by the playback loop.
+ vector<BYTE> read(){
+   auto t=texture(width,height,true);
+   ctx->CopyResource(t.Get(),frame.Get());
+   vector<BYTE> b(size_t(width)*height*4);
+   D3D11_MAPPED_SUBRESOURCE v{};
+   OK(ctx->Map(t.Get(),0,D3D11_MAP_READ,0,&v));
+   for(int i=0;i<height;i++)memcpy(b.data()+size_t(i)*width*4,(BYTE*)v.pData+size_t(i)*v.RowPitch,width*4);
+   ctx->Unmap(t.Get(),0);
+   for(size_t i=3;i<b.size();i+=4)b[i]=255;
+   return b;
+ }
+};
+static Surface surface;

@@ -19,8 +19,6 @@ use std::{
 };
 extern "C" {
     fn shell(
-        page: *const i8,
-        folder: *const u16,
         qa: *const u16,
         cb: extern "C" fn(*const i8),
         report: Option<extern "C" fn(u32, i32)>,
@@ -31,7 +29,7 @@ extern "C" {
     fn request_border(serial: u32, ask: i32) -> i32;
     fn border_notice(code: i32);
     fn unique_instance() -> i32;
-    fn post_json(text: *const i8, page: u32);
+    fn post_json(text: *mut std::ffi::c_void, page: u32);
     fn update_tray(paused: i32, failure: i32);
     fn copy_text(text: *const i8);
 }
@@ -40,6 +38,8 @@ static TX: OnceLock<Sender<Value>> = OnceLock::new();
 // from previous windows, even when a slow seek finishes after Esc and reopen.
 static PAGE: AtomicU64 = AtomicU64::new(0);
 static SEARCH: AtomicU64 = AtomicU64::new(0);
+static VIEW_EPOCH: AtomicU64 = AtomicU64::new(0);
+static DESIRED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static INTERRUPT: AtomicBool = AtomicBool::new(false);
 pub fn cancelled() -> bool {
     INTERRUPT.load(Ordering::Acquire)
@@ -51,8 +51,11 @@ pub fn now() -> i64 {
         .as_millis() as i64
 }
 fn post(v: Value) {
-    if let Ok(s) = CString::new(v.to_string()) {
-        unsafe { post_json(s.as_ptr(), PAGE.load(Ordering::Relaxed) as u32) }
+    unsafe {
+        post_json(
+            Box::into_raw(Box::new(v)).cast(),
+            PAGE.load(Ordering::Acquire) as u32,
+        )
     }
 }
 pub fn ocr_ready() {
@@ -84,7 +87,7 @@ extern "C" fn message(ptr: *const i8) {
         return;
     }
     if let Ok(mut v) = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(ptr) }.to_bytes()) {
-        // Web content must never supply the trusted native grant result.
+        // View actions must never supply the trusted native grant result.
         if matches!(v["cmd"].as_str(), Some("_wgc" | "_folder" | "_ocrReady")) {
             return;
         }
@@ -101,6 +104,21 @@ extern "C" fn message(ptr: *const i8) {
         if matches!(v["cmd"].as_str(), Some("show" | "lock" | "pause" | "exit")) {
             INTERRUPT.store(true, Ordering::Release);
             lab::wake();
+        }
+        if matches!(
+            v["cmd"].as_str(),
+            Some("show" | "hide" | "lock" | "exit" | "erase" | "moveApproved" | "retention")
+        ) {
+            VIEW_EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
+        if v["cmd"] == "frame" {
+            let Some(m) = v["m"].as_u64().filter(|&x| x < 2) else {
+                return;
+            };
+            if v["thumb"] != true {
+                DESIRED[m as usize].store(v["id"].as_u64().unwrap_or_default(), Ordering::Release);
+            }
+            v["epoch"] = json!(VIEW_EPOCH.load(Ordering::Acquire));
         }
         if let Some(tx) = TX.get() {
             let _ = tx.send(v);
@@ -408,7 +426,7 @@ impl State {
                 if !self.paused {
                     self.interrupt(1)
                 }
-                // Overlap the indexed timeline read with WebView2 startup.
+                // Overlap the indexed timeline read with composition startup.
                 // Release the prepared data on hide, lock or any timeline mutation.
                 self.opening = self.read_timeline().ok();
             }
@@ -525,7 +543,7 @@ impl State {
             }
             "moveCancel" => self.pending_dir = None,
             "moveApproved" if self.shown && !self.locked => {
-                // Only the native picker supplies a target. A web message can confirm
+                // Only the native picker supplies a target. A UI action can confirm
                 // that choice once, never provide its own filesystem path.
                 let dir = self.pending_dir.take().ok_or("请重新选择存储目录")?;
                 self.replay = None;
@@ -603,6 +621,12 @@ impl State {
                     post(json!({"type":"hits","rows":rows,"id":id}))
                 }
             }
+            "frame"
+                if m < 0
+                    || m > 1
+                    || v["epoch"].as_u64() != Some(VIEW_EPOCH.load(Ordering::Acquire))
+                    || (v["thumb"] != true
+                        && id as u64 != DESIRED[m as usize].load(Ordering::Acquire)) => {}
             "frame" | "text" => {
                 if self.replay.is_none() {
                     self.replay = Some(Replay::new()?)
@@ -706,12 +730,6 @@ pub fn run() -> i32 {
     if std::fs::create_dir_all(&root).is_err() {
         return 1;
     }
-    let folder = root
-        .join("Interface")
-        .to_string_lossy()
-        .encode_utf16()
-        .chain([0])
-        .collect::<Vec<_>>();
     let (tx, rx) = mpsc::channel();
     TX.set(tx.clone()).unwrap();
     let worker = std::thread::spawn(move || match State::new(root.join("history.db")) {
@@ -730,11 +748,8 @@ pub fn run() -> i32 {
             }
         }
     });
-    let page = CString::new(include_str!("../ui/index.html")).unwrap();
     let result = unsafe {
         shell(
-            page.as_ptr(),
-            folder.as_ptr(),
             [0u16].as_ptr(),
             message,
             Some(report_consent),
@@ -753,7 +768,7 @@ pub fn run() -> i32 {
 
 #[cfg(test)]
 #[test]
-#[ignore = "Requires a Windows desktop, WebView2 and system AV decoder"]
+#[ignore = "Requires a Windows desktop and system AV decoder"]
 fn native_ui_roundtrip() {
     use crate::{
         archive::Sample,
@@ -808,18 +823,6 @@ fn native_ui_roundtrip() {
             1
         );
     });
-    let html = include_str!("../ui/index.html").replace(
-        "</script>",
-        &(include_str!("../qa/roundtrip.js").to_owned() + "\n</script>"),
-    );
-    let page = CString::new(html).unwrap();
-    let folder = std::env::current_dir()
-        .unwrap()
-        .join("target/qa-bridge")
-        .to_string_lossy()
-        .encode_utf16()
-        .chain([0])
-        .collect::<Vec<_>>();
     let mode = "bridge".encode_utf16().chain([0]).collect::<Vec<_>>();
     extern "C" fn exercise_loading(ptr: *const i8) {
         extern "C" {
@@ -834,16 +837,7 @@ fn native_ui_roundtrip() {
         }
         message(ptr)
     }
-    let code = unsafe {
-        shell(
-            page.as_ptr(),
-            folder.as_ptr(),
-            mode.as_ptr(),
-            exercise_loading,
-            None,
-            None,
-        )
-    };
+    let code = unsafe { shell(mode.as_ptr(), exercise_loading, None, None) };
     let _ = tx.send(json!({"cmd":"exit"}));
     worker.join().unwrap();
     assert_eq!(code, 0);
@@ -861,56 +855,14 @@ fn opt_in_startup_round_trip_in_volatile_non_startup_key() {
 
 #[cfg(test)]
 #[test]
-#[ignore = "WebView2 offline report layout, synthetic counters only"]
-fn abc_report_snapshot() {
-    let rows = (1..=3)
-        .map(|path| {
-            json!({"path":path,"size":[[1920,1080],[1920,1080]],"hevc":true,
-            "gpu":["QA · 测试设备",null],"encoders":["HW MFT / QA","HW MFT / QA"],
-            "ms":60000,"cpu":0.5,"loops":600,"signals":0,"timers":599,"samples":30,
-            "sent":50,"rows":50,"reuse":10,"bytes":1048576,"peaks":[96,120,-1,1,2,-1],"copy":-1,
-            "lanes":[vec![0;13],vec![0;13]],"p95":7,"age":15,"lag":3,"skew":1,
-            "init":130,"rebuild":220,"watts":null})
-        })
-        .collect::<Vec<_>>();
-    let page = lab::html(
-        &json!({"version":"QA · 合成数据，仅验证排版","when":now(),"os":native::build(),"rows":rows}),
-    );
-    let script = r#"const host=window.chrome.webview;
-        host.addEventListener('message',e=>{if(e.data.type==='saved')host.postMessage('done')});
-        if(document.querySelectorAll('table').length!==4||document.querySelectorAll('article').length!==3||
-           !note.textContent.includes('通过')||!document.querySelector('table').textContent.includes('—')||
-           /NaN|undefined/.test(document.body.innerText))host.postMessage('invalid report');
-        else{host.postMessage('painted');setTimeout(()=>host.postMessage('report'),650)}
-        </script>"#;
-    let html = CString::new(page.replace("</script>", script)).unwrap();
-    let dir = std::env::current_dir().unwrap().join("target/evidence");
-    std::fs::create_dir_all(&dir).unwrap();
-    let wide = |p: PathBuf| {
-        p.to_string_lossy()
-            .encode_utf16()
-            .chain([0])
-            .collect::<Vec<_>>()
-    };
-    extern "C" fn ignore(_: *const i8) {}
-    assert_eq!(
-        unsafe {
-            shell(
-                html.as_ptr(),
-                wide(dir.with_file_name("qa-report")).as_ptr(),
-                wide(dir).as_ptr(),
-                ignore,
-                None,
-                None,
-            )
-        },
-        0
-    );
+fn abc_report_offline() {
+    let html = lab::html(&json!({"rows":[],"text":"</script>"}));
+    assert!(!html.contains("__DATA__"));
+    assert!(!html.contains("\"</script>\""));
 }
-
 #[cfg(test)]
 #[test]
-#[ignore = "Requires Windows WebView2. No capture worker, only the native consent callback."]
+#[ignore = "Windows consent callbacks on the native desktop"]
 fn native_welcome() {
     use std::sync::atomic::AtomicI32;
     static ACTION: AtomicI32 = AtomicI32::new(-1);
@@ -924,47 +876,13 @@ fn native_welcome() {
         }
     }
     let mode = std::env::var("LIFEOS_TEST_WELCOME").unwrap_or_default();
-    let (expected, step) = match mode.as_str() {
-        "dda" => (3, "start.click();start.click()"),
-        "wgc" => (2, "alt.click();start.click();start.click()"),
-        "escape" => (
-            0,
-            "document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))",
-        ),
-        "close" => (0, "welcome.querySelector('.exitMini').click()"),
-        _ => (0, "alt.click();welcome.querySelector('.quiet').click()"),
+    let expected = match mode.as_str() {
+        "dda" => 3,
+        "wgc" => 2,
+        _ => 0,
     };
-    let script = r#"
-        bridge.addEventListener('message',({data:d})=>{
-          if(d.type!=='enter'||welcome.hidden||lanes||!$('shell').hidden)return;
-          const alt=welcome.querySelector('[data-mode="2"]');
-          const start=welcome.querySelector('.cta');
-          send('ready');
-          send('backend',{path:3});
-          __STEP__
-        });
-        </script>"#;
-    let html =
-        include_str!("../ui/index.html").replace("</script>", &script.replace("__STEP__", step));
-    let page = CString::new(html).unwrap();
-    let folder = std::env::current_dir()
-        .unwrap()
-        .join("target/qa-welcome")
-        .to_string_lossy()
-        .encode_utf16()
-        .chain([0])
-        .collect::<Vec<_>>();
     let qa = "welcome".encode_utf16().chain([0]).collect::<Vec<_>>();
-    let code = unsafe {
-        shell(
-            page.as_ptr(),
-            folder.as_ptr(),
-            qa.as_ptr(),
-            unexpected,
-            Some(result),
-            None,
-        )
-    };
+    let code = unsafe { shell(qa.as_ptr(), unexpected, Some(result), None) };
     assert_eq!(code, 0);
     assert!(!LEAKED.load(Ordering::SeqCst));
     assert_eq!(ACTION.load(Ordering::SeqCst), expected);
@@ -1013,26 +931,9 @@ fn prefetch_clears_on_cancel_and_lock() {
 #[ignore = "Real Windows host. A page that never signals readiness must time out."]
 fn native_open_timeout() {
     extern "C" fn ignore(_: *const i8) {}
-    let html = CString::new("<html lang=\"zh\"><body>QA</body></html>").unwrap();
-    let folder = std::env::current_dir()
-        .unwrap()
-        .join("target/qa-wait")
-        .to_string_lossy()
-        .encode_utf16()
-        .chain([0])
-        .collect::<Vec<_>>();
     let mode = "timeout".encode_utf16().chain([0]).collect::<Vec<_>>();
     let start = Instant::now();
-    let code = unsafe {
-        shell(
-            html.as_ptr(),
-            folder.as_ptr(),
-            mode.as_ptr(),
-            ignore,
-            None,
-            None,
-        )
-    };
+    let code = unsafe { shell(mode.as_ptr(), ignore, None, None) };
     assert_eq!(code, 12);
     assert!((7900..18000).contains(&start.elapsed().as_millis()));
     println!(

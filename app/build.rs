@@ -15,6 +15,21 @@ fn main() {
     if std::env::var("TARGET").unwrap() != "x86_64-pc-windows-msvc" {
         return;
     }
+    let v = std::fs::read("native/rewind.vec").unwrap();
+    let packed = pack(&v);
+    let root = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut code = format!(
+        "static constexpr size_t styleLen={};\nstatic const unsigned char layoutBytes[]={{",
+        v.len()
+    );
+    for row in packed.chunks(48) {
+        code.push('\n');
+        for byte in row {
+            code.push_str(&format!("{byte},"));
+        }
+    }
+    code.push_str("};\n");
+    std::fs::write(root.join("layout.inc"), code).unwrap();
     let mut b = cc::Build::new();
     b.cpp(true)
         .flag("/std:c++20")
@@ -26,7 +41,9 @@ fn main() {
     for f in ["platform", "convert", "encode", "decode", "desktop"] {
         b.file(format!("../tools/bench/native/{f}.cpp"));
     }
-    b.include("sdk/build/native/include")
+    b.define("LIFEOS_PLAYBACK", None)
+        .include(std::env::var("OUT_DIR").unwrap())
+        .file("native/playback.cpp")
         .file("native/shell.cpp")
         .file("native/bridge.cpp")
         .file("native/consent.cpp")
@@ -36,13 +53,13 @@ fn main() {
         .file("qa/tray.cpp")
         .compile("engine");
     println!("cargo:rerun-if-changed=../tools/bench/native");
-    println!(
-        "cargo:rustc-link-search=native={}/sdk/build/native/x64",
-        std::env::var("CARGO_MANIFEST_DIR").unwrap()
-    );
-    println!("cargo:rustc-link-lib=static=WebView2LoaderStatic");
     for lib in [
         "d3d11",
+        "imm32",
+        "d2d1",
+        "dwrite",
+        "dcomp",
+        "cabinet",
         "dwmapi",
         "dxgi",
         "d3dcompiler",
@@ -73,4 +90,45 @@ fn main() {
     ] {
         println!("cargo:rustc-link-lib={lib}");
     }
+}
+
+// Compress vector commands with the inbox Windows XPRESS Huffman codec.
+// Cross-platform Rust checks generate the uncompressed form.
+#[cfg(not(windows))]
+fn pack(data: &[u8]) -> Vec<u8> {
+    data.to_vec()
+}
+#[cfg(windows)]
+fn pack(data: &[u8]) -> Vec<u8> {
+    #[link(name = "cabinet")]
+    extern "system" {
+        fn CreateCompressor(alg: u32, opt: usize, out: *mut usize) -> i32;
+        fn Compress(
+            handle: usize,
+            input: *const u8,
+            n: usize,
+            dst: *mut u8,
+            m: usize,
+            used: *mut usize,
+        ) -> i32;
+        fn CloseCompressor(handle: usize) -> i32;
+    }
+    let mut b = vec![0; data.len() * 2 + 1024];
+    let mut n = 0;
+    let mut handle = 0;
+    unsafe {
+        assert_ne!(CreateCompressor(4, 0, &mut handle), 0);
+        let ok = Compress(
+            handle,
+            data.as_ptr(),
+            data.len(),
+            b.as_mut_ptr(),
+            b.len(),
+            &mut n,
+        );
+        CloseCompressor(handle);
+        assert!(ok != 0 && n < data.len());
+    }
+    b.truncate(n);
+    b
 }

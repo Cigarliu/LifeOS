@@ -4,7 +4,7 @@
 #include <memory>
 #include "ribbon.h"
 
-// Owned top-level cover stays above the WebView child HWND. Animate only its
+// Owned top-level cover stays above the composition target. Animate only its
 // small central band. Global opacity is composed by DWM over the live desktop.
 namespace intro {
 constexpr UINT tick=82;
@@ -85,7 +85,7 @@ inline void begin(HWND host,RECT r,ULONGLONG at) {
     if(!SetTimer(host,tick,motion?16:1050,nullptr))finish();
 }
 inline void behind(){
-    // Keep the underlying WebView eligible for painting while the cover is up.
+    // Keep the underlying surface eligible for painting while the cover is up.
     if(cover)opacity(254);
     SetWindowPos(owner,cover?cover:HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }

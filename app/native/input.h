@@ -1,0 +1,305 @@
+#pragma once
+#include <imm.h>
+#include <windowsx.h>
+
+static string controlAt(float x,float y){
+    for(auto i=surface.hits.rbegin();i!=surface.hits.rend();++i){
+        auto r=i->r;
+        if(x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom)return i->id;
+    }
+    return {};
+}
+static bool highUnit(wchar_t c){return c>=0xd800&&c<=0xdbff;}
+static bool lowUnit(wchar_t c){return c>=0xdc00&&c<=0xdfff;}
+static size_t beforeCaret(const wstring& s,size_t i){
+    if(!i)return 0;
+    --i;if(i&&lowUnit(s[i])&&highUnit(s[i-1]))--i;
+    return i;
+}
+static size_t afterCaret(const wstring& s,size_t i){
+    if(i>=s.size())return s.size();
+    return i+((highUnit(s[i])&&i+1<s.size()&&lowUnit(s[i+1]))?2:1);
+}
+static void replaceQuery(wstring text){
+    if(model.selecting){model.query.clear();model.selecting=false;model.caret=0;}
+    auto& s=model.query;
+    auto begin=model.caret=std::min(model.caret,s.size());
+    size_t space=s.size()>=256?0:256-s.size();
+    if(text.size()>space)text.resize(space);
+    if(!text.empty()&&highUnit(text.back()))text.pop_back();
+    for(auto& c:text)if(c<L' ')c=L' ';
+    s.insert(begin,text);model.caret+=text.size();
+    model.composition.clear();model.appsOpen=false;
+    model.find();
+}
+static void pasteQuery(HWND w){
+    if(!OpenClipboard(w))return;
+    wstring t;
+    if(auto h=GetClipboardData(CF_UNICODETEXT)){
+        if(auto data=static_cast<const wchar_t*>(GlobalLock(h))){
+            const auto size=std::min<size_t>(GlobalSize(h)/sizeof(wchar_t),256);
+            t.assign(data,wcsnlen(data,size));GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    if(!t.empty())replaceQuery(std::move(t));
+}
+static void imePosition(HWND w){
+    if(!model.onSearch()||!surface.dc)return;
+    for(const auto& h:surface.hits)if(h.id=="query"){
+        const float x=std::min(h.r.right-15,h.r.left+surface.measure(model.query.substr(0,model.caret),14));
+        POINT p{LONG((x-surface.left)*surface.scale),LONG((h.r.bottom-surface.top)*surface.scale)};
+        if(auto im=ImmGetContext(w)){
+            COMPOSITIONFORM f{};f.dwStyle=CFS_POINT;f.ptCurrentPos=p;
+            ImmSetCompositionWindow(im,&f);
+            CANDIDATEFORM c{};c.dwStyle=CFS_CANDIDATEPOS;c.ptCurrentPos=p;
+            ImmSetCandidateWindow(im,&c);ImmReleaseContext(w,im);
+        }
+        break;
+    }
+}
+static bool queryIME(HWND w,UINT msg,LPARAM flags){
+    if(msg==WM_IME_STARTCOMPOSITION){imePosition(w);return false;}
+    if(msg==WM_IME_ENDCOMPOSITION){model.composition.clear();repaint();return false;}
+    if(msg!=WM_IME_COMPOSITION)return false;
+    if(!(flags&(GCS_RESULTSTR|GCS_COMPSTR)))return false;
+    HIMC im=ImmGetContext(w);if(!im)return false;
+    auto read=[&](DWORD tag){
+        LONG bytes=ImmGetCompositionStringW(im,tag,nullptr,0);
+        if(bytes<=0||bytes>16384||bytes%2!=0)return wstring{};
+        wstring text(size_t(bytes)/2,L'\0');
+        if(ImmGetCompositionStringW(im,tag,text.data(),DWORD(bytes))!=bytes)return wstring{};
+        return text;
+    };
+    wstring result,composition;
+    if(flags&GCS_RESULTSTR)result=read(GCS_RESULTSTR);
+    if(flags&GCS_COMPSTR)composition=read(GCS_COMPSTR);
+    ImmReleaseContext(w,im);
+    if(!result.empty())replaceQuery(std::move(result));
+    model.composition=std::move(composition);
+    imePosition(w);repaint();return true;
+}
+static void keyFocus(bool reverse){
+    vector<string> options;
+    for(const auto& h:surface.hits)if(!h.id.empty()&&!h.id.starts_with("video"))options.push_back(h.id);
+    if(options.empty())return;
+    auto i=std::find(options.begin(),options.end(),model.focus);
+    if(i==options.end())model.focus=reverse?options.back():options.front();
+    else model.focus=options[(size_t(i-options.begin())+(reverse?options.size()-1:1))%options.size()];
+}
+static bool inputKeys(HWND w,UINT msg,WPARAM wp,LPARAM lp){
+    const bool ctrl=(GetKeyState(VK_CONTROL)&0x8000)!=0;
+    const bool alt=(GetKeyState(VK_MENU)&0x8000)!=0;
+    const bool shift=(GetKeyState(VK_SHIFT)&0x8000)!=0;
+    const bool win=(GetKeyState(VK_LWIN)&0x8000)||(GetKeyState(VK_RWIN)&0x8000);
+    const bool repeat=(lp&(1LL<<30))!=0;
+    if(model.watch){
+        if(repeat)return true;
+        if(wp==VK_ESCAPE||(wp==VK_TAB&&!ctrl&&!alt))model.act("esc");
+        else if(wp==VK_CONTROL||wp==VK_MENU||wp==VK_SHIFT||wp==VK_LWIN||wp==VK_RWIN){}
+        else if(win||(!ctrl&&!alt)||wp>255)model.tell(L"请按住 Ctrl 或 Alt，再按一个键。Esc 取消");
+        else model.bindKey(int(wp)|((int(ctrl)*2+int(alt)+int(shift)*4)<<8));
+        return true;
+    }
+    if(msg==WM_SYSKEYDOWN||win||alt)return false;
+    if(wp==VK_PROCESSKEY||!model.composition.empty())return false;
+    if(wp==VK_ESCAPE){if(!repeat)model.act("esc");return true;}
+    if(model.picker!="-"){
+        int count=model.picker=="backend"?3:model.picker=="days"?5:7;
+        if(wp==VK_UP||wp==VK_DOWN)model.option=(model.option+count+(wp==VK_UP?-1:1))%count;
+        else if(wp==VK_HOME||wp==VK_END)model.option=wp==VK_HOME?0:count-1;
+        else if(wp==VK_RETURN||wp==VK_SPACE)model.choose(model.option);
+        else if(wp==VK_TAB)model.act("esc");
+        return true;
+    }
+    if(model.onSearch()){
+        auto& s=model.query;auto& at=model.caret;at=std::min(at,s.size());
+        if(ctrl&&(wp=='K'||wp=='A')){model.selecting=true;at=s.size();}
+        else if(ctrl&&wp=='V')pasteQuery(w);
+        else if(ctrl&&(wp=='C'||wp=='X')&&model.selecting){
+            model.copy(s);if(wp=='X')replaceQuery({});
+        }else if(wp==VK_DELETE||wp==VK_BACK){
+            if(model.selecting)replaceQuery({});
+            else if(at>0&&wp==VK_BACK){auto i=beforeCaret(s,at);s.erase(i,at-i);at=i;model.find();}
+            else if(at<s.size()&&wp==VK_DELETE){s.erase(at,afterCaret(s,at)-at);model.find();}
+        }else if(wp==VK_LEFT||wp==VK_RIGHT||wp==VK_HOME||wp==VK_END){
+            bool left=wp==VK_LEFT||wp==VK_HOME;
+            if(model.selecting||wp==VK_HOME||wp==VK_END)at=left?0:s.size();
+            else at=left?beforeCaret(s,at):afterCaret(s,at);
+            model.selecting=false;
+        }else if(wp==VK_UP||wp==VK_DOWN||wp==VK_TAB){
+            const int step=wp==VK_UP?-1:wp==VK_DOWN?1:shift?-1:1;
+            if(model.appsOpen)model.appOffset=std::clamp(model.appOffset+step,0,std::max(0,int(model.apps.size())-1));
+            else model.selectResult(model.selected+step);
+        }else if(wp==VK_PRIOR||wp==VK_NEXT)model.act(wp==VK_PRIOR?"prevPage":"nextPage");
+        else if(wp==VK_RETURN&&!repeat){
+            if(model.appsOpen)model.act("app/"+std::to_string(model.appOffset));
+            else model.act("result",model.selected);
+        }
+        if(model.onSearch())imePosition(w);
+        return true;
+    }
+    if(model.sheet!="-"){
+        if(wp==VK_TAB){keyFocus(shift);return true;}
+        if(model.sheet=="time"){
+            int digit=wp>=VK_NUMPAD0&&wp<=VK_NUMPAD9?int(wp-VK_NUMPAD0):wp>='0'&&wp<='9'?int(wp-'0'):-1;
+            if(digit>=0){if(model.field<0)model.field=0;model.digit(digit);return true;}
+            if(wp==VK_RETURN&&model.field>=0){model.jump();return true;}
+            if(wp==VK_LEFT||wp==VK_RIGHT){model.field=(model.field+(wp==VK_RIGHT?1:2))%3;model.digits=0;return true;}
+            if(wp==VK_PRIOR||wp==VK_NEXT){model.changeMonth(wp==VK_PRIOR?-1:1);return true;}
+        }
+        if(model.sheet=="welcome"&&(wp==VK_LEFT||wp==VK_RIGHT||wp==VK_UP||wp==VK_DOWN)){
+            model.act(wp==VK_LEFT||wp==VK_UP?"mode3":"mode2");
+            model.focus=model.wgc?"mode2":"mode3";return true;
+        }
+        if(ctrl&&wp=='C'&&(model.sheet=="diag"||model.sheet=="text")){
+            model.act(model.sheet=="diag"?"diagCopy":"textCopy");return true;
+        }
+        if((model.sheet=="diag"||model.sheet=="text")&&(wp==VK_PRIOR||wp==VK_NEXT||wp==VK_UP||wp==VK_DOWN)){
+            const int step=(wp==VK_UP?-1:wp==VK_DOWN?1:wp==VK_PRIOR?-10:10);
+            model.scroll=std::clamp(model.scroll+step,0,model.scrollMax);return true;
+        }
+        if(wp==VK_UP||wp==VK_DOWN)keyFocus(wp==VK_UP);
+        else if((wp==VK_RETURN||wp==VK_SPACE)&&!repeat){
+            if(!model.focus.empty())model.act(model.focus);
+            else if(model.sheet=="time")model.jump();
+        }
+        return true;
+    }
+    if(ctrl&&(wp=='K'||wp=='F')){model.act("search");return true;}
+    if(ctrl)return false;
+    if(repeat&&wp!=VK_LEFT&&wp!=VK_RIGHT&&wp!=VK_ADD&&wp!=VK_SUBTRACT)return true;
+    switch(wp){
+    case VK_TAB:model.act(shift?"backtab":"tab");break;
+    case VK_LEFT:model.act(shift?"prev2":"previous");break;
+    case VK_RIGHT:model.act(shift?"next2":"next");break;
+    case VK_SPACE:model.act("space");break;
+    case VK_HOME:model.act("oldest");break;
+    case VK_END:model.act("latest");break;
+    case VK_RETURN:model.act("fit");break;
+    case 'F':model.act("star");break;
+    case VK_ADD:case VK_OEM_PLUS:model.act("in");break;
+    case VK_SUBTRACT:case VK_OEM_MINUS:model.act("out");break;
+    case VK_F1:model.act("keys");break;
+    case VK_OEM_2:if(shift)model.act("keys");else{model.act("search");model.pendingHigh=L'/';}break;
+    default:return false;
+    }
+    return true;
+}
+static bool input(HWND w,UINT msg,WPARAM wp,LPARAM lp){
+    if(model.onSearch()&&(msg==WM_IME_COMPOSITION||msg==WM_IME_STARTCOMPOSITION||msg==WM_IME_ENDCOMPOSITION))
+        return queryIME(w,msg,lp);
+    if(msg==WM_KEYDOWN||msg==WM_SYSKEYDOWN){
+        if(!inputKeys(w,msg,wp,lp))return false;
+        repaint();return true;
+    }
+    if(msg==WM_CHAR||msg==WM_SYSCHAR){
+        if(model.onSearch()&&msg==WM_CHAR&&wp>=32&&wp!=127){
+            auto c=wchar_t(wp);
+            if(highUnit(c)){model.pendingHigh=c;return true;}
+            const auto pending=std::exchange(model.pendingHigh,wchar_t{});
+            if(c==L'/'&&pending==L'/')return true;
+            if(lowUnit(c)&&highUnit(pending))replaceQuery(wstring{pending,c});
+            else if(!lowUnit(c))replaceQuery(wstring(1,c));
+            imePosition(w);repaint();
+        }
+        return true;
+    }
+    if(msg==WM_CAPTURECHANGED||msg==WM_CANCELMODE||msg==WM_KILLFOCUS){
+        model.dragging=false;model.pressed.clear();
+        if(msg==WM_KILLFOCUS){
+            model.hoverTime=-1;model.composition.clear();model.pendingHigh=0;
+            if(model.watch||model.picker!="-")model.act("esc");
+            repaint();
+        }
+        return false;
+    }
+    if(msg==WM_MOUSELEAVE){
+        model.tracking=false;model.hoverTime=-1;surface.hover.clear();repaint();return true;
+    }
+    if(msg==WM_MOUSEWHEEL||msg==WM_MOUSEHWHEEL){
+        int direction=GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1;
+        if(msg==WM_MOUSEHWHEEL)direction=-direction;
+        if(model.picker!="-"){
+            int count=model.picker=="backend"?3:model.picker=="days"?5:7;
+            model.option=std::clamp(model.option+direction,0,count-1);
+        }else if(model.onSearch()){
+            if(model.appsOpen)model.appOffset=std::clamp(model.appOffset+direction,0,std::max(0,int(model.apps.size())-model.visibleApps));
+            else model.act(direction>0?"nextPage":"prevPage");
+        }else if(model.sheet=="text"||model.sheet=="diag")
+            model.scroll=std::clamp(model.scroll+direction*3,0,model.scrollMax);
+        else if(model.sheet=="-"&&!model.dragging){
+            if(GET_KEYSTATE_WPARAM(wp)&MK_CONTROL)model.act("wheel",direction);
+            else model.act("slide",direction*model.span()*120/2600);
+        }
+        repaint();return true;
+    }
+    if(msg!=WM_MOUSEMOVE&&msg!=WM_LBUTTONDOWN&&msg!=WM_LBUTTONUP&&msg!=WM_RBUTTONUP&&msg!=WM_LBUTTONDBLCLK)return false;
+    const auto p=surface.point(GET_X_LPARAM(lp),GET_Y_LPARAM(lp));
+    const float x=p.x,y=p.y,rail=820-surface.top;
+    const bool inRail=model.sheet=="-"&&!model.large&&model.haveFrames()&&y>=rail;
+    const auto id=controlAt(x,y);
+    const double step=double(model.span())/(W-2*surface.left);
+    if(msg==WM_MOUSEMOVE){
+        if(!model.tracking){
+            TRACKMOUSEEVENT e{sizeof(e),TME_LEAVE,w,0};model.tracking=TrackMouseEvent(&e)!=0;
+        }
+        if(model.dragging){
+            if(std::abs(x-model.dragX)>3)model.dragMoved=true;
+            if(model.dragMoved){model.move(model.dragOrigin+int64_t((model.dragX-x)*step));repaint();}
+            return true;
+        }
+        bool hover=inRail&&!model.playing;
+        const auto t=model.pos+int64_t((x-W*.5)*step);
+        hover=hover&&t>=model.first&&t<=model.last;
+        if(surface.hover!=id||hover||model.hoverTime>=0){
+            model.hoverTime=hover?t:-1;model.hoverX=x;
+            model.hoverLane=model.lane==2?int(y>rail+25):model.lane;
+            surface.hover=id;repaint();
+        }
+        return true;
+    }
+    if(msg==WM_RBUTTONUP||msg==WM_LBUTTONDBLCLK){
+        if(model.sheet=="-"&&(id=="video0"||id=="video1")){
+            model.act(msg==WM_RBUTTONUP?"ocrtext":"dbl",id.back()-'0');repaint();
+        }
+        return true;
+    }
+    if(msg==WM_LBUTTONDOWN){
+        model.focus.clear();model.pressed=id;
+        if(model.watch){model.act("esc");if(id=="hot"+std::to_string(model.hot))model.pressed.clear();}
+        if(inRail){
+            model.dragging=true;model.dragMoved=false;
+            model.dragX=x;model.dragOrigin=model.pos;model.playing=false;
+            model.hoverTime=-1;SetCapture(w);
+        }
+        repaint();return true;
+    }
+    if(model.dragging){
+        model.dragging=false;
+        if(!model.dragMoved)model.move(model.dragOrigin+int64_t((x-W*.5)*step));
+        ReleaseCapture();
+    }else if(model.pressed==id){
+        if(id.empty()){
+            if(model.picker!="-"||model.appsOpen||model.sheet=="main"||model.sheet=="time"||model.sheet=="screens")model.act("esc");
+        }else{
+            model.act(id);
+            if(model.onSearch()&&id=="query"){
+                if(!model.query.empty()&&surface.dc){
+                    size_t offset=0;
+                    for(auto& h:surface.hits)if(h.id=="query"){
+                        float px=std::max(0.f,x-h.r.left);
+                        while(offset<model.query.size()){
+                            auto end=afterCaret(model.query,offset);
+                            if(surface.measure(model.query.substr(0,end),14)>px+3.5f)break;
+                            offset=end;
+                        }
+                    }
+                    model.caret=offset;model.selecting=false;
+                }
+                imePosition(w);
+            }
+        }
+    }
+    model.pressed.clear();repaint();return true;
+}

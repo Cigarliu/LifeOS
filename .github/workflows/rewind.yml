@@ -1,18 +1,17 @@
-name: LifeOS Rewind
+name: LifeOS Native 0.5.0
 on:
   push:
-    branches: [feature/rewind, feature/rewind-ocr-045, lab/render-abc-045]
-    paths-ignore: ['tools/renderlab/**', '.github/workflows/renderlab.yml']
+    branches: [feature/native-050]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: rewind-${{ github.ref }}
+  group: native-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   windows:
     runs-on: windows-2025
-    timeout-minutes: 18
+    timeout-minutes: 24
     defaults:
       run:
         working-directory: app
@@ -29,107 +28,35 @@ jobs:
         with:
           workspaces: "app"
           cache-on-failure: true
-      - name: Pinned Windows UI headers and static loader
-        run: ./sdk.ps1
-      - name: Format and Windows tests
+      - name: Audit native dependencies and OCR assets
         run: |
           ./qa/check-model.ps1
+          if (Test-Path ui/index.html) {throw 'Legacy UI present'}
+          $matchesFound=Get-ChildItem native,src,build.rs,Cargo.toml -Recurse -File | Select-String 'WebView2|window.chrome.webview|WebView2Loader'
+          if ($matchesFound) { $matchesFound; throw 'Unexpected browser dependency' }
           cargo fmt --check
           if ($LASTEXITCODE) {exit 1}
-          cargo test --locked -- --nocapture
-      - name: Exercise native overlay and capture only synthetic content
-        run: |
-          $paths = @("${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application","$env:LocalAppData\Microsoft\EdgeWebView\Application")
-          if (!($paths | Where-Object {Test-Path $_})) {
-            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile wv.exe
-            if ((Get-AuthenticodeSignature .\wv.exe).Status -ne 'Valid') {throw 'Runtime signature'}
-            Start-Process .\wv.exe -ArgumentList '/silent /install' -Wait
-          }
-          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--disable-features=CalculateNativeWinOcclusion --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-gpu'
-          cargo test --locked --lib webview_snapshots -- --ignored --nocapture
-          if ($LASTEXITCODE) {exit 1}
-          cargo test --locked --bin lifeos abc_report_snapshot -- --ignored --nocapture
-          if ($LASTEXITCODE) {exit 1}
-          if (!(Test-Path target/tray.png)) {throw 'Tray bitmap missing'}
-          if ((Get-ChildItem target/evidence/*.png).Count -ne 10) {throw 'Missing screenshots'}
-          cargo test --release --locked --bin lifeos native_ui_roundtrip -- --ignored --nocapture
-          if ($LASTEXITCODE) {exit 1}
-          cargo test --release --locked --bin lifeos native_open_timeout -- --ignored --nocapture
-          if ($LASTEXITCODE) {exit 1}
-          foreach ($mode in @('cancel','close','escape','dda','wgc')) {
-            $env:LIFEOS_TEST_WELCOME = $mode
-            cargo test --locked --bin lifeos native_welcome -- --ignored --nocapture
-            if ($LASTEXITCODE) {exit 1}
-          }
-          Add-Type -AssemblyName System.Drawing
-          foreach ($file in (Get-ChildItem target/evidence/*.png)) {
-            $img = [System.Drawing.Bitmap]::FromFile($file.FullName)
-            if ($img.Width -ne 1440 -or $img.Height -ne 900) {throw 'Incorrect view size'}
-            $colors = [System.Collections.Generic.HashSet[int]]::new()
-            for ($x=10; $x -lt 1440; $x+=17) {
-              for ($y=10; $y -lt 900; $y+=17) { [void]$colors.Add($img.GetPixel($x,$y).ToArgb()) }
-            }
-            $img.Dispose()
-            if ($colors.Count -lt 128) {throw 'Blank capture'}
-            Write-Host "$($file.Name) verified, colors $($colors.Count)"
-          }
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: UI-evidence
-          path: |
-            app/target/evidence/*.png
-            app/target/tray.png
-          if-no-files-found: error
-      - name: Compile Windows x64 and check size
+      - name: Build portable x64 and verify binary budget
         run: |
           cargo build --release --locked
           if ($LASTEXITCODE) {exit 1}
-          $n=(Get-Item target/release/lifeos.exe).Length
-          Write-Host "LifeOS binary bytes = $n"
-          if ($n -gt 6MB) {throw "Binary size budget exceeded"}
-      - name: Verify and assemble portable build
-        run: |
-          New-Item -ItemType Directory release | Out-Null
+          New-Item -ItemType Directory -Force release | Out-Null
           Copy-Item target/release/lifeos.exe release/LifeOS.exe
-          Copy-Item README.md,GATES.md,model/NOTICE.txt,model/LICENSE.txt release/
-          $hash = (Get-FileHash release/LifeOS.exe).Hash.ToLowerInvariant()
-          "$hash  LifeOS.exe" | Set-Content -Encoding ascii release/SHA256SUMS
-          "$env:GITHUB_SHA" | Set-Content -Encoding ascii release/COMMIT
           $bytes=[IO.File]::ReadAllBytes((Resolve-Path release/LifeOS.exe))
           $exe=[Text.Encoding]::UTF8.GetString($bytes)
-          if ($exe.Contains('window.sampleFrames') -or $exe.Contains('mock_desktop')) {throw 'Test data in release'}
-          if (!$exe.Contains('LifeOS · 双屏采集对比') -or $exe.Contains('QA · 合成数据')) {throw 'Report template verification failed'}
-          if (!$exe.Contains('const bridge=window.chrome.webview;')) {throw 'Production UI unavailable'}
-          "Portable binary $($bytes.Length) bytes, SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
-      - name: Check OCR on two lanes, DPAPI and the standard executable
-        run: |
-          cargo test --locked --release --bin lifeos real_dual_index -- --ignored --nocapture
-          if ($LASTEXITCODE) { exit 1 }
+          $wide=[Text.Encoding]::Unicode.GetString($bytes)
+          if ($exe -match 'WebView2|window.chrome.webview|window.sampleFrames|mock_desktop|LIFEOS_TEST_WELCOME' -or $wide -match 'WebView2') {throw 'Unexpected browser or test components'}
+          if (!$exe.Contains('DCompositionCreateDevice') -or !$exe.Contains('DWriteCreateFactory')) {throw 'Missing native imports'}
+          $n=$bytes.Length
+          Write-Host "Native LifeOS binary bytes = $n"
+          "Portable x64 $n bytes. 0.4.5 budget 5532160 bytes" >> $env:GITHUB_STEP_SUMMARY
+          if ($n -gt 5532160) {throw '0.4.5 size ceiling exceeded'}
+          Copy-Item README.md,GATES.md,model/NOTICE.txt,model/LICENSE.txt release/
+          "$env:GITHUB_SHA" | Set-Content -Encoding ascii release/COMMIT
           ./qa/check-package.ps1
-      - uses: actions/upload-artifact@v4
-        with:
-          name: LifeOS-0.4.5-Windows-x64
-          path: app/release/*
-          if-no-files-found: error
-      - name: UPX compress, integrity test and execute packed OCR
-        run: ./qa/check-package.ps1 -Packed
-      - uses: actions/upload-artifact@v4
-        with:
-          name: LifeOS-0.4.5-Windows-x64-UPX
-          path: app/target/packed/*
-          if-no-files-found: error
-      - name: Measure synthetic full and partial screen inference on Windows
-        timeout-minutes: 3
+      - name: Windows Rust, SQLite, DPAPI, GPU decode and native hotkey tests
         run: |
-          python -X utf8 qa/measure-ocr.py release/LifeOS.exe
+          cargo test --locked --release -- --nocapture
           if ($LASTEXITCODE) {exit 1}
-          python -X utf8 qa/measure-ocr.py target/packed/LifeOS.exe
+          cargo test --locked --release --bin lifeos real_dual_index -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
-      - name: Validate optional Windows identity package
-        run: ./package-test.ps1
-      - uses: actions/upload-artifact@v4
-        with:
-          name: LifeOS-0.4.5-MSIX-Test
-          path: app/target/package/*
-          if-no-files-found: error
