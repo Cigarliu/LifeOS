@@ -237,6 +237,12 @@ header{display:flex;gap:10px}.findBox{flex:1;width:0;min-width:0;font-size:12px;
 #prefs #apply{padding:8px 13px;min-height:34px;font-size:13px}
 #prefs footer{margin:14px 5px 0;display:flex;align-items:center;gap:7px}
 #prefs #moveNote:empty{display:none}#moveNote{padding:8px 0 13px}
+#prefs .hot{font-variant-numeric:tabular-nums;white-space:nowrap;min-width:126px;background:#edf3ff;box-shadow:inset 0 0 0 1px #385b971a}
+#prefs .hot:hover{background:#dfeaff}
+#prefs .hot[aria-pressed=true]{background:#206cf2;color:white}
+#prefs .resetKey{font-size:12px;color:#3565b5;padding:7px;white-space:nowrap}
+#prefs .resetKey:disabled{opacity:.45}
+#prefs small.warnKey{color:#a64221}
 #prefs .used{font-size:12px;color:#5c749b;font-weight:400;font-variant-numeric:tabular-nums}
 .picker{background:#f0f4fc;border:1px solid #dfe7f7;color:#243858;gap:10px;justify-content:space-between;font-variant-numeric:tabular-nums;min-width:80px;padding:8px 10px 8px 12px}
 #backend{min-width:144px}#gib{min-width:88px}
@@ -486,6 +492,7 @@ function load(data){
  track=0;go(pos);
  if(!signaled&&$('first').dataset.key==='idle')signalPaint();
  if(entryInfo)state.diag['回溯呼出']=entryInfo;
+ if(ignoredKeys)state.diag['快捷键过滤']='已忽略 '+ignoredKeys+' 次重复或过期按键';
  if(wantPreferences)preferences();else if(inSettings())preferences(false);
  if(data.error)notice('记录未就绪 · 请查看硬件诊断');
  initial=false;
@@ -686,7 +693,7 @@ const row=(icon,name,code,extra='',sel=false)=>'<button class="'+(sel?'chosen':'
 const head=(text,side='')=>'<div class="menuhead">'+text+'<small>'+side+'</small></div>';
 function mainMenu(el=$('more')){
  showMenu('main',el,head('LifeOS',state.paused?'已暂停':'回溯期间暂停')+
- row(state.paused?'play':'pause',state.paused?'恢复自动记录':'暂停自动记录','pause','Ctrl Alt P')+
+ row(state.paused?'play':'pause',state.paused?'恢复自动记录':'暂停自动记录','pause',shownKey(1))+
  row('search','搜索记忆','search','Ctrl K')+row('clock','跳到最新时刻','latest','End')+
  row('star','我的收藏','stars',bookmarks.length+' 个')+
  row('book','文字索引','ocr',state.ocr?'已开启':'已关闭')+
@@ -838,6 +845,7 @@ function attachPicker(id,label,items,change){
  el.onkeydown=e=>{if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();el.click()}}
 }
 function closeSheet(){
+ cancelKey();
  hidePicker(false);$('help').hidden=true;probe=null;
  if(entryFocus?.isConnected)entryFocus.focus({preventScroll:true});entryFocus=null
 }
@@ -865,7 +873,7 @@ function firstRun(){
  '<h1 id="introTitle">欢迎使用 LifeOS</h1><p>每 2 秒采样一次，记录所有活动屏幕并识别文字。<br>历史只在本机加密保存，随时可从托盘暂停。</p>'+
  '<div role="radiogroup" aria-label="桌面采集方式">'+option(3,'桌面复制','DDA · 不显示系统采集黄边','display')+option(2,'兼容采集','WGC 限频 · 保留系统采集黄边','dual')+'</div>'+
  '<div class="actions"><button class="quiet">暂不记录</button><button class="cta">开始记录'+symbol('arrow',16)+'</button></div>'+
- '<footer><kbd>Ctrl + Alt + Space</kbd>回溯<kbd>Ctrl + Alt + P</kbd>暂停</footer></section>';
+ '<footer><kbd>'+shownKey(0)+'</kbd>回溯<kbd>'+shownKey(1)+'</kbd>暂停</footer></section>';
  const modes=[...welcome.querySelectorAll('.mode')];
  let chosen=3;
  modes.forEach((b,i)=>{
@@ -910,7 +918,69 @@ document.addEventListener('scroll',e=>{
  }
  hideTip()
 },true);
-window.addEventListener('blur',()=>{hideTip();hidePicker(false)});
+const stockKeys=[0x320,0x350], keyTitles=['呼出或收回回溯','暂停或恢复记录'];
+let ignoredKeys=0,globalKeys=[...stockKeys],keyActive=[true,true],watchKey=-1,changingKey=-1;
+function keyLabel(value){
+ const vk=value&255,m=value>>8;
+ return [m&2?'Ctrl':'',m&1?'Alt':'',m&4?'Shift':'',vk===32?'Space':vk>=112?'F'+(vk-111):String.fromCharCode(vk)].filter(Boolean).join(' + ')
+}
+const shownKey=i=>keyActive[i]?keyLabel(globalKeys[i]):'未注册';
+function keyRows(){
+ for(let i=0;i<2;i++){
+   const btn=$('hot'+i),note=$('keyHint'+i),reset=$('resetKey'+i);
+   if(!btn||!note||!reset)continue;
+   const listening=watchKey===i,active=!!keyActive[i],label=keyLabel(globalKeys[i]);
+   btn.textContent=listening?'请按组合键…':label;
+   btn.setAttribute('aria-pressed',String(listening));
+   btn.setAttribute('aria-label',keyTitles[i]+'，'+btn.textContent+'，点击修改');
+   btn.disabled=changingKey>=0;
+   reset.disabled=changingKey>=0||active&&globalKeys[i]===stockKeys[i];
+   note.classList.toggle('warnKey',!active&&!listening);
+   note.textContent=listening?'含 Ctrl 或 Alt，Esc 取消':!active?'注册失败，点击更换或重试':i?'在其他应用中也能使用':'点击右侧组合键修改'
+ }
+}
+function cancelKey(sendCancel=true){
+ if(watchKey<0)return;
+ watchKey=-1;
+ if(sendCancel)bridge.postMessage('keyCancel');
+ keyRows()
+}
+function setKey(i,value){
+ if(changingKey>=0)return;
+ changingKey=i;watchKey=-1;
+ keyRows();bridge.postMessage('keySet'+i+':'+value)
+}
+function editKey(i){
+ if(changingKey>=0)return;
+ if(watchKey===i){cancelKey();return}
+ hidePicker(false);watchKey=i;
+ bridge.postMessage('keyWatch'+i);
+ keyRows();$('hot'+i).focus({preventScroll:true})
+}
+function handleKeys(d){
+ ignoredKeys=d.ignored;globalKeys=d.values;keyActive=d.active;
+ if(d.result!==-1){
+   changingKey=-1;watchKey=-1;
+   notice(['快捷键已生效','该组合键不可用，请换一个','两个操作不能使用同一快捷键','组合键已被占用或系统保留，原设置未变','未能保存，原设置未变','已停止录入快捷键'][d.result]||'请重试')
+ }
+ if(!$('welcome').hidden)welcome.querySelectorAll('footer kbd').forEach((el,i)=>el.textContent=shownKey(i));
+ if(state.diag)state.diag['快捷键过滤']='已忽略 '+d.ignored+' 次重复或过期按键';
+ keyRows()
+}
+document.addEventListener('keydown',e=>{
+ if(watchKey<0)return;
+ if(e.key==='Tab'){cancelKey();return}
+ e.preventDefault();e.stopImmediatePropagation();
+ if(e.repeat||['Control','Shift','Alt','Meta','AltGraph'].includes(e.key))return;
+ if(e.key==='Escape'){cancelKey();return}
+ const code=e.code||'',vk=code==='Space'?32:/^Key[A-Z]$/.test(code)?code.charCodeAt(3):/^Digit[0-9]$/.test(code)?code.charCodeAt(5):/^F([1-9]|10|11)$/.test(code)?111+Number(code.slice(1)):0;
+ if(!vk||e.metaKey||!(e.ctrlKey||e.altKey)){
+   notice('请用 Ctrl 或 Alt 搭配字母、数字、空格或 F1–F11，可加 Shift');return
+ }
+ setKey(watchKey,((+e.altKey+2*e.ctrlKey+4*e.shiftKey)<<8)|vk)
+},true);
+document.addEventListener('pointerdown',e=>{if(watchKey>=0&&!e.target.closest('#hot'+watchKey))cancelKey()},true);
+window.addEventListener('blur',()=>{cancelKey();hideTip();hidePicker(false)});
 document.addEventListener('keydown',e=>{
  document.documentElement.setAttribute('data-keys','');hideTip();
  if(e.isComposing||pickerHost)return;
@@ -943,6 +1013,7 @@ function preferences(refresh=true){
  const p=state.prefs||{days:7,gib:2,folder:''},b=state.border;
  const toggle=(id,label,on)=>'<button class="switch" id="'+id+'" role="switch" aria-label="'+label+'" aria-checked="'+!!on+'"></button>';
  const days=[1,3,7,14,30].map(n=>[String(n),n+' 天']),gib=[1,2,4,8,16,32,64].map(n=>[String(n),n+' GiB']);
+ const keyButtons=i=>'<div class="pair"><button type="button" class="hot soft" id="hot'+i+'"></button><button type="button" class="resetKey" id="resetKey'+i+'" aria-label="'+keyTitles[i]+'恢复默认">还原</button></div>';
  const old=inSettings()&&!refresh;
  const draft=old&&$('days').dataset.base==p.days&&$('gib').dataset.base==p.gib?[$('days').value,$('gib').value]:[p.days,p.gib];
  const focused=old?document.activeElement.id:'',top=old?$('prefs').parentElement.scrollTop:0;
@@ -952,6 +1023,9 @@ function preferences(refresh=true){
    cell('scan','violet','屏幕文字索引','本地增量识别，关闭后保留已有索引',toggle('indexing','文字索引',state.ocr))+
    cell('display','','桌面采集','',picker('backend','采集方式',captureModes,state.backend??1),'pathNote')+
    cell('shield','aqua','系统采集黄边',esc(state.diag['无边框授权']||'不可用'),'<button id="access" class="soft" '+(!b||b.pending?'disabled':'')+'>'+(b?.allowed?'恢复黄边':'申请无黄边')+'</button>','','id="borderRow"')+
+   '</div><h3>全局快捷键</h3><div class="group">'+
+   cell('keys','violet',keyTitles[0],'',keyButtons(0),'keyHint0')+
+   cell('pause','',keyTitles[1],'',keyButtons(1),'keyHint1')+
    '</div><h3>本地历史<span class="used">'+esc(state.diag['历史库']||'')+'</span></h3><div class="group">'+
    cell('folder','gold','存储目录',esc(p.folder||'未连接'),'<button id="choose" class="soft" '+(!p.folder||moving?'disabled':'')+'>'+(moving?'迁移中…':'更改'+symbol('chev',13))+'</button>','folder')+
    cell('clock','violet','保留范围','超限时从最早的记录开始清理','<div class="pair">'+picker('days','保留时间',days,draft[0])+picker('gib','保留容量',gib,draft[1])+'</div>')+
@@ -963,6 +1037,11 @@ function preferences(refresh=true){
  if(refresh)send('startup');
  $('login').onclick=()=>{const enable=startup!==1&&startup!==4;updateLogin(null);send('startup',{enable})};
  $('indexing').onclick=()=>send('ocr');
+ for(let i=0;i<2;i++){
+   $('hot'+i).onclick=()=>editKey(i);
+   $('resetKey'+i).onclick=()=>setKey(i,stockKeys[i])
+ }
+ keyRows();
  const backend=$('backend');
  backend.disabled=!b||b.pending||moving;
  $('pathNote').textContent=state.backend===0?'恢复时确认记录方式':state.backend===3?'记录所有活动屏幕，无系统黄边':'记录所有活动屏幕，黄边按授权状态显示';
@@ -1015,13 +1094,13 @@ function action(c){
  if(c==='lab')showMenu('lab',$('more'),head('双屏采集对比','约 3 分半')+
  '<div class="noteLine">请先关闭敏感内容。返回桌面后，LifeOS 会暂停个人历史，依次测试两块扩展屏幕。每组 60 秒，尽量重复相同的滚动、打字和静置操作。</div>'+
  '<div class="machine"><span>A　WGC</span><b>原始频率 · 系统黄边</b></div><div class="machine"><span>B　WGC</span><b>限制更新 · 系统黄边</b></div><div class="machine"><span>C　DDA</span><b>桌面复制 · 每 2 秒采样</b></div>'+
- '<div class="noteLine">测试使用临时加密库，关闭后自动清理。完成后打开本地 HTML 报告并恢复原采集方式。报告含设备和统计信息，不含画面或应用名。按 Ctrl + Alt + Space 可中止。</div>'+
+ '<div class="noteLine">测试使用临时加密库，关闭后自动清理。完成后打开本地 HTML 报告并恢复原采集方式。报告含设备和统计信息，不含画面或应用名。'+(keyActive[0]?'按 '+shownKey(0)+' 可中止。':'从托盘打开回溯可中止。')+'</div>'+
  (state.paused||!state.backend||state.border?.pending?'<div class="noteLine danger">请先确认记录方式并恢复记录</div>':row('check','同意并开始对比','labRun'))+row('back','返回硬件诊断','diag'),'',408);
  if(c==='labRun'||c==='labOpen')send(c);
  if(c==='prefs')preferences();
  if(c==='measure')measure();
  if(c==='copy')send('clip',{text:JSON.stringify({...state.diag,error:state.error},null,2)});
- if(c==='keys')modal('快捷键',[['呼出或收回','Ctrl Alt Space'],['暂停或恢复记录','Ctrl Alt P'],['搜索画面','Ctrl K'],['轮换屏幕','Tab'],['播放','空格'],['上一段 / 下一段','←  →'],['前后两秒','Shift ← / →'],['收藏此刻','F'],['提取文字','右键画面'],['放大 / 还原','双击'],['返回桌面','Esc']].map(([k,v])=>'<p>'+k+'<kbd>'+v+'</kbd></p>').join(''));
+ if(c==='keys')modal('快捷键',[['呼出或收回',shownKey(0)],['暂停或恢复记录',shownKey(1)],['搜索画面','Ctrl K'],['轮换屏幕','Tab'],['播放','空格'],['上一段 / 下一段','←  →'],['前后两秒','Shift ← / →'],['收藏此刻','F'],['提取文字','右键画面'],['放大 / 还原','双击'],['返回桌面','Esc']].map(([k,v])=>'<p>'+k+'<kbd>'+v+'</kbd></p>').join(''));
  if(c==='privacy')showMenu('privacy',$('more'),head('本机历史','Windows DPAPI')+'<div class="noteLine">保留最近 '+(state.prefs?.days||7)+' 天，目标上限 '+(state.prefs?.gib||2)+' GiB。自动清理会保留收藏所在的视频段。手动删除也会移除范围内的收藏。</div>'+row('clock','删除最近 15 分钟','recent')+row('trash','清空所有记录','all'));
  if(c==='recent'||c==='all')showMenu('danger',$('more'),head('操作无法撤销')+'<div class="noteLine">将永久删除'+(c==='recent'?'最近 15 分钟':'全部')+'的双屏画面、文字与对应收藏。</div>'+row('back','取消','cancel')+row('check','确认删除','erase'+c));
  if(c.startsWith('erase'))send('erase',{all:c==='eraseall'});
@@ -1086,6 +1165,7 @@ $('star').onclick=()=>{
  send('star',i<0?{m:screen,t:instant(pos),add:true}:{m:screen,t:Math.round(bookmarks[i].t*1000),add:false})
 };
 function modal(title,body){
+ cancelKey();
  stop();hideMenu();hidePicker(false);hideTip();
  const el=$('help'),was=el.hidden;
  if(was)entryFocus=document.activeElement;
@@ -1252,6 +1332,7 @@ window.addEventListener('resize',controlsResize);controlsResize();
 
 symbols();
 bridge.addEventListener('message',({data:d})=>{
+ if(d.type==='keys'){handleKeys(d);return}
  if(!welcome.hidden)return;
  if(d.type==='target')confirmFolder(d.path);
  if(d.type==='enter'){
@@ -1271,10 +1352,8 @@ bridge.addEventListener('message',({data:d})=>{
  if(d.message)notice(d.message);
 });
 if(document.documentElement.hasAttribute('data-welcome'))firstRun();else send('ready');
-setTimeout(()=>{if(!signaled){
- if(!lanes)$('first').dataset.empty='正在读取本地历史…';
- signalPaint()
-}},1350);
+// Only a decoded picture, explicit empty state or error signals readiness.
+ // The native host handles a stalled renderer and the startup deadline.
 </script>
 </body>
 </html>

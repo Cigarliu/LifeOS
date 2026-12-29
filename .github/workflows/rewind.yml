@@ -52,6 +52,8 @@ jobs:
           if ((Get-ChildItem target/evidence/*.png).Count -ne 10) {throw 'Missing screenshots'}
           cargo test --release --locked --bin lifeos native_ui_roundtrip -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
+          cargo test --release --locked --bin lifeos native_open_timeout -- --ignored --nocapture
+          if ($LASTEXITCODE) {exit 1}
           foreach ($mode in @('cancel','close','escape','dda','wgc')) {
             $env:LIFEOS_TEST_WELCOME = $mode
             cargo test --locked --bin lifeos native_welcome -- --ignored --nocapture

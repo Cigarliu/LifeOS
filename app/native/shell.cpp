@@ -7,6 +7,7 @@
 #include <wrl.h>
 #include "WebView2.h"
 #include "intro.h"
+#include "shortcuts.h"
 #include <string>
 #include <memory>
 #include <vector>
@@ -32,6 +33,21 @@ bool welcoming=false,wantSettings=false,dialogOpen=false,entered=false;
 constexpr UINT PICK=WM_APP+9, FIRST=WM_APP+11, WATCHDOG=83;
 bool open=false,paused=false,locked=false,failed=false,authorizing=false;
 int generation=0,lab=0;
+constexpr UINT WEBFAIL=WM_APP+12, CLOSEPAGE=WM_APP+13, KEYWAIT=84;
+shortcuts::Bindings bindings;
+shortcuts::Gate gate;
+int listening=-1;
+void endListen(){listening=-1;KillTimer(host,KEYWAIT);}
+void keyState(int result=-1){
+    if(!view||(!testDir.empty()&&testDir!=L"bridge"))return;
+    wchar_t data[256]{};
+    swprintf_s(data,L"{\"type\":\"keys\",\"values\":[%lu,%lu],\"active\":[%d,%d],\"result\":%d,\"ignored\":%u}",
+        bindings.key[0],bindings.key[1],int(bindings.id[0]!=0),int(bindings.id[1]!=0),result,gate.ignored);
+    view->PostWebMessageAsJson(data);
+}
+std::wstring labTip(){
+    return bindings.id[0]?L"按 "+bindings.text(0)+L" 可中止。":L"打开托盘菜单可中止。";
+}
 UINT taskbar=0;
 std::wstring wide(const char* s){
     int n=MultiByteToWideChar(CP_UTF8,0,s,-1,nullptr,0);
@@ -63,8 +79,14 @@ void tray(bool add=false,const wchar_t* balloon=nullptr){
     icon.hWnd=host; icon.uID=1;icon.uCallbackMessage=TRAY;
     icon.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;
     icon.hIcon=glyph(paused||failed||open||locked||authorizing);
-    wcscpy_s(icon.szTip,lab?L"LifeOS · 双屏对比中 · Ctrl+Alt+Space 中止":authorizing?L"LifeOS · 等待记录方式确认，采集暂停":failed?L"LifeOS · 采集异常，请打开硬件诊断":
-        paused?L"LifeOS · 已暂停":open||locked?L"LifeOS · 暂停采集":L"LifeOS · 自动记录中 · Ctrl+Alt+Space");
+    std::wstring tip;
+    if(lab)tip=L"LifeOS · 双屏对比中 · "+labTip();
+    else if(authorizing)tip=L"LifeOS · 等待记录方式确认，采集暂停";
+    else if(failed)tip=L"LifeOS · 采集异常，请打开硬件诊断";
+    else if(paused)tip=L"LifeOS · 已暂停";
+    else if(open||locked)tip=L"LifeOS · 暂停采集";
+    else tip=L"LifeOS · 自动记录中 · "+(bindings.id[0]?bindings.text(0):L"单击打开回溯");
+    wcscpy_s(icon.szTip,tip.c_str());
     if(balloon){
         icon.uFlags|=NIF_INFO;
         wcscpy_s(icon.szInfoTitle,L"LifeOS · 时光回溯");
@@ -72,18 +94,44 @@ void tray(bool add=false,const wchar_t* balloon=nullptr){
     }
     Shell_NotifyIconW(add?NIM_ADD:NIM_MODIFY,&icon);
 }
+void changeKey(int slot,DWORD value){
+    endListen();
+    auto result=bindings.change(slot,value,testDir==L"bridge");
+    const auto now=GetTickCount64();
+    gate.hold(0,now);gate.hold(1,now);
+    keyState(result);
+    if(result==shortcuts::OK)tray();
+}
+bool keyCommand(const wchar_t* p){
+    if(!open||!entered||locked||dialogOpen||welcoming||(!testDir.empty()&&testDir!=L"bridge"))return false;
+    if(!wcscmp(p,L"keyCancel")){endListen();return true;}
+    if(!wcscmp(p,L"keyWatch0")||!wcscmp(p,L"keyWatch1")){
+        listening=p[8]-L'0';
+        if(!SetTimer(host,KEYWAIT,12000,nullptr)){endListen();keyState(5);}
+        return true;
+    }
+    if(!wcsncmp(p,L"keySet0:",8)||!wcsncmp(p,L"keySet1:",8)){
+        wchar_t* end=nullptr;
+        DWORD n=wcstoul(p+8,&end,10);
+        changeKey(p[6]-L'0',end&&!*end?n:0);
+        return true;
+    }
+    return false;
+}
 void bounds(){
     RECT r{};GetClientRect(host,&r);if(controller)controller->put_Bounds(r);
 }
 void dismiss(int choice=0){
     if(!open)return;
     const bool initial=welcoming;
-    welcoming=false;open=false;++generation;
+    welcoming=false;open=false;entered=false;++generation;
+    endListen();gate.settle(GetTickCount64());
     KillTimer(host,WATCHDOG);
     intro::finish();wantSettings=false;
     ShowWindow(host,SW_HIDE);
     if(controller)controller->Close();
     view.Reset(); controller.Reset();
+    gate.settle(GetTickCount64());
     if(initial){
         if(consent)consent(0,locked?0:choice);
         if(testDir==L"welcome")PostQuitMessage(0);
@@ -133,6 +181,8 @@ void snapshot(const std::wstring& name){
 void present(){
     if(entered||!open||!controller||!view)return;
     entered=true;KillTimer(host,WATCHDOG);
+    gate.settle(GetTickCount64());
+    keyState();
     intro::enter();
     controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
     wchar_t info[192]{};
@@ -171,6 +221,16 @@ void attach(ICoreWebView2Controller* c){
             *initial=false;
             if(!page)a->put_Cancel(TRUE);
             CoTaskMemFree(uri);return S_OK;}).Get(),&token);
+    view->add_ProcessFailed(Callback<ICoreWebView2ProcessFailedEventHandler>(
+        [gen=generation](ICoreWebView2* sender,ICoreWebView2ProcessFailedEventArgs* a)->HRESULT{
+            COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
+            if(view.Get()==sender&&SUCCEEDED(a->get_ProcessFailedKind(&kind))&&
+               (kind==COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED||
+                kind==COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED||
+                kind==COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE))
+                PostMessageW(host,WEBFAIL,gen,0);
+            return S_OK;
+        }).Get(),&token);
     view->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
         [](auto*,ICoreWebView2NewWindowRequestedEventArgs* a)->HRESULT{a->put_Handled(TRUE);return S_OK;}).Get(),&token);
     view->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(
@@ -186,6 +246,7 @@ void attach(ICoreWebView2Controller* c){
                     else if(entered&&!locked&&!wcscmp(p,L"startDDA"))PostMessageW(host,FIRST,generation,3);
                     else if(entered&&!locked&&!wcscmp(p,L"startWGC"))PostMessageW(host,FIRST,generation,2);
                 }
+                else if(keyCommand(p)){}
                 else if(!wcscmp(p,L"chooseFolder")){
                     if(selected&&testDir.empty()&&entered)PostMessageW(host,PICK,generation,0);
                 }
@@ -197,7 +258,7 @@ void attach(ICoreWebView2Controller* c){
                        if(PostMessageW(host,WM_APP+6,0,(LPARAM)item.get()))item.release();
                     }
                 }
-                else if(!wcscmp(p,L"close"))PostMessageW(host,WM_CLOSE,0,0);
+                else if(!wcscmp(p,L"close"))PostMessageW(host,CLOSEPAGE,generation,0);
                 else invoke(p);
             }
             CoTaskMemFree(p);return S_OK;}).Get(),&token);
@@ -226,8 +287,12 @@ void attach(ICoreWebView2Controller* c){
 void launch(){
     if(locked||open||dialogOpen)return;
     auto at=GetTickCount64();entered=false;
-    open=true;int gen=++generation;
-    if(testDir.empty()){if(!welcoming)receive("{\"cmd\":\"show\"}");tray();}
+    open=true;gate.start();int gen=++generation;
+    if(testDir.empty()&&!welcoming){
+        char cmd[80]{};
+        sprintf_s(cmd,"{\"cmd\":\"show\",\"page\":%d}",gen);
+        receive(cmd);
+    }
     POINT pt{};GetCursorPos(&pt);
     MONITORINFO mi{sizeof(mi)};
     GetMonitorInfoW(MonitorFromPoint(pt,MONITOR_DEFAULTTOPRIMARY),&mi);
@@ -235,7 +300,8 @@ void launch(){
     if(!testDir.empty())r={0,0,1440,900};
     SetWindowPos(host,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE);
     intro::begin(host,r,at);
-    SetTimer(host,WATCHDOG,15000,nullptr);
+    if(!testDir.empty()||!welcoming)tray();
+    if(!SetTimer(host,WATCHDOG,8000,nullptr)){failed_at(__LINE__);return;}
     HRESULT launchHr=CreateCoreWebView2EnvironmentWithOptions(nullptr,profile.c_str(),nullptr,
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
         [gen](HRESULT hr,ICoreWebView2Environment* env)->HRESULT{
@@ -262,7 +328,8 @@ void pause(){receive("{\"cmd\":\"pause\"}");}
 void menu(){
     const auto status=lab?L"双屏对比中":authorizing?L"等待确认":failed?L"采集异常":
         paused?L"已暂停":locked||open?L"暂停采集":L"正在记录";
-    const int choice=flyout::show(host,paused,welcoming,status);
+    const auto toggleKey=bindings.text(0),pauseKey=bindings.text(1);
+    const int choice=flyout::show(host,paused,welcoming,status,toggleKey.c_str(),pauseKey.c_str());
     if(welcoming){if(choice==2)dismiss();if(choice==3)PostQuitMessage(0);return;}
     if(choice==4){
         if(open&&entered&&view)view->PostWebMessageAsJson(L"{\"type\":\"settings\"}");
@@ -308,7 +375,8 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
     case WM_APP+10:{
         const int code=static_cast<int>(a);
         lab=code>0?code:0;
-        tray(false,code==4?L"双屏对比即将开始，个人历史已暂停。按 Ctrl+Alt+Space 可中止。":
+        const std::wstring msg=L"双屏对比即将开始，个人历史已暂停。"+labTip();
+        tray(false,code==4?msg.c_str():
             code==1?L"A · WGC 基线，约 60 秒。请正常使用两块屏幕。":
             code==2?L"B · WGC 限频，约 60 秒。请重复相同操作。":
             code==3?L"C · DXGI 桌面复制，约 60 秒。请重复相同操作。":
@@ -328,8 +396,24 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
     }
     case WM_CLOSE: dismiss();return 0;
     case WM_KEYDOWN: if(a==VK_ESCAPE)dismiss();return 0;
-    case WM_HOTKEY: if(a==2){if(welcoming)dismiss();else pause();return 0;} [[fallthrough]];
-    case TOGGLE: if(dialogOpen)return 0;if(open)dismiss();else launch();return 0;
+    case CLOSEPAGE: if(open&&int(a)==generation)dismiss();return 0;
+    case WEBFAIL:
+        if(open&&int(a)==generation){
+            dismiss();tray(false,L"回溯界面无响应，已关闭。请重新呼出。");
+            if(!testDir.empty())PostQuitMessage(11);
+        }
+        return 0;
+    case WM_HOTKEY: case TOGGLE:{
+        const int action=msg==TOGGLE?0:bindings.lookup(a,b);
+        if(action<0||locked||dialogOpen)return 0;
+        if(listening>=0&&open&&entered){
+            changeKey(listening,bindings.key[action]);return 0;
+        }
+        if(!gate.accept(action,GetTickCount64(),DWORD(GetMessageTime())))return 0;
+        if(action==1){if(welcoming)dismiss();else pause();}
+        else if(open)dismiss();else launch();
+        return 0;
+    }
     case SHOW: launch();return 0;
     case WM_DISPLAYCHANGE: if(open&&testDir.empty())dismiss();return 0;
     case WM_ENDSESSION: if(a)PostQuitMessage(0);return 0;
@@ -345,10 +429,16 @@ LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b){
         tray(false,notify?L"采集未就绪。请打开回溯，查看右上角的硬件诊断。":nullptr);return 0;}
     case SEND:{
         std::unique_ptr<std::wstring> p(reinterpret_cast<std::wstring*>(b));
-        if(open&&!welcoming&&view)view->PostWebMessageAsJson(p->c_str());return 0;}
+        if(open&&!welcoming&&view&&(!a||a==WPARAM(generation)))view->PostWebMessageAsJson(p->c_str());return 0;}
     case WM_TIMER:
         if(a==intro::tick)intro::update();
-        else if(a==WATCHDOG){if(open&&!entered&&GetTickCount64()-intro::started>=14500)failed_at(__LINE__,E_ABORT);}
+        else if(a==KEYWAIT){if(listening>=0){endListen();keyState(5);}}
+        else if(a==WATCHDOG){
+            if(open&&!entered&&GetTickCount64()-intro::started>=7950){
+                dismiss();tray(false,L"回溯加载超时，已取消本次打开。请重新呼出。");
+                if(!testDir.empty())PostQuitMessage(12);
+            }
+        }
         else if(!testDir.empty())PostQuitMessage(9);
         return 0;
     }
@@ -368,9 +458,9 @@ extern "C" int view_report(const wchar_t* path){
 extern "C" void border_notice(int code){
     if(testDir.empty())PostMessageW(host,WM_APP+8,code,0);
 }
-extern "C" void post_json(const char* json){
+extern "C" void post_json(const char* json, unsigned page){
     auto p=std::make_unique<std::wstring>(wide(json));
-    if(PostMessageW(host,SEND,0,(LPARAM)p.get()))p.release();
+    if(PostMessageW(host,SEND,page,(LPARAM)p.get()))p.release();
 }
 extern "C" void update_tray(int stopped,int error){PostMessageW(host,STATUS,stopped,error);}
 extern "C" void copy_text(const char* text){
@@ -400,14 +490,21 @@ extern "C" int shell(const char* page,const wchar_t* folder,const wchar_t* qa,vo
     if(testDir.empty()){
         taskbar=RegisterWindowMessageW(L"TaskbarCreated");
         WTSRegisterSessionNotification(host,NOTIFY_FOR_THIS_SESSION);
-        bool a=RegisterHotKey(host,1,MOD_ALT|MOD_CONTROL|MOD_NOREPEAT,VK_SPACE);
-        bool b=RegisterHotKey(host,2,MOD_ALT|MOD_CONTROL|MOD_NOREPEAT,'P');
+        HKEY reg{};
+        RegCreateKeyExW(HKEY_CURRENT_USER,L"Software\\LifeOS\\Rewind",0,nullptr,0,
+            KEY_QUERY_VALUE|KEY_SET_VALUE,nullptr,&reg,nullptr);
+        bindings.init(host,reg);
         authorizing=true;
-        tray(true,a&&b?nullptr:L"热键被占用，请用托盘图标打开回溯或暂停。");
+        tray(true,bindings.id[0]&&bindings.id[1]?nullptr:L"快捷键被占用。请从托盘打开设置，更换快捷键。");
         receive("{\"cmd\":\"start\"}");
-    }else{welcoming=testDir==L"welcome";SetTimer(host,1,42000,nullptr);launch();}
+    }else{
+        if(testDir==L"bridge")bindings.init(host,nullptr);
+        welcoming=testDir==L"welcome";SetTimer(host,1,42000,nullptr);launch();
+    }
     MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
     dismiss();if(testDir.empty()){Shell_NotifyIconW(NIM_DELETE,&icon);WTSUnRegisterSessionNotification(host);}
+    bindings.stop();
+    if(bindings.root)RegCloseKey(bindings.root);
     DestroyWindow(host);RoUninitialize();return (int)msg.wParam;
 }
 extern "C" int unique_instance(){

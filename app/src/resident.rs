@@ -31,11 +31,14 @@ extern "C" {
     fn request_border(serial: u32, ask: i32) -> i32;
     fn border_notice(code: i32);
     fn unique_instance() -> i32;
-    fn post_json(text: *const i8);
+    fn post_json(text: *const i8, page: u32);
     fn update_tray(paused: i32, failure: i32);
     fn copy_text(text: *const i8);
 }
 static TX: OnceLock<Sender<Value>> = OnceLock::new();
+// Only the serial history worker advances the active page. Native drops replies
+// from previous windows, even when a slow seek finishes after Esc and reopen.
+static PAGE: AtomicU64 = AtomicU64::new(0);
 static SEARCH: AtomicU64 = AtomicU64::new(0);
 static INTERRUPT: AtomicBool = AtomicBool::new(false);
 pub fn cancelled() -> bool {
@@ -49,7 +52,7 @@ pub fn now() -> i64 {
 }
 fn post(v: Value) {
     if let Ok(s) = CString::new(v.to_string()) {
-        unsafe { post_json(s.as_ptr()) }
+        unsafe { post_json(s.as_ptr(), PAGE.load(Ordering::Relaxed) as u32) }
     }
 }
 pub fn ocr_ready() {
@@ -116,6 +119,7 @@ struct State {
     pending_dir: Option<PathBuf>,
     retention: Retention,
     shown: bool,
+    opening: Option<Value>,
     paused: bool,
     locked: bool,
     started: bool,
@@ -158,6 +162,7 @@ impl State {
             path,
             retention,
             shown: false,
+            opening: None,
             locked: false,
             paused,
             started: false,
@@ -284,21 +289,34 @@ impl State {
         }
     }
     fn timeline(&mut self) -> Res<()> {
-        if !self.shown {
-            return Ok(());
+        self.opening = None;
+        if self.shown && !self.locked {
+            post(self.read_timeline()?);
         }
+        Ok(())
+    }
+    fn read_timeline(&mut self) -> Res<Value> {
+        let started = Instant::now();
         self.idx.collect(&self.db)?;
         self.diag["本地识别"] = json!(if self.idx.enabled {
             &self.idx.status
         } else {
             "已关闭"
         });
+        let mut v = self.db.timeline()?;
+        let frames: usize = v["times"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_array)
+            .map(Vec::len)
+            .sum();
         self.diag["历史库"] = json!(format!(
             "{:.1} MiB · {} 帧",
             self.db.bytes()? as f64 / 1048576.,
-            self.db.db.one("SELECT COUNT(*) FROM frames", &[])?
+            frames
         ));
-        let mut v = self.db.timeline()?;
+        self.diag["历史读取"] = json!(format!("{} ms", started.elapsed().as_millis()));
         self.diag["数据"] = json!(format!(
             "本地 DPAPI · {} 天 / {} GiB",
             self.retention.days, self.retention.gib
@@ -316,8 +334,7 @@ impl State {
         v["paused"] = json!(self.paused);
         v["ocr"] = json!(self.idx.enabled);
         v["error"] = json!(self.error);
-        post(v);
-        Ok(())
+        Ok(v)
     }
     fn laboratory(&mut self) {
         self.interrupt(6);
@@ -385,13 +402,18 @@ impl State {
                     self.timeline()?;
                 }
             }
-            "show" => {
+            "show" if !self.locked => {
+                PAGE.store(v["page"].as_u64().unwrap_or_default(), Ordering::Relaxed);
                 self.shown = true;
-                if !self.paused && !self.locked {
+                if !self.paused {
                     self.interrupt(1)
                 }
+                // Overlap the indexed timeline read with WebView2 startup.
+                // Release the prepared data on hide, lock or any timeline mutation.
+                self.opening = self.read_timeline().ok();
             }
             "lock" => {
+                self.opening = None;
                 self.pending_dir = None;
                 self.armed = false;
                 self.locked = true;
@@ -404,6 +426,7 @@ impl State {
                 self.retry = Instant::now()
             }
             "hide" => {
+                self.opening = None;
                 self.idx.reset();
                 self.pending_dir = None;
                 self.shown = false;
@@ -439,7 +462,13 @@ impl State {
                 }
             }
             _ if !self.shown || self.locked => {}
-            "ready" => self.timeline()?,
+            "ready" if self.shown && !self.locked => {
+                if let Some(v) = self.opening.take() {
+                    post(v)
+                } else {
+                    self.timeline()?
+                }
+            }
             "labRun" => {
                 if !self.started
                     || self.paused
@@ -792,12 +821,25 @@ fn native_ui_roundtrip() {
         .chain([0])
         .collect::<Vec<_>>();
     let mode = "bridge".encode_utf16().chain([0]).collect::<Vec<_>>();
+    extern "C" fn exercise_loading(ptr: *const i8) {
+        extern "C" {
+            fn post_hotkey_burst() -> i32;
+        }
+        if !ptr.is_null() {
+            let v: Value = serde_json::from_slice(unsafe { CStr::from_ptr(ptr) }.to_bytes())
+                .unwrap_or_default();
+            if v["cmd"] == "ready" && unsafe { post_hotkey_burst() } == 0 {
+                eprintln!("Unable to queue the initial key burst");
+            }
+        }
+        message(ptr)
+    }
     let code = unsafe {
         shell(
             page.as_ptr(),
             folder.as_ptr(),
             mode.as_ptr(),
-            message,
+            exercise_loading,
             None,
             None,
         )
@@ -805,7 +847,7 @@ fn native_ui_roundtrip() {
     let _ = tx.send(json!({"cmd":"exit"}));
     worker.join().unwrap();
     assert_eq!(code, 0);
-    println!("Production bridge verified: DPAPI, SQLite, real MF pictures on two tracks, seek, OCR query, star, pause, erase.");
+    println!("Production bridge verified: 64 queued hotkeys, rebind, restore, DPAPI, SQLite, MF pictures on two tracks, seek, OCR query, manual, star, pause, erase.");
 }
 
 #[cfg(test)]
@@ -950,4 +992,51 @@ fn closed_or_locked_welcome_cannot_resume() {
             .unwrap();
         assert!(s.paused && s.backend == 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn prefetch_clears_on_cancel_and_lock() {
+    let mut s = State::new(":memory:".into()).unwrap();
+    for command in ["hide", "lock"] {
+        s.control(&json!({"cmd":"show","page":3})).unwrap();
+        assert!(s.opening.is_some());
+        s.control(&json!({"cmd":command})).unwrap();
+        assert!(s.opening.is_none());
+    }
+    s.control(&json!({"cmd":"show","page":5})).unwrap();
+    assert!(s.opening.is_none());
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Real Windows host. A page that never signals readiness must time out."]
+fn native_open_timeout() {
+    extern "C" fn ignore(_: *const i8) {}
+    let html = CString::new("<html lang=\"zh\"><body>QA</body></html>").unwrap();
+    let folder = std::env::current_dir()
+        .unwrap()
+        .join("target/qa-wait")
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0])
+        .collect::<Vec<_>>();
+    let mode = "timeout".encode_utf16().chain([0]).collect::<Vec<_>>();
+    let start = Instant::now();
+    let code = unsafe {
+        shell(
+            html.as_ptr(),
+            folder.as_ptr(),
+            mode.as_ptr(),
+            ignore,
+            None,
+            None,
+        )
+    };
+    assert_eq!(code, 12);
+    assert!((7900..18000).contains(&start.elapsed().as_millis()));
+    println!(
+        "Non-ready page cancelled after {} ms",
+        start.elapsed().as_millis()
+    );
 }

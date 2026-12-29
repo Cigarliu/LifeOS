@@ -113,3 +113,12 @@ fn native_tray_uses_dpi_and_restores_gdi_state() {
     }
     assert_eq!(unsafe { test_tray_render() }, 0);
 }
+
+#[cfg(all(test, windows))]
+#[test]
+fn hotkey_burst_stale_messages_conflict_rollback_and_restart() {
+    extern "C" {
+        fn test_shortcuts() -> i32;
+    }
+    assert_eq!(unsafe { test_shortcuts() }, 0);
+}

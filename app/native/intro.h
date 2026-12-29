@@ -45,6 +45,16 @@ inline LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM a,LPARAM b) {
     if(draw(strip,art->w,art->h,art->line.data())&&background&&!painted){
         painted=true;feedback=unsigned(GetTickCount64()-started);
     }
+    if(age>=1000&&!reveal){
+        RECT hint=strip;
+        hint.top=strip.top+(strip.bottom-strip.top)*3/4;
+        SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(46,77,125));
+        HFONT ft=CreateFontW(-MulDiv(14,GetDpiForWindow(w),96),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,
+            DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+        auto old=ft?SelectObject(dc,ft):nullptr;
+        DrawTextW(dc,L"正在打开回溯…   Esc 取消",-1,&hint,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
+        if(ft){SelectObject(dc,old);DeleteObject(ft);}
+    }
     EndPaint(w,&ps);return 0;
 }
 inline void finish(){
@@ -72,7 +82,7 @@ inline void begin(HWND host,RECT r,ULONGLONG at) {
     DwmSetWindowAttribute(cover,DWMWA_TRANSITIONS_FORCEDISABLED,&disable,sizeof(disable));
     opacity(motion?58:255);
     ShowWindow(cover,SW_SHOW);SetForegroundWindow(cover);UpdateWindow(cover);
-    if(!SetTimer(host,tick,16,nullptr))finish();
+    if(!SetTimer(host,tick,motion?16:1050,nullptr))finish();
 }
 inline void behind(){
     // Keep the underlying WebView eligible for painting while the cover is up.
@@ -83,7 +93,7 @@ inline void enter(){
     reveal=GetTickCount64();ready=unsigned(reveal-started);
     if(cover)SetWindowLongPtrW(cover,GWL_EXSTYLE,GetWindowLongPtrW(cover,GWL_EXSTYLE)|WS_EX_TRANSPARENT);
     SetForegroundWindow(owner);
-    if(!motion)finish();
+    if(!motion||!SetTimer(owner,tick,16,nullptr))finish();
 }
 inline void update(){
     if(!cover)return;
@@ -92,9 +102,10 @@ inline void update(){
         float a=ramp(float(now-reveal)/145.f);
         if(a>=1){finish();return;}
         opacity(int(255*(1-a*a*(3-2*a))));
-    }else if(motion){
-        if(!IsWindowVisible(owner))opacity(255-int(197*sq(1-ramp(float(age)/145))));
-        if(age<2200)InvalidateRect(cover,&strip,FALSE);
+    }else{
+        if(motion&&age<200&&!IsWindowVisible(owner))opacity(255-int(197*sq(1-ramp(float(age)/145))));
+        InvalidateRect(cover,&strip,FALSE);
+        if(age>=1200||!motion)KillTimer(owner,tick);
     }
 }
 }

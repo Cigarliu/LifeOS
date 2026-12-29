@@ -68,15 +68,15 @@ inline bool draw(DRAWITEMSTRUCT* d){
     paint(*reinterpret_cast<const Item*>(d->itemData),d->hDC,d->rcItem,(d->itemState&ODS_SELECTED)!=0);
     return true;
 }
-inline int show(HWND host, bool paused,bool welcome,const wchar_t* status){
+inline int show(HWND host, bool paused,bool welcome,const wchar_t* status,const wchar_t* toggleKey,const wchar_t* pauseKey){
     if(active)return 0;
     POINT pt{};GetCursorPos(&pt);
     UINT dpi=GetDpiForWindow(WindowFromPoint(pt));
     if(!dpi)dpi=GetDpiForSystem();
     Item items[]={
         {5,L"LifeOS",status,L"",dpi,true},
-        {1,L"打开回溯",L"Ctrl + Alt + Space",L"\ue81c",dpi,welcome},
-        {2,welcome?L"暂不记录":paused?L"恢复记录":L"暂停记录",L"Ctrl + Alt + P",paused?L"\ue768":L"\ue769",dpi},
+        {1,L"打开回溯",toggleKey,L"\ue81c",dpi,welcome},
+        {2,welcome?L"暂不记录":paused?L"恢复记录":L"暂停记录",pauseKey,paused?L"\ue768":L"\ue769",dpi},
         {4,L"设置",L"",L"\ue713",dpi,welcome},
         {3,L"退出 LifeOS",L"",L"\ue8bb",dpi}
     };
