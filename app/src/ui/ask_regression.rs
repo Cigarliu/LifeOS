@@ -32,14 +32,136 @@ fn open_chat(turns: Value, has_newer: bool, confirm_text: bool) -> Model {
 
 // Inspect the exact command the UI would submit, without running the host.
 fn submit(m: &mut Model) -> Value {
+    ask_command(m, "ask/send")
+}
+
+fn ask_command(m: &mut Model, action: &str) -> Value {
     COMMANDS.with_borrow_mut(VecDeque::clear);
-    m.act("ask/send", 0);
-    let Some(Effect::Send(command)) = COMMANDS.with_borrow_mut(VecDeque::pop_back) else {
-        panic!("expected a question");
-    };
-    let request: Value = serde_json::from_str(&command).unwrap();
+    m.act(action, 0);
+    let request = last_command();
     assert_eq!(request["cmd"], "ask");
     request
+}
+
+fn last_command() -> Value {
+    let Some(Effect::Send(command)) = COMMANDS.with_borrow_mut(VecDeque::pop_back) else {
+        panic!("expected a host command");
+    };
+    serde_json::from_str(&command).unwrap()
+}
+
+fn finish_turn(m: &mut Model, request: &Value, state: &str, unsaved: bool) {
+    m.update(&json!({
+        "type":"ask", "id":request["id"], "cid":request["cid"], "state":state,
+        "text":if state == "done" { "answer" } else { "API unavailable" },
+        "unsaved":unsaved
+    }));
+}
+
+#[test]
+fn repeated_failed_retries_replace_only_the_failed_tail_and_ignore_late_events() {
+    let mut m = open_chat(
+        json!([{"mid":100,"scope":"today","q":"original","text":"saved","follow":true}]),
+        false,
+        false,
+    );
+    m.setDraft("question");
+    let mut request = submit(&mut m);
+    for _ in 0..12 {
+        finish_turn(&mut m, &request, "error", false);
+        assert!(!m.asking());
+        let retry = format!("ask/at/{}/retry", request["mid"]);
+        let next = ask_command(&mut m, &retry);
+        assert_eq!(next["cid"], 50);
+        assert!(next["parentCid"].is_null() && next["parentMid"].is_null());
+        assert_ne!(next["id"], request["id"]);
+        assert_eq!(next["q"], "question");
+        assert_eq!(m.conversation().unwrap().len(), 2);
+        assert!(m.chatTurn(100).unwrap().follow);
+        COMMANDS.with_borrow_mut(VecDeque::clear);
+        m.act(&retry, 0);
+        m.act("ask/retry", 0);
+        finish_turn(&mut m, &request, "done", false);
+        assert!(COMMANDS.with_borrow(VecDeque::is_empty));
+        assert!(m.asking());
+        assert_eq!(m.turn().unwrap().mid, next["mid"].as_i64().unwrap());
+        request = next;
+    }
+    finish_turn(&mut m, &request, "done", false);
+    assert_eq!(m.turn().unwrap().answer, "answer");
+    m.setDraft("after recovery");
+    let follow = submit(&mut m);
+    assert_eq!(follow["cid"], 50);
+    assert!(follow["parentMid"].is_null());
+}
+
+#[test]
+fn retry_a_saved_answer_forks_once_and_keeps_its_prefix_until_commit() {
+    let mut m = open_chat(
+        json!([{"mid":100,"scope":"today","q":"first","text":"saved"}]),
+        false,
+        false,
+    );
+    m.setDraft("saved question");
+    let saved = submit(&mut m);
+    finish_turn(&mut m, &saved, "done", false);
+    let mut request = ask_command(&mut m, "ask/retry");
+    let child = request["cid"].clone();
+    assert_ne!(child, 50);
+    for (state, unsaved) in [("error", false), ("done", true), ("error", false)] {
+        assert_eq!(request["cid"], child);
+        assert_eq!(request["parentCid"], 50);
+        assert_eq!(request["parentMid"], 100);
+        finish_turn(&mut m, &request, state, unsaved);
+        request = ask_command(&mut m, "ask/retry");
+    }
+    assert_eq!(request["cid"], child);
+    assert_eq!(request["parentCid"], 50);
+    assert_eq!(request["parentMid"], 100);
+    finish_turn(&mut m, &request, "done", false);
+    m.setDraft("after recovery");
+    let follow = submit(&mut m);
+    assert_eq!(follow["cid"], child);
+    assert!(follow["parentCid"].is_null() && follow["parentMid"].is_null());
+}
+
+#[test]
+fn editing_a_pending_branch_uses_the_persisted_prefix_for_pages_draft_and_send() {
+    let mut m = open_chat(
+        json!([
+            {"mid":100,"q":"first","text":"saved"},
+            {"mid":101,"q":"second","text":"saved"},
+            {"mid":102,"q":"third","text":"saved"}
+        ]),
+        false,
+        false,
+    );
+    m.act("ask/edit", 0);
+    m.setDraft("rewrite third");
+    let branch = submit(&mut m);
+    finish_turn(&mut m, &branch, "error", false);
+    m.chatFetch(m.ask.chatCid, 0, -1);
+    let page = last_command();
+    assert_eq!(page["before"], 100);
+    assert_eq!(page["parentCid"], 50);
+    assert_eq!(page["parentMid"], 101);
+    m.act("ask/at/101/edit", 0);
+    m.setDraft("rewrite second");
+    m.saveDraft(false);
+    let draft = last_command();
+    assert_eq!(draft["op"], "draft");
+    assert_ne!(draft["cid"], branch["cid"]);
+    assert_eq!(draft["parentCid"], 50);
+    assert_eq!(draft["parentMid"], 100);
+    let request = submit(&mut m);
+    assert_eq!(request["cid"], draft["cid"]);
+    assert_eq!(request["parentCid"], 50);
+    assert_eq!(request["parentMid"], 100);
+    m.update(&json!({
+        "type":"chatStore","op":"load","cid":branch["cid"],"request":page["request"],
+        "before":100,"turns":[{"mid":90,"q":"late","text":"stale"}]
+    }));
+    assert!(m.asking() && m.chatTurn(90).is_none());
 }
 
 fn search_result() -> Model {
@@ -256,4 +378,74 @@ fn stopped_queue_continues_after_the_committed_branch_answer() {
     assert_eq!(retry["q"], "queued");
     assert_eq!(retry["cid"], branch["cid"]);
     assert!(retry["parentCid"].is_null() && retry["parentMid"].is_null());
+}
+
+#[test]
+fn restored_failure_needs_confirmation_and_uses_same_path_for_draft_and_resend() {
+    let mut m = open_chat(json!([]), false, false);
+    m.chatFetch(51, 0, 0);
+    m.update(&json!({
+        "type":"chatStore","op":"load","cid":51,"request":m.ask.chatLoad,
+        "parentCid":50,"parentMid":100,
+        "turns":[{"mid":100,"scope":"today","q":"a","text":"b"}],
+        "active":{"id":200,"mid":200,"cid":51,"state":"working","q":"retry me","scope":"today"}
+    }));
+    m.update(&json!({"type":"ask","id":200,"cid":51,"state":"error","text":"expired"}));
+    COMMANDS.with_borrow_mut(VecDeque::clear);
+    m.act("ask/retry", 0);
+    assert!(!m.asking() && COMMANDS.with_borrow(VecDeque::is_empty));
+    assert_eq!(m.ask.chatDraft, "retry me");
+    assert_eq!(m.ask.chatEdit, 0);
+    m.saveDraft(false);
+    let draft = last_command();
+    assert_eq!(draft["op"], "draft");
+    let request = submit(&mut m);
+    for command in [draft, request] {
+        assert_eq!(command["cid"], 51);
+        assert_eq!(command["parentCid"], 50);
+        assert_eq!(command["parentMid"], 100);
+    }
+    assert_eq!(m.conversation().unwrap().len(), 2);
+}
+
+#[test]
+fn older_page_cursor_never_references_a_local_failure() {
+    let mut m = open_chat(json!([]), false, false);
+    m.setDraft("failed question");
+    let first = submit(&mut m);
+    finish_turn(&mut m, &first, "error", false);
+    m.setDraft("saved question");
+    let next = submit(&mut m);
+    finish_turn(&mut m, &next, "done", false);
+    m.chatFetch(50, 0, -1);
+    assert_eq!(last_command()["before"], next["mid"]);
+}
+
+#[test]
+fn failed_pending_draft_save_does_not_uncommit_the_answer() {
+    let mut m = open_chat(
+        json!([{"mid":100,"q":"first","text":"saved"},{"mid":101,"q":"second","text":"old"}]),
+        false,
+        false,
+    );
+    m.act("ask/edit", 0);
+    m.setDraft("edited");
+    let branch = submit(&mut m);
+    m.setDraft("follow-up");
+    m.act("ask/queue", 0);
+    let id = m.ask.chatPending[0].inputId;
+    m.update(&json!({
+        "type":"askRejected","id":branch["id"],"cid":branch["cid"],"inputId":id,"q":"follow-up"
+    }));
+    m.update(&json!({
+        "type":"ask","id":branch["id"],"cid":branch["cid"],"state":"done","text":"saved",
+        "pendingUnsaved":true
+    }));
+    let answer = m.turn().unwrap();
+    assert!(answer.done && !answer.unsaved);
+    assert!(m.message.contains("待发消息未能保存"));
+    assert_eq!(m.ask.chatDraft, "follow-up");
+    let next = submit(&mut m);
+    assert_eq!(next["cid"], branch["cid"]);
+    assert!(next["parentCid"].is_null() && next["parentMid"].is_null());
 }

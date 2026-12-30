@@ -139,6 +139,8 @@ def compare(reference, candidate, output, baseline_090=False):
             additions |= {"privacy-range","ask-review-draft"}
         if "privacy-backup" in candidate_names or "ask-review-menu" in candidate_names:
             additions |= {"privacy-backup","ask-review-menu"}
+        if "ask-rate-limit" in candidate_names:
+            additions |= {"ask-rate-limit"}
         if CHAT_SCROLL & candidate_names:
             additions |= CHAT_SCROLL
         if UPDATE & candidate_names:
@@ -184,6 +186,41 @@ def compare(reference, candidate, output, baseline_090=False):
             elif about and name in SETTINGS:
                 # The expanded retention footer moves down 33 logical pixels.
                 exclude = (834, 696, 951, 763)
+            if "privacy-backup" in candidate_names:
+                # The 0.9.7 fixture selects WGC limited instead of WGC full.
+                # Gate the selected and unselected options independently.
+                def amount(box, blue=False):
+                    x,y,r,b=box
+                    z=new[y:b,x:r,:3]
+                    return int(((z[:,:,2]-z[:,:,0]>100) if blue else (z[:,:,0]<120)).sum())
+                if p=="evidence/picker.png":
+                    lower=[(669,449,943,507),(669,507,943,563)]
+                    row["selectedInk"]=[amount(box,True) for box in lower]
+                    if min(map(amount,lower))<350 or row["selectedInk"][0]<140 or row["selectedInk"][1]>15:
+                        failures.add(p)
+                    # Preserve DDA and the picker frame including its title.
+                    boxes=[(850,348,910,380),(662,449,951,563),(834,696,951,763)]
+                    stable=diff.copy()
+                    for x,y,r,bottom in boxes:
+                        stable[y:bottom,x:r]=0
+                    exclude=None
+                    row.update(excludedBoxes=boxes,gated=metrics(stable))
+                elif name in ("ask-permission","ask-image-permission"):
+                    # Extra scope line and explicit one-time action move the
+                    # buttons. Gate the scope, content, primary and grant state.
+                    image=name=="ask-image-permission"
+                    exclude=(949,124,1378,650) if image else (949,236,1378,493)
+                    scope,body,primary,remember = (
+                        [(951,462,1374,499),(951,499,1374,572),(1220,572,1376,617),(1080,572,1220,617)]
+                        if image else
+                        [(951,236,1323,268),(951,268,1373,365),(1244,369,1376,440),(1090,369,1244,440)])
+                    counts = [amount(scope),amount(body),amount(primary,True),amount(remember,True)]
+                    row["consentInk"]=counts
+                    if counts[0]<220 or counts[1]<1650 or counts[2]<2000 or (
+                            counts[3]>10 if image else counts[3]<160):
+                        failures.add(p)
+                    if image and amount((951,381,1376,413),True)<150:
+                        failures.add(p)
             if name=="watch-service" and {"watch-d1","watch-official"} <= candidate_names:
                 # Compare the original fields, grants and footer with 0.9.0.
                 # The provider selector replaces static help. Its two actual

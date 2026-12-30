@@ -112,6 +112,9 @@ impl Default for AskTurn {
     }
 }
 impl AskTurn {
+    fn committed(&self) -> bool {
+        self.done && !self.unsaved
+    }
     // Only editing, retrying and recovering a draft combine separate inputs.
     pub fn questionText(&self) -> String {
         let mut q = self.q.clone();
@@ -168,6 +171,20 @@ pub struct ChatTitle {
 }
 pub type Conversation = Vec<AskTurn>;
 
+// Until a child has a committed answer its visible prefix can belong to a
+// different chat_path. Keep that database identity separate from the UI id.
+#[derive(Clone, Copy)]
+pub(super) struct ChatParent {
+    cid: i64,
+    mid: i64,
+}
+
+impl ChatParent {
+    fn fields(self) -> String {
+        format!(r#","parentCid":{},"parentMid":{}"#, self.cid, self.mid)
+    }
+}
+
 // Only one transcript window and a page of titles live in the foreground.
 // Durable text, tool permissions and provider history stay on the host.
 #[derive(Clone)]
@@ -211,9 +228,11 @@ pub struct AskState {
     pub chatBefore: i64,
     pub chatResume: i64,
     pub chatEditCid: i64,
+    // A failed retry awaiting a new grant stays in this conversation.
+    pub(super) chatRetryMid: i64,
     pub chatLoadCid: i64,
     pub chatRestoreRequest: i64,
-    pub chatParent: String,
+    pub(super) chatParent: Option<ChatParent>,
     pub chatPop: String,
     pub chatState: String,
     pub chatPayload: String,
@@ -268,9 +287,10 @@ impl Default for AskState {
             chatBefore: 0,
             chatResume: 0,
             chatEditCid: 0,
+            chatRetryMid: 0,
             chatLoadCid: 0,
             chatRestoreRequest: 0,
-            chatParent: String::new(),
+            chatParent: None,
             chatPop: String::new(),
             chatState: String::new(),
             chatPayload: String::new(),
@@ -345,6 +365,13 @@ impl AskScrollbar {
 }
 
 impl AskState {
+    fn parentFields(&self) -> String {
+        self.chatParent.map_or_else(String::new, ChatParent::fields)
+    }
+    fn branchSource(&self) -> i64 {
+        self.chatParent.map_or(self.chatCid, |p| p.cid)
+    }
+
     pub(super) fn startScrollDrag(&mut self, bar: AskScrollbar, y: f32) {
         self.chatGrab = Some(AskScrollGrab {
             cid: self.chatCid,
@@ -600,7 +627,7 @@ fn branchParent(before: &[AskTurn]) -> i64 {
     before
         .iter()
         .rev()
-        .find(|r| r.done && !r.unsaved)
+        .find(|r| r.committed())
         .map_or(0, |t| t.mid)
 }
 fn nonempty(s: &str) -> bool {
@@ -636,7 +663,7 @@ impl Model {
             self.ask.chatCid = self.nextChatKey();
         }
         let mut cid = self.ask.chatCid;
-        let mut parent = self.ask.chatParent.clone();
+        let mut parent = self.ask.parentFields();
         if self.ask.chatEdit != 0 {
             let Some(rows) = self.conversation() else {
                 return;
@@ -654,7 +681,7 @@ impl Model {
             }
             // On teardown the previous page cannot be fetched. The archive
             // can locate the predecessor of a persisted edit atomically.
-            let before = if unresolved && rows[i].done && !rows[i].unsaved {
+            let before = if unresolved && rows[i].committed() {
                 rows[i].mid
             } else {
                 0
@@ -663,7 +690,11 @@ impl Model {
                 self.ask.chatEditCid = self.nextChatKey();
             }
             cid = self.ask.chatEditCid;
-            parent = format!(r#","parentCid":{},"parentMid":{mid}"#, self.ask.chatCid);
+            parent = ChatParent {
+                cid: self.ask.branchSource(),
+                mid,
+            }
+            .fields();
             if before != 0 {
                 parent += &format!(r#","beforeMid":{before}"#);
             }
@@ -686,13 +717,14 @@ impl Model {
         a.chatThumbs.clear();
         a.chatEdit = 0;
         a.chatEditCid = 0;
+        a.chatRetryMid = 0;
         a.chatCid = 0;
         a.chatSeek = 0;
         a.chatLoad = 0;
         a.chatLoadCid = 0;
         a.chatRestoreRequest = 0;
         a.chatProposal = 0;
-        a.chatParent.clear();
+        a.chatParent = None;
         a.chatState.clear();
         a.chatPayload.clear();
         a.chatPop.clear();
@@ -732,9 +764,25 @@ impl Model {
         self.cfg.provider.eraseKey();
     }
     pub fn chatFetch(&mut self, cid: i64, seek: i64, direction: i32) {
-        if direction != 0 && (self.ask.chatLoad != 0 || self.turn().is_none()) {
-            return;
-        }
+        let cursor = if direction == 0 {
+            seek
+        } else {
+            if self.ask.chatLoad != 0 {
+                return;
+            }
+            let Some(rows) = self.conversation() else {
+                return;
+            };
+            // Local failures and unsaved answers have no database position.
+            let Some(boundary) = (if direction < 0 {
+                rows.iter().find(|row| row.committed())
+            } else {
+                rows.iter().rfind(|row| row.committed())
+            }) else {
+                return;
+            };
+            boundary.mid
+        };
         self.ask.chatLoad = self.nextChatKey();
         self.ask.chatSeek = seek;
         self.ask.chatLoadCid = cid;
@@ -745,19 +793,17 @@ impl Model {
             self.ask.chatState.clear();
         }
         let mut fields = format!(r#""request":{},"cid":{cid}"#, self.ask.chatLoad);
-        if direction != 0 && cid == self.ask.chatCid {
-            fields += &self.ask.chatParent;
+        // A direct jump to latest can also target an uncommitted child.
+        if cid == self.ask.chatCid {
+            fields += &self.ask.parentFields();
         }
-        if direction < 0 {
-            if let Some(t) = self.conversation().and_then(|rows| rows.first()) {
-                fields += &format!(",\"before\":{}", t.mid);
-            }
-        } else if direction > 0 {
-            if let Some(t) = self.turn() {
-                fields += &format!(",\"after\":{}", t.mid);
-            }
-        } else if seek != 0 {
-            fields += &format!(",\"findMid\":{seek}");
+        if cursor > 0 {
+            let key = match direction {
+                ..0 => "before",
+                0 => "findMid",
+                _ => "after",
+            };
+            fields += &format!(r#","{key}":{cursor}"#);
         }
         chatStore("load", &fields);
     }
@@ -890,7 +936,7 @@ impl Model {
         a.chatCid = cid;
         if let (Some(parent), Some(mid)) = (j["parentCid"].as_i64(), j["parentMid"].as_i64()) {
             if parent > 0 && mid > 0 && parent != cid {
-                a.chatParent = format!(r#","parentCid":{parent},"parentMid":{mid}"#);
+                a.chatParent = Some(ChatParent { cid: parent, mid });
             }
         }
         a.chatLoadedDraft = j["draft"].str();
@@ -1351,7 +1397,18 @@ impl Model {
                     || dateLabel(prior.issued) == dateLabel(entry.issued))
                 && prior.image == entry.image;
             let text = prior.questionText();
-            self.ask.chatEdit = prior.mid;
+            let mid = prior.mid;
+            // If the grant changed, let the user review the question first.
+            // A retry of a local failure remains a plain draft on this path.
+            let local_tail = !prior.committed()
+                && !a.chatNewer
+                && self.turn().is_some_and(|last| last.mid == mid);
+            if !same && local_tail {
+                self.ask.chatRetryMid = mid;
+                self.ask.chatEdit = 0;
+            } else {
+                self.ask.chatEdit = mid;
+            }
             if !same {
                 self.setDraft(text);
                 self.tell("已放回原问题。请核对当前设置与附图后发送。");
@@ -1364,11 +1421,23 @@ impl Model {
                 return;
             }
             entry.q = q.into();
+            if a.chatRetryMid != 0
+                && a.chatEdit == 0
+                && !a.chatNewer
+                && self.turn().is_some_and(|last| {
+                    last.mid == a.chatRetryMid
+                        && !last.committed()
+                        && last.questionText() == entry.q
+                })
+            {
+                self.ask.chatEdit = a.chatRetryMid;
+            }
         }
         // The host resolves the branch. Never send reconstructed history,
         // OCR, tool output or pixels from the UI's transcript.
         if self.ask.chatEdit != 0 {
             let a = &mut self.ask;
+            let source = a.branchSource();
             let current = a.chats.get_mut(a.chatIndex as usize);
             let Some((rows, index)) = current.and_then(|rows| {
                 let i = rows
@@ -1379,24 +1448,34 @@ impl Model {
                 self.tell("请重新选择要编辑的问题");
                 return;
             };
-            let parent = branchParent(&rows[..index]);
-            if parent == 0 && a.chatMore {
-                let cid = a.chatCid;
-                if a.chatLoad == 0 {
-                    self.chatFetch(cid, 0, -1);
+            // A failed tail never reached chat_path. Replace only the local
+            // bubble, keeping this thread, its pending prefix and follow flags.
+            // The new request still gets a fresh id to reject late events.
+            let replace = (retry || a.chatRetryMid == a.chatEdit)
+                && !a.chatNewer
+                && a.chatEditCid == 0
+                && index + 1 == rows.len()
+                && !rows[index].committed();
+            if !replace {
+                let mid = branchParent(&rows[..index]);
+                if mid == 0 && a.chatMore {
+                    let cid = a.chatCid;
+                    if a.chatLoad == 0 {
+                        self.chatFetch(cid, 0, -1);
+                    }
+                    self.tell("正在读取前文，请稍后重试");
+                    return;
                 }
-                self.tell("正在读取前文，请稍后重试");
-                return;
+                a.chatParent = Some(ChatParent { cid: source, mid });
+                a.chatCid = std::mem::take(&mut a.chatEditCid);
+                for row in &mut rows[..index] {
+                    row.follow = false;
+                }
             }
-            a.chatParent = format!(r#","parentCid":{},"parentMid":{parent}"#, a.chatCid);
             rows.truncate(index);
             a.chatEdit = 0;
-            a.chatCid = std::mem::take(&mut a.chatEditCid);
             a.chatNewer = false;
             a.restoreScopeAtTail = false;
-            for row in rows {
-                row.follow = false;
-            }
         }
         if self.ask.chatCid == 0 {
             self.ask.chatCid = self.nextChatKey();
@@ -1408,6 +1487,7 @@ impl Model {
             a.chats.push(Vec::new());
         }
         a.chatPending.clear();
+        a.chatRetryMid = 0;
         a.chatLoad = 0;
         a.chatSeek = 0;
         a.chatLoaded = true;
@@ -1426,7 +1506,7 @@ impl Model {
             a.chatCid,
             entry.mid,
             entry.issued,
-            a.chatParent,
+            a.parentFields(),
             quote(SCOPES[entry.scope as usize]),
             entry.at,
             entry.textOnly,
@@ -1492,7 +1572,7 @@ impl Model {
             }
             // advance() has persisted the previous answer to the child.
             // Cancel/retry must now use this path, never the old parent.
-            self.ask.chatParent.clear();
+            self.ask.chatParent = None;
             t = self.readChatRow(j, false, Some(&t));
             t.started = ms();
             // The active row is held locally until the snapshot is applied.
@@ -1598,9 +1678,12 @@ impl Model {
         t.unsaved = j["unsaved"].boolean();
         if t.unsaved {
             self.tell("部分内容未能保存到本机");
+        } else if j["pendingUnsaved"].boolean() {
+            // Saving an undelivered follow-up is independent of this reply.
+            self.tell("待发消息未能保存到本机，关闭前请复制草稿");
         }
-        if t.done && !t.unsaved {
-            self.ask.chatParent.clear();
+        if t.committed() {
+            self.ask.chatParent = None;
         }
         if t.done
             && t.scope == 1
@@ -1613,7 +1696,11 @@ impl Model {
             self.ask.chatNearbyText = t.textOnly;
             self.ask.chatAttached = true;
         }
-        t.image = t.image && j["image"].boolean();
+        // Failed replies need not carry an image receipt. Keep the request
+        // marker so retry cannot silently downgrade a manual attachment.
+        if t.done {
+            t.image = t.image && j["image"].boolean();
+        }
         self.readEvidence(t, j);
         // A verified local result may be selected only if the playhead and
         // configuration have not changed since the request began.
@@ -2155,6 +2242,7 @@ impl Model {
                 let (mid, q) = (t.mid, t.questionText());
                 self.saveDraft(false);
                 self.ask.chatEdit = mid;
+                self.ask.chatRetryMid = 0;
                 self.setDraft(q);
                 self.ask.chatImage = false;
                 self.ask.chatAttached = false;
@@ -2204,7 +2292,7 @@ impl Model {
             }
             "send" => self.sendAsk(false),
             "retry" if !self.asking() && mid.is_some() => {
-                if !self.ask.chatDraft.is_empty() {
+                if !self.ask.chatDraft.is_empty() || self.ask.chatEditCid != 0 {
                     self.tell("请先处理正在编辑的草稿");
                     return;
                 }

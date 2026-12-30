@@ -199,6 +199,26 @@ fn restore(prior: Vec<runtime::Exchange>, model: &str) -> Vec<AgentMessage> {
     }
     session.path_messages()
 }
+// The SDK uses the same temporary-capacity class for 429, 503 and 529.
+// Do not claim a specific HTTP status, or expose upstream error bodies.
+static RETRY_UNTIL: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+fn limited(ms: u64) -> String {
+    if ms == 0 {
+        format!("{RATE_NOTICE}，请稍后重试。")
+    } else {
+        format!("{RATE_NOTICE}，请在 {} 秒后重试。", ms.div_ceil(1000))
+    }
+}
+fn remaining(grant: &str) -> Option<u64> {
+    let mut pending = RETRY_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    let (key, end) = pending.as_ref()?;
+    let duration = end.saturating_duration_since(Instant::now());
+    if duration.is_zero() {
+        *pending = None;
+        return None;
+    }
+    (key == grant).then_some((duration.as_millis() as u64).max(1))
+}
 async fn agent_run(
     request: runtime::Request<'_>,
     progress: impl Fn(Value),
@@ -215,6 +235,10 @@ async fn agent_run(
         attachment,
         boundary,
     } = request;
+    let grant = session::grant(&ep.profile);
+    if let Some(ms) = remaining(&grant) {
+        return Err(limited(ms));
+    }
     let mut view = StreamView::default();
     let mut message = Message::user(prompt);
     let attached = attachment.is_some();
@@ -406,6 +430,14 @@ async fn agent_run(
         }
     }
     agent.finish().await;
+    if let Some(ms) = slot.provider.rate_limit_ms() {
+        if ms > 0 {
+            if let Some(end) = Instant::now().checked_add(Duration::from_millis(ms)) {
+                *RETRY_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = Some((grant, end));
+            }
+        }
+        return Err(limited(ms));
+    }
     if slot.focus.lost_input() {
         return Err(NO_ROOM.into());
     }

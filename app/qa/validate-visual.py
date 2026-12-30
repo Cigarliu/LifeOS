@@ -15,7 +15,7 @@ about about-update about-download about-ready about-error
 update-routes update-custom update-checking update-progress-768 update-badge update-badge-ready
 update-retry update-confirm-portable update-confirm update-later update-ready-narrow
 conflict typed welcome compatible diag privacy gap wide portrait hover highlight highlight-open scroll diag-bottom
-ask-setup ask-empty ask-review-draft ask-review-menu privacy-backup privacy-range ask-greeting ask-permission ask-answer ask-history ask-desktop ask-settings model-editor model-capabilities model-privacy model-direct model-list model-effort ask-image ask-image-permission
+ask-setup ask-empty ask-review-draft ask-review-menu ask-rate-limit privacy-backup privacy-range ask-greeting ask-permission ask-answer ask-history ask-desktop ask-settings model-editor model-capabilities model-privacy model-direct model-list model-effort ask-image ask-image-permission
 ask-table ask-scroll-hover ask-scroll-drag ask-long-scroll
 ask-rich ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
 ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-review-auto watch-review-direct watch-hits watch-service watch-d1 watch-official""".split()
@@ -52,6 +52,7 @@ INK = {
     "model-effort": (756, 421, 951, 643, 380),
     "ask-desktop": (952, 146, 1370, 605, 450),
     "ask-setup": (952, 220, 1370, 605, 420),
+    "ask-rate-limit": (952,146,1370,626,320),
     "ask-greeting": (952, 146, 1370, 595, 140),
     "ask-settings": (545, 174, 626, 210, 30),
     "ask-empty": (952, 220, 1370, 605, 380),

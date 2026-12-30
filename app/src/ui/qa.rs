@@ -1278,10 +1278,29 @@ impl Ui {
                             && !self.hasHit("ask/suggest0"),
                         "plain answer without search traces or suggestions"
                     );
+                    let before_error = self.model.clone();
+                    let cid = self.model.ask.chatCid;
+                    self.model.setDraft("请继续整理刚才的内容。");
+                    self.model.act("ask/send", 0);
+                    for attempt in 0..4 {
+                        if attempt > 0 {
+                            self.model.act("ask/retry", 0);
+                        }
+                        assert!(self.model.asking());
+                        assert_eq!(self.model.ask.chatCid, cid);
+                        self.reply(json!({"state":"error","text":"模型服务限流或暂时繁忙，请在 2 秒后重试。"}));
+                    }
+                    self.snap("ask-rate-limit", false);
+                    assert!(self.hasHit("ask/retry") && self.hasHit("ask/edit"));
+                    self.model.act("ask/retry", 0);
+                    assert!(self.model.asking());
+                    self.reply(json!({"state":"done","text":"已继续。"}));
+                    assert_eq!(self.model.ask.chatCid, cid);
+                    self.model = before_error;
                     self.model.act("ask/new", 0);
                     self.model.setDraft("刚才在哪看到 needle？");
                     self.model.act("ask/send", 0);
-                    self.reply(json!({"state":"confirm","model":"验收样例","canRemember":true,"text":"将问题发往 https://example.invalid。可向模型发送所选范围内的光标时间和前台应用名、屏幕文字摘录、可见时长、记录缺口与索引变化。最多 12 次检索、144 个活动片段、12 条来源。不发送截图。"}));
+                    self.reply(json!({"state":"confirm","model":"验收样例","canRemember":true,"text":"将问题发往 https://example.invalid。可发送范围内的光标时间、前台应用名、屏幕文字摘录、可见时长、记录缺口和索引变化。最多 12 次检索、144 个活动片段、12 条来源。不发送截图。"}));
                     assert!(
                         self.model.ask.chatState == "confirm",
                         "Ask explicit permission"

@@ -37,6 +37,7 @@ mod timeline;
 pub use sight::visual_decision;
 const VISUAL_TIMEOUT: Duration = Duration::from_secs(120);
 const TIMEOUT: Duration = Duration::from_secs(45);
+const RATE_NOTICE: &str = "模型服务限流或暂时繁忙";
 const LIMIT: usize = 36;
 const DISPLAY_LIMIT: usize = 12_000;
 const STREAM_PERIOD: Duration = Duration::from_millis(50);
@@ -802,7 +803,13 @@ fn prepare(s: &mut Search, v: &mut Value, ep: &crate::model_config::Config) -> R
             if parent > 0 { through } else { 0 },
             128,
         )
-        .map_err(|_| "无法恢复对话，请重试或新建对话")?
+        .map_err(|reason| {
+            if reason == "该消息已删除" {
+                "原对话的这条消息已不可用。请从历史记录打开原对话后继续。"
+            } else {
+                "暂时无法读取本地对话记录。请稍后重试。"
+            }
+        })?
     };
     v["context"] = Value::Array(rows);
     v["model"] = json!(ep.model);
@@ -1008,7 +1015,7 @@ fn dispatch(
                 ""
             };
             let mut access = if ep.profile.tools {
-                format!("可向模型发送所选范围内的光标时间和前台应用名、屏幕文字摘录、可见时长、记录缺口与索引变化。最多 {} 次检索、{} 个活动片段、{} 条来源。", s.discovery.calls(),s.discovery.calls() * s.discovery.limit().min(12) as u64,s.discovery.limit())
+                format!("可发送范围内的光标时间、前台应用名、屏幕文字摘录、可见时长、记录缺口和索引变化。最多 {} 次检索、{} 个活动片段、{} 条来源。", s.discovery.calls(),s.discovery.calls() * s.discovery.limit().min(12) as u64,s.discovery.limit())
             } else {
                 "本轮不提供历史工具。".to_string()
             };
@@ -1355,9 +1362,18 @@ pub fn launch(
                 // An already consumed follow-up can still fail after the overlay
                 // has been hidden. Keep that text without inventing an answer.
                 let recover=session::recover(&v,&out,&unsent);
+                if recover.is_empty() && out["state"]=="error" &&
+                    out["text"].as_str().is_some_and(|s|s.starts_with(RATE_NOTICE))
+                    && v["cid"].as_i64().is_some_and(|id|id>0) {
+                    // Reopening must recover only an editable question. No
+                    // attachment, consent, error bubble or automatic resend.
+                    let draft=json!({"op":"draft","cid":v["cid"],"issued":v["mid"],"draft":v["q"],
+                        "parentCid":v["parentCid"],"parentMid":v["parentMid"]});
+                    if crate::chat_store::handle(&path,&draft).is_err(){out["unsaved"]=json!(true);}
+                }
                 if !recover.is_empty(){
                     if crate::chat_store::return_pending(&path,&v,&recover).is_err(){
-                        out["unsaved"]=json!(true);
+                        out["pendingUnsaved"]=json!(true);
                     }
                     if recover.len()>unsent.len(){ out["recover"]=json!(true); }
                 }
@@ -1884,6 +1900,16 @@ mod tests {
                     assert!(!sent.contains("ZX42 visible"));
                 }
                 bodies.push(body);
+                if reason == "rate-limited" {
+                    let hint = if delta["retry"].as_bool() == Some(true) {
+                        "Retry-After: 2\r\n"
+                    } else {
+                        ""
+                    };
+                    let hidden = "fixture-private-error";
+                    write!(stream,"HTTP/1.1 429 Too Many Requests\r\n{hint}Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{hidden}",hidden.len()).unwrap();
+                    continue;
+                }
                 let chunk = |delta: Value, end: Value| json!({"id":"qa","model":"protocol","object":"chat.completion.chunk","created":1,"choices":[{"index":0,"delta":delta,"finish_reason":end}]});
                 // Array fixtures deliver separate SSE writes. The ordinary
                 // single-delta case remains coalesced into one HTTP response.

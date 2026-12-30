@@ -12,10 +12,16 @@ use yoagent::{
 };
 
 #[derive(Clone, Default)]
-pub(super) struct Transport(Arc<Mutex<Option<Eyes>>>);
+pub(super) struct Transport(Arc<Mutex<Option<Eyes>>>, Arc<Mutex<Option<u64>>>);
 
 impl Transport {
+    pub fn rate_limit_ms(&self) -> Option<u64> {
+        *self.1.lock().unwrap_or_else(|e| e.into_inner())
+    }
     pub fn bind(&self, eyes: Option<Eyes>) {
+        if eyes.is_some() {
+            *self.1.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = eyes;
     }
 }
@@ -70,7 +76,16 @@ impl StreamProvider for Transport {
         if cancel.is_cancelled() {
             return Err(fail());
         }
-        let reply = OpenAiCompatProvider.stream(config, tx, cancel).await?;
+        let reply = match OpenAiCompatProvider.stream(config, tx, cancel).await {
+            // A user's retry must not fan out into additional throttled requests.
+            // Keep the structured delay, never forward the provider's body.
+            Err(ProviderError::RateLimited { retry_after_ms }) => {
+                *self.1.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(retry_after_ms.unwrap_or_default());
+                return Err(ProviderError::Other("服务暂时限流".into()));
+            }
+            other => other?,
+        };
         eyes.delivered(sent).map_err(|_| fail())?;
         Ok(reply)
     }

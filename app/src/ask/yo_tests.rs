@@ -505,3 +505,68 @@ fn length_limited_tool_preamble_does_not_finish_the_question_before_steering() {
     reset();
     f.close();
 }
+
+#[test]
+fn rate_limit_repeated_then_cold_retry_keeps_only_successful_history() {
+    let _guard=CONSENT_TEST.lock().unwrap_or_else(|e|e.into_inner());
+    reset();
+    let f=fixture();
+    let root=f.0.path.with_extension("profile");
+    std::fs::create_dir(&root).unwrap();
+    let mut replies=vec![reply("PREV-OK")];
+    replies.extend((0..12).map(|_|(json!({}),"rate-limited")));
+    replies.extend([(json!({"retry":true}),"rate-limited"),reply("ANSWER-OK"),reply("CONT-OK")]);
+    let (ep,server)=provider(true,replies);
+    let (tx,rx)=std::sync::mpsc::channel();
+    crate::model_config::handle(&root,&json!({
+        "cmd":"modelSave","enabled":true,"base":ep.profile.base,"model":ep.profile.model,
+        "key":"temporary","tools":true,"vision":false,"visual":"off",
+        "confirmText":false,"directTextChosen":true,"context":262144
+    }),move|msg|tx.send(msg).unwrap());
+    let saved=rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(saved["type"],"modelSaved");
+    assert_eq!(saved["confirmText"],false);
+    let send=|n:u64,cid:i64,q:&str,parent:Option<(i64,i64)>| {
+        let (tx,rx)=std::sync::mpsc::channel();
+        let mut v=json!({"id":n,"mid":n,"cid":cid,"q":q,"scope":"all","lane":2,"at":2500,"cursorLane":0,"askRevision":n,"textOnly":false,"image":false,"consent":false});
+        if let Some((c,m))=parent{v["parentCid"]=json!(c);v["parentMid"]=json!(m);}
+        launch(root.clone(),f.0.path.clone(),v,11000+n as i64,Arc::new(AtomicU64::new(n)),move |o|{if o["state"]!="working"{let _=tx.send(o);}}).unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).unwrap()
+    };
+    let load=||crate::chat_store::handle(&f.0.path,&json!({"op":"load","cid":77})).unwrap();
+    let first=send(100,77,"SEED-ONE",None);
+    assert_eq!(first["state"],"done","{first}");
+    // A message with this ID exists only in a different conversation.
+    let wrong=send(101,88,"invalid parent",Some((99,100)));
+    assert!(string(&wrong,"text").contains("原对话"),"{wrong}");
+    for n in 102..120 {
+        let out=send(n,77,"RETRY-ME",None);
+        assert_eq!(out["state"],"error","{n}: {out}");
+        let msg=string(&out,"text");
+        assert!(msg.contains("限流") && !msg.contains("fixture-private-error"),"{n}: {msg}");
+        if n>=114 {assert!(msg.contains("秒后"),"{msg}");}
+    }
+    reset();
+    let ui=load();
+    assert_eq!(ui["turns"].as_array().unwrap().len(),1);
+    assert_eq!(ui["draft"],"RETRY-ME");
+    std::thread::sleep(Duration::from_millis(2100));
+    assert_eq!(send(121,77,"RETRY-ME",None)["text"],"ANSWER-OK");
+    assert_eq!(send(122,77,"more",None)["text"],"CONT-OK");
+    let ui=load();
+    assert_eq!(ui["turns"].as_array().unwrap().len(),3);
+    assert!(string(&ui,"draft").is_empty());
+    let calls=server.join().unwrap();
+    assert_eq!(calls.len(),16);
+    for req in &calls[1..] {
+        let messages=req["messages"].to_string();
+        for marker in ["SEED-ONE","PREV-OK","RETRY-ME"] {
+            assert_eq!(messages.matches(marker).count(),1,"{marker}");
+        }
+        assert!(!messages.contains(RATE_NOTICE));
+    }
+    assert!(calls.last().unwrap()["messages"].to_string().contains("ANSWER-OK"));
+    reset();
+    f.close();
+    let _=std::fs::remove_dir_all(root);
+}

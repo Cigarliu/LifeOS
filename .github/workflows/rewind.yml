@@ -337,7 +337,7 @@ jobs:
           }
           ./installer/build.ps1
           ./installer/verify.ps1
-          Copy-Item release/COMMIT target/installer
+          Copy-Item release/COMMIT,release/README.md target/installer
           $setup=Get-Item target/installer/LifeOS-0.9.7-Setup-x64.exe
           "$((Get-FileHash $setup).Hash.ToLowerInvariant())  $($setup.Name)" | Set-Content -Encoding ascii target/installer/SHA256SUMS
       - uses: actions/upload-artifact@v4
