@@ -467,6 +467,16 @@ fn cold_draft_requires_fresh_scope_review_even_after_cancel_with_direct_send() {
         assert_eq!(r["image"], false);
         assert_eq!(r["consent"], false);
         assert!(m.turn().unwrap().awaitingConsent);
+        if pass == 1 {
+            COMMANDS.with_borrow_mut(VecDeque::clear);
+            m.setDraft("do not send yet");
+            for action in ["ask/send", "ask/queue", "ask/steer"] {
+                m.act(action, 0);
+            }
+            assert_eq!(m.ask.chatDraft, "do not send yet");
+            assert!(COMMANDS.with_borrow(VecDeque::is_empty));
+            m.setDraft("");
+        }
         m.update(&json!({"type":"ask","id":r["id"],"cid":51,"state":"confirm","text":"review","canRemember":false}));
         if pass == 0 {
             m.act("ask/stop", 0);
@@ -481,4 +491,41 @@ fn cold_draft_requires_fresh_scope_review_even_after_cancel_with_direct_send() {
     }
     m.setDraft("follow up");
     assert!(submit(&mut m)["reviewDraft"].is_null());
+}
+
+#[test]
+fn cancelling_an_edited_question_orders_the_clear_after_its_autosave() {
+    let mut m = open_chat(
+        json!([{"mid":100,"scope":"today","q":"original","text":"saved"}]),
+        false,
+        false,
+    );
+    m.act("ask/at/100/edit", 0);
+    m.setDraft("updated");
+    m.saveDraft(false);
+    let saved = last_command();
+    m.act("ask/editCancel", 0);
+    let clear = last_command();
+    assert_eq!(clear["cid"], saved["cid"]);
+    assert_eq!(clear["draft"], "");
+    assert!(clear["issued"].as_i64().unwrap() > saved["issued"].as_i64().unwrap());
+}
+
+#[test]
+fn stop_keeps_unfinished_question_and_newer_draft_through_close() {
+    for confirm in [false, true] {
+        let mut m = open_chat(json!([]), false, confirm);
+        m.setDraft("first");
+        let req = submit(&mut m);
+        if confirm {
+            m.update(&json!({"type":"ask","id":req["id"],"state":"confirm","text":"OK?"}));
+            m.act("ask/allow", 0);
+        }
+        m.update(&json!({"type":"ask","id":req["id"],"state":"working"}));
+        m.setDraft("second");
+        m.act("ask/stop", 0);
+        assert_eq!(m.ask.chatDraft, "first\nsecond");
+        m.suspendAsk();
+        assert_eq!(last_command()["draft"], "first\nsecond");
+    }
 }

@@ -25,6 +25,7 @@ pub struct AskTurn {
     pub views: Vec<ViewedFrame>,
     pub textOnly: bool,
     pub awaitingConsent: bool,
+    pub replayOfSaved: bool,
     pub q: String,
     pub answer: String,
     pub provider: String,
@@ -72,6 +73,7 @@ impl Default for AskTurn {
             views: Vec::new(),
             textOnly: false,
             awaitingConsent: false,
+            replayOfSaved: false,
             q: String::new(),
             answer: String::new(),
             provider: String::new(),
@@ -1306,10 +1308,19 @@ impl Model {
             if let Some(t) = self.turn() {
                 self.setDraft(t.questionText());
             }
-        } else if let Some(t) = self.turn().filter(|t| t.awaitingConsent) {
+        } else if let Some(t) = self
+            .turn()
+            .filter(|t| !t.replayOfSaved || !t.supplements.is_empty())
+        {
+            // Newer typing must survive Stop, but the in-flight question
+            // disappears with its bubble. Keep both in chronological order.
             let question = t.questionText();
-            if self.ask.chatDraft != question {
-                self.restoreAskInput(&question);
+            if !question.is_empty() && self.ask.chatDraft != question {
+                let prefix = format!("{question}\n");
+                self.ask.chatDraft.insert_str(0, &prefix);
+                self.caret += utf16_len(&prefix);
+                self.ask.chatReviewDraft = true;
+                self.tell("已将未完成的问题和新草稿一起保留");
             }
         }
         for input in std::mem::take(&mut self.ask.chatPending) {
@@ -1403,6 +1414,8 @@ impl Model {
                 && (!matches!(entry.scope, 0 | 2)
                     || dateLabel(prior.issued) == dateLabel(entry.issued))
                 && prior.image == entry.image;
+            entry.replayOfSaved =
+                prior.committed() || (prior.replayOfSaved && prior.supplements.is_empty());
             let text = prior.questionText();
             let mid = prior.mid;
             // If the grant changed, let the user review the question first.
@@ -1902,7 +1915,9 @@ impl Model {
             return;
         }
         if !self.cfg.directTextEnabled
-            || mid.and_then(|id| self.chatTurn(id)).is_none_or(|t| t.image)
+            || self
+                .turn()
+                .is_none_or(|t| Some(t.mid) != mid || t.image || t.awaitingConsent)
         {
             self.tell("本轮需要确认。草稿已保留，请在回答后发送。");
             return;
@@ -2260,9 +2275,13 @@ impl Model {
             }
             "editCancel" => {
                 if self.ask.chatEditCid != 0 {
+                    let issued = self.nextChatKey();
                     chatStore(
                         "draft",
-                        &format!(r#""cid":{},"draft":"""#, self.ask.chatEditCid),
+                        &format!(
+                            r#""cid":{},"draft":"","issued":{issued}"#,
+                            self.ask.chatEditCid
+                        ),
                     );
                 }
                 self.ask.chatEdit = 0;

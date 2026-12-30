@@ -655,8 +655,8 @@ impl<M: Capture + Telemetry> Session<M> {
         let end = t + PERIOD;
         let write = match tails {
             [Some(a), Some(b)] => db.extend_pair(a, b, end),
-            [Some(a), None] => db.extend(0, a, end),
-            [None, Some(b)] => db.extend(1, b, end),
+            [Some(a), None] => db.extend_idle(0, a, end),
+            [None, Some(b)] => db.extend_idle(1, b, end),
             [None, None] => Ok(()),
         };
         if write.is_ok() {

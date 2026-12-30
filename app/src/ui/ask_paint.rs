@@ -731,7 +731,12 @@ impl Ui {
                 0,
             );
         } else if self.model.ask.chatState == "working" && !self.model.ask.chatDraft.is_empty() {
-            if self.model.cfg.directTextEnabled && self.model.turn().is_some_and(|t| !t.image) {
+            if self.model.cfg.directTextEnabled
+                && self
+                    .model
+                    .turn()
+                    .is_some_and(|t| !t.image && !t.awaitingConsent)
+            {
                 self.askTag(rect(x + 29., y - 14., 94., 28.), "steer", "立即补充", true);
                 self.askTag(
                     rect(x + 131., y - 14., 100., 28.),

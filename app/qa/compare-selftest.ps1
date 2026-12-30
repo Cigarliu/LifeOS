@@ -75,6 +75,25 @@ try {
     Assert-Compare ((Get-Build $testRoot '0.9.2').Commit -eq '23266b4e') 'checksum'
     [IO.File]::AppendAllText((Join-Path $testRoot 'LifeOS-QA.exe'),'mismatch')
     Assert-CompareRejected {Get-Build $testRoot '0.9.2'} 'checksum mismatch'
+    # A valid directory from another kit has its own internally consistent manifest.
+    # Comparing only the short ID displayed in the report would miss this mix-up.
+    $savedPin = $script:packagedCandidateCommit
+    try {
+        $actualCommit = 'c0ffee00' + ('a' * 32)
+        $manifest = ''
+        foreach ($filename in 'COMMIT','LifeOS-QA.exe','LifeOS.exe') {
+            $target = Join-Path $testRoot $filename
+            [IO.File]::WriteAllText($target,$actualCommit)
+            $manifest += (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash + '  '+$filename+[Environment]::NewLine
+        }
+        [IO.File]::WriteAllText((Join-Path $testRoot 'SHA256SUMS.txt'),$manifest)
+        $script:packagedCandidateCommit = $actualCommit
+        Assert-Compare ((Get-Build $testRoot '0.9.7').Commit -eq 'c0ffee00') 'correct packaged build'
+        $script:packagedCandidateCommit = 'c0ffee00' + ('b' * 32)
+        Assert-CompareRejected {Get-Build $testRoot '0.9.7'} 'whole candidate folder from a different kit'
+    } finally {
+        $script:packagedCandidateCommit = $savedPin
+    }
     $fixture = Join-Path $testRoot 'sample.html'
     $started = [datetime]::UtcNow
     [IO.File]::WriteAllText($fixture,$left)

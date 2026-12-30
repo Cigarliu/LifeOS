@@ -54,6 +54,57 @@ fn writer(path: &Path) -> Res<Db> {
     Ok(db)
 }
 
+// A generation label for the in-process queue, not an authentication key.
+fn generation() -> i64 {
+    use std::{collections::hash_map::RandomState, hash::BuildHasher, sync::OnceLock};
+    static ID: OnceLock<i64> = OnceLock::new();
+    *ID.get_or_init(|| (RandomState::new().hash_one(0u8) as i64) | 1)
+}
+
+// Run inside the write transaction. Only numeric ordering/identity keys:
+// cid zero tracks the current process, input zero denotes a thread guard,
+// positive inputs are recovery receipts. Nothing is provisioned on a read.
+fn prepare_guards(db: &Db) -> Res<()> {
+    if guarded(db)? && db.one("SELECT input FROM chat_guards WHERE cid=0", &[])? == generation() {
+        return Ok(());
+    }
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS chat_guards(
+        cid INTEGER, input INTEGER, cleared INTEGER NOT NULL DEFAULT 0,
+        parent INTEGER NOT NULL DEFAULT 0, prefix INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(cid,input)) WITHOUT ROWID",
+        &[],
+    )?;
+    // A previous process cannot deliver delayed writes. Discard its empty
+    // tombstones so clock rollback cannot permanently lock out new chats.
+    db.exec(
+        "DELETE FROM chat_guards WHERE cid=0 OR NOT EXISTS
+        (SELECT 1 FROM chat_threads WHERE cid=chat_guards.cid)",
+        &[],
+    )?;
+    db.exec(
+        "INSERT INTO chat_guards(cid,input) VALUES(0,?)",
+        &[generation()],
+    )
+}
+
+fn guarded(db: &Db) -> Res<bool> {
+    Ok(db.one(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_guards'",
+        &[],
+    )? != 0)
+}
+
+fn cleared(db: &Db, cid: i64) -> Res<i64> {
+    // After an explicit erase only a single monotone conversation-id
+    // boundary remains. No per-thread identifiers or branch edges survive.
+    db.one(
+        "SELECT CASE WHEN (SELECT cleared FROM chat_guards WHERE cid=0)>=?1
+        THEN ?2 ELSE (SELECT cleared FROM chat_guards WHERE cid=?1 AND input=0) END",
+        &[cid, i64::MAX],
+    )
+}
+
 pub fn verify_copy(source: &Db, copy: &Db) -> Res<()> {
     if ready(source)? {
         if has_selection(source)? {
@@ -62,7 +113,16 @@ pub fn verify_copy(source: &Db, copy: &Db) -> Res<()> {
                 return Err("当前对话已变化".into());
             }
         }
-        for table in ["chat_threads", "chat_path", "chat_turns", "chat_notes"] {
+        for table in [
+            "chat_threads",
+            "chat_path",
+            "chat_turns",
+            "chat_notes",
+            "chat_guards",
+        ] {
+            if table == "chat_guards" && !guarded(source)? {
+                continue;
+            }
             let sql = format!("SELECT count(*) FROM {table}");
             if source.one(&sql, &[])? != copy.one(&sql, &[])? {
                 return Err("对话已变化，迁移未完成".into());
@@ -79,6 +139,16 @@ fn has_selection(db: &Db) -> Res<bool> {
     )? != 0)
 }
 fn clear(db: &Db) -> Res<()> {
+    if guarded(db)? || db.one("SELECT 1 FROM chat_threads LIMIT 1", &[])? != 0 {
+        prepare_guards(db)?;
+        db.exec(
+            "UPDATE chat_guards SET cleared=max(cleared,
+            coalesce((SELECT max(cid) FROM chat_threads),0),
+            coalesce((SELECT max(cid) FROM chat_guards),0)) WHERE cid=0",
+            &[],
+        )?;
+        db.exec("DELETE FROM chat_guards WHERE cid<>0", &[])?;
+    }
     if has_selection(db)? {
         db.exec("DELETE FROM chat_selection", &[])?;
     }
@@ -276,7 +346,82 @@ fn position(db: &Db, cid: i64, mid: i64) -> Res<i64> {
     }
     Ok(seq)
 }
+// Bind the first inherited prefix even if a draft beats the completed
+// answer to disk. Validate subsequent explicit parents against that binding.
+// A materialized branch stays independent when its source is removed.
+fn inherit(db: &Db, v: &Value, cid: i64) -> Res<()> {
+    let parent = n(v, "parentCid");
+    let mut prefix = n(v, "parentMid");
+    let before = n(v, "beforeMid");
+    if parent == 0 && prefix == 0 && before == 0 {
+        return Ok(());
+    }
+    let mismatch = "对话分支与原消息不匹配";
+    if parent <= 0 || parent == cid || prefix < 0 || before < 0 || (before > 0 && prefix > 0) {
+        return Err(mismatch.into());
+    }
+    if before > 0 {
+        let seq = position(db, parent, before)? - 1;
+        prefix = db.one(
+            "SELECT mid FROM chat_path WHERE cid=? AND seq=?",
+            &[parent, seq],
+        )?;
+        if seq > 0 && prefix == 0 {
+            return Err(mismatch.into());
+        }
+    }
+    let bound = db.one(
+        "SELECT parent FROM chat_guards WHERE cid=? AND input=0",
+        &[cid],
+    )?;
+    if bound != 0 {
+        if bound != parent
+            || db.one(
+                "SELECT prefix FROM chat_guards WHERE cid=? AND input=0",
+                &[cid],
+            )? != prefix
+        {
+            return Err(mismatch.into());
+        }
+        if prefix > 0 {
+            position(db, cid, prefix)?;
+        }
+        return Ok(());
+    }
+    let through = if prefix > 0 {
+        position(db, parent, prefix)?
+    } else {
+        0
+    };
+    let count = db.one("SELECT max(seq) FROM chat_path WHERE cid=?", &[cid])?;
+    if count > 0 {
+        // A pre-upgrade draft may already have copied its prefix. A
+        // completed independent conversation may never be reparented.
+        if count != through
+            || position(db, cid, prefix)? != through
+            || db.one("SELECT started FROM chat_threads WHERE cid=?", &[cid])? != 0
+        {
+            return Err(mismatch.into());
+        }
+    } else if through > 0 {
+        db.exec("INSERT INTO chat_path(cid,seq,mid) SELECT ?,seq,mid FROM chat_path WHERE cid=? AND seq<=?", &[cid,parent,through])?;
+        if db.one("SELECT changes()", &[])? != through {
+            return Err(mismatch.into());
+        }
+    }
+    db.exec(
+        "INSERT INTO chat_guards(cid,input,parent,prefix) VALUES(?,0,?,?)
+        ON CONFLICT(cid,input) DO UPDATE SET parent=excluded.parent,prefix=excluded.prefix",
+        &[cid, parent, prefix],
+    )
+}
+
 fn ensure_thread(db: &Db, v: &Value, cid: i64, issued: i64) -> Res<()> {
+    let floor = cleared(db, cid)?;
+    if floor == i64::MAX {
+        return Err("对话已删除".into());
+    }
+    inherit(db, v, cid)?;
     let time = if issued > 0 {
         issued
     } else {
@@ -285,6 +430,7 @@ fn ensure_thread(db: &Db, v: &Value, cid: i64, issued: i64) -> Res<()> {
             .unwrap_or_default()
             .as_millis() as i64
     };
+    let time = time.max(floor);
     if exists(db, cid)? {
         db.exec(
             "UPDATE chat_threads SET issued=max(issued,?) WHERE cid=?",
@@ -299,22 +445,6 @@ fn ensure_thread(db: &Db, v: &Value, cid: i64, issued: i64) -> Res<()> {
             db.exec("DELETE FROM chat_selection", &[])?;
         }
     }
-    // Creating a fresh conversation supersedes any explicitly selected thread.
-    // An existing thread's late save must never steal the foreground.
-    // A draft typed while a branched answer is pending can create the new
-    // thread before its first completed message.
-    let before = n(v, "beforeMid");
-    if (n(v, "parentMid") != 0 || before > 0)
-        && db.one("SELECT 1 FROM chat_path WHERE cid=? LIMIT 1", &[cid])? == 0
-    {
-        let parent = n(v, "parentCid");
-        let through = if before > 0 {
-            position(db, parent, before)? - 1
-        } else {
-            position(db, parent, n(v, "parentMid"))?
-        };
-        db.exec("INSERT INTO chat_path(cid,seq,mid) SELECT ?,seq,mid FROM chat_path WHERE cid=? AND seq<=?", &[cid,parent,through])?;
-    }
     Ok(())
 }
 
@@ -324,6 +454,7 @@ pub fn append(path: &Path, v: &Value, out: &Value) -> Res<()> {
     let body = seal("turn", mid, &turn(v, out)?)?;
     let db = writer(path)?;
     db.transaction(|| {
+        prepare_guards(&db)?;
         // Draft and mid use the UI's strictly increasing clock. The host's
         // issued time can advance while waiting for permission to send.
         ensure_thread(&db, v, cid, mid)?;
@@ -346,32 +477,87 @@ pub fn append(path: &Path, v: &Value, out: &Value) -> Res<()> {
 pub fn return_pending(path: &Path, v: &Value, input: &[Value]) -> Res<()> {
     let cid = positive(n(v, "cid"))?;
     let db = writer(path)?;
-    db.transaction(||{
-        let mut text=String::new();
-        let mut issued=n(v,"mid");
-        db.query("SELECT draft,issued FROM chat_threads WHERE cid=?", &[cid],|r|{
-            if !r.bytes(0).is_empty(){ text=unseal("draft",cid,r.bytes(0))?.as_str().ok_or(BAD)?.to_owned(); }
-            issued=issued.max(r.n(1));Ok(())
-        })?;
-        for item in input {
-            issued=issued.max(n(item,"inputId"));
-            if !text.is_empty(){text.push('\n')}
-            text.push_str(s(item,"q"));
+    db.transaction(|| {
+        prepare_guards(&db)?;
+        let floor = cleared(&db, cid)?;
+        if floor == i64::MAX {
+            return Err("对话已删除".into());
         }
-        save_draft(&db,&json!({"cid":cid,"draft":text,"issued":issued,"parentMid":v["parentMid"],"parentCid":v["parentCid"]}),cid)
+        let mut text = String::new();
+        let mut issued = n(v, "mid");
+        db.query(
+            "SELECT draft,issued FROM chat_threads WHERE cid=?",
+            &[cid],
+            |r| {
+                if !r.bytes(0).is_empty() {
+                    text = unseal("draft", cid, r.bytes(0))?
+                        .as_str()
+                        .ok_or(BAD)?
+                        .to_owned();
+                }
+                issued = issued.max(r.n(1));
+                Ok(())
+            },
+        )?;
+        let mut changed = false;
+        for item in input {
+            let id = positive(n(item, "inputId"))?;
+            if id <= floor || s(item, "q").trim().is_empty() {
+                continue;
+            }
+            // Claim the input and append its text in the same transaction.
+            // Identical words with different ids remain distinct.
+            db.exec(
+                "INSERT INTO chat_guards(cid,input) VALUES(?,?)
+                ON CONFLICT(cid,input) DO NOTHING",
+                &[cid, id],
+            )?;
+            if db.one("SELECT changes()", &[])? == 0 {
+                continue;
+            }
+            changed = true;
+            issued = issued.max(id);
+            if !text.is_empty() {
+                text.push('\n')
+            }
+            text.push_str(s(item, "q"));
+        }
+        if !changed {
+            return Ok(());
+        }
+        let draft = json!({"cid":cid,"draft":text,"issued":issued,
+            "parentMid":v["parentMid"],"parentCid":v["parentCid"],"beforeMid":v["beforeMid"]});
+        save_draft(&db, &draft, cid)
     })
 }
 fn save_draft(db: &Db, v: &Value, cid: i64) -> Res<()> {
     let draft = s(v, "draft");
     let issued = n(v, "issued");
-    if issued > 0 && db.one("SELECT issued FROM chat_threads WHERE cid=?", &[cid])? > issued {
+    let floor = cleared(db, cid)?;
+    // Legacy writers may initialize a nonempty draft without a clock.
+    // Never let them erase or replace a versioned edit.
+    if (floor > 0 && issued <= floor)
+        || (issued <= 0
+            && (draft.trim().is_empty()
+                || db.one(
+                    "SELECT draft IS NOT NULL FROM chat_threads WHERE cid=?",
+                    &[cid],
+                )? != 0))
+        || (issued > 0 && db.one("SELECT issued FROM chat_threads WHERE cid=?", &[cid])? > issued)
+    {
         return Ok(()); // A late notification cannot overwrite a newer draft.
     }
     if draft.trim().is_empty() {
+        inherit(db, v, cid)?;
         if db.one("SELECT started FROM chat_threads WHERE cid=?", &[cid])? == 0 {
             // Includes branches containing only inherited messages.
-            return delete(db, cid);
+            return delete(db, cid, issued);
         }
+        db.exec(
+            "INSERT INTO chat_guards(cid,input,cleared) VALUES(?,0,?)
+            ON CONFLICT(cid,input) DO UPDATE SET cleared=excluded.cleared",
+            &[cid, issued],
+        )?;
         return db.exec(
             "UPDATE chat_threads SET draft=NULL,issued=max(issued,?) WHERE cid=?",
             &[issued, cid],
@@ -385,7 +571,12 @@ fn save_draft(db: &Db, v: &Value, cid: i64) -> Res<()> {
     )
 }
 
-fn delete(db: &Db, cid: i64) -> Res<()> {
+fn delete(db: &Db, cid: i64, floor: i64) -> Res<()> {
+    db.exec("DELETE FROM chat_guards WHERE cid=?", &[cid])?;
+    db.exec(
+        "INSERT INTO chat_guards(cid,input,cleared) VALUES(?,0,?)",
+        &[cid, floor],
+    )?;
     if has_selection(db)? {
         db.exec("DELETE FROM chat_selection WHERE cid=?", &[cid])?;
     }
@@ -812,9 +1003,15 @@ pub fn handle(path: &Path, v: &Value) -> Res<Value> {
     } else {
         let db = writer(path)?;
         db.transaction(|| match op {
-            "delete" => delete(&db, positive(cid)?),
+            "delete" => {
+                prepare_guards(&db)?;
+                delete(&db, positive(cid)?, i64::MAX)
+            }
             "clear" => clear(&db),
-            "draft" => save_draft(&db, v, positive(cid)?),
+            "draft" => {
+                prepare_guards(&db)?;
+                save_draft(&db, v, positive(cid)?)
+            }
             "follow" => db.exec(
                 "UPDATE chat_path SET follow=? WHERE cid=? AND mid=?",
                 &[
@@ -1094,5 +1291,113 @@ mod tests {
         f.cmd(json!({"op":"forget","id":id}));
         assert!(recall(&f.0, "").unwrap().is_empty());
         assert!(handle(&f.0, &json!({"op":"remember","text":"x".repeat(513)})).is_err());
+    }
+
+    #[test]
+    fn branch_binding_survives_parent_removal_and_rejects_siblings() {
+        let f = TestDb::new();
+        f.add(1, 10);
+        f.add(1, 11);
+        f.cmd(json!({"op":"draft","cid":2,"parentCid":1,"parentMid":10,"issued":20,"draft":"sibling"}));
+        f.add(2, 21);
+        f.cmd(json!({"op":"draft","cid":3,"parentCid":1,"beforeMid":11,"issued":30,"draft":"pending"}));
+        let done = json!({"state":"done","text":"answer"});
+        for (parent, mid) in [(1, 11), (2, 10), (2, 21), (3, 10), (0, 11)] {
+            let v = json!({"cid":3,"parentCid":parent,"parentMid":mid,"mid":31,"q":"wrong"});
+            assert!(append(&f.0, &v, &done).is_err());
+            assert_eq!(f.cmd(json!({"op":"load","cid":3}))["draft"], "pending");
+        }
+        f.cmd(json!({"op":"delete","cid":1}));
+        let v = json!({"cid":3,"parentCid":1,"parentMid":10,"mid":31,"q":"ok"});
+        append(&f.0, &v, &done).unwrap();
+        f.add(3, 32);
+        let turns = history(&f.0, 3, 0, 5).unwrap();
+        assert_eq!(
+            turns.iter().map(|v| n(v, "mid")).collect::<Vec<_>>(),
+            [10, 31, 32]
+        );
+    }
+
+    #[test]
+    fn stale_drafts_do_not_resurrect_cleared_or_deleted_conversations() {
+        let f = TestDb::new();
+        let save =
+            |issued, text: &str| f.cmd(json!({"op":"draft","cid":1,"issued":issued,"draft":text}));
+        let load = || f.cmd(json!({"op":"load","cid":1}))["draft"].clone();
+        save(20, "draft");
+        f.cmd(json!({"op":"draft","cid":1,"draft":""}));
+        assert_eq!(load(), "draft");
+        save(40, "");
+        save(30, "late");
+        assert_eq!(load(), "");
+        save(50, "new");
+        assert_eq!(load(), "new");
+        f.add(1, 55);
+        save(60, "again");
+        save(70, "");
+        save(70, "replayed");
+        assert_eq!(load(), "");
+        f.cmd(json!({"op":"delete","cid":1}));
+        save(80, "after deletion");
+        assert_eq!(load(), "");
+        f.add(2, 90);
+        f.cmd(json!({"op":"clear"}));
+        save(100, "after clear");
+        f.cmd(json!({"op":"draft","cid":2,"issued":92,"draft":"after clear"}));
+        assert_eq!(f.cmd(json!({"op":"load"}))["cid"], 0);
+        f.add(3, 101);
+    }
+
+    #[test]
+    fn pending_input_is_claimed_once_and_retries_after_rollback() {
+        let f = TestDb::new();
+        f.add(1, 10);
+        let v = json!({"cid":1,"mid":12});
+        let a = json!({"inputId":14,"q":"继续"});
+        let b = json!({"inputId":15,"q":"继续"});
+        let run = |items: &[Value]| return_pending(&f.0, &v, items);
+        let db = Db::open(&f.0).unwrap();
+        db.exec(
+            "CREATE TRIGGER fail_save BEFORE UPDATE OF draft ON chat_threads
+            BEGIN SELECT RAISE(FAIL,'retry'); END",
+            &[],
+        )
+        .unwrap();
+        assert!(run(std::slice::from_ref(&a)).is_err());
+        db.exec("DROP TRIGGER fail_save", &[]).unwrap();
+        run(std::slice::from_ref(&a)).unwrap();
+        run(&[a.clone(), b.clone(), b.clone()]).unwrap();
+        run(&[a, b]).unwrap();
+        assert_eq!(f.cmd(json!({"op":"load","cid":1}))["draft"], "继续\n继续");
+        f.cmd(json!({"op":"clear"}));
+        assert_eq!(
+            db.one("SELECT count(*) FROM chat_guards WHERE cid<>0", &[])
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn legacy_upgrade_is_lazy_and_old_queue_fences_expire() {
+        let f = TestDb::new();
+        let db = writer(&f.0).unwrap();
+        assert!(!guarded(&db).unwrap());
+        db.exec("INSERT INTO chat_threads(cid,issued) VALUES(900,901)", &[])
+            .unwrap();
+        f.cmd(json!({"op":"load","cid":900}));
+        assert!(!guarded(&db).unwrap());
+        f.cmd(json!({"op":"clear"}));
+        f.cmd(json!({"op":"draft","cid":900,"issued":902,"draft":"late"}));
+        assert_eq!(f.cmd(json!({"op":"load"}))["cid"], 0);
+        f.cmd(json!({"op":"delete","cid":950}));
+        db.exec("UPDATE chat_guards SET input=0 WHERE cid=0", &[])
+            .unwrap();
+        f.add(1, 10);
+        assert_eq!(f.cmd(json!({"op":"load"}))["cid"], 1);
+        assert_eq!(
+            db.one("SELECT count(*) FROM chat_guards WHERE cid=950", &[])
+                .unwrap(),
+            0
+        );
     }
 }

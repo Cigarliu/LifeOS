@@ -944,12 +944,19 @@ fn store_record(path: &std::path::Path, request: &mut Value) -> Res<Value> {
             .as_ref()
             .ok()
             .and_then(|v| Some((v["parentCid"].as_i64()?, v["parentMid"].as_i64()?)));
-        *RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Restore {
-            path: path.to_owned(),
-            ticket,
-            cid,
-            parent,
-        });
+        // A missing search hit can still belong to a valid saved thread.
+        // A branch whose parent failed verification cannot accept a draft:
+        // otherwise a late close turns it into an unrelated empty thread.
+        let unresolved = reply.is_err()
+            && (request["parentCid"].as_i64().is_some_and(|x| x > 0)
+                || request["parentMid"].as_i64().is_some_and(|x| x > 0));
+        *RESTORE.lock().unwrap_or_else(|e| e.into_inner()) =
+            (!unresolved && ticket > 0).then(|| Restore {
+                path: path.to_owned(),
+                ticket,
+                cid,
+                parent,
+            });
         if reply.is_err() && cid > 0 {
             request["cid"] = json!(cid); // Keep a retry on the same conversation.
         }
@@ -1529,6 +1536,11 @@ mod tests {
         let persisted = send(json!({"op":"load","cid":505}));
         assert_eq!(persisted["draft"], "继续");
         assert_eq!(persisted["turns"][0]["mid"], 9);
+        let invalid =
+            send(json!({"op":"load","request":7,"cid":606,"parentCid":202,"parentMid":9}));
+        assert!(invalid["error"].is_string());
+        assert!(send(draft(7))["error"].is_string());
+        assert_eq!(send(json!({"op":"load","cid":606}))["draft"], "");
         f.close();
     }
     #[test]

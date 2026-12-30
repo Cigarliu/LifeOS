@@ -9,6 +9,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $invariant = [Globalization.CultureInfo]::InvariantCulture
+# The kit builder fills this in. The unpackaged CI job checks its own GITHUB_SHA.
+$script:packagedCandidateCommit = ''
 
 function Get-OneMatch([string]$Source, [string]$Pattern, [string]$Name) {
     $found = [regex]::Matches($Source, $Pattern)
@@ -27,6 +29,10 @@ function Get-Build([string]$Root, [string]$Version) {
     if (($commit -cnotmatch '^[a-f0-9]{40}$') -or
         (($Version -eq '0.9.2') -and ($commit -ne '23266b4e957c631ea81ada8a46703b3022f5cd68'))) {
         throw "版本标记无效　$Version"
+    }
+    if ($Version -eq '0.9.7' -and $script:packagedCandidateCommit -and
+        $commit -cne $script:packagedCandidateCommit) {
+        throw '候选版本与本次对比包不一致。请将整份 ZIP 重新解压到新目录，再运行 START.cmd。'
     }
     $list = [IO.File]::ReadAllText((Join-Path $Root 'SHA256SUMS.txt'))
     $hashes = @{}

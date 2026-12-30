@@ -1130,10 +1130,10 @@ impl Ui {
                 "retry earlier answer branches without replaying future content"
             );
             x = original.clone();
+            x.cfg.directTextEnabled = false;
             x.setDraft("下一问");
             x.act("ask/send", 0);
             let running = x.ask.chatId;
-            x.cfg.directTextEnabled = false;
             x.setDraft("补充一下");
             x.act("ask/steer", 0);
             x.act("ask/queue", 0);
@@ -1142,6 +1142,14 @@ impl Ui {
                 "additional input respects text consent and retains draft"
             );
             x.cfg.directTextEnabled = true;
+            x.act("ask/steer", 0);
+            test!(
+                x.ask.chatPending.is_empty() && x.ask.chatDraft == "补充一下",
+                "changing a preference cannot skip the pending approval"
+            );
+            askReply!(running, "\"state\":\"confirm\",\"text\":\"同意？\"");
+            x.act("ask/allow", 0);
+            askReply!(running, "\"state\":\"working\",\"text\":\"准备回答\"");
             x.act("ask/steer", 0);
             test!(
                 x.ask.chatPending.len() == 1

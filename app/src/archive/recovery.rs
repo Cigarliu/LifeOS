@@ -57,14 +57,29 @@ impl Archive {
         }
         self.db.transaction(|| {
             self.db.exec(
-                "UPDATE frames SET stop=?3 WHERE (m=0 AND t=?1) OR (m=1 AND t=?2)",
+                "UPDATE frames SET stop=?3
+                 WHERE ((m=0 AND t=?1) OR (m=1 AND t=?2)) AND stop<=?3
+                   AND NOT EXISTS(SELECT 1 FROM frames n WHERE n.m=frames.m AND n.t>frames.t)",
                 &[first, second, end],
             )?;
             if self.db.one("SELECT changes()", &[])? != 2 {
-                return Err("双屏续写缺少对应画面".into());
+                return Err("双屏续写缺少对应画面或时间已过期".into());
             }
             Ok(())
         })
+    }
+    // Only idle ticks are extensions. store() and truncate_sample() may
+    // legitimately trim the tentative end to an earlier frame boundary.
+    pub fn extend_idle(&self, m: i64, t: i64, end: i64) -> Res<()> {
+        self.db.exec(
+            "UPDATE frames SET stop=?3 WHERE m=?1 AND t=?2 AND stop<=?3 AND t<?3
+               AND NOT EXISTS(SELECT 1 FROM frames WHERE m=?1 AND t>?2)",
+            &[m, t, end],
+        )?;
+        if self.db.one("SELECT changes()", &[])? != 1 {
+            return Err("续写缺少对应画面或时间已过期".into());
+        }
+        Ok(())
     }
     // stop may have been provisionally written for the full 2s period.
     // Cut only this session's frame. In particular, never extend a short tail.
@@ -95,6 +110,32 @@ mod tests {
             a.store(&s, 1000, None, &[0, 0, 1, 101]).unwrap();
         }
         a
+    }
+    #[test]
+    fn stale_idle_updates_cannot_shrink_or_overwrite_a_newer_tail() {
+        let a = history();
+        a.extend_idle(1, 1000, 9000).unwrap();
+        assert!(a.extend_pair(1000, 1000, 5000).is_err());
+        assert!(a.extend_idle(1, 1000, 5000).is_err());
+        let stop = |lane| {
+            a.db.one("SELECT stop FROM frames WHERE m=? AND t=1000", &[lane])
+                .unwrap()
+        };
+        assert_eq!((stop(0), stop(1)), (3000, 9000));
+        a.extend_pair(1000, 1000, 9000).unwrap();
+        a.extend_pair(1000, 1000, 9000).unwrap();
+        let next = Sample {
+            m: 1,
+            t: 8000,
+            until: 10000,
+            app: 1,
+            size: (128, 96),
+            hevc: false,
+        };
+        a.store(&next, 8000, Some(1000), &[0, 0, 1, 101]).unwrap();
+        assert!(a.extend_pair(1000, 1000, 11000).is_err());
+        assert!(a.extend_idle(1, 1000, 11000).is_err());
+        assert_eq!((stop(0), stop(1)), (9000, 8000));
     }
     #[test]
     fn abrupt_exit_has_exactly_one_uncovered_interval_until_real_commit() {

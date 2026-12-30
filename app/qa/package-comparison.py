@@ -150,6 +150,13 @@ def package(baseline, candidate, output, commit):
     ):
         for name, data in read_build(path, version, sha).items():
             files[f"{folder}/{name}"] = data
+    # Pin the same fully validated candidate in the shipped script, before hashing it.
+    # Replace bytes to preserve the BOM and the checkout's original line endings.
+    marker = b"$script:packagedCandidateCommit = ''"
+    if files["Compare.ps1"].count(marker) != 1:
+        raise ValueError("Expected one candidate commit placeholder in Compare.ps1")
+    pin = f"$script:packagedCandidateCommit = '{commit}'".encode("ascii")
+    files["Compare.ps1"] = files["Compare.ps1"].replace(marker, pin)
     files["SHA256SUMS.txt"] = "".join(
         f"{digest(data)}  {name}\r\n" for name, data in sorted(files.items())
     ).encode("ascii")
