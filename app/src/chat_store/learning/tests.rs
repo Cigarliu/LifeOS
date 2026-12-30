@@ -21,8 +21,12 @@ impl Fixture {
     fn new() -> Self {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "lifeos-learn-{}-{}",
+            "lifeos-learn-{}-{}-{}",
             std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&dir).unwrap();
@@ -952,4 +956,47 @@ fn explicit_withdrawal_only_targets_the_previous_turn_including_auto_proof() {
     assert_eq!(f.review()["candidates"][0]["mid"], 11);
     assert!(withdraw(&f.path, 10, "不要删除记忆").is_err());
     assert_eq!(history(&f.path, 10, 0, 10).unwrap().len(), 3);
+}
+
+#[tokio::test]
+#[ignore = "explicit opt-in only: sends two synthetic preference sentences to the selected service"]
+async fn live_preference_across_sessions() {
+    let endpoint = std::env::var("LIFEOS_DECISION_ENDPOINT").expect("missing endpoint");
+    let model = std::env::var("LIFEOS_DECISION_MODEL").expect("missing model");
+    let key = std::env::var("LIFEOS_DECISION_KEY").unwrap_or_default();
+    let client = crate::watch::Jev::new(&endpoint, &model, &key).expect("invalid settings");
+    let f = Fixture::new();
+    let preference = "我偏好简洁回答";
+    for cid in [10, 20] {
+        let mut v = f.input(cid, cid + 1, preference);
+        v["memoryService"] = json!("fixture-target");
+        f.add(&v);
+        let mut jobs = pending(&f.path).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            jobs[0].remote_text(&f.grant, "fixture-target", NOW + 500),
+            Some(preference)
+        );
+        assert!(
+            route(
+                &mut jobs,
+                &f.grant,
+                "fixture-target",
+                NOW + 500,
+                &client,
+                &Default::default()
+            )
+            .await,
+            "service unavailable"
+        );
+        finish(&f.path, jobs, &f.grant, true, NOW + 500, || true).unwrap();
+        let state = f.review();
+        let ready = items(&state["memories"]).count();
+        let awaiting = items(&state["candidates"]).count();
+        println!("session {cid}: saved={ready} pending={awaiting}");
+        assert_eq!((ready, awaiting), if cid == 10 { (0, 1) } else { (1, 0) });
+    }
+    assert_eq!(f.review()["memories"][0]["text"], preference);
+    withdraw(&f.path, 20, "撤回上一条").unwrap();
+    assert_eq!(items(&f.review()["memories"]).count(), 0);
 }

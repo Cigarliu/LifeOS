@@ -387,7 +387,7 @@ jobs:
           - previous: '0.9.1'
             commit: 9d1c023405713f087d50f48b0be5d3d47ed98787
             run: 52688212283
-            report: Windows-Upgrade-098
+            report: Windows-Upgrade-091-to-099
           - previous: '0.9.2'
             commit: 23266b4e957c631ea81ada8a46703b3022f5cd68
             run: 52708399373

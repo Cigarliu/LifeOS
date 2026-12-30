@@ -21,7 +21,7 @@ ask-retry-ready ask-reference-question ask-long-trace ask-trace-detail
 ask-rich ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
 ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-review-auto watch-review-direct watch-hits watch-service watch-d1 watch-official watch-chat-access watch-test-image memory-candidates memory-confirm
 ask-region ask-region-draft ask-region-correction ask-memory-sources ask-memory-review""".split()
-FOLLOW_FRAMES = (4, 15, 28, 40, 48, 57, 69, 76, 84, 95)
+FOLLOW_FRAMES = (4, 15, 28, 40, 48, 57, 69, 76, 84, 105, 126, 147, 168, 179)
 SCENES.extend(f"follow-{i:03}" for i in FOLLOW_FRAMES)
 
 # Region in the reference canvas, minimum pixels of high contrast foreground.
@@ -354,16 +354,19 @@ def main(root):
     try:
         timing = json.loads((root / "follow-timing.json").read_text(encoding="utf-8"))
         frames = timing["frames"]
-        if timing["fps"] != 12 or len(frames) != 96 or any(
+        if timing["fps"] != 12 or len(frames) != 180 or any(
                 q["frame"] != i or abs(q["milliseconds"] - i * 1000 / 12) > 1 for i, q in enumerate(frames)):
             problems.append("follow: invalid sample sequence")
         if (frames[4]["enabled"] or not frames[15]["enabled"] or frames[15]["at"] == frames[4]["at"]
                 or frames[28]["at"] != frames[15]["at"] or frames[28]["bounds"] == frames[15]["bounds"]
                 or frames[40]["lane"] != 1 or not frames[48]["merged"] or not frames[57]["paused"]
-                or frames[69]["paused"] or not frames[84]["replay"] or frames[95]["at"] != frames[4]["at"]):
+                or frames[69]["paused"] or any((f["step"], f["total"]) != (5, 5) for f in frames[69:79])
+                or any(not frames[i]["replay"] or frames[i]["step"] != k or frames[i]["total"] != 5
+                       or frames[i]["lane"] != int(k >= 3) for k, i in enumerate((84, 105, 126, 147, 168), 1))
+                or frames[179]["replay"] or frames[179]["at"] != frames[4]["at"]):
             problems.append("follow: opt-in, zoom, lane switch, coalescing, pause, replay or return failed")
         if timing["complete"]:
-            for i in range(96):
+            for i in range(180):
                 with Image.open(root / f"follow-{i:03}.png") as frame:
                     if frame.size != (1440,900) or frame.format != "PNG":
                         problems.append(f"follow: wrong format for frame {i}")
@@ -386,6 +389,10 @@ def main(root):
         ("follow-048","follow-057",(41,84,910,137),500),
         ("follow-069","follow-076",(950,150,1370,640),1000),
         ("follow-076","follow-084",(58,183,893,658),90000),
+        ("follow-084","follow-105",(58,183,893,658),72000),
+        ("follow-105","follow-126",(58,183,893,658),90000),
+        ("follow-147","follow-168",(58,183,893,658),35000),
+        ("follow-168","follow-179",(58,183,893,658),90000),
         ("watch-chat-access","watch-service",(408,466,1032,680),1100),
         ("watch-service","watch-test-image",(408,688,1032,728),300),
         ("ask-memory-sources","ask-memory-review",(970,270,1350,650),1500),

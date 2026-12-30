@@ -156,6 +156,18 @@ pub(super) struct Navigation {
 }
 
 impl Navigation {
+    // The terminal payload can contain reads coalesced by the progress channel.
+    // Re-index both cursors without restarting a zoom or taking control back.
+    pub(super) fn reconcile(&mut self, turn: &AskTurn) {
+        for step in [&mut self.current, &mut self.queued].into_iter().flatten() {
+            if step.mid == turn.mid {
+                if let Some(i) = turn.trail.iter().rposition(|f| *f == step.focus) {
+                    step.i = i;
+                }
+            }
+        }
+    }
+
     pub fn now(&self) -> f64 {
         #[cfg(feature = "acceptance")]
         if let Some(t) = self.sample {
@@ -860,6 +872,21 @@ impl Ui {
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+    #[test]
+    fn final_trace_reindexes_coalesced_reads_without_replaying_them() {
+        let mut t = AskTurn::default();
+        let first = json!({"lane":0,"at":7,"start":7,"kind":"text"});
+        let last = json!({"lane":1,"at":10,"start":10,"kind":"text"});
+        let current = t.readTrail(&json!({"focus":last})).unwrap();
+        let mut n = Navigation {
+            current: Some(current),
+            paused: true,
+            ..Default::default()
+        };
+        assert!(t.readTrail(&json!({"trail":[first,last]})).is_none());
+        n.reconcile(&t);
+        assert!(n.paused && n.current.unwrap().i == 1 && n.deadline.is_none());
+    }
     #[test]
     fn zoom_respects_screen_edges_and_keeps_crop_visible() {
         for bounds in [

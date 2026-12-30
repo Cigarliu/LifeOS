@@ -11,6 +11,50 @@ fn bad() -> HostError {
     HostError(BAD.into())
 }
 
+// Model-authored predicates are sent to a second provider. Refuse obvious
+// credentials before binding any sources, including in otherwise valid batches.
+fn unsafe_predicate(text: &str) -> bool {
+    let q: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if [
+        "data:", "base64,", "http://", "https://", "bearer", "sk-", "api_key", "api-key", "apikey",
+    ]
+    .iter()
+    .any(|k| q.contains(k))
+    {
+        return true;
+    }
+    [
+        "密码",
+        "口令",
+        "验证码",
+        "密钥",
+        "令牌",
+        "password",
+        "passcode",
+        "token",
+        "otp",
+        "verificationcode",
+    ]
+    .iter()
+    .any(|key| {
+        q.match_indices(key).any(|(i, _)| {
+            let tail = &q[i + key.len()..];
+            tail.starts_with([':', '：', '=', '为'])
+                || (tail.starts_with('是') && !tail.starts_with("是否"))
+                || tail.starts_with("is")
+                || q.chars().filter(|c| c.is_numeric()).take(4).count() == 4
+                || tail
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+        })
+    })
+}
+
 impl Tool {
     pub(super) fn schema(&self) -> Value {
         let mut properties = json!({});
@@ -84,17 +128,11 @@ impl Tool {
         }
         for item in list {
             let text = item.as_str().ok_or_else(bad)?.trim();
-            let lower = text.to_ascii_lowercase();
             if text.is_empty()
                 || text.chars().count() > 160
                 || text.chars().any(char::is_control)
                 || questions.contains(&text)
-                || [
-                    "data:", "base64,", "http://", "https://", "bearer ", "sk-", "api_key",
-                    "api-key",
-                ]
-                .iter()
-                .any(|k| lower.contains(k))
+                || unsafe_predicate(text)
             {
                 return Err(bad());
             }
@@ -105,5 +143,27 @@ impl Tool {
             questions,
             image,
         })
+    }
+}
+
+#[test]
+fn predicates_reject_secrets_without_blocking_login_ui_checks() {
+    for q in [
+        "密钥是 APIKEY_EXAMPLE 吗？",
+        "管理员密码是 TEST_ONLY 吗？",
+        "登录验证码是 112233 吗？",
+        "112233 是验证码吗？",
+        "token: example",
+        "PassWord = example",
+        "Api KEY is example",
+    ] {
+        assert!(unsafe_predicate(q), "{q}");
+    }
+    for q in [
+        "画面中有找回密码的链接吗？",
+        "密码是否可见？",
+        "是否显示验证码输入框？",
+    ] {
+        assert!(!unsafe_predicate(q), "{q}");
     }
 }

@@ -219,6 +219,14 @@ pub(crate) fn opt_out(text: &str) -> bool {
         "别结合",
         "别调用",
         "别把",
+        "别将",
+        "别写",
+        "别开",
+        "别启用",
+        "不需要",
+        "不开启",
+        "不启用",
+        "不写入",
         "禁止",
         "不得",
         "不许",
@@ -246,6 +254,22 @@ pub(crate) fn opt_out(text: &str) -> bool {
                     "记忆",
                     "记录",
                     "之前的对话",
+                    "聊天内容",
+                    "以前的聊天",
+                    "以前的对话",
+                    "过去的聊天",
+                    "过去的对话",
+                    "过往聊天",
+                    "过往对话",
+                    "之前的聊天",
+                    "此前的对话",
+                    "此前的聊天",
+                    "旧对话",
+                    "旧聊天",
+                    "previouschat",
+                    "previousconversation",
+                    "priorconversation",
+                    "pastchat",
                     "上文",
                     "我的偏好",
                     "前文",
@@ -695,4 +719,27 @@ pub(super) fn low_risk(q: &str) -> bool {
             | "i prefer replies in english"
             | "i prefer replies in chinese"
     )
+}
+
+#[test]
+fn refusals_include_chat_history_and_disabling_memory() {
+    for q in [
+        "不需要开启记忆。岚谷项目怎么样？",
+        "请别将我的偏好写入记忆。",
+        "这次不要参考我以前的聊天内容。",
+        "别启用记忆。",
+        "别查之前的聊天。",
+        "请忽略旧对话。",
+        "Please don't refer to previous conversations.",
+    ] {
+        assert!(opt_out(q), "{q}");
+        assert!(!explicit_withdrawal(q), "{q}");
+    }
+    for q in [
+        "请参考我之前的聊天。",
+        "我的偏好不需要修改。",
+        "不需要解释，直接回答。",
+    ] {
+        assert!(!opt_out(q), "{q}");
+    }
 }

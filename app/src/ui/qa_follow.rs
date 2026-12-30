@@ -21,6 +21,8 @@ impl Ui {
         v.player.zoom = 0;
         v.player.pos = center - 116000;
         let start = v.player.pos;
+        // The start and return points show the same predecoded browser frame.
+        v.timeline.runs[0][4].app = "msedge".into();
         v.timeline.runs[0][6].app = "msedge".into();
         v.timeline.runs[1][7].app = "WeChat".into();
         v.setDraft("主屏的航拍文章拍的是哪里？副屏讨论了什么？");
@@ -35,12 +37,13 @@ impl Ui {
         let main = event(0, center, "text", [0, 0, 10000, 10000]);
         let title = event(0, center, "inspect", [1700, 6200, 3840, 8020]);
         let chat = event(1, second, "compare", [0, 0, 10000, 10000]);
+        let discussion = event(1, second, "text", [0, 0, 10000, 10000]);
         let note = event(1, second, "inspect", [3900, 2600, 8730, 5150]);
         let first = "我先核对文章标题下方的地点。";
         let next = "再看副屏项目讨论里的两条消息。";
         let capture = std::env::var("LIFEOS_FOLLOW_CAPTURE").as_deref() == Ok("1");
         let mut journal = Vec::new();
-        for i in 0..96 {
+        for i in 0..180 {
             let now = i as f64 * 1000. / 12.;
             self.model.ask.nav.sample = Some(now);
             self.model.advanceFollow();
@@ -57,7 +60,7 @@ impl Ui {
                 21 => self.reply(json!({"state":"working","text":"正在放大地点标注","focus":title,"activity":["查看时刻文字  ·  主屏  ·  15:10:00","放大画面细节  ·  主屏"]})),
                 30 => self.reply(json!({"state":"working","text":"正在核对副屏","partial":next})),
                 35 => self.reply(json!({"state":"working","text":"正在对比双屏画面","partial":"","stages":[first,next],"focus":chat})),
-                37 => self.reply(json!({"state":"working","text":"正在核对项目讨论","focus":event(1,second,"text",[0,0,10000,10000])})),
+                37 => self.reply(json!({"state":"working","text":"正在核对项目讨论","focus":discussion})),
                 38 => self.reply(json!({"state":"working","text":"正在核对两条消息","focus":note})),
                 49 => {
                     assert!(self.model.ask.nav.merged>0);
@@ -74,7 +77,11 @@ impl Ui {
                 }
                 62 => self.fixtureClick("ask/trackResume"),
                 68 => self.reply(json!({"state":"working","text":"正在回答","partial":"文章里标注的地点是 **意大利多洛米蒂山脉**。"})),
-                72 => self.reply(json!({"state":"done","text":"主屏文章《山脊之上》标注的地点是 **意大利多洛米蒂山脉**。\n\n副屏提到双屏时间轴的交互已对齐，接下来要验证拖动和回放的效果。","searched":true,"stages":[first,next],"trail":[main,title,chat,note],"views":[title,chat,note],"refs":[{"lane":0,"at":center,"start":center,"app":"msedge","text":"山脊之上  ·  Dolomites, Italy"},{"lane":1,"at":second,"start":second,"app":"WeChat","text":"项目讨论  ·  拖动和回放"}]})),
+                72 => self.reply(json!({"state":"done","text":"主屏文章《山脊之上》标注的地点是 **意大利多洛米蒂山脉**。\n\n副屏提到双屏时间轴的交互已对齐，接下来要验证拖动和回放的效果。","searched":true,"stages":[first,next],"trail":[main,title,chat,discussion,note],"views":[title,chat,note],"refs":[{"lane":0,"at":center,"start":center,"app":"msedge","text":"山脊之上  ·  Dolomites, Italy"},{"lane":1,"at":second,"start":second,"app":"WeChat","text":"项目讨论  ·  拖动和回放"}]})),
+                76 => {
+                    assert_eq!(self.model.turn().unwrap().trail.len(), 5);
+                    assert_eq!(self.model.ask.nav.current.unwrap().i,4);
+                }
                 79 => {
                     if !self.hasHit("ask/replay") {
                         self.model.ask.chatTail=false;
@@ -84,7 +91,14 @@ impl Ui {
                     self.fixtureClick("ask/replay");
                     assert!(self.model.ask.nav.replay && self.model.player.lane==0);
                 }
-                89 => {
+                84 | 105 | 126 | 147 | 168 => {
+                    let n=&self.model.ask.nav;
+                    assert!(n.replay);
+                    let index=(i-84)/21;
+                    assert_eq!(n.current.unwrap().i, index);
+                    assert_eq!(self.model.player.lane, i32::from(index>=2));
+                }
+                173 => {
                     self.fixtureClick("ask/trackReturn");
                     assert_eq!(self.model.player.pos,start);
                 }
@@ -97,18 +111,39 @@ impl Ui {
             for (lane, d) in self.presenter.displays.iter_mut().enumerate() {
                 d.frontAt = self.model.frameAt(lane as i32, self.model.player.pos);
             }
-            if capture || matches!(i, 4 | 15 | 28 | 40 | 48 | 57 | 69 | 76 | 84 | 95) {
+            if capture
+                || matches!(
+                    i,
+                    4 | 15 | 28 | 40 | 48 | 57 | 69 | 76 | 84 | 105 | 126 | 147 | 168 | 179
+                )
+            {
                 self.snap(&format!("follow-{i:03}"), false);
             } else if matches!(
                 i,
-                0 | 8 | 9 | 20 | 21 | 35 | 43 | 49 | 54 | 61 | 62 | 78 | 79 | 88
+                0 | 8
+                    | 9
+                    | 20
+                    | 21
+                    | 35
+                    | 43
+                    | 49
+                    | 54
+                    | 61
+                    | 62
+                    | 78
+                    | 79
+                    | 100
+                    | 121
+                    | 142
+                    | 163
+                    | 172
             ) {
                 self.native(1.);
             }
             let n = &self.model.ask.nav;
             journal.push(json!({"frame":i,"milliseconds":now.round() as i32,"lane":self.model.player.lane,
                 "at":self.model.player.pos,"enabled":n.enabled,"paused":n.paused,"merged":n.merged,"replay":n.replay,
-                "step":n.current.map(|s|s.i+1),"bounds":n.current.map(|s|s.focus.bounds)}));
+                "total":self.model.turn().unwrap().trail.len(),"step":n.current.map(|s|s.i+1),"bounds":n.current.map(|s|s.focus.bounds)}));
         }
         assert_eq!(self.model.turn().unwrap().stages, [first, next]);
         std::fs::write("target/evidence/follow-timing.json",serde_json::to_vec_pretty(&json!({

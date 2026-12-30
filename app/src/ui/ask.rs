@@ -1931,6 +1931,9 @@ impl Model {
         self.ask.chatState = state.into();
         t.readStages(j);
         let focus = t.readTrail(j);
+        if state == "done" && t.revision == self.cfg.configRevision {
+            self.ask.nav.reconcile(&t);
+        }
         if state == "working" || state == "done" {
             if let Some(step) = focus.filter(|_| t.revision == self.cfg.configRevision) {
                 self.offerFollow(step);
