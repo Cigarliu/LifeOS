@@ -1,0 +1,278 @@
+name: Verify public LifeOS 0.9.9 on Windows
+on:
+  push:
+    branches: [release/lifeos-099-verify]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  live_upgrade:
+    name: Public 0.9.8 to 0.9.9 upgrade on Windows
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2]
+    runs-on: windows-2025
+    timeout-minutes: 34
+    permissions:
+      actions: read
+      contents: read
+    env:
+      LIVE_TARGET_COMMIT: 5f1fa7821c5cb92805e43d9881c3f930fb2dc3b9
+      LIVE_TARGET_RUN: '52771145322'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 5f1fa7821c5cb92805e43d9881c3f930fb2dc3b9
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 25604a899e06e196488df2642064a986f74a4565
+          path: previous-source
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-0.9.8-Installer-x64
+          run-id: 52741728210
+          github-token: ${{ github.token }}
+          path: app/target/previous/installer
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-0.9.8-Windows-x64
+          run-id: 52741728210
+          github-token: ${{ github.token }}
+          path: app/target/previous/portable
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-0.9.9-Windows-x64
+          run-id: 52771145322
+          github-token: ${{ github.token }}
+          path: app/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-0.9.9-Installer-x64
+          run-id: 52771145322
+          github-token: ${{ github.token }}
+          path: app/target/installer
+      - name: Prepare public endpoint tests in the QA drivers only
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -X utf8 - <<'LIFEOS_WINDOWS_QA'
+          """Run inside the pinned app/ checkout on an isolated Windows runner."""
+          from pathlib import Path
+          import os
+          import subprocess
+
+
+          def once(text, original, replacement):
+              if text.count(original) != 1:
+                  raise RuntimeError(f"QA driver mismatch near {original[:60]!r}")
+              return text.replace(original, replacement)
+
+
+          def between(text, start, stop, replacement):
+              begin = text.index(start)
+              end = text.index(stop, begin + len(start))
+              return once(text, text[begin:end], replacement)
+
+
+          def prepare(qa):
+              py = qa / "upgrade.py"
+              host = qa / "upgrade.rs"
+              protocol = qa / "upgrade-092.rs"
+              s = py.read_text(encoding="utf-8")
+              s = between(s, '"""Real Windows', 'import argparse',
+                          '"""GitHub direct upgrade on a disposable Windows runner."""\n')
+              s = once(s, 'def build_driver(source, temp, previous, public_key):',
+                       'def build_driver(source, temp, previous):')
+              s = between(s, 'UPGRADE_VERSION=version,', '), timeout=1000)', 'UPGRADE_VERSION=version')
+              s = once(s, 'child.wait(timeout=90)', 'child.wait(timeout=350 if name == "transfer" else 90)')
+              s = between(s, 'def sign_fixture(', 'def snapshot(', '')
+              s = once(s, 'from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n', '')
+              s = once(s, 'import threading\n', '')
+              s = once(s, 'old_exe, assets, hashes, previous, manifest, cleanup',
+                       'old_exe, hashes, previous, cleanup')
+              s = once(s, '# The original app cannot discover an unpublished target. Exercise',
+                       '# Exercise direct signed discovery, transfer and')
+              s = between(s, '    with local_release(', '    if legacy:\n        image = ', '''
+              parent = driver(exe, "transfer", work, dict(env, UPGRADE_KIND=kind, UPGRADE_SHA256=expected))
+              proof = json.loads((work / "live-proof.json").read_bytes())
+              require(proof["version"] == VERSION and proof["kind"] == kind
+                      and proof["sha256"] == expected and proof["route"] == "direct"
+                      and proof["bootstrap"] and proof["invalid_signature_rejected"]
+                      and proof["incorrect_sha_rejected"] and proof["cache_reopened"],
+                      "Missing or inconsistent public update evidence")
+              extra = {"public_update": proof}
+          ''')
+              s = between(s, '        "transport": ("loopback mirror', '        "installation": {',
+                          '        "transport": "GitHub HTTPS direct, runtime public key, signed manifest, verified download",\n')
+              s = once(s, '    previous = PREVIOUS[args.previous]', '''    require(args.previous == "0.9.8", "Only the pinned preview is supported")
+              require("LIFEOS_UPDATE_PUBLIC_KEY" not in os.environ, "Injected public key not allowed")
+              previous = PREVIOUS[args.previous]''')
+              s = once(s, 'commit = os.environ["GITHUB_SHA"]', 'commit = os.environ["LIVE_TARGET_COMMIT"]')
+              s = between(s, '        public, manifest = ', '        for kind in kinds:', '''        report["target"]["run"] = int(os.environ["LIVE_TARGET_RUN"])
+                  kinds = ["Setup", "Portable"]
+                  harness = build_driver(args.source.resolve(), temp, previous)
+          ''')
+              s = once(s, 'old_exe, assets, hashes,\n                                        previous, manifest, cleanup',
+                       'old_exe, hashes,\n                                        previous, cleanup')
+              s = once(s, '    (TARGET / "upgrade.json").write_text', '''    for field in ("key_file_sha256", "manifest_sha256"):
+                  require(report["Setup"]["public_update"][field] == report["Portable"]["public_update"][field],
+                          f"Public metadata changed between upgrades: {field}")
+              (TARGET / "upgrade.json").write_text''')
+              compile(s, str(py), "exec")
+
+              h = host.read_text(encoding="utf-8")
+              h = once(h, '// or executable is patched. The HTTP fixture replaces only the GitHub transport.',
+                       '// or released executable is patched. Both downloads use GitHub directly.')
+              h = between(h, '        let port = ', '        let kind = ', '')
+              h = once(h, 'verified(transport, &base, setup, &dir)', 'verified(setup, &dir)')
+
+              p = protocol.read_text(encoding="utf-8")
+              p = p[p.index("fn preferences()"):]
+              # Keep the original non-default stored preferences, including its disabled
+              # mirror sentinel. Select direct explicitly for the manual upgrade test.
+              p = between(p, 'async fn verified(', '    drop(cache::keep(dir, file).unwrap());', r'''
+          async fn verified(setup: bool, dir: &Path) -> (Temp, Release) {
+              assert_eq!(env!("CARGO_PKG_VERSION"), "0.9.8");
+              assert!(option_env!("LIFEOS_UPDATE_PUBLIC_KEY").is_none());
+              assert!(std::env::var_os("LIFEOS_UPDATE_PUBLIC_KEY").is_none());
+              let routes = lines(&Preferences {
+                  route: "direct".to_owned(),
+                  mirror: String::new(),
+                  ..preferences()
+              }, "");
+              assert_eq!(routes.len(), 1);
+              let kind = if setup { "Setup" } else { "Portable" };
+              let expected = std::env::var("UPGRADE_SHA256").unwrap();
+              let mut delay = 0;
+              let (release, line) = transport::check(&routes, setup, &mut delay, |name| {
+                  assert_eq!(name, "direct");
+                  println!("GitHub discovery {kind}, 0.9.8 without a compile-time public key");
+              }).await.unwrap();
+              let r = release.expect("GitHub Latest must offer a newer signed stable release");
+              assert_eq!(line, "direct");
+              assert_eq!(r.version, "0.9.9");
+              assert_eq!(r.sha, expected);
+              let url = format!("{PROJECT}/releases/download/v0.9.9/LifeOS-0.9.9-{kind}-x64.exe");
+              assert_eq!(r.url, url);
+
+              // Independently re-read the two public files for audit and the negative test.
+              // Neither these bytes nor a fixture are supplied to the updater's check().
+              let audit = reqwest::Client::builder()
+                  .https_only(true)
+                  .referer(false)
+                  .user_agent("LifeOS/0.9.8")
+                  .timeout(Duration::from_secs(30))
+                  .redirect(reqwest::redirect::Policy::custom(|a| {
+                      let u = a.url();
+                      if a.previous().len() <= 5 && u.scheme() == "https"
+                          && u.port().is_none() && u.username().is_empty() && u.password().is_none()
+                          && matches!(u.host_str(), Some("github.com" | "release-assets.githubusercontent.com"
+                              | "objects.githubusercontent.com" | "github-releases.githubusercontent.com")) {
+                          a.follow()
+                      } else { a.stop() }
+                  })).build().unwrap();
+              let read = |name: &str| audit.get(format!("{PROJECT}/releases/latest/download/{name}"));
+              let key = read("update-key.txt").send().await.unwrap();
+              assert_eq!(key.status(), reqwest::StatusCode::OK);
+              let key = key.bytes().await.unwrap();
+              assert!(key.len() <= 128);
+              let text = std::str::from_utf8(&key).unwrap().trim();
+              let manifest = read("latest.json").send().await.unwrap();
+              assert_eq!(manifest.status(), reqwest::StatusCode::OK);
+              let manifest = manifest.bytes().await.unwrap();
+              let other = transport::signed(&manifest, text, setup).unwrap().unwrap();
+              assert_eq!((&other.version, &other.sha, &other.url, other.bytes),
+                         (&r.version, &r.sha, &r.url, r.bytes));
+              let mut invalid: Value = serde_json::from_slice(&manifest).unwrap();
+              invalid["payload"] = serde_json::json!(format!("{} ", invalid["payload"].as_str().unwrap()));
+              assert!(matches!(
+                  transport::signed(&serde_json::to_vec(&invalid).unwrap(), text, setup),
+                  Err(e) if e == SIGNATURE
+              ));
+
+              let (file, route) = transport::download(dir, &routes, &r, &mut delay, |name, _| {
+                  assert_eq!(name, "direct");
+              }).await.unwrap();
+              assert_eq!(route, "direct");
+              let hex = |bytes: &[u8]| Sha256::digest(bytes).iter()
+                  .map(|n| format!("{n:02x}")).collect::<String>();
+              let mut bytes = fs::read(&file.0).unwrap();
+              assert_eq!(bytes.len() as u64, r.bytes);
+              assert_eq!(hex(&bytes), expected);
+              *bytes.last_mut().unwrap() ^= 1;
+              assert!(matches!(verify(&bytes[..], &r), Err(e) if e == CORRUPT));
+              drop(bytes);
+          ''')
+              p = once(p, '    (file, r)\n', r'''    verify(fs::File::open(&file.0).unwrap(), &r).unwrap();
+              assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+              let proof = serde_json::json!({
+                  "kind": kind, "version": r.version, "route": route, "url": r.url,
+                  "sha256": expected, "bytes": r.bytes, "bootstrap": true,
+                  "key_file_sha256": hex(&key), "manifest_sha256": hex(&manifest),
+                  "invalid_signature_rejected": true, "incorrect_sha_rejected": true,
+                  "cache_reopened": true
+              });
+              fs::write("live-proof.json", serde_json::to_vec(&proof).unwrap()).unwrap();
+              println!("Public update verified: {}", proof);
+              (file, r)
+          ''')
+              for filename, content in ((py, s), (host, h), (protocol, p)):
+                  filename.write_text(content, encoding="utf-8")
+
+
+          if __name__ == "__main__":
+              head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+              if head != os.environ["LIVE_TARGET_COMMIT"] or os.environ["LIVE_TARGET_RUN"] != "52771145322":
+                  raise RuntimeError("Unexpected target checkout or build")
+              if "LIFEOS_UPDATE_PUBLIC_KEY" in os.environ:
+                  raise RuntimeError("Expected an unpinned 0.9.8 build")
+              prepare(Path("qa"))
+
+          test=Path('qa/upgrade.py')
+          body=test.read_text(encoding='utf-8')
+          body=between(body,'        subprocess.run([folder / "unins000.exe", *SILENT]', '        require(snapshot(root) == original, "Uninstall removed history")','''        # Inno runs its uninstall callback in the temporary copy after file removal.
+                  started = time.monotonic()
+                  log = work / 'remove.log'
+                  subprocess.run([folder / "unins000.exe", *SILENT, '/LOG='+str(log)],timeout=90,check=True)
+                  traces = []
+                  def cleared():
+                      values = [folder.exists(), registration() is not None, login_value() is not None]
+                      if not traces or traces[-1]["pending"] != values:
+                          traces.append({"ms":round(1000*(time.monotonic()-started),2),"pending":values})
+                          print("Pending folder, registration, Run", traces[-1],flush=True)
+                      return not any(values)
+                  try:
+                      for _ in range(1200):
+                          if cleared():
+                              break
+                          time.sleep(0.01)
+                      require(cleared(),"Uninstall did not remove its folder, registration and login entry")
+                      time.sleep(0.5)
+                      require(cleared(),"An uninstalled component returned")
+                      check_after = round(1000*(time.monotonic()-started),2)
+                      extra["uninstall_observation"] = {"samples":traces, "confirmed_absent_ms":check_after}
+                  except Exception:
+                      print("Remaining login command",login_value(),flush=True)
+                      if log.exists():
+                          print(log.read_bytes().decode("utf-8-sig","replace")[-2400:],flush=True)
+                      raise
+          ''')
+          compile(body,'qa/upgrade.py','exec')
+          test.write_text(body,encoding='utf-8')
+          LIFEOS_WINDOWS_QA
+      - name: Verify public signed update, handoff, restart, login and history
+        working-directory: app
+        shell: pwsh
+        run: |
+          python -X utf8 qa/upgrade.py --source ../previous-source --previous 0.9.8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content target/upgrade.json -Raw
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-Public-Upgrade-098-to-099-${{ matrix.trial }}
+          path: app/target/upgrade.json
+          if-no-files-found: error
