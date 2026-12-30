@@ -19,7 +19,7 @@ ask-setup ask-empty ask-review-draft ask-review-menu ask-rate-limit ask-restored
 ask-table ask-scroll-hover ask-scroll-drag ask-long-scroll
 ask-retry-ready ask-reference-question ask-long-trace ask-trace-detail
 ask-rich ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
-ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-review-auto watch-review-direct watch-hits watch-service watch-d1 watch-official watch-chat-access watch-test-image memory-candidates
+ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-review-auto watch-review-direct watch-hits watch-service watch-d1 watch-official watch-chat-access watch-test-image memory-candidates memory-confirm
 ask-region ask-region-draft ask-region-correction ask-memory-sources ask-memory-review""".split()
 FOLLOW_FRAMES = (4, 15, 28, 40, 48, 57, 69, 76, 84, 95)
 SCENES.extend(f"follow-{i:03}" for i in FOLLOW_FRAMES)

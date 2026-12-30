@@ -15,7 +15,7 @@ pub(super) fn revoke() {
 
 #[derive(Default)]
 pub(super) struct Idle {
-    task: Option<JoinHandle<Res<bool>>>,
+    task: Option<JoinHandle<Res<Option<u64>>>>,
     next: Option<Instant>,
 }
 
@@ -34,11 +34,11 @@ impl Idle {
         }
         if let Some(done) = self.task.take() {
             let delay = match done.join() {
-                Ok(Ok(true)) => {
+                Ok(Ok(Some(delay))) => {
                     learning::wake();
-                    3
+                    delay
                 }
-                Ok(Ok(false)) => 0,
+                Ok(Ok(None)) => 0,
                 _ => {
                     learning::wake();
                     60
@@ -47,7 +47,12 @@ impl Idle {
             self.next = Some(Instant::now() + Duration::from_secs(delay));
             return;
         }
-        if !crate::ask::inactive() || !watch.inactive() || cancelled() || !learning::take_wake() {
+        if !learning::take_wake() {
+            return;
+        }
+        if !crate::ask::inactive() || !watch.inactive() || cancelled() {
+            learning::wake();
+            self.next = Some(Instant::now() + Duration::from_secs(2));
             return;
         }
         let path = path.to_path_buf();
@@ -61,11 +66,11 @@ impl Idle {
             .spawn(move || {
                 let current = || !cancel.is_cancelled() && !cancelled() && crate::ask::inactive();
                 if !current() {
-                    return Ok(true);
+                    return Ok(Some(3));
                 }
                 let mut jobs = learning::pending(&path)?;
                 if jobs.is_empty() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let config = crate::model_config::read(&root)?;
                 let enabled = config.enabled && config.tools && config.memories;
@@ -74,6 +79,7 @@ impl Idle {
                 } else {
                     String::new()
                 };
+                let mut available = true;
                 if let Some((id, (base, model, key))) = service.filter(|_| enabled && current()) {
                     if jobs
                         .iter()
@@ -84,7 +90,7 @@ impl Idle {
                                 .enable_all()
                                 .build()
                                 .map_err(|_| "后台整理暂不可用")?;
-                            runtime.block_on(learning::route(
+                            available = runtime.block_on(learning::route(
                                 &mut jobs,
                                 &grant,
                                 &id,
@@ -108,7 +114,7 @@ impl Idle {
                         )
                     })?;
                 }
-                Ok(true)
+                Ok(Some(if available { 3 } else { 30 }))
             })
             .ok();
         if self.task.is_none() {

@@ -7,10 +7,17 @@ use super::*;
 pub(super) struct Notebook {
     turn: Arc<Mutex<Value>>,
     latest: Arc<Mutex<String>>,
+    declined: Arc<std::sync::atomic::AtomicBool>,
     grant: Arc<Mutex<Option<Value>>>,
 }
 impl Notebook {
+    pub(super) fn declined(&self) -> bool {
+        self.declined.load(Ordering::Acquire)
+    }
     pub fn question(&self, text: &str) {
+        if crate::chat_store::learning::opt_out(text) {
+            self.declined.store(true, Ordering::Release);
+        }
         if let Ok(mut value) = self.latest.lock() {
             text.clone_into(&mut value);
             // A correction supersedes proposed focus labels, never the original

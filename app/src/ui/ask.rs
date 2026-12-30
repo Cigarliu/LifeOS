@@ -76,6 +76,7 @@ pub struct AskTurn {
     pub image: bool,
     pub searched: bool,
     pub canRemember: bool,
+    pub privateTurn: bool,
     pub unsaved: bool,
     pub compacted: bool,
     pub expanded: bool,
@@ -134,6 +135,7 @@ impl Default for AskTurn {
             image: false,
             searched: false,
             canRemember: false,
+            privateTurn: false,
             unsaved: false,
             compacted: false,
             expanded: false,
@@ -781,6 +783,9 @@ impl Model {
         self.ask.chatSerial
     }
     pub fn saveDraft(&mut self, leaving: bool) {
+        if crate::chat_store::learning::opt_out(&self.ask.chatDraft) {
+            return;
+        }
         if self.ask.chatDraft == self.ask.chatLoadedDraft {
             return;
         }
@@ -1499,7 +1504,12 @@ impl Model {
         if let Some(t) = self.turnMut() {
             t.remeasure = true;
         }
-        self.tell("消息未送达，已放回输入框");
+        if j["privacyStop"] == true {
+            self.cancelAsk();
+            self.tell("已停止此前请求。请核对草稿后单独发送临时问题。");
+        } else {
+            self.tell("消息未送达，已放回输入框");
+        }
         repaint();
     }
     pub fn cancelAsk(&mut self) {
@@ -1968,8 +1978,15 @@ impl Model {
     fn finishAsk(&mut self, t: &mut AskTurn, j: &Value) {
         self.ask.chatPayload.clear();
         t.done = j["state"] == "done";
-        t.unsaved = j["unsaved"].boolean();
-        if t.unsaved {
+        t.privateTurn = j["privateTurn"] == true;
+        t.unsaved = j["unsaved"].boolean() || t.privateTurn;
+        if j["privateTurn"] == true {
+            self.tell(match j["withdrawn"].as_bool() {
+                Some(true) => "已清理指定范围的衍生记忆，手动笔记仍保留",
+                Some(false) => "清理未完成，请在记忆设置中检查",
+                None => "临时问答，未读取或保存记忆，也未写入历史",
+            });
+        } else if t.unsaved {
             self.tell("部分内容未能保存到本机");
         } else if j["pendingUnsaved"].boolean() {
             // Saving an undelivered follow-up is independent of this reply.
@@ -2036,6 +2053,12 @@ impl Model {
                     }
                     let kind = match entry["kind"].as_str() {
                         Some("preference") => "偏好",
+                        Some("confirmed") => "已保存的记忆",
+                        Some("source") => "其他对话的原话",
+                        Some("goal") => "目标",
+                        Some("constraint") => "约束",
+                        Some("correction") => "更正",
+                        Some("pending") => "待确认事项",
                         Some("project") => "项目备忘",
                         Some("summary") => "对话摘要",
                         Some("question" | "quote") => "历史提问",
@@ -2047,7 +2070,7 @@ impl Model {
                     } else {
                         String::new()
                     };
-                    let excerpt: String = text.chars().take(512).collect();
+                    let excerpt: String = text.chars().take(640).collect();
                     Some(format!("{kind}{date}\n{excerpt}"))
                 })
                 .collect();
@@ -2076,7 +2099,11 @@ impl Model {
             let Some(mut area) = area(m, at, bounds) else {
                 continue;
             };
-            self.resolveThumb(m, at, image["start"].num(-1));
+            let start = image["start"].num(-1);
+            if start > 0 && self.referenceKnownMissing(m, at, start) {
+                continue;
+            }
+            self.resolveThumb(m, at, start);
             area.at = self.thumbAt(m, at);
             t.views.push(ViewedFrame {
                 lane: m,
@@ -2765,6 +2792,21 @@ impl Model {
                 let Some(frame) = t.views.get(itemIndex(op, 5) as usize).copied() else {
                     return;
                 };
+                // An explicit receipt click can inspect a verified crop without
+                // enabling live navigation. Legacy receipts retain their mark.
+                if frame.crop {
+                    let b = frame.area;
+                    let coords = [b.x, b.y, b.right, b.bottom].map(|x| (x * 10000.).round() as i64);
+                    if let Some((i, &focus)) = t.trail.iter().enumerate().find(|(_, s)| {
+                        s.lane == frame.lane && s.at == frame.at && s.bounds == coords
+                    }) {
+                        self.previewReceipt(follow::Step { mid, i, focus });
+                        if let Some(t) = self.chatTurnMut(mid) {
+                            t.pick = -1;
+                        }
+                        return;
+                    }
+                }
                 self.player.lane = frame.lane;
                 self.moveTo(frame.at);
                 self.player.pinned.clear();

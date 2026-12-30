@@ -139,6 +139,7 @@ pub(super) struct Navigation {
     pub enabled: bool,
     pub paused: bool,
     pub replay: bool,
+    preview: bool,
     pub current: Option<Step>,
     origin: Option<ReturnPoint>,
     queued: Option<Step>,
@@ -177,7 +178,7 @@ impl Navigation {
         1. - (1. - u).powi(3)
     }
     pub fn active(&self) -> bool {
-        !self.paused && (self.enabled || self.replay)
+        !self.paused && (self.enabled || self.replay || self.preview)
     }
     pub fn hasReturn(&self) -> bool {
         self.origin.is_some()
@@ -210,6 +211,7 @@ impl Navigation {
         if self.enabled || self.replay {
             self.paused = true;
         }
+        self.preview = false;
         self.queued = None;
         self.deadline = None;
     }
@@ -218,14 +220,22 @@ impl Navigation {
 impl AskTurn {
     pub(super) fn readStages(&mut self, j: &Value) {
         if let Some(stages) = j["stages"].as_array() {
+            if stages.len() == self.stages.len()
+                && stages
+                    .iter()
+                    .zip(&self.stages)
+                    .all(|(value, s)| value.as_str() == Some(s.as_str()))
+            {
+                return;
+            }
             let mut next = Vec::new();
-            let mut remaining = 32768;
+            let mut remaining = 4320;
             for line in stages
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .take(96)
+                .take(12)
             {
                 if next.last().is_some_and(|s: &String| s == line) {
                     continue;
@@ -249,7 +259,7 @@ impl AskTurn {
                 .iter()
                 .rev()
                 .filter_map(Focus::read)
-                .take(96)
+                .take(32)
                 .collect();
             route.reverse();
             route.dedup();
@@ -259,7 +269,7 @@ impl AskTurn {
         }
         if let Some(f) = Focus::read(&j["focus"]) {
             if self.trail.last() != Some(&f) {
-                if self.trail.len() >= 96 {
+                if self.trail.len() >= 32 {
                     self.trail.remove(0);
                 }
                 self.trail.push(f);
@@ -361,11 +371,12 @@ impl Model {
         if !n.active() {
             return;
         }
-        let same = n
-            .current
-            .is_some_and(|prev| prev.focus.lane == f.lane && prev.focus.start == f.start)
-            && self.player.lane == f.lane
-            && self.player.pos == n.current.unwrap().focus.at;
+        let same = n.current.is_some_and(|prev| {
+            prev.focus.lane == f.lane
+                && prev.focus.start == f.start
+                && self.player.lane == f.lane
+                && self.player.pos == prev.focus.at
+        });
         n.previous = same.then(|| n.camera());
         n.origin.get_or_insert_with(|| ReturnPoint {
             lane: self.player.lane,
@@ -413,7 +424,12 @@ impl Model {
         let n = &mut self.ask.nav;
         n.deadline = None;
         if let Some(step) = n.queued.take() {
-            self.displayStep(step);
+            if self
+                .turn()
+                .is_some_and(|t| t.mid == step.mid && t.revision == self.cfg.configRevision)
+            {
+                self.displayStep(step);
+            }
             return;
         }
         let Some(prev) = n.current.filter(|_| n.replay) else {
@@ -428,6 +444,14 @@ impl Model {
             });
         }
     }
+    pub(super) fn previewReceipt(&mut self, step: Step) {
+        let n = &mut self.ask.nav;
+        n.preview = true;
+        n.replay = false;
+        n.paused = false;
+        self.displayStep(step);
+    }
+
     pub(super) fn followAction(&mut self, op: &str, mid: Option<i64>) -> bool {
         match op {
             "track" => {
@@ -501,6 +525,7 @@ impl Model {
                     focus,
                 };
                 let n = &mut self.ask.nav;
+                n.preview = false;
                 n.replay = true;
                 n.paused = false;
                 n.merged = 0;
@@ -539,6 +564,9 @@ impl Ui {
         }
         let n = &mut self.model.ask.nav;
         let now = n.now();
+        if n.displayed.is_none() && n.replay {
+            n.deadline = Some(now + REPLAY_MS);
+        }
         let first = *n.displayed.get_or_insert(now);
         if n.fromLane != lane {
             let k = 1. - n.progress(first, 300.);
@@ -697,7 +725,13 @@ impl Ui {
                     );
                 }
             }
-            if self.model.asking() || replay {
+            let playing = replay
+                && current.is_some_and(|s| {
+                    self.model
+                        .chatTurn(s.mid)
+                        .is_some_and(|t| s.i + 1 < t.trail.len())
+                });
+            if self.model.asking() || playing {
                 action(
                     self,
                     "trackPause",

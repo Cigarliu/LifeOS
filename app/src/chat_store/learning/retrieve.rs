@@ -4,7 +4,11 @@ use super::*;
 use extract::contains;
 
 pub(crate) fn recall_for(path: &Path, v: &Value) -> Res<Vec<String>> {
-    if v["memoryEnabled"] != true || v["tools"] != true || s(v, "grant").is_empty() {
+    if v["memoryEnabled"] != true
+        || v["tools"] != true
+        || s(v, "grant").is_empty()
+        || opt_out(s(v, "q"))
+    {
         return Ok(Vec::new());
     }
     let db = Db::reader(path)?;
@@ -259,27 +263,9 @@ pub(crate) fn proactive(path: &Path, v: &Value, confirmed: &[String]) -> Res<Val
         || v["tools"] != true
         || s(v, "grant").is_empty()
         || q.is_empty()
-        || extract::withdrawn(&q)
+        || opt_out(&q)
         || extract::correction(&q)
-        || contains(
-            &q,
-            &[
-                "别用记忆",
-                "不要使用记忆",
-                "别记",
-                "不要记",
-                "不记",
-                "不保存",
-                "私密",
-                "隐私",
-                "ignore memory",
-                "do not remember",
-                "don't remember",
-                "only this time",
-                "这次只",
-                "仅这次",
-            ],
-        )
+        || contains(&q, &["只有这次", "仅这次", "这次只", "only this time"])
     {
         return Ok(result);
     }

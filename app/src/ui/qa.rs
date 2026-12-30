@@ -688,6 +688,10 @@ impl Ui {
         self.configuration(json!({"type":"chatStore","op":"memories","memories":[{"id":1,"text":"默认使用简体中文，先给结论。"}],"candidates":[{"id":22,"cid":6,"mid":66,"kind":"preference","text":"每周报告优先列出风险和待决事项。","at":self.model.player.pos,"count":2}]}));
         self.snap("memory-candidates", false);
         assert!(self.hasHit("cfg/memoSkip0") && self.hasHit("cfg/memoKeep0"));
+        self.fixtureClick("cfg/memoKeep0");
+        self.snap("memory-confirm", false);
+        assert!(self.hasHit("cfg/memoAccept") && !self.hasHit("cfg/memoClear"));
+        self.fixtureClick("cfg/memoReviewBack");
         self.model = mem_original;
         self.native(1.);
         self.fixtureClick("cfg/memoItem0");

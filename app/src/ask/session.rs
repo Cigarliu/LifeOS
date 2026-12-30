@@ -162,6 +162,13 @@ pub(super) fn resolved(ticket: u64, token: u64) {
         }
     }
 }
+pub(super) fn current_input(v: &Value, epoch: u64) -> bool {
+    LIVE.lock().is_ok_and(|guard| {
+        guard.as_ref().is_some_and(|a| {
+            a.ticket == epoch && a.state["id"] == v["id"] && a.state["cid"] == v["cid"]
+        })
+    })
+}
 pub(super) fn input(v: &Value, epoch: u64) -> bool {
     let Ok(mut guard) = LIVE.lock() else {
         return false;
@@ -172,7 +179,8 @@ pub(super) fn input(v: &Value, epoch: u64) -> bool {
         return false;
     };
     let q = string(v, "q");
-    if q.is_empty()
+    if crate::chat_store::learning::opt_out(&q)
+        || q.is_empty()
         || q.chars().count() > 1500
         || live.count >= 4
         || !matches!(v["mode"].as_str(), Some("steer" | "follow"))
@@ -412,4 +420,18 @@ pub(super) fn recover(v: &Value, out: &Value, unsent: &[Value]) -> Vec<Value> {
     }
     inputs.extend_from_slice(unsent);
     inputs
+}
+
+#[test]
+fn privacy_steer_cannot_queue_or_switch_another_session() {
+    let _guard = super::tests::CONSENT_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let v = json!({"id":193,"cid":109,"inputId":194,"mode":"steer","q":"这次请不要使用记忆"});
+    begin(&v, 94, true);
+    assert!(current_input(&v, 94));
+    assert!(!current_input(&v, 93));
+    assert!(!input(&v, 94));
+    assert!(drain(&v, 94).is_empty());
+    reset();
 }

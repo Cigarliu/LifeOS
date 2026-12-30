@@ -103,6 +103,14 @@ impl Ui {
         let w = &self.model.watch;
         let hint = if hits {
             "点击记录查看原画面，再标记正确或误报。命中记录最多保留 7 天。"
+        } else if !w.ready() && w.data["allowAsk"] == true {
+            if w.data["allowAskImages"] == true {
+                "Ask 已启用图文判断。后台规则尚未授权。"
+            } else {
+                "Ask 已启用文字判断。后台规则尚未授权。"
+            }
+        } else if !w.ready() && w.data["allowMemory"] == true {
+            "已允许辅助筛选记忆。后台规则尚未授权。"
         } else if !w.ready() {
             "后台判断已关闭。请先在「d1 / Jev 设置」中授权，再逐条启用规则。"
         } else if !self.model.prefs.ocr {
@@ -479,14 +487,14 @@ impl Ui {
                 (
                     "watch/askImage",
                     "允许 Ask 附图判断",
-                    "仅限本轮授权范围内的历史画面，图片可能含敏感内容。",
+                    "可独立发送本轮范围内的历史画面，不转发手动附件。仅文字时禁用。",
                     ask,
                     with_images,
                 ),
                 (
                     "watch/memory",
                     "辅助筛选记忆",
-                    "开启模型记忆后，可发送脱敏后的提问片段。不会发送截图。",
+                    "开启模型记忆后，仅发送符合规则的语言、篇幅或格式偏好，不发送截图。",
                     true,
                     memory,
                 ),

@@ -33,6 +33,10 @@ pub struct ProviderEdit {
     pub page: ProviderPage,
     pub input: [String; 7],
     pub candidates: Vec<Value>,
+    pub memoReview: i64,
+    pub memoPending: i64,
+    pub memoSummaries: i64,
+    pub automatic: Vec<i64>,
     pub autoPreferences: bool,
     pub autoChosen: bool,
     pub memories: bool,
@@ -82,6 +86,10 @@ impl Default for ProviderEdit {
             page: ProviderPage::Connection,
             input: ["", "", "", "32768", "2048", "", ""].map(String::from),
             candidates: vec![],
+            memoReview: 0,
+            memoPending: 0,
+            memoSummaries: 0,
+            automatic: vec![],
             autoPreferences: false,
             autoChosen: false,
             memories: false,
@@ -537,6 +545,16 @@ impl Model {
             repaint();
             return true;
         }
+        c.memoReview = 0;
+        c.memoPending = j["pendingMemory"].num(0);
+        c.memoSummaries = j["summaryCount"].num(0);
+        c.automatic = j["memories"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["automatic"] == true)
+            .map(|r| r["id"].num(0))
+            .collect();
         c.candidates = j["candidates"].as_array().cloned().unwrap_or_default();
         c.notes = j["memories"]
             .as_array()
@@ -567,6 +585,27 @@ impl Model {
     fn memoryAction(&mut self, action: &str) {
         let c = &mut self.cfg.provider;
         let confirm = std::mem::take(&mut c.memoConfirm);
+        if c.memoReview > 0 {
+            if matches!(action, "esc" | "cancel" | "memoBack" | "memoReviewBack") {
+                c.memoReview = 0;
+            } else if !c.memoryBusy
+                && matches!(action, "memoAccept" | "memoDecline")
+                && c.candidates.iter().any(|row| row["id"] == c.memoReview)
+            {
+                let id = c.memoReview;
+                c.memoReview = 0;
+                c.memoryBusy = true;
+                chatStore(
+                    if action == "memoAccept" {
+                        "acceptCandidate"
+                    } else {
+                        "dismissCandidate"
+                    },
+                    &format!(r#""id":{id}"#),
+                );
+            }
+            return;
+        }
         match action {
             "esc" | "cancel" | "memoBack" => {
                 c.memoryPage = false;
@@ -645,15 +684,12 @@ impl Model {
                 if id <= 0 {
                     return;
                 }
+                if action.starts_with("memoKeep") {
+                    c.memoReview = id;
+                    return;
+                }
                 c.memoryBusy = true;
-                chatStore(
-                    if action.starts_with("memoKeep") {
-                        "acceptCandidate"
-                    } else {
-                        "dismissCandidate"
-                    },
-                    &format!(r#""id":{id}"#),
-                );
+                chatStore("dismissCandidate", &format!(r#""id":{id}"#));
             }
             "memoClear" => {
                 if confirm != -1 {
@@ -820,6 +856,7 @@ impl Model {
             && c.popup.is_empty()
         {
             c.memoryPage = true;
+            c.memoReview = 0;
             c.memoryBusy = true;
             c.field = -1;
             c.showKey = false;

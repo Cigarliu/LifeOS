@@ -409,8 +409,14 @@ impl Ui {
         if row.contextTurns < 0 {
             return String::new();
         }
-        let mut value = format!("本次带入 {} 轮完整问答", row.contextTurns);
-        if row.contextQuestions > 0 {
+        let mut value = if row.contextTurns == 0 && row.contextQuestions == 0 {
+            "本次未带入此前问答".to_owned()
+        } else if row.contextTurns == 0 {
+            format!("只带入了 {} 轮问题，未带入对应回答", row.contextQuestions)
+        } else {
+            format!("本次带入 {} 轮问答", row.contextTurns)
+        };
+        if row.contextTurns > 0 && row.contextQuestions > 0 {
             value += &format!("，另有 {} 轮只带入问题", row.contextQuestions);
         }
         if row.compacted {
@@ -434,12 +440,11 @@ impl Ui {
             }
             .to_string()
         } else if limited {
-            if meter.is_some_and(|t| t.contextQuestions > 0) {
-                "部分仅提问"
+            if let Some(t) = meter.filter(|t| t.contextQuestions > 0) {
+                format!("{} 轮仅提问", t.contextQuestions)
             } else {
-                "部分前文"
+                "部分前文".to_string()
             }
-            .to_string()
         } else if let Some(t) = meter.filter(|t| t.contextTurns > 0) {
             format!("前文 {} 轮", t.contextTurns)
         } else if meter.is_some_and(|t| t.compacted) {
@@ -940,7 +945,7 @@ impl Ui {
                 summary += "\n回答完成后，右下角的占比会更新。";
             }
         }
-        summary += "\n\n占比按单次模型请求计算。即使对话变长，图片、工具结果或前文减少时，占比也可能下降。";
+        summary += "\n\n占比只计算最近一次请求。图片、工具结果或带入的前文减少时，占比也会下降。";
         Some((title, summary))
     }
     fn askContextMenu(&mut self, x: f32, y: f32, composerTop: f32, proposal: bool) {
@@ -975,7 +980,17 @@ impl Ui {
             self.model.ask.chatPop.clear();
             return;
         };
-        let note = self.layout(&summary, 13.5, 400, 332., 16384., true);
+        // Source excerpts do not belong in the ordinary persistent label cache.
+        let note = if self.model.ask.chatPop == "memory" {
+            let layout = self.privateLayout(summary.encode_utf16().collect(), 13.5, 332., 16384.);
+            unsafe {
+                let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            }
+            layout
+        } else {
+            self.layout(&summary, 13.5, 400, 332., 16384., true)
+        };
         unsafe {
             let _ = note.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 21., 16.);
         }
@@ -1283,7 +1298,7 @@ impl Ui {
         if help {
             for (title,note) in [
                 ("本机搜索与对话","Ctrl + K 在本机搜索。Ctrl + J 呼出或收起对话。历史与草稿保存在本机，可搜索、跟进或删除。"),
-                ("查找历史","启用工具调用后，模型能在所选范围内检索。展开回答上方的活动可查看检索记录，点击引用时间可回到画面。"),
+                ("查找历史","启用工具后可在所选范围内检索。点引用时间回看画面。打开「跟随 AI」可同步看回溯，拖动时间轴可接管。"),
                 ("文字发送","模型可能收到问题、授权范围内的相关上下文、匹配的文字与应用名。可在设置里的模型配置中恢复逐次确认。"),
                 ("画面权限","模型可按设置请求查看历史画面和局部。展开活动可核对来源。加号里的手动截图仍逐次确认，附近文字只查文字。")
             ]{
@@ -2546,10 +2561,14 @@ impl Ui {
             if t.unsaved {
                 self.text(
                     rect(l, a, 418., 24.),
-                    "未完整保存，下次可能缺少本轮内容。请先复制。",
+                    if t.privateTurn {
+                        "临时问答  ·  不写入聊天历史或记忆"
+                    } else {
+                        "未完整保存，下次可能缺少本轮内容。请先复制。"
+                    },
                     12.5,
                     500,
-                    0xb14134ff,
+                    if t.privateTurn { MUTED } else { 0xb14134ff },
                     0,
                 );
                 a += 28.;

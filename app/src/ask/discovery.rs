@@ -45,6 +45,7 @@ pub(super) struct Access {
     pub(super) notebook: work::Notebook,
     pub(super) activity_guards: Arc<Mutex<Vec<Value>>>,
     pub(super) trace: Arc<Mutex<super::trace::Trace>>,
+    pub(super) pictures: Arc<sight::PictureGate>,
     sources: usize,
     pages: Arc<Mutex<pages::Ledger>>,
     activity_calls: Arc<AtomicU64>,
@@ -67,10 +68,16 @@ impl Access {
             activity_guards: Default::default(),
             pages: Default::default(),
             trace: Default::default(),
+            pictures: Default::default(),
             sources: (available_tokens as usize / 2048).clamp(6, LIMIT),
             memories: memories.map(Arc::new),
             pending: Default::default(),
             watch: Default::default(),
+        }
+    }
+    pub(super) fn note_memory(&self, row: Value) {
+        if let Ok(mut t) = self.trace.lock() {
+            t.note(row)
         }
     }
     pub(super) fn observe(&self, row: &Value) {
@@ -319,7 +326,7 @@ fn memory_field<'a>(
     key: &str,
     cancel: bool,
 ) -> Result<&'a str, HostError> {
-    if s.expired() || cancel || s.discovery.memories.is_none() {
+    if s.expired() || cancel || s.discovery.memories.is_none() || s.discovery.notebook.declined() {
         return Err(HostError("记忆不可用".into()));
     }
     args[key]
@@ -406,8 +413,11 @@ impl HostTool for Recall {
             items.push(note);
             left -= len;
         }
-        if s.expired() || ctx.cancel.is_cancelled() {
+        if s.expired() || ctx.cancel.is_cancelled() || s.discovery.notebook.declined() {
             return Err(HostError("已停止检索".into()));
+        }
+        for note in &items {
+            s.discovery.note_memory(json!({"kind":if note.starts_with("【项目·") {"project"}else{"confirmed"},"text":note,"at":0}));
         }
         Ok(HostResult::rows(json!({"items":items,"partial":partial})))
     }
@@ -492,6 +502,9 @@ impl HostTool for Remember {
                 "只有用户明确要求时，才可提议记住当前原话的完整分句".into(),
             ));
         }
+        if s.discovery.notebook.declined() {
+            return Err(HostError("本轮不使用记忆".into()));
+        }
         *pending = Some(proposal);
         Ok(HostResult::rows(
             json!({"saved":false,"requires_user_confirmation":true}),
@@ -548,8 +561,15 @@ impl HostTool for Prior {
                 item["kind"] == "source" && string(item, "text").to_lowercase().contains(&term)
             })
             .collect::<Vec<_>>();
-        if s.expired() || ctx.cancel.is_cancelled() || q != s.discovery.notebook.current() {
+        if s.expired()
+            || ctx.cancel.is_cancelled()
+            || s.discovery.notebook.declined()
+            || q != s.discovery.notebook.current()
+        {
             return Err(HostError("已停止检索".into()));
+        }
+        for row in &rows {
+            s.discovery.note_memory((**row).clone());
         }
         Ok(HostResult::rows(json!({"items":rows,
             "notice":"以前的用户原话摘录，仅供参考。以本次更正为准，不代表当前状态。"})))

@@ -76,6 +76,11 @@ impl Ui {
                 68 => self.reply(json!({"state":"working","text":"正在回答","partial":"文章里标注的地点是 **意大利多洛米蒂山脉**。"})),
                 72 => self.reply(json!({"state":"done","text":"主屏文章《山脊之上》标注的地点是 **意大利多洛米蒂山脉**。\n\n副屏提到双屏时间轴的交互已对齐，接下来要验证拖动和回放的效果。","searched":true,"stages":[first,next],"trail":[main,title,chat,note],"views":[title,chat,note],"refs":[{"lane":0,"at":center,"start":center,"app":"msedge","text":"山脊之上  ·  Dolomites, Italy"},{"lane":1,"at":second,"start":second,"app":"WeChat","text":"项目讨论  ·  拖动和回放"}]})),
                 79 => {
+                    if !self.hasHit("ask/replay") {
+                        self.model.ask.chatTail=false;
+                        self.model.ask.chatScroll=0;
+                        self.native(1.);
+                    }
                     self.fixtureClick("ask/replay");
                     assert!(self.model.ask.nav.replay && self.model.player.lane==0);
                 }
@@ -87,13 +92,17 @@ impl Ui {
             }
             if let Some(t) = self.model.turnMut() {
                 t.started = ms() - now;
+                t.issued = center;
             }
             for (lane, d) in self.presenter.displays.iter_mut().enumerate() {
                 d.frontAt = self.model.frameAt(lane as i32, self.model.player.pos);
             }
             if capture || matches!(i, 4 | 15 | 28 | 40 | 48 | 57 | 69 | 76 | 84 | 95) {
                 self.snap(&format!("follow-{i:03}"), false);
-            } else if matches!(i, 0 | 8 | 20 | 35 | 43 | 54 | 61 | 62 | 78 | 88) {
+            } else if matches!(
+                i,
+                0 | 8 | 9 | 20 | 21 | 35 | 43 | 49 | 54 | 61 | 62 | 78 | 79 | 88
+            ) {
                 self.native(1.);
             }
             let n = &self.model.ask.nav;

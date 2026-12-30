@@ -271,6 +271,7 @@ impl Jev {
         body: Vec<u8>,
         visual: bool,
         count: usize,
+        receipt: Option<(&CancellationToken, &AtomicBool)>,
     ) -> Result<Vec<Judgment>, String> {
         let mut builder = Client::builder()
             .no_proxy()
@@ -314,6 +315,12 @@ impl Jev {
             request = request.header("TypeSafe-Danger-Zone-Images", "true");
         }
         let network = |err: reqwest::Error| if err.is_timeout() { TIMEOUT } else { NETWORK };
+        if let Some((stop, sent)) = receipt {
+            if stop.is_cancelled() {
+                return Err(CANCELLED.into());
+            }
+            sent.store(true, Ordering::Release);
+        }
         let mut response = request.send().await.map_err(network)?;
         match response.status().as_u16() {
             200 => {}
@@ -367,7 +374,7 @@ impl DecisionProvider for Jev {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 } => Err(CANCELLED.into()),
-                reply = self.post(body, !images.is_empty(), questions.len()) => reply,
+                reply = self.post(body, !images.is_empty(), questions.len(),None) => reply,
             }
         });
         // A pending OS DNS lookup must not block a settings change or shutdown.

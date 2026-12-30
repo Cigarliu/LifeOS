@@ -124,6 +124,12 @@ fn data(result: HostResult) -> Value {
 }
 
 fn loopback(replies: Vec<(u16, Vec<&'static str>)>) -> (String, thread::JoinHandle<Vec<Value>>) {
+    loopback_with(replies, || {})
+}
+fn loopback_with(
+    replies: Vec<(u16, Vec<&'static str>)>,
+    before_reply: impl Fn() + Send + 'static,
+) -> (String, thread::JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
@@ -176,6 +182,7 @@ fn loopback(replies: Vec<(u16, Vec<&'static str>)>) -> (String, thread::JoinHand
                 assert!(!body.to_string().contains(forbidden));
             }
             bodies.push(body);
+            before_reply();
             let mut answers = json!({});
             for (i, choice) in choices.iter().enumerate().rev() {
                 let score = if *choice == "yes" { 0.01 } else { 0.99 };
@@ -276,6 +283,7 @@ async fn each_visual_candidate_gets_its_own_identical_question_batch_and_one_ass
             service: watch::decision_service(&f.1).unwrap().unwrap(),
             budget: Default::default(),
             decoder: test_image,
+            resolve: watch::decision_service,
         }),
     );
     let result = data(
@@ -402,5 +410,331 @@ fn a_rate_limited_auxiliary_service_cannot_interrupt_or_pollute_the_main_chat() 
     assert!(requests[2]["messages"].to_string().contains("unavailable"));
     let wire = json!([answer, requests]).to_string();
     assert!(!wire.contains(SECRET) && !wire.contains("raw-private") && !wire.contains(&endpoint));
+    f.close()
+}
+
+#[tokio::test]
+async fn image_probe_uses_only_synthetic_evidence_and_does_not_grant_history_access() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let (endpoint, server) = loopback(vec![(200, vec!["yes", "no"]), (200, vec!["yes", "no"])]);
+    let f = fixture(&endpoint, false);
+    f.configure(&endpoint, false, false);
+    let before = f.1.watch_read().unwrap();
+    let watch = watch::Watch::open(&f.1, 3999);
+    let client = watch
+        .probe_client(&json!({"base":endpoint,"model":"d1-2b","key":""}))
+        .unwrap();
+    let note = client.probe(true, &Default::default()).await.unwrap();
+    assert!(note.chars().count() <= 32);
+    let bodies = server.join().unwrap();
+    assert!(bodies[0].get("assets").is_none());
+    assert_eq!(bodies[0]["state"]["帧"][0]["文字摘录"], "任务状态：已完成");
+    let image = &bodies[1];
+    assert!(image["state"]["帧"][0]["文字摘录"].is_null());
+    assert_eq!(image["state"]["前台应用"], "Test");
+    let id = image["state"]["帧"][0]["画面"].as_str().unwrap();
+    assert_eq!(
+        image["assets"][id]["data_base64"],
+        STANDARD.encode(include_bytes!("../../../watch/provider/probe.jpg"))
+    );
+    assert_eq!(f.1.watch_read().unwrap(), before);
+    assert!(!watch.ask_allowed());
+    f.close();
+}
+
+fn revoke_images(path: &Path) -> Result<(), String> {
+    let db = Archive::open(path)?;
+    let mut w = watch::Watch::open(&db, 3999);
+    let config = w.command(&db, &json!({"action":"list"}), 3999);
+    let result = w.command(
+        &db,
+        &json!({"action":"save","base":config["watch"]["base"],"model":"d1-2b",
+            "allowText":false,"allowAsk":true,"allowAskImages":false}),
+        3999,
+    );
+    assert_eq!(result["watch"]["allowAskImages"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn revocation_during_decode_drops_pixels_before_send() {
+    fn revoke(path: &Path, lane: i64, at: i64, start: i64) -> Result<Vec<u8>, String> {
+        revoke_images(path)?;
+        test_image(path, lane, at, start)
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/decision", listener.local_addr().unwrap());
+    let f = fixture(&endpoint, true);
+    f.seed();
+    let tool = Tool(
+        Mode::Evaluate,
+        Arc::new(Session {
+            search: f.0.clone(),
+            service: watch::decision_service(&f.1).unwrap().unwrap(),
+            budget: Default::default(),
+            decoder: revoke,
+            resolve: watch::decision_service,
+        }),
+    );
+    let result = tool
+        .execute(
+            json!({"id":1,"questions":["红色？"],"image":true}),
+            context(),
+        )
+        .await;
+    assert!(matches!(result,Err(HostError(msg)) if msg==STALE));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(f.tools(&json!({})).len(), 2);
+    f.close();
+}
+
+#[tokio::test]
+#[ignore = "explicit opt-in only: registered tools send one synthetic text and two colour samples"]
+async fn live_registered_decision_tools() {
+    // Keep real credentials entirely out of the synthetic archive. Only this
+    // opt-in test replaces the loopback client in the checked projection.
+    fn resolve(db: &Archive) -> Result<Option<DecisionService>, String> {
+        let Some(mut service) = watch::decision_service(db)? else {
+            return Ok(None);
+        };
+        let config = json!({
+            "base":std::env::var("LIFEOS_DECISION_ENDPOINT").map_err(|_|"missing endpoint")?,
+            "model":std::env::var("LIFEOS_DECISION_MODEL").map_err(|_|"missing model")?,
+            "key":std::env::var("LIFEOS_DECISION_KEY").unwrap_or_default()
+        });
+        service.client = Arc::new(watch::Watch::default().probe_client(&config)?);
+        Ok(Some(service))
+    }
+    let f = fixture("http://127.0.0.1:1/v1/systemone", true);
+    f.1.annotate(0, 3000, "任务状态：已完成").unwrap();
+    f.seed();
+    let w = watch::Watch::open(&f.1, 3999);
+    let mut tools = vec![];
+    register(
+        &mut tools,
+        &json!({"decisionAllowed":w.ask_allowed(),"textOnly":false}),
+        Session {
+            search: f.0.clone(),
+            service: resolve(&f.1).unwrap().unwrap(),
+            budget: Default::default(),
+            decoder: test_image,
+            resolve,
+        },
+    );
+    assert_eq!(tools.len(), 3);
+    let mut passed = true;
+    for (name, args, expected) in [
+        (
+            "evaluate_evidence",
+            json!({"id":3,"questions":["任务是否已完成？","任务是否仍在运行？"]}),
+            vec![(3, "yes", "no")],
+        ),
+        (
+            "locate_visual",
+            json!({"ids":[2,1],"questions":["图片的主要颜色是红色吗？","图片的主要颜色是蓝色吗？"]}),
+            vec![(2, "no", "yes"), (1, "yes", "no")],
+        ),
+    ] {
+        let tool = tools.iter().find(|tool| tool.name() == name).unwrap();
+        let output = data(tool.execute(args, context()).await.unwrap());
+        assert_eq!(output["status"], "ok");
+        assert_eq!(output["evidence"], "model_estimate_only");
+        assert_eq!(output["items"].as_array().unwrap().len(), expected.len());
+        for (index, (id, a, b)) in expected.into_iter().enumerate() {
+            let row = &output["items"][index];
+            assert_eq!(row["id"], id);
+            println!("{name} source={id} answers={}", row["answers"]);
+            passed &= row["answers"][0]["choice"] == a && row["answers"][1]["choice"] == b;
+        }
+    }
+    let mut trail = json!({});
+    f.0.discovery
+        .trace
+        .lock()
+        .unwrap()
+        .render(&mut trail, false);
+    assert_eq!(trail["focus"]["at"], 2000);
+    assert_eq!(trail["focus"]["kind"], "inspect");
+    f.close();
+    assert!(passed, "synthetic tool recognition mismatch");
+}
+
+#[tokio::test]
+async fn rate_limited_batch_preserves_completed_sources_and_distinguishes_unknown() {
+    let (endpoint, server) = loopback(vec![(200, vec!["unknown"]), (429, vec![])]);
+    let f = fixture(&endpoint, false);
+    f.seed();
+    let tools = f.tools(&json!({}));
+    let output = data(
+        tools[1]
+            .execute(json!({"ids":[2,3,1],"question":"完成了吗？"}), context())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(server.join().unwrap().len(), 2);
+    assert_eq!(output["status"], "partial");
+    assert_eq!(output["items"].as_array().unwrap().len(), 1);
+    assert_eq!(output["items"][0]["id"], 2);
+    assert_eq!(output["items"][0]["answers"][0]["choice"], "unknown");
+    assert_eq!(output["unavailable_ids"], json!([3, 1]));
+    let next = data(
+        tools[0]
+            .execute(json!({"id":1,"questions":["已完成？"]}), context())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(next["status"], "unavailable");
+    f.close()
+}
+
+#[tokio::test]
+async fn main_prompt_and_text_only_click_block_all_registered_decision_images() {
+    use crate::ask::{tests::CONSENT_TEST, Endpoint};
+    let _guard = CONSENT_TEST.lock().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/decision", listener.local_addr().unwrap());
+    let f = fixture(&endpoint, true);
+    f.seed();
+    let mut ep = Endpoint::new("http://127.0.0.1:1/v1".into(), "qa".into(), String::new()).unwrap();
+    ep.profile.vision = true;
+    ep.profile.visual = "ask".into();
+    let eyes = sight::Eyes::new(&f.0, &ep, &json!({}));
+    let mut tools = f.tools(&json!({}));
+    eyes.add_tools(&mut tools);
+    let gate = &f.0.discovery.pictures;
+    let old = gate.lease().unwrap();
+    let inspect = tools.iter().find(|t| t.name() == "inspect_frames").unwrap();
+    let reject_images = || async {
+        for (index, input) in [
+            (0, json!({"id":1,"questions":["q"],"image":true})),
+            (1, json!({"ids":[1,2],"question":"q","image":true})),
+            (2, json!({"ids":[1],"questions":["q"]})),
+        ] {
+            let result = tools[index].execute(input, context()).await;
+            assert!(matches!(result,Err(HostError(message)) if message==TEXT_ONLY));
+        }
+    };
+    let click = async {
+        let question = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(question) = eyes.question() {
+                    break question;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(question["text"].as_str().unwrap().contains("主屏"));
+        assert!(old.stop.is_cancelled());
+        assert!(gate.lease().is_none());
+        reject_images().await;
+        sight::visual_decision(
+            f.0.ticket,
+            &json!({"token":question["visualToken"],"allow":false}),
+        );
+    };
+    let (result, ()) = tokio::join!(inspect.execute(json!({"source_ids":[1]}), context()), click);
+    assert!(result.is_err());
+    assert!(!eyes.enabled());
+    reject_images().await;
+    assert!(!gate.sent());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    eyes.next_question().unwrap();
+    assert!(old.stop.is_cancelled());
+    assert!(gate.lease().is_some());
+    assert!(!gate.sent());
+    f.close()
+}
+
+#[tokio::test]
+async fn decision_receipt_tracks_only_decision_images_and_revocation_cancels_in_flight() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/decision", listener.local_addr().unwrap());
+    let f = fixture(&endpoint, true);
+    f.seed();
+    let gate = &f.0.discovery.pictures;
+    let mut summary = json!({"trail":[{"kind":"inspect"}]});
+    crate::ask::trace::hints(
+        &mut summary,
+        &json!({"decisionAccess":{"images":true}}),
+        &f.0,
+    );
+    assert!(summary["decisionImage"].is_null());
+    let tool = Tool(
+        Mode::Locate,
+        Arc::new(Session {
+            search: f.0.clone(),
+            service: watch::decision_service(&f.1).unwrap().unwrap(),
+            budget: Default::default(),
+            decoder: test_image,
+            resolve: watch::decision_service,
+        }),
+    );
+    let listener = tokio::net::TcpListener::from_std({
+        listener.set_nonblocking(true).unwrap();
+        listener
+    })
+    .unwrap();
+    let revoke = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        socket.readable().await.unwrap();
+        assert!(gate.sent());
+        gate.lease().unwrap().stop.cancel();
+        socket
+    };
+    let attempt = tool.execute(json!({"ids":[1,2],"questions":["red?"]}), context());
+    let (out, _socket) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(attempt, revoke)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(out,Err(HostError(message)) if message==TEXT_ONLY));
+    let mut summary = json!({});
+    crate::ask::trace::hints(&mut summary, &json!({}), &f.0);
+    assert_eq!(summary["decisionImage"], true);
+    f.close()
+}
+
+#[tokio::test]
+async fn revocation_after_first_image_stops_decoding_the_rest_of_the_batch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn decode_count(path: &Path, lane: i64, at: i64, start: i64) -> Result<Vec<u8>, String> {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        test_image(path, lane, at, start)
+    }
+    let (send, path) = std::sync::mpsc::channel::<std::path::PathBuf>();
+    let (endpoint, server) = loopback_with(vec![(200, vec!["yes"])], move || {
+        revoke_images(&path.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
+    });
+    let f = fixture(&endpoint, true);
+    send.send(f.0.path.clone()).unwrap();
+    f.seed();
+    let tool = Tool(
+        Mode::Locate,
+        Arc::new(Session {
+            search: f.0.clone(),
+            service: watch::decision_service(&f.1).unwrap().unwrap(),
+            budget: Default::default(),
+            decoder: decode_count,
+            resolve: watch::decision_service,
+        }),
+    );
+    let out = tool
+        .execute(json!({"ids":[1,2],"questions":["red?"]}), context())
+        .await;
+    assert_eq!(server.join().unwrap().len(), 1);
+    assert!(matches!(out,Err(HostError(message)) if message==STALE));
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    assert!(f.0.discovery.pictures.sent());
     f.close()
 }

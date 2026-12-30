@@ -15,6 +15,7 @@ pub(super) enum WatchPage {
 #[derive(Default, Clone)]
 pub(super) struct WatchState {
     pub page: WatchPage,
+    returnEditor: Option<Box<ProviderEdit>>,
     pub index: usize,
     pub data: Value,
     pub pending: bool,
@@ -131,6 +132,20 @@ impl Model {
             return;
         }
         w.data = j["watch"].clone();
+        if w.returnEditor.is_some() {
+            if saving {
+                let status = if w.message.is_empty() {
+                    "已保存决策模型设置".to_string()
+                } else {
+                    w.message.clone()
+                };
+                self.watchAction("esc");
+                self.cfg.provider.note(&status, false);
+            } else {
+                self.watchAction("watch/service");
+            }
+            return;
+        }
         if w.page == WatchPage::Service && !saving {
             return;
         }
@@ -296,6 +311,29 @@ impl Model {
 
     pub(super) fn watchAction(&mut self, op: &str) {
         use WatchPage::*;
+        if op == "watch/fromModel" && self.sheet == "model" {
+            let c = &mut self.cfg.provider;
+            if !c.loaded
+                || c.saving
+                || !c.pending.is_empty()
+                || !c.popup.is_empty()
+                || c.memoryPage
+                || c.soulPage
+                || !self.composition.is_empty()
+            {
+                return;
+            }
+            c.showKey = false;
+            c.field = -1;
+            self.watch = WatchState {
+                returnEditor: Some(Box::new(std::mem::take(c))),
+                ..Default::default()
+            };
+            self.sheet = "watch".into();
+            self.resetWatchEditor();
+            self.watch.submit(json!({"action":"list"}));
+            return;
+        }
         if op == "watch/open" && self.sheet == "settings" && !self.prefs.watch {
             self.cancelAsk();
             self.sheet = "watch".into();
@@ -305,6 +343,15 @@ impl Model {
             return;
         }
         if self.sheet != "watch" {
+            return;
+        }
+        if op == "esc" && self.watch.returnEditor.is_some() {
+            let prior = self.watch.returnEditor.take().unwrap();
+            self.resetWatchEditor();
+            self.watch = WatchState::default();
+            self.sheet = "model".into();
+            self.cfg.provider = *prior;
+            self.focus = "watch/fromModel".into();
             return;
         }
         if op == "esc" {
@@ -353,10 +400,11 @@ impl Model {
             return;
         }
         if op == "watch/service" && matches!(w.page, Rules | Hits | Review(_)) {
+            let rule = matches!(w.page, Review(_));
             w.fromHits = w.page == Hits;
             w.page = Service;
             w.clearGrants();
-            w.chat_tab = true;
+            w.chat_tab = !rule;
             w.allowAsk = w.data["allowAsk"] == true;
             w.allowAskImages = w.allowAsk && w.data["allowAskImages"] == true;
             w.allowMemory = w.data["allowMemory"] == true;
@@ -497,6 +545,39 @@ mod tests {
         assert_eq!(command().unwrap(), json!({"cmd":"watch","action":"list"}));
         m.update(&reply(text, images));
         m
+    }
+
+    #[test]
+    fn model_shortcut_preserves_draft_and_invalidates_old_probe() {
+        COMMANDS.with_borrow_mut(VecDeque::clear);
+        let mut m = Model {
+            sheet: "model".into(),
+            ..Default::default()
+        };
+        m.cfg.provider.loaded = true;
+        m.cfg.provider.input[1] = "model-only".into();
+        m.act("watch/fromModel", 0);
+        assert_eq!(command().unwrap()["action"], "list");
+        m.update(&reply(false, false));
+        assert!(m.watchService() && m.watch.chat_tab);
+        assert!(m.cfg.provider.input[1].is_empty());
+        m.act("watch/probeImage", 0);
+        let req = command().unwrap();
+        assert_eq!(req["images"], true);
+        assert_eq!(req["key"], "");
+        assert!(!m.watch.allowAsk && !m.watch.allowAskImages);
+        m.act("watch/probe", 0);
+        assert!(command().is_none());
+        m.act("watch/ask", 0);
+        m.act("watch/askImage", 0);
+        assert!(m.watch.allowAskImages);
+        m.act("cfg/field0", 0);
+        m.providerChanged();
+        m.update(&json!({"type":"watch","probeId":req["probeId"],"message":"过期"}));
+        assert!(m.watch.probe_result.is_empty() && !m.watch.allowAskImages);
+        m.act("esc", 0);
+        assert_eq!(m.sheet, "model");
+        assert_eq!(m.cfg.provider.input[1], "model-only");
     }
 
     #[test]
@@ -670,7 +751,7 @@ mod tests {
             cmd,
             json!({"cmd":"watch","action":"save",
             "base":"https://different.invalid/decide","model":"fixture","key":"",
-            "clearKey":true,"allowText":false,"allowImages":false,"allowDirect":false})
+            "clearKey":true,"allowText":false,"allowImages":false,"allowDirect":false,"allowAsk":false,"allowAskImages":false,"allowMemory":false})
         );
         m.update(&json!({"type":"watch","error":true,"message":"fixture"}));
         assert!(m.watchService() && !m.cfg.provider.saving && m.cfg.provider.error);

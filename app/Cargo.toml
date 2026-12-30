@@ -39,9 +39,22 @@ lifeos-win = {path="../win", features=["playback","qa"]}
 [profile.release]
 panic = "unwind"
 strip = true
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
+
+# Keep the capture, playback and OCR kernels on the proven 0.9.8 profile.
+[profile.release.package.lifeos-win]
+opt-level = "s"
+[profile.release.package.lifeos-core]
+opt-level = "s"
+[profile.release.package.qppocr]
+opt-level = "s"
+[profile.release.package.qppocr-core]
+opt-level = "s"
+[profile.release.package.qppocr-kernels]
+opt-level = "s"
+
 [profile.dev]
 debug=0
 

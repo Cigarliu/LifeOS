@@ -5,7 +5,7 @@ use super::*;
 
 mod extract;
 mod retrieve;
-pub(crate) use extract::safe;
+pub(crate) use extract::{explicit_withdrawal, opt_out, safe};
 pub(crate) use retrieve::{proactive, recall_for};
 #[cfg(test)]
 mod tests;
@@ -60,17 +60,18 @@ fn provision(db: &Db) -> Res<()> {
 // network, history scan or decryption on the foreground write path.
 pub(super) fn enqueue(db: &Db, v: &Value, row: &Value) -> Res<()> {
     let cid = n(v, "cid");
+    let utterances =
+        || std::iter::once(s(row, "q")).chain(items(&row["supplements"]).map(|x| s(x, "q")));
+    if let Some(q) = utterances().find(|q| explicit_withdrawal(q)) {
+        return withdraw_source(db, cid, q, n(v, "mid"));
+    }
     if v["memoryEnabled"] != true
         || row["tools"] != true
         || s(row, "grant").is_empty()
         || n(row, "issued") <= 0
+        || utterances().any(opt_out)
     {
         return Ok(());
-    }
-    let mut utterances =
-        std::iter::once(s(row, "q")).chain(items(&row["supplements"]).map(|x| s(x, "q")));
-    if utterances.any(extract::explicit_withdrawal) {
-        return discard(db, cid);
     }
     if row["image"] == true
         || row["reviewOnce"] == true
@@ -113,6 +114,77 @@ pub(super) fn discard(db: &Db, cid: i64) -> Res<()> {
     db.exec("DELETE FROM chat_learning WHERE ?1=0 OR cid=?1", &[cid])
 }
 
+// Caller holds the archive barrier. A privacy-only request creates neither
+// a turn nor a schema. Never let a missing conversation ID mean clear all.
+pub(crate) fn withdraw(path: &Path, cid: i64, q: &str) -> Res<()> {
+    if !explicit_withdrawal(q) {
+        return Err(BAD.into());
+    }
+    let cid = positive(cid)?;
+    let db = Db::reader(path)?;
+    if !present(&db)? {
+        return Ok(());
+    }
+    drop(db);
+    let db = writer(path)?;
+    db.transaction(|| withdraw_source(&db, cid, q, 0))
+}
+
+// Never skip an ordinary turn to reach the last saved insight. A branch's
+// inherited prefix is not a source owned by that branch.
+fn withdraw_source(db: &Db, cid: i64, q: &str, current: i64) -> Res<()> {
+    if !present(db)? {
+        return Ok(());
+    }
+    if !extract::contains(
+        &q.to_lowercase(),
+        &[
+            "刚才",
+            "刚刚",
+            "上一条",
+            "上条",
+            "上一个",
+            "本轮",
+            "forget that",
+            "forget my last message",
+            "forget what i just said",
+        ],
+    ) {
+        return discard(db, cid);
+    }
+    let mid = db.one(
+        "SELECT mid FROM chat_path WHERE cid=? AND mid<>? ORDER BY seq DESC LIMIT 1",
+        &[cid, current],
+    )?;
+    if mid <= 0 {
+        return Ok(());
+    }
+    db.exec(
+        "DELETE FROM chat_learning WHERE cid=? AND mid=?",
+        &[cid, mid],
+    )?;
+    let mut ids = Vec::new();
+    db.query(
+        "SELECT id,proof FROM chat_auto WHERE first=?1 OR second=?1",
+        &[cid],
+        |r| {
+            let id = r.n(0);
+            let proof = unseal("auto", id, r.bytes(1))?;
+            if (n(&proof, "first") == cid && n(&proof, "firstMid") == mid)
+                || (n(&proof, "second") == cid && n(&proof, "secondMid") == mid)
+            {
+                ids.push(id);
+            }
+            Ok(())
+        },
+    )?;
+    for id in ids {
+        db.exec("DELETE FROM chat_notes WHERE id=?", &[id])?;
+        db.exec("DELETE FROM chat_auto WHERE id=?", &[id])?;
+    }
+    Ok(())
+}
+
 pub(super) fn manual(db: &Db, id: i64) -> Res<()> {
     if id > 0 && present(db)? {
         db.exec("DELETE FROM chat_auto WHERE id=?", &[id])?;
@@ -141,13 +213,39 @@ fn candidates(db: &Db) -> Res<Vec<Value>> {
     Ok(rows)
 }
 
+fn same_suggestion(left: &Value, right: &Value) -> bool {
+    ["grant", "kind", "text"]
+        .iter()
+        .all(|&k| left[k] == right[k])
+}
+
+fn remove_suggestion(db: &Db, all: &[Value], item: &Value) -> Res<()> {
+    for source in all.iter().filter(|old| same_suggestion(old, item)) {
+        db.exec("DELETE FROM chat_learning WHERE id=?", &[n(source, "id")])?;
+    }
+    Ok(())
+}
+
 pub(super) fn review(db: &Db, out: &mut Value) -> Res<()> {
     if !present(db)? {
         return Ok(());
     }
+    out["summaryCount"] = json!(db.one("SELECT count(*) FROM chat_learning WHERE stage=1", &[])?);
     out["pendingMemory"] = json!(db.one("SELECT count(*) FROM chat_learning WHERE stage=0", &[])?);
-    let mut list = candidates(db)?;
+    // Keep the source receipts separate for deletion, but present exactly
+    // one review action per quote. Count only independent surviving roots.
+    let mut list: Vec<Value> = Vec::new();
+    for mut item in candidates(db)? {
+        let vote = i64::from(!branch(db, n(&item, "cid"))?);
+        if let Some(group) = list.iter_mut().find(|old| same_suggestion(old, &item)) {
+            group["count"] = json!(n(group, "count") + vote);
+        } else {
+            item["count"] = json!(vote);
+            list.push(item);
+        }
+    }
     for item in &mut list {
+        item["count"] = json!(n(item, "count").max(1));
         item.as_object_mut().ok_or(BAD)?.retain(|k, _| {
             matches!(
                 k.as_str(),
@@ -165,16 +263,14 @@ pub(super) fn respond(db: &Db, v: &Value) -> Res<()> {
     if !present(db)? {
         return Err(stale.into());
     }
-    let mut found = None;
-    db.query(
-        "SELECT cid,mid,body FROM chat_learning WHERE id=? AND stage=2",
-        &[id],
-        |r| {
-            found = Some(read(id, r.n(0), r.n(1), r.bytes(2))?);
-            Ok(())
-        },
-    )?;
-    let item = found.ok_or(stale)?;
+    let all = candidates(db)?;
+    let item = all.iter().find(|item| n(item, "id") == id).ok_or(stale)?;
+    if all
+        .iter()
+        .any(|newer| n(newer, "id") > id && same_suggestion(newer, item))
+    {
+        return Err(stale.into());
+    }
     if s(v, "op") == "acceptCandidate" {
         let text = v.get("text").unwrap_or(&item["text"]);
         let mut note = json!({"text":text});
@@ -183,7 +279,7 @@ pub(super) fn respond(db: &Db, v: &Value) -> Res<()> {
         }
         remember(db, &note)?;
     }
-    db.exec("DELETE FROM chat_learning WHERE id=?", &[id])
+    remove_suggestion(db, &all, item)
 }
 
 pub(crate) struct Job {
@@ -212,13 +308,19 @@ pub(crate) fn pending(path: &Path) -> Res<Vec<Job>> {
             let row = unseal("turn", mid, r.bytes(3)).unwrap_or(Value::Null);
             let grant = s(&row, "grant").to_owned();
             let service = s(&row, "memoryService").to_owned();
-            let item = extract::insight(&row).map(|(kind, text)| {
-                json!({
-                    "id":id,"cid":cid,"mid":mid,"grant":grant,"at":n(&row,"issued"),
-                    "kind":kind,"text":text,"count":1,"auto":row["memoryAuto"]==true,
-                    "scope":s(&row,"scope"),"lane":n(&row,"lane")
-                })
-            });
+            let allowed = std::iter::once(s(&row, "q"))
+                .chain(items(&row["supplements"]).map(|r| s(r, "q")))
+                .all(|q| safe(q) && !opt_out(q));
+            let item = allowed
+                .then(|| extract::insight(&row))
+                .flatten()
+                .map(|(kind, text)| {
+                    json!({
+                        "id":id,"cid":cid,"mid":mid,"grant":grant,"at":n(&row,"issued"),
+                        "kind":kind,"text":text,"auto":row["memoryAuto"]==true,
+                        "scope":s(&row,"scope"),"lane":n(&row,"lane")
+                    })
+                });
             jobs.push(Job {
                 id,
                 cid,
@@ -357,7 +459,7 @@ fn classify(db: &Db, item: &mut Value, auto: bool, cache: &mut Option<Snapshot>)
         return Ok(0);
     }
     for old in candidates.iter() {
-        if old["grant"] != item["grant"] || old["text"] != text || old["kind"] != item["kind"] {
+        if !same_suggestion(old, item) {
             continue;
         }
         let peer = n(old, "cid");
@@ -374,30 +476,22 @@ fn classify(db: &Db, item: &mut Value, auto: bool, cache: &mut Option<Snapshot>)
         {
             remember(db, &json!({"text":text}))?;
             let id = db.one("SELECT last_insert_rowid()", &[])?;
-            let proof = json!({"grant":item["grant"],"at":item["at"],"first":peer,"second":cid});
+            let proof = json!({"grant":item["grant"],"at":item["at"],"first":peer,"firstMid":old["mid"],"second":cid,"secondMid":item["mid"]});
             db.put(
                 "INSERT INTO chat_auto VALUES(?,?,?,?)",
                 &[id, peer, cid],
                 &seal("auto", id, &proof)?,
             )?;
-            let id = n(old, "id");
-            db.exec("DELETE FROM chat_learning WHERE id=?", &[id])?;
-            candidates.retain(|row| n(row, "id") != id);
+            remove_suggestion(db, candidates, item)?;
+            candidates.retain(|old| !same_suggestion(old, item));
             confirmed.push(json!({"text":text}));
             return Ok(0);
         }
         if peer == cid {
             db.exec("DELETE FROM chat_learning WHERE id=?", &[n(old, "id")])?;
-        } else if repeated {
-            item["count"] = json!(2);
         }
     }
-    candidates.retain(|old| {
-        !(old["grant"] == item["grant"]
-            && old["text"] == item["text"]
-            && old["kind"] == item["kind"]
-            && n(old, "cid") == cid)
-    });
+    candidates.retain(|old| !same_suggestion(old, item) || n(old, "cid") != cid);
     Ok(2)
 }
 
@@ -410,7 +504,8 @@ pub(crate) async fn route(
     now: i64,
     client: &crate::watch::Jev,
     cancel: &tokio_util::sync::CancellationToken,
-) {
+) -> bool {
+    let mut available = true;
     for job in jobs {
         if cancel.is_cancelled() {
             break;
@@ -422,16 +517,18 @@ pub(crate) async fn route(
             "这段话是用户自己明确陈述的长期偏好、实际进展、经验或纠正，而非猜测、引用、假设或一次性要求吗？",
             "这段话是否包含隐私、密码、敏感信息、禁止记忆或要求撤回？"
         ];
-        match client.classify("对话原话", text, &questions, cancel).await {
-            Ok(answers) => job.vet(&answers),
-            // On a transport error, leave only human review available.
-            Err(_) => {
-                if let Some(i) = &mut job.item {
-                    i["auto"] = json!(false);
-                }
+        if available {
+            if let Ok(answers) = client.classify("对话原话", text, &questions, cancel).await {
+                job.vet(&answers);
+                continue;
             }
+            available = false;
         }
+        // One failure ends the batch's network budget. A missing verdict
+        // can leave a manual suggestion but cannot promote a preference.
+        job.vet(&[]);
     }
+    available
 }
 
 impl Job {

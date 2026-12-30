@@ -432,6 +432,62 @@ impl Ui {
         self.closeButton(rect(984., 70., 33., 33.), "esc");
         self.round(rect(423., 119., 594., 1.), 0., 0x3e58871a, 0.);
         let c = &self.model.cfg.provider;
+        if let Some(row) = c
+            .candidates
+            .iter()
+            .find(|row| c.memoReview > 0 && row["id"] == c.memoReview)
+        {
+            let summary = row["text"].str();
+            let at = row["at"].num(0);
+            let detail = format!(
+                "{}  {}  ·  已提及 {} 次",
+                dayLabel(at),
+                clockLabel(at, true),
+                row["count"].num(1)
+            );
+            self.text(
+                rect(423., 153., 594., 36.),
+                "核对记忆建议",
+                19.,
+                600,
+                INK,
+                0,
+            );
+            self.text(rect(423., 199., 594., 28.), &detail, 14., 450, MUTED, 0);
+            let full = self.layout(&summary, 16., 450, 544., 408., true);
+            let height = self.textMetrics(&full).height;
+            self.round(
+                rect(423., 255., 594., (height + 50.).clamp(118., 454.)),
+                14.,
+                0xe9eff977,
+                0.,
+            );
+            self.drawAskLayout(448., 280., &full, INK);
+            self.text(
+                rect(423., 725., 594., 28.),
+                "确认后存为本机长期记忆，允许读取记忆的模型可按需使用。",
+                13.,
+                430,
+                MUTED,
+                0,
+            );
+            self.button(
+                rect(423., 776., 103., 41.),
+                "cfg/memoReviewBack",
+                "返回",
+                false,
+            );
+            self.button(rect(789., 776., 94., 41.), "cfg/memoDecline", "忽略", false);
+            if height <= 408. {
+                self.button(
+                    rect(898., 776., 119., 41.),
+                    "cfg/memoAccept",
+                    "确认记住",
+                    true,
+                );
+            }
+            return;
+        }
         for (y, id, title, desc, on, enabled) in [
             (
                 128.,
@@ -503,17 +559,20 @@ impl Ui {
         );
         self.text(
             rect(552., 321., 325., 30.),
-            &if pending > 0 {
-                format!("待确认 {pending} 条 · 确认后才会使用")
+            &if c.memoConfirm == -1 {
+                "将清空笔记、建议、摘要和待整理内容".into()
             } else {
-                "添加、编辑和删除立即生效".into()
+                format!(
+                    "待确认 {pending}  ·  摘要 {}  ·  待整理 {}",
+                    c.memoSummaries, c.memoPending
+                )
             },
             13.,
             430,
             MUTED,
             0,
         );
-        if n != 0 {
+        if n != 0 || c.memoSummaries > 0 || c.memoPending > 0 {
             let clear = rect(900., 321., 117., 30.);
             let confirm = c.memoConfirm == -1;
             self.text(
@@ -563,7 +622,10 @@ impl Ui {
                     Some("preference") => "偏好",
                     _ => "建议",
                 };
-                let hint = format!("{label}  ·  提及 {count} 次");
+                let hint = format!(
+                    "待确认{label}  ·  {}  ·  提及 {count} 次",
+                    dayLabel(item["at"].num(0))
+                );
                 self.text(
                     rect(433., y, 426., 25.),
                     &self.fitLabel(&title, 426., 14., 480),
@@ -575,7 +637,7 @@ impl Ui {
                 self.text(rect(433., y + 25., 426., 21.), &hint, 12., 430, MUTED, 0);
                 for (x, prefix, txt, color) in [
                     (866., "memoSkip", "忽略", MUTED),
-                    (941., "memoKeep", "记住", INDIGO),
+                    (941., "memoKeep", "核对", INDIGO),
                 ] {
                     let r = rect(x, y + 5., 76., 36.);
                     self.text(r, txt, 14., 520, color, 1);
@@ -586,6 +648,11 @@ impl Ui {
             }
             let i = i - pending;
             let (key, body) = &c.notes[i];
+            let body = if c.automatic.contains(key) {
+                format!("自动保存  ·  {body}")
+            } else {
+                body.clone()
+            };
             let confirm = c.memoConfirm == *key;
             let edit = format!("cfg/memoItem{i}");
             let row = rect(423., y, 510., 44.);
@@ -594,7 +661,7 @@ impl Ui {
             }
             self.text(
                 rect(433., y, 482., 44.),
-                &self.fitLabel(body, 482., 14., 450),
+                &self.fitLabel(&body, 482., 14., 450),
                 14.,
                 450,
                 INK,
@@ -629,7 +696,7 @@ impl Ui {
         }
         self.text(
             rect(423., 704., 594., 25.),
-            "偏好和项目备忘由 Windows 加密保存。清空对话会保留这些记忆。",
+            "本机加密保存。确认后存为长期记忆，清空对话仍保留手动确认的记忆。",
             13.,
             430,
             MUTED,
@@ -970,12 +1037,18 @@ impl Ui {
             return;
         }
         self.text(
-            rect(423., 649., 594., 24.),
-            "d1-2b 和 Jev 请在「设置 → 后台关注 → d1 / Jev 设置」中单独配置。",
+            rect(423., 649., 398., 36.),
+            "为 Ask 和后台关注单独配置判断服务",
             13.,
-            400,
+            440,
             MUTED,
             0,
+        );
+        self.button(
+            rect(838., 647., 179., 38.),
+            "watch/fromModel",
+            "d1-2B / Jev 决策模型  ›",
+            false,
         );
         self.round(rect(423., 555., 594., 1.), 0., 0x405e8b20, 0.);
         self.configRow(
@@ -1145,7 +1218,7 @@ impl Ui {
         } else if visual == 1 {
             "每轮提问先征得同意，再按需发送画面。"
         } else {
-            "仅允许手动添加并确认的图片。"
+            "此模型仅接收手动附图。决策模型单独授权。"
         };
         self.text(
             rect(423., 304., 302., 25.),

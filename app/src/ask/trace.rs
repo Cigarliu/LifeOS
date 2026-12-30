@@ -5,10 +5,19 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Trace {
     steps: Vec<Value>,
+    notes: Vec<Value>,
     stages: Vec<String>,
     serial: u64,
 }
 impl Trace {
+    pub(super) fn note(&mut self, row: Value) {
+        if self.notes.len() < 24
+            && row["text"].is_string()
+            && !self.notes.iter().any(|n| n["text"] == row["text"])
+        {
+            self.notes.push(row);
+        }
+    }
     pub(super) fn observe(&mut self, r: &Value) {
         if !matches!(r["lane"].as_i64(), Some(0 | 1)) || !r["start"].is_i64() || !r["at"].is_i64() {
             return;
@@ -105,25 +114,22 @@ pub(super) fn selection(r: &Value, lane: i64, t: i64, start: i64) -> Res<Option<
     region(r).map(Some)
 }
 
-pub(super) fn hints(out: &mut Value, v: &Value) {
+pub(super) fn hints(out: &mut Value, v: &Value, s: &Search) {
     if v["memoryEnabled"] == true {
-        let hints: Vec<_> = ["recalled", "summary"]
-            .into_iter()
-            .flat_map(|k| v["memoryContext"][k].as_array().into_iter().flatten())
-            .take(6)
-            .collect();
-        if !hints.is_empty() {
-            out["memoryUsed"] = json!(hints.len());
-            out["memoryHints"] = json!(hints);
+        if let Ok(mut t) = s.discovery.trace.lock() {
+            for row in ["recalled", "summary"]
+                .into_iter()
+                .flat_map(|k| v["memoryContext"][k].as_array().into_iter().flatten())
+            {
+                t.note(row.clone());
+            }
+            if !t.notes.is_empty() {
+                out["memoryUsed"] = json!(t.notes.len());
+                out["memoryHints"] = json!(t.notes);
+            }
         }
     }
-    if v["decisionAccess"]["images"] == true
-        && out["trail"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|t| t["kind"] != "text")
-    {
+    if s.discovery.pictures.sent() {
         out["decisionImage"] = json!(true);
     }
 }

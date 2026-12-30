@@ -158,3 +158,18 @@ async fn rate_limit_pauses_new_calls_and_cancellation_aborts_a_stalled_read() {
     request.join().unwrap();
     assert_eq!(service.probe(true, &active).await, Err(CANCELLED.into()));
 }
+
+#[tokio::test]
+#[ignore = "explicit opt-in only: run the settings text and synthetic image probe"]
+async fn live_synthetic_probe() {
+    let endpoint = std::env::var("LIFEOS_DECISION_ENDPOINT").expect("missing endpoint");
+    let model = std::env::var("LIFEOS_DECISION_MODEL").expect("missing model");
+    let key = std::env::var("LIFEOS_DECISION_KEY").unwrap_or_default();
+    let client = Jev::new(&endpoint, &model, &key).expect("invalid decision settings");
+    let result = client
+        .probe(true, &Default::default())
+        .await
+        .expect("probe failed");
+    assert!(result.chars().count() <= 32);
+    println!("{result}");
+}

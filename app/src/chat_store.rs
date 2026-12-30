@@ -1087,7 +1087,7 @@ pub fn handle(path: &Path, v: &Value) -> Res<Value> {
     let cid = n(v, "cid");
     let mut out = json!({"op":op,"request":n(v,"request"),"cid":cid,"requestedCid":cid,"keyword":s(v,"keyword"),"follow":v["follow"]==true,
         "before":n(v,"before"),"after":n(v,"after"),"findMid":n(v,"findMid"),"resume":0,
-        "more":false,"hasNewer":false,"draft":"","threads":[],"turns":[],"memories":[],"candidates":[],"pendingMemory":0});
+        "more":false,"hasNewer":false,"draft":"","threads":[],"turns":[],"memories":[],"candidates":[],"pendingMemory":0,"summaryCount":0});
     let db = if matches!(op, "load" | "list" | "memories") {
         let db = Db::reader(path)?;
         if !ready(&db)? {

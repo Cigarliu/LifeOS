@@ -9,7 +9,7 @@ fn withdrawn_proposals_do_not_survive_a_steer_or_a_racing_final_message() {
         |idx| {
             if idx == 3 {
                 assert!(interrupt(
-                    &json!({"id":51,"inputId":52,"mode":"steer","q":"别打开，也别记住，只告诉我结论"}),
+                    &json!({"id":51,"inputId":52,"mode":"steer","q":"别打开，取消全部提议，只告诉我结论"}),
                     0
                 ));
             }

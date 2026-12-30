@@ -26,6 +26,19 @@ impl Jev {
         questions: &[&str],
         cancel: &CancellationToken,
     ) -> Result<Vec<Judgment>, String> {
+        self.classify_scoped(app, text, jpeg, questions, cancel, None)
+            .await
+    }
+
+    pub(crate) async fn classify_scoped(
+        &self,
+        app: &str,
+        text: Option<&str>,
+        jpeg: Option<&[u8]>,
+        questions: &[&str],
+        cancel: &CancellationToken,
+        sent: Option<&AtomicBool>,
+    ) -> Result<Vec<Judgment>, String> {
         if cancel.is_cancelled() {
             return Err(CANCELLED.into());
         }
@@ -60,8 +73,24 @@ impl Jev {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(CANCELLED.into()),
-            result = tokio::time::timeout(Duration::from_secs(8), self.post(body, jpeg.is_some(), questions.len())) =>
+            result = tokio::time::timeout(Duration::from_secs(8), self.post(body, jpeg.is_some(), questions.len(),sent.filter(|_|jpeg.is_some()).map(|s|(cancel,s)))) =>
                 result.map_err(|_| TIMEOUT)?,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failure_class(&self, message: &str) -> &'static str {
+        match message {
+            NETWORK => "network_or_tls",
+            TIMEOUT => "timeout",
+            RATE_LIMIT => "rate_limited",
+            INVALID => "invalid_reply",
+            CANCELLED => "cancelled",
+            "判断服务认证失败，请检查密钥与授权。" => "authentication",
+            "为保护密钥，已拒绝判断接口重定向。" => "redirect",
+            other if other.starts_with("判断服务返回 HTTP 4") => "http_4xx",
+            other if other.starts_with("判断服务返回 HTTP 5") => "http_5xx",
+            _ => "validation_or_transport",
         }
     }
 

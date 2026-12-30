@@ -17,6 +17,19 @@ pub(super) fn message(command: AppCommand) {
             match action {
                 Consent | Folder | OcrReady | Proposed => return,
                 AskInput => {
+                    if v["q"]
+                        .as_str()
+                        .is_some_and(crate::chat_store::learning::opt_out)
+                    {
+                        if crate::ask::stop_private_input(&v, ask_epoch().load(Ordering::Acquire)) {
+                            ask_epoch().fetch_add(1, Ordering::AcqRel);
+                            crate::ask::reset();
+                        }
+                        post(
+                            json!({"type":"askRejected","q":v["q"],"id":v["id"],"inputId":v["inputId"],"privacyStop":true}),
+                        );
+                        return;
+                    }
                     if !crate::ask::interrupt(&v, ask_epoch().load(Ordering::Acquire)) {
                         post(
                             json!({"type":"askRejected","id":v["id"],"q":v["q"],"inputId":v["inputId"]}),

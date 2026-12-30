@@ -1,7 +1,51 @@
 //! Per-question vision capability. Only materialise pixels at the provider boundary.
 //! Neither the tool transcript nor subsequent model turns retain encoded frames.
 use super::*;
-use std::sync::{atomic::AtomicU8, Weak};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU8},
+    Weak,
+};
+use tokio_util::sync::CancellationToken;
+
+// This gate can only narrow a separate decision-service grant. The main
+// model may lack vision entirely without cancelling independent permissions.
+// A pending dialog immediately invalidates every earlier lease, even if
+// the user then accepts before a decoder or HTTP task wakes up.
+#[derive(Clone, Default)]
+pub(super) struct PictureLease {
+    pub(super) stop: CancellationToken,
+    pub(super) sent: Arc<AtomicBool>,
+}
+#[derive(Default)]
+pub(super) struct PictureGate(Mutex<PictureLease>);
+impl PictureGate {
+    pub(super) fn lease(&self) -> Option<PictureLease> {
+        let current = self.0.lock().ok()?;
+        (!current.stop.is_cancelled()).then(|| current.clone())
+    }
+    pub(super) fn sent(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sent
+            .load(Ordering::Acquire)
+    }
+    fn suspend(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop
+            .cancel();
+    }
+    fn allow(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).stop = CancellationToken::new();
+    }
+    fn next_question(&self) {
+        let mut old = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        old.stop.cancel();
+        *old = PictureLease::default();
+    }
+}
 
 // Scale delivery by *usable* context. Respect the smaller of image count,
 // encoded bytes and pixel tokens. Never downsample a user-selected grade.
@@ -203,7 +247,8 @@ impl Eyes {
     async fn permission(&self, requests: &[Value], ctx: &HostContext) -> Res<()> {
         self.s.check()?;
         let mut challenge = None;
-        if self.access.load(Ordering::Acquire) == ASK {
+        let asking = self.access.load(Ordering::Acquire) == ASK;
+        if asking {
             let locations = requests
                 .iter()
                 .map(|row| {
@@ -229,6 +274,7 @@ impl Eyes {
             };
             let question=format!("模型想查看{locations} 的画面。允许后，本轮可向 {} 发送{}范围内最多 {} 张历史画面或局部。{}\n{} 至 {}",self.origin,screens,self.views,warning,Local::label(self.s.scope.from),Local::label(self.s.scope.until-1));
             let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+            self.s.discovery.pictures.suspend();
             self.access.store(PENDING, Ordering::Release);
             *APPROVAL.lock().map_err(|_| "确认不可用")? = Some(Pending {
                 serial,
@@ -256,6 +302,9 @@ impl Eyes {
         if self.access.load(Ordering::Acquire) != ALLOWED {
             return Err("本轮未授权图片，请仅使用已有文字，不再请求图片。".into());
         }
+        if asking {
+            self.s.discovery.pictures.allow();
+        }
         Ok(())
     }
     // Called while the next provider request is gated. Scope and resource
@@ -266,6 +315,7 @@ impl Eyes {
             return Err("上一条的画面请求尚未结束".into());
         }
         *ledger = Ledger::default();
+        self.s.discovery.pictures.next_question();
         self.access.store(self.initial, Ordering::Release);
         self.transmitting.store(false, Ordering::Release);
         Ok(())

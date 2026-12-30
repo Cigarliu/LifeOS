@@ -21,6 +21,8 @@
 
 ## 0.9.9 · Rust 原生预览
 
+回溯中可以跟随 Ask 查看画面、放大局部和核对多个时刻，手动操作可暂停。聊天保留模型在调用工具前公开给用户的说明。模型配置里可单独测试和授权 Jev 或兼容判断服务。跨会话记忆默认关闭，启用后在本机异步整理，可检查、拒绝、修改或清除。详见[使用指南](app/README.md)。
+
 上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-099) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
 
 **这一版可以先试三件事。** 在双屏分别显示一段文字，按 Ctrl + Alt + Space 回看两边，再按 Ctrl + K 找到文字。打开 Ask 选择时间范围，从加号菜单选择「工作回顾」，核对范围再发送。右上角「本地历史」可以备份，退出后用绿色版的 RESTORE.cmd 或安装版的 LifeOS Restore 恢复至独立副本。
