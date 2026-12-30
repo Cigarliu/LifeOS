@@ -2166,7 +2166,7 @@ impl Ui {
         test!(!x.prefs.wgc, "choose DDA");
         test!(checks >= 81, "interaction coverage");
 
-        assert_eq!(checks, 332, "the full interaction baseline must run");
+        assert_eq!(checks, 333, "the full interaction baseline must run");
         eprintln!("Native controls: {checks} state checks passed");
         COMMANDS.with_borrow_mut(|q| *q = saved);
         DIRTY.set(previously_dirty);
