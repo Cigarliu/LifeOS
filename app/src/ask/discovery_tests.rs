@@ -1076,3 +1076,81 @@ fn same_process_different_product_invalidates_text_sample_and_visual_ids() {
     assert_eq!(fresh["items"][0]["product"], "Replacement");
     f.close();
 }
+
+#[test]
+fn restored_sources_keep_the_verified_identity_without_exposing_keys() {
+    let mut f = fixture();
+    let mut ep =
+        Endpoint::new("https://example.invalid".into(), "m".into(), String::new()).unwrap();
+    ep.profile.vision = true;
+    ep.profile.visual = "always".into();
+    add_discovery_frame(&mut f, 0, 3300, "Original", "same text");
+    // The cursor stays on a different frame. Its own binding cannot protect
+    // observations made through tools at 3300.
+    let mut v = json!({"cid":91,"mid":92,"q":"核对","scope":"all","lane":0,"at":2400});
+    f.0.scope = Scope::new(&v, 3999).unwrap();
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+    f.0.discover(&json!({"keyword":"same text"}), || false)
+        .unwrap();
+    f.0.discover(&json!({"keyword":"visible"}), || false)
+        .unwrap();
+    let mut answer = f.0.verified("甲【来源:1】乙【来源:2】", "m", None).unwrap();
+    let mut receipt = f.0.ids.lock().unwrap()[0].clone();
+    let secret = string(&receipt, "appKey");
+    assert!(!secret.is_empty());
+    receipt["id"] = json!(1);
+    let eyes = sight::Eyes::new(&f.0, &ep, &v);
+    eyes.delivered(vec![receipt]).unwrap();
+    crate::chat_store::append(&f.0.path, &v, &answer).unwrap();
+    session::strip_guards(&mut answer);
+    assert!(!answer.to_string().contains(&secret));
+    v["mid"] = json!(93);
+    let mut seen = json!({"state":"done","text":"画面"});
+    foreground::links(&mut seen, "views", eyes.receipts().unwrap()).unwrap();
+    crate::chat_store::append(&f.0.path, &v, &seen).unwrap();
+
+    // Manual attachments work with tools disabled, without cursorBindings.
+    ep.profile.tools = false;
+    v["mid"] = json!(94);
+    v["at"] = json!(3310);
+    v["image"] = json!(true);
+    f.0.scope = Scope::new(&v, 3999).unwrap();
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+    assert!(v["cursorBindings"].is_null());
+    let image = json!({"state":"done","text":"附图","image":true});
+    crate::chat_store::append(&f.0.path, &v, &image).unwrap();
+    // Prior versions saved attachmentStart alone. They must still open.
+    v["mid"] = json!(95);
+    v.as_object_mut().unwrap().remove("attachmentKey");
+    crate::chat_store::append(&f.0.path, &v, &image).unwrap();
+
+    let restore = |f: &Fixture| {
+        let turns = crate::chat_store::history(&f.0.path, 91, 0, 8).unwrap();
+        let ui = crate::chat_store::handle(&f.0.path, &json!({"op":"load","cid":91})).unwrap();
+        for raw in [ui.to_string(), json!(turns).to_string()] {
+            for private in ["appKey", "sourceGuards", "attachmentKey", secret.as_str()] {
+                assert!(!raw.contains(private));
+            }
+        }
+        turns
+    };
+    let original = restore(&f);
+    assert_eq!(original.len(), 4);
+    assert!(original.iter().all(|t| t["expired"] != true));
+    assert_eq!(original[0]["refs"].as_array().unwrap().len(), 2);
+    assert_eq!(original[1]["views"][0]["at"], 3300);
+    f.1.erase(3300).unwrap();
+    add_discovery_frame(&mut f, 0, 3300, "Replacement", "same text");
+    let changed = restore(&f);
+    assert!(changed[..3].iter().all(|t| t["expired"] == true));
+    assert_eq!(changed[0]["refs"].as_array().unwrap().len(), 1);
+    assert_eq!(changed[0]["refs"][0]["start"], 2000);
+    assert_eq!(changed[0]["anchors"], json!([{"offset":2,"ref":0}]));
+    assert_eq!(changed[1]["views"], json!([]));
+    assert!(changed[2]["attachmentStart"].is_null());
+    v["context"] = json!(changed);
+    ep.profile.tools = true;
+    let prior = history(&v, &ep.profile, &f.0.scope);
+    assert!(prior[..3].iter().all(|p| p.answer.is_empty()));
+    f.close();
+}

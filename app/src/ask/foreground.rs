@@ -25,13 +25,24 @@ pub(super) fn identity(db: &Archive, app: i64) -> Res<String> {
     Ok(key)
 }
 
-// App identities bind local source IDs to the exact sealed name and title,
-// even if an executable name or a deleted numeric key is reused.
-pub(super) fn public(mut row: Value) -> Value {
-    if let Some(fields) = row.as_object_mut() {
-        fields.remove("appKey");
+// Preserve the identities from the verified snapshot for the encrypted
+// transcript. Do not look them up again when a turn is saved, since a row
+// at the same position could already belong to another application.
+pub(super) fn links(out: &mut Value, kind: &str, mut rows: Vec<Value>) -> Res<()> {
+    if !rows.is_empty() {
+        let mut keys = Vec::with_capacity(rows.len());
+        for row in &mut rows {
+            let key = row
+                .as_object_mut()
+                .and_then(|r| r.remove("appKey"))
+                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                .ok_or("无法核实应用身份")?;
+            keys.push(key);
+        }
+        out["sourceGuards"][kind] = Value::Array(keys);
     }
-    row
+    out[kind] = Value::Array(rows);
+    Ok(())
 }
 
 impl Scope {

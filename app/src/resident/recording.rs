@@ -148,8 +148,9 @@ impl State {
                 self.save_border()?;
                 border_notice(3);
             }
-            self.record = Some(result?);
-            self.watch.started(now());
+            let recorder = result?;
+            self.watch.started(now(), recorder.displays());
+            self.record = Some(recorder);
             Ok(())
         }
     }

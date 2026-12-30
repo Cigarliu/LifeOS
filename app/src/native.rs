@@ -29,7 +29,8 @@ pub struct AppSnapshot {
     path: [u16; 1024],
 }
 pub fn foreground(m: usize) -> AppSnapshot {
-    let (name, path) = app_label(m as i32).unwrap_or_else(|| ("桌面".into(), [0; 1024]));
+    let (name, path) =
+        app_label(m as i32).unwrap_or_else(|| (crate::archive::UNIDENTIFIED_APP.into(), [0; 1024]));
     AppSnapshot { name, path }
 }
 pub fn save_app(db: &mut Archive, AppSnapshot { name, path }: AppSnapshot) -> Res<i64> {

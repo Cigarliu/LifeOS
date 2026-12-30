@@ -256,6 +256,13 @@ fn project_live(state: &Value, msg: &mut Value) {
         }
     }
 }
+// Both live follow-ups and the final answer persist before reaching the UI.
+pub(super) fn strip_guards(out: &mut Value) {
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("activityGuards");
+        obj.remove("sourceGuards");
+    }
+}
 fn push(v: &mut Value, key: &str, item: Value) {
     if !v[key].is_array() {
         v[key] = json!([]);
@@ -287,9 +294,7 @@ pub(super) fn advance(s: &Search, v: &Value, item: Value, mut done: Option<Value
         }
         crate::chat_store::append(&s.path, &current, out)
             .map_err(|_| "上一条回答未能保存，已停止后续追问")?;
-        if let Some(obj) = out.as_object_mut() {
-            obj.remove("activityGuards");
-        }
+        strip_guards(out);
         for k in [
             "q",
             "mid",

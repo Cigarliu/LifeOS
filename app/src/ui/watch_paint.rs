@@ -90,6 +90,8 @@ impl Ui {
             "点击记录查看原画面，再标记正确或误报。命中记录最多保留 7 天。"
         } else if !w.ready() {
             "后台判断已关闭。在服务设置中授权，再逐条核对并启用规则。"
+        } else if !self.model.prefs.ocr {
+            "屏幕文字索引已关闭。请在设置中开启，后台关注才会检查新记录。"
         } else {
             "Ask LifeOS 提议的规则默认关闭。启用后最多运行 30 天，到期需重新确认。"
         };
@@ -418,14 +420,16 @@ impl Ui {
             0,
         );
         let c = &self.model.cfg.provider;
-        self.text(
-            rect(LEFT, 751., 390., 42.),
-            &self.fitLabel(&c.status, 387., 13., 450),
-            13.,
-            450,
-            if c.error { WARNING } else { MUTED },
-            0,
-        );
+        if !c.status.is_empty() {
+            let note = self.layout(&c.status, 13., 450, 390., 56., true);
+            let height = self.textMetrics(&note).height.min(56.);
+            self.drawAskLayout(
+                LEFT,
+                772. - height / 2.,
+                &note,
+                if c.error { WARNING } else { MUTED },
+            );
+        }
         self.button(rect(819., 751., 94., 41.), "esc", "取消", false);
         self.button(rect(923., 751., 109., 41.), "cfg/save", "保存", true);
     }

@@ -28,6 +28,11 @@ pub(crate) struct Draft {
     pub app: String,
     pub cooldown_minutes: u32,
 }
+fn unsafe_label(c: char) -> bool {
+    c.is_control()
+        || matches!(c,'\u{2028}'|'\u{2029}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+}
+
 impl Draft {
     pub(crate) fn validate(&self) -> Res<()> {
         for (s, limit, empty) in [
@@ -35,10 +40,13 @@ impl Draft {
             (&self.question, 240, false),
             (&self.app, 80, true),
         ] {
-            if (!empty && s.trim().is_empty()) || s.trim()!=s || s.chars().count()>limit ||
-           s.chars().any(|c|c.is_control()||matches!(c,'\u{2028}'|'\u{2029}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')) {
-             return Err("请使用简明的单行标题、问题和应用名".into());
-        }
+            if (!empty && s.trim().is_empty())
+                || s.trim() != s
+                || s.chars().count() > limit
+                || s.chars().any(unsafe_label)
+            {
+                return Err("请使用简明的单行标题、问题和应用名".into());
+            }
         }
         if self.app.contains(['/', '\\', ':', '*', '?'])
             || !(1..=1440).contains(&self.cooldown_minutes)
@@ -84,6 +92,19 @@ struct Rule {
     images: bool,
     last_hit: [i64; 2],
 }
+// The Windows sampler stores the file stem. An optional executable
+// extension in a proposal must not turn exact matching into a substring.
+fn same_process(filter: &str, stem: &str) -> bool {
+    if stem.is_empty() {
+        return false;
+    }
+    if filter.eq_ignore_ascii_case(stem) {
+        return true;
+    }
+    filter.rsplit_once('.').is_some_and(|(name, ext)| {
+        ext.eq_ignore_ascii_case("exe") && name.eq_ignore_ascii_case(stem)
+    })
+}
 impl Rule {
     fn active(&self, now: i64) -> bool {
         self.state == Status::Enabled
@@ -101,7 +122,7 @@ impl Rule {
         self.active(now)
             && (last == 0
                 || now.saturating_sub(last) >= i64::from(self.draft.cooldown_minutes) * 60_000)
-            && (self.draft.app.is_empty() || self.draft.app.eq_ignore_ascii_case(app))
+            && (self.draft.app.is_empty() || same_process(&self.draft.app, app))
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -129,6 +150,8 @@ struct Book {
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Usage {
     batches: u64,
+    #[serde(default)]
+    per_display: [u64; 2],
     visual: u64,
     failures: u64,
     dedup: u64,

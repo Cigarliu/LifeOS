@@ -231,7 +231,7 @@ impl Eyes {
         self.transmitting.store(false, Ordering::Release);
         Ok(())
     }
-    pub(super) fn receipts(&self) -> Res<Value> {
+    pub(super) fn receipts(&self) -> Res<Vec<Value>> {
         let items = self
             .ledger
             .lock()
@@ -239,16 +239,14 @@ impl Eyes {
             .sent
             .clone();
         if items.is_empty() {
-            return Ok(json!([]));
+            return Ok(items);
         }
         let db = Archive::cursor_snapshot(&self.s.path)?;
         for item in &items {
             self.verify(&db, item)?;
         }
         db.end_snapshot()?;
-        Ok(Value::Array(
-            items.into_iter().map(foreground::public).collect(),
-        ))
+        Ok(items)
     }
     fn verify(&self, db: &Archive, r: &Value) -> Res<()> {
         if self.s.expired() {
@@ -662,6 +660,6 @@ impl Eyes {
         self.next_question().unwrap();
         assert_eq!(self.access.load(Ordering::Acquire), ASK);
         assert_eq!(self.ledger.lock().unwrap().previous, 1);
-        assert_eq!(self.receipts().unwrap(), json!([]));
+        assert!(self.receipts().unwrap().is_empty());
     }
 }

@@ -70,3 +70,14 @@ for file in [SRC/"decisions.rs", *(SRC/"decision_lab").glob("*.rs"), *(SRC/"deci
     if file.name!="network.rs":
         assert not re.search(r"\b(?:reqwest|TcpStream|TcpListener|UdpSocket)\b",code),file
 assert "decision_lab" not in read(SRC/"main.rs")
+
+# Production watch is separate from the Ask loop. Only the replaceable
+# transport sees the network. Neither tool calls nor UI commands can be
+# deserialized into approved policies without the host's explicit review.
+for file in [SRC/"watch.rs", *(SRC/"watch").rglob("*.rs")]:
+    code = read(file)
+    assert not re.search(r"\b(?:ask|notification|resident|ui|decision_lab|decision_io|yoagent|rig_core|chat_store|model_config)::",code),file
+    if file.name != "provider.rs" and file.name != "tests.rs":
+        assert not re.search(r"\b(?:reqwest|TcpStream|TcpListener|UdpSocket)\b",code),file
+for file in (SRC/"ask").rglob("*.rs"):
+    assert not re.search(r'(?<!tokio::sync::)\bwatch::(?!Draft\b)',read(file)),file

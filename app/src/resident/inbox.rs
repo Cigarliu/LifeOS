@@ -29,6 +29,10 @@ pub(super) fn message(command: AppCommand) {
                 }
                 _ => (),
             }
+            if matches!(action, Show | Lock | Pause | Exit | DisplayChanged) {
+                INTERRUPT.store(true, Ordering::Release);
+                lab::wake();
+            }
             if matches!(
                 action,
                 Show | Lock
@@ -72,10 +76,6 @@ pub(super) fn message(command: AppCommand) {
                 if action == CancelFind {
                     return;
                 }
-            }
-            if matches!(action, Show | Lock | Pause | Exit | DisplayChanged) {
-                INTERRUPT.store(true, Ordering::Release);
-                lab::wake();
             }
             if destructive || matches!(action, Show | Hide) {
                 VIEW_EPOCH.fetch_add(1, Ordering::AcqRel);

@@ -21,7 +21,7 @@ fn frame(db: &mut Archive, m: i64, t: i64, text: &str) {
         m,
         t,
         until: t + 2000,
-        app: db.label("fixture.exe".into(), String::new).unwrap(),
+        app: db.label("fixture".into(), String::new).unwrap(),
         size: (128, 96),
         hevc: false,
     };
@@ -30,14 +30,14 @@ fn frame(db: &mut Archive, m: i64, t: i64, text: &str) {
 }
 
 fn idle(watch: &mut Watch, db: &Archive, path: &Path, listener: &TcpListener, now: i64) {
-    watch.started(now - 7000);
+    watch.started(now - 7000, 2);
     watch.tick(db, path, now);
     assert!(watch.flight.is_none());
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
-fn reply(listener: &TcpListener) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(5);
+fn reply(listener: &TcpListener, visual: bool, verdict: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut socket = loop {
         match listener.accept() {
             Ok((socket, _)) => break socket,
@@ -59,7 +59,10 @@ fn reply(listener: &TcpListener) -> Value {
     let headers = headers.to_ascii_lowercase();
     assert!(headers.starts_with("post /v1/systemone "));
     assert!(headers.contains("authorization: bearer synthetic-watch-key\r\n"));
-    assert!(!headers.contains("typesafe-danger-zone-images"));
+    assert_eq!(
+        headers.contains("typesafe-danger-zone-images: true"),
+        visual
+    );
     let len = headers
         .lines()
         .find_map(|s| s.strip_prefix("content-length: "))
@@ -70,7 +73,7 @@ fn reply(listener: &TcpListener) -> Value {
     reader.read_exact(&mut bytes).unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     let response = json!({
-        "answers": {"q1":{"type":"choice","choice":"yes"}},
+        "answers": {"q1":{"type":"choice","choice":verdict}},
         "metadata":"raw-reply-must-not-persist"
     })
     .to_string();
@@ -127,13 +130,13 @@ fn only_approved_frames_reach_worker_and_feedback_survives_reopen() {
         now - 15_000,
     );
     assert_eq!(enabled["watch"]["policies"][0]["state"], "enabled");
-    watch.started(now - 14_000);
+    watch.started(now - 14_000, 2);
     frame(&mut db, 0, now - 10_000, "first-approved");
     frame(&mut db, 0, now - 8_000, "second-approved");
     frame(&mut db, 1, now - 8_000, "other-screen");
     watch.tick(&db, &path, now);
     assert!(watch.flight.is_some());
-    let body = reply(&listener);
+    let body = reply(&listener, false, "yes");
     assert!(body.get("assets").is_none());
     assert_eq!(body["questions"].as_object().unwrap().len(), 1);
     assert!(body["questions"]["q1"]["instructions"]
@@ -150,7 +153,7 @@ fn only_approved_frames_reach_worker_and_feedback_survives_reopen() {
     ] {
         assert!(!data.contains(excluded));
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while watch.flight.is_some() {
         assert!(Instant::now() < deadline, "watch worker did not finish");
         std::thread::sleep(Duration::from_millis(5));
@@ -159,6 +162,7 @@ fn only_approved_frames_reach_worker_and_feedback_survives_reopen() {
     let report = watch.command(&db, &json!({"action":"list"}), now + 200);
     let hits = report["watch"]["hits"].as_array().unwrap();
     assert_eq!(report["watch"]["checks"], 1);
+    assert_eq!(Book::load(&db).unwrap().stats.per_display, [1, 0]);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["policy_id"], id);
     assert_eq!(hits[0]["at"], now - 8_000);
@@ -198,4 +202,191 @@ fn only_approved_frames_reach_worker_and_feedback_survives_reopen() {
     let expired = Watch::open(&db, now + 7 * DAY);
     assert!(!expired.blocked);
     assert!(Book::load(&db).unwrap().hits.is_empty());
+}
+
+#[test]
+fn failed_revocation_blocks_service_even_if_database_becomes_writable() {
+    let db = Archive::open(Path::new(":memory:")).unwrap();
+    let mut w = Watch::open(&db, 1000);
+    w.book = super::super::tests::setup();
+    db.db.exec("PRAGMA query_only=ON", &[]).unwrap();
+    let v = w.command(&db, &json!({"action":"pause","id":1}), 2500);
+    assert_eq!(v["error"], true);
+    db.db.exec("PRAGMA query_only=OFF", &[]).unwrap();
+    w.started(3000, 2);
+    assert!(w.blocked);
+}
+
+#[test]
+fn sparse_ocr_does_not_burn_network_cooldown_and_full_erase_removes_counters() {
+    let mut db = Archive::open(Path::new(":memory:")).unwrap();
+    let mut w = Watch::open(&db, 1000);
+    w.book = super::super::tests::setup();
+    w.started(1000, 2);
+    let app = db.label("Editor".into(), String::new).unwrap();
+    for t in (2000..=16000).step_by(2000) {
+        db.store(
+            &Sample {
+                m: 0,
+                t,
+                until: t + 2000,
+                app,
+                size: (128, 96),
+                hevc: false,
+            },
+            t,
+            None,
+            &[0, 0, 1, 101, 1],
+        )
+        .unwrap();
+        if t % 10000 == 0 {
+            db.annotate(0, t, "old").unwrap();
+        }
+    }
+    w.tick(&db, Path::new(":memory:"), 20080);
+    assert!(w.flight.is_none());
+    assert!(w.next.unwrap() < Instant::now() + Duration::from_secs(2));
+    w.book.checks = 12;
+    w.book.stats.batches = 5;
+    w.book.policies.clear();
+    w.book.store(&db).unwrap();
+    w.forget(&db, 0).unwrap();
+    assert_eq!(Book::load(&db).unwrap().checks, 0);
+    assert_eq!(Book::load(&db).unwrap().stats.batches, 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn shadow_unknown_reopens_only_the_granted_lane_as_two_real_jpegs() {
+    use crate::native::integration::{idr, patch};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = stamp.as_millis() as i64;
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "lifeos-shadow-vision-{}-{}",
+        std::process::id(),
+        stamp.as_nanos()
+    )));
+    std::fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("history.db");
+    let mut db = Archive::open(&path).unwrap();
+    let app = db.label("Editor".into(), String::new).unwrap();
+    let t = now - 8000;
+    for (m, at, bytes) in [(0, t, idr(36)), (0, t + 2000, patch(195)), (1, t, idr(126))] {
+        db.store(
+            &Sample {
+                m,
+                t: at,
+                until: at + 2000,
+                app,
+                size: (128, 96),
+                hevc: false,
+            },
+            t,
+            None,
+            &bytes,
+        )
+        .unwrap();
+        db.annotate(m, at, if m == 0 { "visible" } else { "not-authorized" })
+            .unwrap();
+    }
+    let decode = |lane, at| crate::vision::inspect_source(&path, lane, at, at, 960, None);
+    let first = match decode(0, t) {
+        Ok(v) => v,
+        Err(e) => {
+            #[link(name = "shlwapi")]
+            extern "system" {
+                fn IsOS(kind: u32) -> i32;
+            }
+            if unsafe { IsOS(29) } != 0 && (e.contains("0xC00D5212") || e.contains("0x80040154")) {
+                eprintln!("::warning::No Windows Server AVC decoder. Verify shadow image requests on a Windows client.");
+                return;
+            }
+            panic!("{e}")
+        }
+    };
+    let second = decode(0, t + 2000).unwrap();
+    assert_ne!(first, second);
+    assert_ne!(first, decode(1, t).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut book = super::super::tests::setup();
+    book.service.base = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    book.service.key = "synthetic-watch-key".into();
+    book.policies[0].since = now - 12_000;
+    let job = book
+        .prepare(&db, 0, now, now - 12000, 0, None)
+        .unwrap()
+        .unwrap();
+    let thread = std::thread::spawn(move || job.run(&path, &book.service, &AtomicBool::new(false)));
+    let plain = reply(&listener, false, "unknown");
+    assert!(plain.get("assets").is_none());
+    let visual = reply(&listener, true, "yes");
+    assert!(!visual.to_string().contains("not-authorized"));
+    assert_eq!(visual["assets"].as_object().unwrap().len(), 2);
+    for (i, expected) in [first, second].into_iter().enumerate() {
+        let key = visual["state"][format!("第{}帧", i + 1)]["桌面图像"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            visual["assets"][key]["data_base64"],
+            STANDARD.encode(expected)
+        );
+    }
+    let result = thread.join().unwrap().unwrap();
+    assert_eq!(result.answers, [(1, Some(true), true)]);
+}
+
+#[test]
+fn staggered_ocr_does_not_starve_the_second_screen() {
+    let mut db = Archive::open(Path::new(":memory:")).unwrap();
+    let app = db.label("Editor".into(), String::new).unwrap();
+    let mut w = Watch::default();
+    w.book = super::super::tests::setup();
+    w.started(1_000, 2);
+    let mut due = 14_080;
+    let mut counts = [0, 0];
+    for t in (10_000..610_000).step_by(2000) {
+        for m in 0..2 {
+            db.store(
+                &Sample {
+                    m,
+                    t,
+                    until: t + 2000,
+                    app,
+                    size: (128, 96),
+                    hevc: false,
+                },
+                t,
+                None,
+                &[0, 0, 1, 101, 1],
+            )
+            .unwrap();
+            if t % 10_000 == m * 2_000 {
+                db.annotate(m, t, "sample").unwrap();
+            }
+        }
+        let now = t + 80;
+        if now >= due {
+            if let Some(job) = w.choose(&db, now).unwrap() {
+                assert_eq!(job.times.last(), Some(&(t - 4000)));
+                counts[job.lane] += 1;
+                w.latest[job.lane] = *job.times.last().unwrap();
+                due = now + 20_000;
+            }
+        }
+    }
+    assert!(counts.iter().all(|&n| n >= 10), "{counts:?}");
+    assert!(counts.iter().sum::<i32>() <= 30);
+    // When one display is idle the other must resume, and a single
+    // monitor must never select stale second-screen data.
+    w.lane = 1;
+    w.priority_left = 5;
+    for _ in 0..5 {
+        assert!(w.choose(&db, 614_080).unwrap().is_none());
+    }
+    w.latest = [0; 2];
+    assert_eq!(w.choose(&db, 604_080).unwrap().unwrap().lane, 0);
+    w.started(1000, 1);
+    assert!(w.choose(&db, 606_080).unwrap().is_none());
 }

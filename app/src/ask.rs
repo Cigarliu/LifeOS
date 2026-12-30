@@ -350,7 +350,7 @@ impl Search {
                     return Err("来源已变化，请重新检索".into());
                 }
             }
-            refs.push(foreground::public(r.clone()))
+            refs.push(r.clone())
         }
         db.end_snapshot()?;
         if let Some(index) = reveal.and_then(|i| sources.iter().position(|&id| id == i)) {
@@ -359,7 +359,7 @@ impl Search {
         } else {
             out["keyword"] = refs[0]["keyword"].clone();
         }
-        out["refs"] = json!(refs);
+        foreground::links(&mut out, "refs", refs)?;
         // Source ordinals are positions in the verified refs array, never raw model IDs.
         out["anchors"] = json!(anchors);
         Ok(out)
@@ -1237,7 +1237,7 @@ fn finish_answer(
         ));
     }
     out["image"] = json!(at.is_some());
-    out["views"] = eyes.receipts()?;
+    foreground::links(&mut out, "views", eyes.receipts()?)?;
     out["contextUsed"] = json!(answer.used);
     out["contextMax"] = json!(context);
     out["contextReported"] = json!(answer.reported);
@@ -1359,7 +1359,7 @@ pub fn launch(
                 for item in unsent {
                     post(json!({"type":"askRejected","q":item["q"],"inputId":item["inputId"],"id":id}));
                 }
-                if let Some(obj)=out.as_object_mut(){obj.remove("activityGuards");}
+                session::strip_guards(&mut out);
                 session::project(&v,&mut out);
                 send(out)
             })

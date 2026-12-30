@@ -54,6 +54,7 @@ fn only_unresolved_permitted_rules_receive_images() {
             &probe,
             &[Some("a".into()), Some("b".into())],
             &AtomicBool::new(false),
+            || 5000,
             |ts| {
                 assert_eq!(ts, [1100, 3100]);
                 Ok(vec!["frame1".into(), "frame2".into()])
@@ -81,12 +82,12 @@ fn cancellation_missing_pixels_and_dedup_fail_quietly() {
     let text = [Some("a".into()), Some("b".into())];
     let cancel = AtomicBool::new(true);
     assert!(job()
-        .evaluate(&probe, &text, &cancel, |_| panic!())
+        .evaluate(&probe, &text, &cancel, || 5000, |_| panic!())
         .is_err());
     assert!(probe.calls.lock().unwrap().is_empty());
     cancel.store(false, Ordering::Release);
     let a = job()
-        .evaluate(&probe, &text, &cancel, |_| Err("missing".into()))
+        .evaluate(&probe, &text, &cancel, || 5000, |_| Err("missing".into()))
         .unwrap();
     assert!(a.image_failed && a.answers[1].1.is_none());
     let mut j = job();
@@ -95,9 +96,35 @@ fn cancellation_missing_pixels_and_dedup_fail_quietly() {
     }
     j.previous = Some(a.digest);
     assert!(j
-        .evaluate(&probe, &text, &cancel, |_| panic!())
+        .evaluate(&probe, &text, &cancel, || 5000, |_| panic!())
         .unwrap()
         .answers
         .is_empty());
+    assert_eq!(probe.calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn lease_is_checked_again_before_read_and_after_image_decode() {
+    let probe = Probe::default();
+    let text = [Some("a".into()), Some("b".into())];
+    let stop = AtomicBool::new(false);
+    let expires = 1000 + LEASE;
+    let now = std::cell::Cell::new(expires - 1);
+    assert!(job()
+        .evaluate(
+            &probe,
+            &text,
+            &stop,
+            || now.get(),
+            |_| {
+                now.set(expires);
+                Ok(vec!["one".into(), "two".into()])
+            }
+        )
+        .is_err());
+    assert_eq!(probe.calls.lock().unwrap().len(), 1);
+    assert!(job()
+        .evaluate(&probe, &text, &stop, || expires, |_| panic!())
+        .is_err());
     assert_eq!(probe.calls.lock().unwrap().len(), 1);
 }

@@ -10,7 +10,7 @@ pub(super) fn draft() -> Draft {
         cooldown_minutes: 2,
     }
 }
-fn setup() -> Book {
+pub(super) fn setup() -> Book {
     let mut b = Book::default();
     b.propose(draft()).unwrap();
     b.edit(&json!({"action":"save","base":"http://127.0.0.1:8000/v1/systemone","model":"local","allowText":true,"allowImages":true}),100).unwrap();

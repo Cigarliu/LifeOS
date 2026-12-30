@@ -75,7 +75,7 @@ impl Model {
         self.composition.clear();
         self.selecting = false;
         self.pendingHigh = 0;
-        self.caret = 0;
+        self.caret = utf16_len(&self.ask.chatDraft);
         self.watch.images = false;
         self.watch.scroll = 0;
         self.watch.limit = 0;

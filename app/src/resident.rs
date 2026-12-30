@@ -544,6 +544,7 @@ pub fn run() -> i32 {
     let worker = std::thread::spawn(move || open_worker(root.join("history.db"), rx));
     let result = unsafe { shell("", message, Some(report_consent), Some(folder_selected)) };
     INTERRUPT.store(true, Ordering::Release);
+    crate::watch::revoke();
     lab::wake();
     SEARCH.fetch_add(1, Ordering::AcqRel);
     ask_epoch().fetch_add(1, Ordering::AcqRel);

@@ -49,10 +49,13 @@ impl Book {
         if frame.start <= last || db.interrupted(frame.start, now)? {
             return Ok(None);
         }
-        let Some(app) = db
-            .ask_app(frame.app)
-            .filter(|n| !n.is_empty() && n.chars().count() <= 80 && !n.contains(['/', '\\', ':']))
-        else {
+        let Some(app) = db.ask_app(frame.app).filter(|n| {
+            !n.is_empty()
+                && *n != crate::archive::UNIDENTIFIED_APP
+                && !n.chars().any(unsafe_label)
+                && n.chars().count() <= 80
+                && !n.contains(['/', '\\', ':'])
+        }) else {
             return Ok(None);
         };
         let rules: Vec<_> = self
@@ -122,6 +125,12 @@ impl Book {
     }
 }
 
+fn clock() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
 fn granted(cancel: &AtomicBool) -> Res<()> {
     if cancel.load(Ordering::Acquire) || crate::privacy::check().is_err() {
         Err("已取消后台判断".into())
@@ -149,7 +158,7 @@ impl Job {
         db.end_snapshot()?;
         drop(db);
         let app = self.app.clone();
-        self.evaluate(&service.provider()?, &texts, cancel, |times| {
+        self.evaluate(&service.provider()?, &texts, cancel, clock, |times| {
             let mut images = Vec::new();
             for &t in times {
                 granted(cancel)?;
@@ -163,8 +172,17 @@ impl Job {
         provider: &dyn DecisionProvider,
         texts: &[Option<String>],
         cancel: &AtomicBool,
+        now: impl Fn() -> i64,
         visuals: impl FnOnce(&[i64]) -> Res<Vec<String>>,
     ) -> Res<Review> {
+        let check = || -> Res<()> {
+            granted(cancel)?;
+            let t = now();
+            if self.rules.is_empty() || !self.rules.iter().all(|r| r.active(t)) {
+                return Err("本次观察授权已到期".into());
+            }
+            Ok(())
+        };
         let at = *self.times.last().ok_or("缺少新画面")?;
         if texts.len() != self.times.len() || texts.len() > 2 {
             return Err("观察数量无效".into());
@@ -178,6 +196,9 @@ impl Job {
         h.update(self.app.as_bytes());
         for r in &self.rules {
             h.update(r.id.to_le_bytes());
+        }
+        for &t in &self.times {
+            h.update(at.saturating_sub(t).to_le_bytes());
         }
         h.update(serde_json::to_vec(texts).map_err(|_| "观察无效")?);
         let digest: [u8; 32] = h.finalize().into();
@@ -198,7 +219,7 @@ impl Job {
             .map(|(text, t)| json!({"距末帧毫秒":at-t,"文字摘录":text}))
             .collect();
         let evidence = json!({"本机前台进程":review.app,"时间顺序从早到晚":records}).to_string();
-        granted(cancel)?;
+        check()?;
         let results = provider.decide(&questions, &evidence, &[], cancel)?;
         if results.len() != self.rules.len() {
             return Err("回答数量不符".into());
@@ -211,10 +232,10 @@ impl Job {
             review.answers.push((r.id, v, false));
         }
         if !pending.is_empty() {
-            granted(cancel)?;
+            check()?;
             let subset: Vec<_> = pending.iter().map(|&i| questions[i].clone()).collect();
             let resolved = visuals(&self.times).and_then(|images| {
-                granted(cancel)?;
+                check()?;
                 if images.len() != texts.len() {
                     return Err("缺少已授权画面".into());
                 }
@@ -230,7 +251,7 @@ impl Job {
                 _ => review.image_failed = true,
             }
         }
-        granted(cancel)?;
+        check()?;
         Ok(review)
     }
 }

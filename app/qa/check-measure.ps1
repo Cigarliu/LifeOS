@@ -95,7 +95,7 @@ try {
     $options.WorkingDirectory = $fixture
     $options.UseShellExecute = $false
     $options.Environment['LOCALAPPDATA'] = $fixture
-    function Invoke-LifeOSTest([string]$argument, [int]$timeoutMs = 206000) {
+    function Invoke-LifeOSTest([string]$argument, [int]$timeoutMs = 206000, [int]$expectedCode = 0) {
         $options.ArgumentList.Clear()
         $options.ArgumentList.Add($argument)
         $process = [System.Diagnostics.Process]::Start($options)
@@ -105,7 +105,7 @@ try {
                 [void]$process.WaitForExit(10000)
                 throw "Timed out $argument"
             }
-            if ($process.ExitCode -ne 0) {throw "$argument exited with code $($process.ExitCode)"}
+            if ($process.ExitCode -ne $expectedCode) {throw "$argument exited with code $($process.ExitCode)"}
         } finally { $process.Dispose() }
     }
     Invoke-LifeOSTest '--background-test'
@@ -126,6 +126,14 @@ try {
     if (Test-Path -LiteralPath $activityPath) {throw 'Unexpected stale activity report'}
     $inventory = @(Get-ChildItem -LiteralPath $fixture -Force -Recurse | Select-Object -ExpandProperty FullName)
     Invoke-LifeOSTest '--activity-check' 30000
+    $watchPath = Join-Path (Split-Path -LiteralPath $binary) 'LifeOS-090-Watch.html'
+    if (Test-Path -LiteralPath $watchPath) {throw 'Unexpected old watch report'}
+    Invoke-LifeOSTest '--watch-check' 30000 5
+    $watch = [IO.File]::ReadAllText($watchPath, [Text.UTF8Encoding]::new($false,$true))
+    if (!$watch.Contains('LifeOS 0.9.0') -or !$watch.Contains('问题判断数</td><th>0</th>') -or
+        $watch -match 'SecretFixture|history\.db|\d{13}|[a-z]:[\\/]|data:|https?://|<(img|video|canvas|script|iframe)\b' -or
+        $watch.Contains($fixture) -or $watch.Contains($root)) {throw 'Unsafe watch aggregate'}
+    Move-Item -LiteralPath $watchPath -Destination (Join-Path $root 'target/ci-watch.html')
     $after = @(Get-ChildItem -LiteralPath $fixture -Force -Recurse | Select-Object -ExpandProperty FullName)
     if (Compare-Object -ReferenceObject $inventory -DifferenceObject $after) {
         throw 'Activity check changed the synthetic profile file list'

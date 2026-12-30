@@ -221,7 +221,11 @@ fn visual_permission_changes_preserve_authorized_dialogue_on_the_wire() {
         assert_eq!(calls.len(), 10);
         for payload in calls.iter().chain([&first, &second]) {
             let wire = payload.to_string();
-            assert!(!wire.contains("appKey") && !wire.contains("attachmentKey"));
+            assert!(
+                !wire.contains("appKey")
+                    && !wire.contains("attachmentKey")
+                    && !wire.contains("sourceGuards")
+            );
         }
         assert_eq!(
             calls[0]["tools"].to_string().contains("inspect_frames"),

@@ -148,6 +148,9 @@ fn turn(v: &Value, out: &Value) -> Res<Value> {
     }
     if row["image"] == true && v["attachmentStart"].is_i64() {
         row["attachmentStart"] = v["attachmentStart"].clone();
+        if let Some(key) = v.get("attachmentKey") {
+            row["attachmentKey"] = key.clone();
+        }
     }
     if v["tools"] == true && v["oldCursor"].is_object() {
         let c = &v["oldCursor"];
@@ -224,9 +227,12 @@ fn turn(v: &Value, out: &Value) -> Res<Value> {
         .map(|a|json!({"q":s(a,"q").chars().take(1500).collect::<String>(),"mode":s(a,"mode"),"inputId":n(a,"inputId")})).collect());
     for key in ["refs", "views"] {
         let mut links = vec![];
-        for r in items(&out[key]).take(8) {
+        for (i, r) in items(&out[key]).take(8).enumerate() {
             let mut link =
                 json!({"lane":n(r,"lane"),"at":n(r,"at"),"start":n(r,"start"),"app":s(r,"app")});
+            if let Some(keys) = out["sourceGuards"].get(key) {
+                link["appKey"] = keys[i].as_str().ok_or(BAD)?.into();
+            }
             if key == "views" {
                 link["crop"] = json!(r["crop"] == true);
                 link["bounds"] = Value::Array(
@@ -404,7 +410,16 @@ fn check_sources(db: &Db, row: &mut Value, witnesses: &mut Witnesses) -> Res<()>
             _ => Ok(false),
         }
     };
-    if row["image"] == true && !visible(row, "attachmentStart", None)? {
+    // Legacy rows only know the position. A present but invalid identity
+    // must fail closed instead of silently falling back to that old format.
+    let attachment = row.as_object_mut().ok_or(BAD)?.remove("attachmentKey");
+    if row["image"] == true
+        && !visible(
+            row,
+            "attachmentStart",
+            attachment.as_ref().map(|v| v.as_str().unwrap_or_default()),
+        )?
+    {
         row["expired"] = json!(true);
         row["attachmentStart"] = Value::Null;
     }
@@ -456,12 +471,15 @@ fn check_sources(db: &Db, row: &mut Value, witnesses: &mut Witnesses) -> Res<()>
     for key in ["refs", "views"] {
         let mut live = vec![];
         for r in items(&row[key]) {
-            let valid = visible(r, "start", None)?;
+            let app = r.get("appKey").map(|v| v.as_str().unwrap_or_default());
+            let valid = visible(r, "start", app)?;
             if key == "refs" {
                 positions.push(valid.then_some(live.len()));
             }
             if valid {
-                live.push(r.clone())
+                let mut link = r.clone();
+                link.as_object_mut().ok_or(BAD)?.remove("appKey");
+                live.push(link)
             }
         }
         if live.len() != items(&row[key]).count() {

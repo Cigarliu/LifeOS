@@ -17,7 +17,6 @@ if exist ".\LifeOS-090-Watch.html" goto blocked
 start "" /wait ".\LifeOS-QA.exe" --watch-check
 set "result=%ERRORLEVEL%"
 if "%result%"=="0" goto report
-if "%result%"=="3" goto report
 if "%result%"=="5" goto report
 if "%result%"=="2" echo Cannot open the active history read-only. Check your recording folder.
 if "%result%"=="9" echo Cannot save the report. Use a writable folder.
@@ -27,7 +26,6 @@ goto done
 
 :report
 if not exist ".\LifeOS-090-Watch.html" goto missingReport
-if "%result%"=="3" echo The scan reached its limit. Results are partial.
 if "%result%"=="5" echo No successful evaluations have been recorded.
 echo Saved LifeOS-090-Watch.html
 start "" ".\LifeOS-090-Watch.html"
@@ -46,7 +44,7 @@ pause
 goto done
 
 :missingReport
-echo The expected activity report was not found.
+echo The expected watch report was not found.
 set "result=9"
 pause
 goto done

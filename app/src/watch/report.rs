@@ -34,6 +34,10 @@ fn html(book: &Book) -> String {
             format!("{on} / {}", book.policies.len()),
         ),
         ("有效文字批次", u.batches.to_string()),
+        (
+            "屏幕 1 / 屏幕 2 有效批次",
+            format!("{} / {}", u.per_display[0], u.per_display[1]),
+        ),
         ("补图判断成功的批次", u.visual.to_string()),
         ("问题判断数", book.checks.to_string()),
         ("证据不足", book.unknown.to_string()),

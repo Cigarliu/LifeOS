@@ -32,6 +32,8 @@ pub(crate) struct Watch {
     latest: [i64; 2],
     digests: [Option<[u8; 32]>; 2],
     lane: usize,
+    dual: bool,
+    priority_left: u8,
 }
 impl Drop for Watch {
     fn drop(&mut self) {
@@ -72,7 +74,10 @@ impl Watch {
         self.floor = 0;
         self.digests = [None; 2];
     }
-    pub(crate) fn started(&mut self, now: i64) {
+    pub(crate) fn started(&mut self, now: i64, displays: usize) {
+        self.dual = displays == 2;
+        self.lane = 0;
+        self.priority_left = 0;
         self.floor = now;
         self.latest = [0; 2];
     }
@@ -80,7 +85,14 @@ impl Watch {
         if self.blocked {
             return Err("关注数据不可读，未进行操作".into());
         }
-        book.store(db)?;
+        if book.store(db).is_err() {
+            self.blocked = true;
+            self.interrupt();
+            self.status =
+                "设置未写入，已停止本次运行的后台验证。重启前请检查存储，原有授权仍在磁盘上。"
+                    .into();
+            return Err(self.status.clone());
+        }
         self.book = book;
         Ok(())
     }
@@ -95,7 +107,7 @@ impl Watch {
         if self.blocked {
             return Err("关注数据损坏，无法清理关联记录".into());
         }
-        if self.book.policies.is_empty() && self.book.hits.is_empty() {
+        if from > 0 && self.book.policies.is_empty() && self.book.hits.is_empty() {
             return Ok(());
         }
         let mut book = self.book.clone();
@@ -140,9 +152,14 @@ impl Watch {
             Ok("")
         } else {
             book.edit(v, now).and_then(|note| {
+                let active_before = self.book.can_run(now);
                 self.save(db, book.clone())?;
-                self.status.clear();
-                self.next = None;
+                if v["action"] != "feedback" {
+                    self.status.clear();
+                }
+                if !active_before && self.book.can_run(now) {
+                    self.next = None;
+                }
                 Ok(note)
             })
         };
@@ -173,6 +190,7 @@ impl Watch {
                 let mut book = self.book.clone();
                 let u = &mut book.stats;
                 u.batches = u.batches.saturating_add(1);
+                u.per_display[review.lane] = u.per_display[review.lane].saturating_add(1);
                 u.saved_ms.insert(0, elapsed_ms);
                 u.saved_ms.truncate(128);
                 if review.answers.iter().any(|(_, _, image)| *image) {
@@ -182,7 +200,7 @@ impl Watch {
                     u.failures = u.failures.saturating_add(1)
                 }
                 book.apply(review, now);
-                if self.save(db, book).is_err() {
+                if db.try_idle(|db| self.save(db, book)).is_err() {
                     self.status = "无法保存验证结果，后台已停用".into();
                     self.blocked = true;
                 } else if failed {
@@ -195,7 +213,7 @@ impl Watch {
             _ => {
                 self.next = Some(Instant::now() + Duration::from_secs(120));
                 self.book.stats.failures = self.book.stats.failures.saturating_add(1);
-                if self.book.store(db).is_err() {
+                if db.try_idle(|db| self.book.store(db)).is_err() {
                     self.blocked = true;
                 }
                 self.status = "判断服务或证据不可用，已退避 2 分钟".into();
@@ -233,7 +251,7 @@ impl Watch {
                     .iter()
                     .filter(|p| p.state == Status::Enabled)
                     .count())
-            && self.book.store(db).is_err()
+            && db.try_idle(|db| self.book.store(db)).is_err()
         {
             self.status = "关注数据无法更新，后台已停用".into();
             self.blocked = true;
@@ -242,50 +260,72 @@ impl Watch {
         if !self.book.can_run(now) {
             return;
         }
-        for _ in 0..2 {
-            let lane = self.lane;
-            self.lane = 1 - lane;
-            let job = match self.book.prepare(
+        let job = match db.try_idle(|db| self.choose(db, now)) {
+            Ok(Some(j)) => j,
+            Ok(None) => {
+                // Missing OCR is a local miss. Never spend the request budget on it.
+                self.next = Some(Instant::now() + Duration::from_millis(1500));
+                return;
+            }
+            Err(_) => {
+                self.status = "无法读取观察记录".into();
+                return;
+            }
+        };
+        let service = self.book.service.clone();
+        let path = path.to_owned();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = stop.clone();
+        *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&stop);
+        #[cfg(windows)]
+        if crate::cancelled() {
+            stop.store(true, Ordering::Release);
+            return;
+        }
+        let handle = std::thread::Builder::new()
+            .name("lifeos-shadow".into())
+            .spawn(move || {
+                let start = Instant::now();
+                let out = job.run(&path, &service, &cancel);
+                (
+                    out,
+                    start.elapsed().as_millis().min(u32::MAX as u128) as u32,
+                )
+            });
+        match handle {
+            Ok(task) => self.flight = Some(Flight { task, stop }),
+            Err(_) => self.status = "无法启动验证任务".into(),
+        }
+    }
+
+    // With interleaved OCR, the same display can be ready at every 20 s
+    // boundary. Let the other display have a few local maintenance slots
+    // before falling back. Never reuse an old indexed frame across a gap.
+    fn choose(&mut self, db: &Archive, now: i64) -> Res<Option<evaluate::Job>> {
+        let attempts = if self.dual && self.priority_left == 0 {
+            2
+        } else {
+            1
+        };
+        for offset in 0..attempts {
+            let lane = (self.lane + offset) % 2;
+            if let Some(job) = self.book.prepare(
                 db,
                 lane,
                 now,
                 self.floor,
                 self.latest[lane],
                 self.digests[lane],
-            ) {
-                Ok(Some(j)) => j,
-                Ok(None) => continue,
-                Err(_) => {
-                    self.status = "无法读取观察记录".into();
-                    return;
+            )? {
+                if self.dual {
+                    self.lane = 1 - lane;
+                    self.priority_left = 5;
                 }
-            };
-            let service = self.book.service.clone();
-            let path = path.to_owned();
-            let stop = Arc::new(AtomicBool::new(false));
-            let cancel = stop.clone();
-            *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&stop);
-            #[cfg(windows)]
-            if crate::cancelled() {
-                stop.store(true, Ordering::Release);
-                return;
+                return Ok(Some(job));
             }
-            let handle = std::thread::Builder::new()
-                .name("lifeos-shadow".into())
-                .spawn(move || {
-                    let start = Instant::now();
-                    let out = job.run(&path, &service, &cancel);
-                    (
-                        out,
-                        start.elapsed().as_millis().min(u32::MAX as u128) as u32,
-                    )
-                });
-            match handle {
-                Ok(task) => self.flight = Some(Flight { task, stop }),
-                Err(_) => self.status = "无法启动验证任务".into(),
-            }
-            return;
         }
+        self.priority_left = self.priority_left.saturating_sub(1);
+        Ok(None)
     }
 }
 
