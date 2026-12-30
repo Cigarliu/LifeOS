@@ -658,19 +658,20 @@ impl Model {
         }
         if let Some(i) = self.gaps.partition_point(|g| g.a <= t).checked_sub(1) {
             let g = self.gaps[i];
-            const CAUSES: [&str; 10] = [
+            const CAUSES: [&str; 11] = [
                 "",
                 "当时正在查看回溯",
                 "当时已暂停记录",
-                "当时已锁屏或断开会话",
+                "当时已锁屏、休眠或断开会话",
                 "当时采集中断，正在重连",
                 "当时 LifeOS 已退出",
                 "当时正在进行采集对比",
                 "当时在等待采集就绪",
                 "隐私保护 · 已排除应用正在运行",
                 "此时段记录不完整",
+                "当时显示器配置发生变化",
             ];
-            if (g.b == 0 || t < g.b) && (1..10).contains(&g.reason) {
+            if (g.b == 0 || t < g.b) && (1..CAUSES.len() as i32).contains(&g.reason) {
                 return CAUSES[g.reason as usize].into();
             }
         }

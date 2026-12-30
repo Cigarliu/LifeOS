@@ -128,10 +128,11 @@ unsafe fn read_pixels(raw: *mut c_void, out: *mut u8, w: i32, h: i32, rgb: bool)
         .ok()?;
     let staging = staging?;
     context.CopyResource(&staging, texture);
-    let mut pixels = D3D11_MAPPED_SUBRESOURCE::default();
-    context
-        .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut pixels))
-        .ok()?;
+    // OCR can retry on the next sample. Do not hold the recording loop
+    // indefinitely while the GPU is busy or a device is being removed.
+    let pixels =
+        crate::encode::read_map_timeout(&context, &staging, std::time::Duration::from_millis(200))
+            .ok()?;
     let row = w as usize * 4;
     let pitch = pixels.RowPitch as usize;
     let valid = !pixels.pData.is_null() && pitch >= row;

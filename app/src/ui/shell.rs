@@ -832,7 +832,10 @@ impl Ui {
             WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => self.disconnected = false,
             _ => return,
         }
-        let next = self.sessionLocked || self.disconnected;
+        self.syncSession()
+    }
+    fn syncSession(&mut self) {
+        let next = self.sessionLocked || self.disconnected || self.suspended;
         if self.locked == next {
             return;
         }
@@ -1017,6 +1020,9 @@ impl Ui {
             }
             SHOW => self.launch(),
             WM_DISPLAYCHANGE => {
+                if !self.isolated {
+                    self.notify(r#"{"cmd":"displayChanged"}"#);
+                }
                 self.discardWarm();
                 if self.open && (self.testDir.is_empty() || self.testDir == "measure") {
                     self.dismiss(0, false)
@@ -1027,9 +1033,12 @@ impl Ui {
                 return DefWindowProcW(w, msg, a, b);
             }
             WM_POWERBROADCAST => {
-                if a.0 as u32 == PBT_APMSUSPEND {
-                    self.dismiss(0, false)
+                match a.0 as u32 {
+                    PBT_APMSUSPEND => self.suspended = true,
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => self.suspended = false,
+                    _ => return LRESULT(1),
                 }
+                self.syncSession();
                 return LRESULT(1);
             }
             WM_ENDSESSION => {

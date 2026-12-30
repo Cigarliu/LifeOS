@@ -12,9 +12,14 @@ use qppocr_core::{
     executor::Session as Cpu,
     onnx::Graph,
     pipeline::{Dictionary, Engine, PipelineConfig},
-    tensor::Tensor,
+    tensor::{DType, Tensor},
 };
-use std::{collections::HashMap, sync::Arc};
+use qppocr_kernels::buf::F32Buf;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+};
 
 // Idle bytes are free tensor blocks only, not a process memory limit.
 // Return detector scratch before yielding between individual text lines.
@@ -25,7 +30,9 @@ impl Drop for ReleaseScratch {
         qppocr_kernels::buf::trim_free(IDLE_BYTES);
     }
 }
-struct PacedCpu;
+struct PacedCpu {
+    classes: usize,
+}
 struct Stages(Vec<Cpu>);
 
 // Keep the stem and the feature-pyramid branches intact. Exposing
@@ -46,6 +53,13 @@ impl DeviceContext for PacedCpu {
         weights: HashMap<String, Tensor>,
         options: &SessionOptions,
     ) -> Result<Arc<dyn DeviceSession>> {
+        if options.model == ModelRole::Rec {
+            return Ok(Arc::new(Recognition {
+                model: Cpu::from_parts(graph, weights),
+                classes: self.classes,
+                lines: Mutex::default(),
+            }));
+        }
         let stages = if options.model == ModelRole::Det
             && DETECTOR_ENDS.last() == Some(&graph.nodes.len())
         {
@@ -55,6 +69,196 @@ impl DeviceContext for PacedCpu {
         };
         Ok(Arc::new(Stages(stages)))
     }
+}
+
+// Hash the actual packed recognition input, including every channel and
+// the padding. Its length uniquely determines width for this single-line
+// shape. Never reuse a box, a source crop, or an approximate pixel match.
+fn line_key(inputs: &[(String, Tensor)]) -> Option<[u8; 32]> {
+    let [(_, input)] = inputs else { return None };
+    let [1, 3, 48, w] = *input.shape.as_slice() else {
+        return None;
+    };
+    if input.dtype != DType::F32 || w <= 0 || w.checked_mul(144)? != input.f32.len() as i64 {
+        return None;
+    }
+    let mut sha = Sha256::new();
+    // 3 * 48 floats per column, always a multiple of a SHA-256 block.
+    for block in input.f32.as_chunks::<16>().0 {
+        sha.update(block.map(f32::to_le_bytes).as_flattened());
+    }
+    Some(sha.finalize().into())
+}
+
+// The engine accepts a compact (score, index bits) per time step. Match
+// its normal CTC reduction, including its first-wins tie rule and the
+// dictionary size check that otherwise runs on the full score matrix.
+fn ctc_pairs(scores: &Tensor, classes: usize) -> Result<Tensor> {
+    let bad = || Error::Graph("识别输出与内置字典不符".into());
+    let [batch, steps, count] = *scores.shape.as_slice() else {
+        return Err(bad());
+    };
+    if scores.dtype != DType::F32
+        || count <= 0
+        || count as usize != classes
+        || batch <= 0
+        || steps <= 0
+        || batch.checked_mul(steps).and_then(|n| n.checked_mul(count))
+            != Some(scores.f32.len() as i64)
+    {
+        return Err(bad());
+    }
+    let mut pairs = F32Buf::with_zeroed(scores.f32.len() / classes * 2);
+    for (row, pair) in scores
+        .f32
+        .chunks_exact(classes)
+        .zip(pairs.chunks_exact_mut(2))
+    {
+        let (mut best, mut value) = (0, row[0]);
+        for (i, &v) in row.iter().enumerate().skip(1) {
+            if v > value {
+                best = i;
+                value = v;
+            }
+        }
+        pair.copy_from_slice(&[value, f32::from_bits(best as u32)]);
+    }
+    Ok(Tensor {
+        shape: vec![batch, steps, 2],
+        f32: pairs,
+        ..Default::default()
+    })
+}
+
+// Session-local only. A generation reset or model idle release drops
+// every entry. At most 128 * 2 KiB of CTC payload, no retained pixels.
+#[derive(Default)]
+struct LineCache(VecDeque<([u8; 32], Tensor)>);
+impl LineCache {
+    fn get(&self, key: &[u8; 32]) -> Option<Tensor> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    }
+    fn put(&mut self, key: [u8; 32], pairs: &Tensor) {
+        if pairs.f32.len() > 512 {
+            return;
+        }
+        if self.0.len() == 128 {
+            self.0.pop_front();
+        }
+        self.0.push_back((key, pairs.clone()));
+    }
+}
+
+struct Recognition {
+    model: Cpu,
+    classes: usize,
+    lines: Mutex<LineCache>,
+}
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REC_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+impl DeviceSession for Recognition {
+    fn kind(&self) -> DeviceKind {
+        DeviceKind::Cpu
+    }
+    fn prefers_host_parallelism(&self) -> bool {
+        true
+    }
+    fn rec_argmax_pairs(&self) -> bool {
+        true
+    }
+    fn run(&self, inputs: Vec<(String, Tensor)>) -> Result<Vec<Tensor>> {
+        #[cfg(any(windows, test))]
+        if !budget::checkpoint() {
+            return Err(Error::Device("已取消识别".into()));
+        }
+        #[cfg(any(windows, test))]
+        let automatic = budget::automatic();
+        #[cfg(not(any(windows, test)))]
+        let automatic = false;
+        let key = if automatic { line_key(&inputs) } else { None };
+        if let Some(key) = key {
+            if let Some(hit) = self.lines.lock().unwrap().get(&key) {
+                #[cfg(test)]
+                REC_HITS.set(REC_HITS.get() + 1);
+                return Ok(vec![hit]);
+            }
+        }
+        let scores = self.model.run(inputs)?;
+        let scores = scores
+            .first()
+            .ok_or_else(|| Error::Graph("识别输出为空".into()))?;
+        let pairs = ctc_pairs(scores, self.classes)?;
+        if let Some(key) = key {
+            self.lines.lock().unwrap().put(key, &pairs);
+        }
+        Ok(vec![pairs])
+    }
+}
+
+#[test]
+fn line_key_covers_every_channel_and_cache_is_bounded() {
+    let mut inputs = [(
+        String::new(),
+        Tensor {
+            shape: vec![1, 3, 48, 3],
+            f32: F32Buf::with_zeroed(432),
+            ..Default::default()
+        },
+    )];
+    let key = line_key(&inputs).unwrap();
+    for offset in [0, 144, 287, 431] {
+        inputs[0].1.f32[offset] = 1.;
+        assert_ne!(line_key(&inputs), Some(key));
+        inputs[0].1.f32[offset] = 0.;
+    }
+    inputs[0].1.shape[0] = 2;
+    assert!(line_key(&inputs).is_none());
+    let mut cache = LineCache::default();
+    let mut pairs = Tensor {
+        f32: F32Buf::from_vec(&[0.7, f32::from_bits(3)]),
+        ..Default::default()
+    };
+    for n in 0..129 {
+        cache.put([n; 32], &pairs);
+    }
+    assert!(cache.get(&[0; 32]).is_none());
+    assert_eq!(cache.get(&[1; 32]).unwrap().f32[1].to_bits(), 3);
+    pairs.f32.resize_zeroed(514);
+    cache.put([129; 32], &pairs);
+    assert!(cache.get(&[129; 32]).is_none());
+    assert_eq!(cache.0.len(), 128);
+}
+
+#[test]
+fn compact_ctc_keeps_ties_blank_repeat_confidence_and_character_steps() {
+    use qppocr_core::pipeline::rec::{ctc_decode, ctc_decode_pairs};
+    let charset = ["", "中", "A", " "].map(str::to_owned);
+    let logits = Tensor {
+        shape: vec![1, 5, 4],
+        f32: F32Buf::from_vec(&[
+            0., 0.5, 0.5, 0., 0., 1., 0., 0., 1., 0., 0., 0., 0., 0.8, 0.2, 0., 0., 0., 0.1, 0.9,
+        ]),
+        ..Default::default()
+    };
+    assert!(ctc_pairs(&logits, 5).is_err());
+    let output = ctc_pairs(&logits, 4).unwrap();
+    assert_eq!(output.shape, [1, 5, 2]);
+    let (text, score, marks) = ctc_decode(&logits.f32, 5, 4, &charset);
+    let (s, n, positions) = ctc_decode_pairs(&output.f32, 5, &charset);
+    assert_eq!(text, "中中 ");
+    assert_eq!((text, score.to_bits()), (s, n.to_bits()));
+    let offsets = |list: Vec<qppocr_core::pipeline::rec::DecodeMark>| {
+        list.into_iter()
+            .map(|m| (m.step, m.off))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(offsets(marks), offsets(positions));
 }
 
 // The embedded Small detector has 140 topologically ordered, already
@@ -151,7 +355,9 @@ impl Session {
             ..Default::default()
         };
         Engine::open_bytes_with(
-            &PacedCpu,
+            &PacedCpu {
+                classes: dict.lines().count() + 2, // blank + dictionary + space
+            },
             &det,
             &rec,
             None,

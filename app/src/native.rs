@@ -65,12 +65,24 @@ extern "C" {
     fn app_label(screen: i32, label: *mut u8, file: *mut u16);
     fn app_icon(file: *const u16, out: *mut u8) -> i32;
 }
-pub fn app(db: &mut Archive, m: usize) -> Res<i64> {
+// Keep foreground metadata inside the same permission window as the pixels.
+// No labels are persisted before both displays have passed the final check.
+pub struct AppSnapshot {
+    name: String,
+    path: [u16; 1024],
+}
+pub fn foreground(m: usize) -> AppSnapshot {
     let mut name = [0; 512];
     let mut path = [0; 1024];
     unsafe { app_label(m as _, name.as_mut_ptr(), path.as_mut_ptr()) }
     let n = String::from_utf8_lossy(name.split(|b| *b == 0).next().unwrap()).to_string();
-    db.label(if n.is_empty() { "桌面".into() } else { n }, || {
+    AppSnapshot {
+        name: if n.is_empty() { "桌面".into() } else { n },
+        path,
+    }
+}
+pub fn save_app(db: &mut Archive, AppSnapshot { name, path }: AppSnapshot) -> Res<i64> {
+    db.label(name, || {
         let mut pix = [0; 4096];
         if unsafe { app_icon(path.as_ptr(), pix.as_mut_ptr()) } == 1 {
             encode_icon(&pix)
@@ -335,6 +347,9 @@ impl Drop for Packet<'_> {
     }
 }
 impl Codec {
+    pub fn limit_idle_drain(&mut self) {
+        unsafe { lifeos_win::encode::limit_idle_drain(self.enc.0) }
+    }
     pub fn quality(&mut self, q: u32) -> i32 {
         extern "C" {
             fn enc_quality(h: P, q: u32) -> i32;

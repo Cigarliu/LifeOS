@@ -24,14 +24,19 @@ use windows::{
         RectInt32, SizeInt32,
     },
     Win32::{
-        Foundation::{CloseHandle, HANDLE, LPARAM, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{
+            CloseHandle, E_BOUNDS, E_CHANGED_STATE, E_FAIL, E_INVALIDARG, E_NOTIMPL, HANDLE,
+            LPARAM, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
         Graphics::{
             Direct3D11::{
                 ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
                 D3D11_TEXTURE2D_DESC,
             },
             Dwm::DwmFlush,
-            Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice, IDXGIDevice2},
+            Dxgi::{
+                Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice, IDXGIDevice2, DXGI_ERROR_MORE_DATA,
+            },
             Gdi::{
                 EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, IntersectRect,
                 DEVMODEW, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
@@ -91,6 +96,17 @@ pub(super) fn require(valid: bool, reason: &'static str) -> Result<()> {
     } else {
         Err(reason.into())
     }
+}
+
+// Only optional update metadata can fall back to the complete surface.
+// Access, session and device errors must reach the recorder for teardown.
+pub(super) fn metadata_missing(error: &Error) -> bool {
+    let code = error.code();
+    code.is_ok()
+        || matches!(
+            code,
+            E_BOUNDS | E_CHANGED_STATE | E_FAIL | E_INVALIDARG | E_NOTIMPL | DXGI_ERROR_MORE_DATA
+        )
 }
 
 // All exported operations which report failures share one bounded error format.
@@ -168,7 +184,9 @@ impl Monitor {
         self.info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0
     }
     fn same_device(&self, other: &Self) -> bool {
-        wide_string(&self.info.szDevice).eq_ignore_ascii_case(&wide_string(&other.info.szDevice))
+        self.info.szDevice == other.info.szDevice
+            || wide_string(&self.info.szDevice)
+                .eq_ignore_ascii_case(&wide_string(&other.info.szDevice))
     }
 }
 
@@ -332,6 +350,7 @@ struct Damage {
     size: SizeInt32,
     columns: i32,
     mask: Vec<u8>,
+    whole: bool,
     frames: i32,
     rectangles: i32,
     full: i32,
@@ -345,6 +364,7 @@ impl Damage {
             size,
             columns,
             mask: vec![0; (columns * ((size.Height + TILE - 1) / TILE)) as usize],
+            whole: false,
             frames: 0,
             rectangles: 0,
             full: 0,
@@ -366,6 +386,10 @@ impl Damage {
         stats.rects += 1;
         if r.Width == self.size.Width && r.Height == self.size.Height {
             self.full += 1;
+            self.whole = true;
+        }
+        if self.whole {
+            return true;
         }
         let left = r.X / TILE;
         let right = (r.X + r.Width - 1) / TILE;
@@ -376,26 +400,55 @@ impl Damage {
         true
     }
 
+    // A ReportOnly surface is complete. Read metadata in bounded batches
+    // and never trust a partial union when one of the batches is missing.
+    fn report(
+        &mut self,
+        count: u32,
+        stats: &mut Metrics,
+        mut read: impl FnMut(u32, &mut [RectInt32]) -> WinResult<u32>,
+    ) -> WinResult<bool> {
+        if !(1..=4096).contains(&count) {
+            return Ok(false);
+        }
+        let mut batch = [RectInt32::default(); 64];
+        let mut start = 0;
+        while start < count {
+            let len = (count - start).min(batch.len() as u32);
+            let chunk = &mut batch[..len as usize];
+            if read(start, chunk)? != len || !chunk.iter().all(|&r| self.mark(r, stats)) {
+                return Ok(false);
+            }
+            start += len;
+        }
+        Ok(true)
+    }
+
     fn finish_frame(&mut self, first: bool, uncertain: bool, stats: &mut Metrics) {
         if uncertain {
             self.uncertain += 1;
         }
-        if uncertain || first {
-            self.mask.fill(1);
-        }
+        self.whole |= uncertain || first;
         self.frames += 1;
         stats.frames += 1;
     }
 
     fn consume(&mut self, tiles: &mut [u8], counts: &mut [i32; 5]) {
-        tiles.copy_from_slice(&self.mask);
+        let marked = if self.whole {
+            tiles.fill(1);
+            tiles.len()
+        } else {
+            tiles.copy_from_slice(&self.mask);
+            self.mask.iter().filter(|&&bit| bit == 1).count()
+        };
         *counts = [
             self.frames,
             self.rectangles,
             self.full,
             self.uncertain,
-            self.mask.iter().filter(|&&bit| bit == 1).count() as i32,
+            marked as i32,
         ];
+        self.whole = false;
         self.mask.fill(0);
         self.frames = 0;
         self.rectangles = 0;
@@ -577,32 +630,26 @@ impl Stream {
             // The latest image occupies one slot. A long pause outside the
             // wait, a backlog, or a timestamp regression invalidates the union.
             let first = self.latest.is_none();
-            let mut uncertain = !first
+            let uncertain = !first
                 && ((n == 0 && pause > self.max_pause) || n >= SLOTS - 2 || time <= self.last_time);
             self.last_time = time;
             step("Direct3D11CaptureFrame.DirtyRegions");
-            match frame.DirtyRegions() {
-                Err(error) if error.code().is_ok() => uncertain = true,
-                result => {
-                    let regions = result?;
-                    let count = regions.Size()?;
-                    if !(1..=4096).contains(&count) {
-                        uncertain = true;
-                    } else {
-                        for index in 0..count {
-                            if !self.damage.mark(regions.GetAt(index)?, stats) {
-                                uncertain = true;
-                            }
-                        }
-                    }
-                }
-            }
-            self.damage.finish_frame(first, uncertain, stats);
+            let report = frame.DirtyRegions().and_then(|regions| {
+                self.damage.report(regions.Size()?, stats, |start, batch| {
+                    regions.GetMany(start, batch)
+                })
+            });
+            let complete = match report {
+                Err(error) if metadata_missing(&error) => false,
+                result => result?,
+            };
+            stats.missing += u64::from(!complete);
+            self.damage
+                .finish_frame(first, uncertain || !complete, stats);
             step("Direct3D11CaptureFrame.Close");
-            if let Some(latest) = &self.latest {
+            if let Some(latest) = self.latest.replace(frame) {
                 latest.Close()?;
             }
-            self.latest = Some(frame);
         }
         Ok(())
     }
@@ -642,6 +689,8 @@ impl Stream {
         step("Surface.GetInterface(ID3D11Texture2D)");
         let image: ID3D11Texture2D = access.GetInterface()?;
         step("Snapshot texture validation");
+        let device = ctx.GetDevice()?;
+        require(&image != target, "WGC source aliases destination")?;
         for texture in [&image, target] {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
@@ -651,12 +700,14 @@ impl Stream {
                     && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
                     && desc.MipLevels == 1
                     && desc.ArraySize == 1
-                    && desc.SampleDesc.Count == 1,
+                    && desc.SampleDesc.Count == 1
+                    && texture.GetDevice()? == device,
                 "Incompatible BGRA texture",
             )?;
         }
         step("D3D11.CopyResource");
         ctx.CopyResource(target, &image);
+        device.GetDeviceRemovedReason()?;
         stats.copies += 1;
         self.damage.consume(tiles, counts);
         Ok(1)
@@ -800,8 +851,10 @@ impl Desktop {
         if force || self.last_check.elapsed() > Duration::from_millis(250) {
             active_desktop()?;
             self.topology.verify()?;
-            step("D3D11.GetDeviceRemovedReason");
-            unsafe { self.device.GetDeviceRemovedReason()? };
+            if !self.streams.is_empty() {
+                step("D3D11.GetDeviceRemovedReason");
+                unsafe { self.device.GetDeviceRemovedReason()? };
+            }
             self.last_check = Instant::now();
         }
         Ok(())
@@ -1101,6 +1154,108 @@ pub unsafe extern "C" fn check_session_policy() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_regions_force_full_copy_but_device_and_access_errors_propagate() {
+        use windows::Win32::{
+            Foundation::{E_ACCESSDENIED, RO_E_CLOSED},
+            Graphics::Dxgi::{DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED},
+        };
+        for code in [
+            E_ACCESSDENIED,
+            RO_E_CLOSED,
+            DXGI_ERROR_ACCESS_LOST,
+            DXGI_ERROR_DEVICE_REMOVED,
+        ] {
+            assert!(!metadata_missing(&Error::from(code)));
+        }
+        for code in [E_BOUNDS, E_CHANGED_STATE, E_NOTIMPL, DXGI_ERROR_MORE_DATA] {
+            assert!(metadata_missing(&Error::from(code)));
+        }
+        let mut damage = Damage::new(SizeInt32 {
+            Width: 96,
+            Height: 32,
+        });
+        let mut stats = Metrics::default();
+        let mut tiles = [0; 3];
+        let mut counts = [0; 5];
+        let pixel = RectInt32 {
+            X: 1,
+            Y: 0,
+            Width: 1,
+            Height: 1,
+        };
+        for count in [0, 4097, 65, 1, 4096] {
+            let mut calls = 0;
+            let complete = damage
+                .report(count, &mut stats, |offset, slice| {
+                    calls += 1;
+                    slice.fill(pixel);
+                    if count == 65 && offset == 64 {
+                        return Ok(0);
+                    }
+                    Ok(slice.len() as u32)
+                })
+                .unwrap();
+            damage.finish_frame(false, !complete, &mut stats);
+            damage.consume(&mut tiles, &mut counts);
+            assert_eq!(counts[0], 1);
+            assert_eq!(complete, matches!(count, 1 | 4096));
+            if complete {
+                assert_eq!(tiles, [1, 0, 0]);
+                assert_eq!(counts[1], count as i32);
+            } else {
+                assert_eq!(tiles, [1; 3]);
+                assert_eq!(counts[3], 1);
+            }
+            assert_eq!(
+                calls,
+                match count {
+                    1 => 1,
+                    65 => 2,
+                    4096 => 64,
+                    _ => 0,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn whole_surface_union_retains_frame_counts_and_resets_at_snapshot() {
+        let mut damage = Damage::new(SizeInt32 {
+            Width: 64,
+            Height: 32,
+        });
+        let mut stats = Metrics::default();
+        let mut tiles = [0; 2];
+        let mut counts = [0; 5];
+        let pixel = RectInt32 {
+            X: 0,
+            Y: 0,
+            Width: 1,
+            Height: 1,
+        };
+        for rect in [
+            pixel,
+            RectInt32 {
+                Width: 64,
+                Height: 32,
+                ..pixel
+            },
+            pixel,
+        ] {
+            assert!(damage.mark(rect, &mut stats));
+            damage.finish_frame(false, false, &mut stats);
+        }
+        damage.consume(&mut tiles, &mut counts);
+        assert_eq!(counts, [3, 3, 1, 0, 2]);
+        assert_eq!(tiles, [1, 1]);
+        assert!(damage.mark(pixel, &mut stats));
+        damage.finish_frame(false, false, &mut stats);
+        damage.consume(&mut tiles, &mut counts);
+        assert_eq!(counts, [1, 1, 0, 0, 1]);
+        assert_eq!(tiles, [1, 0]);
+    }
 
     #[test]
     fn border_permission_controls_both_sessions() {

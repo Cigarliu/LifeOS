@@ -6,6 +6,7 @@ use std::{
     ffi::{c_void, CStr},
     mem::ManuallyDrop,
     ptr, slice,
+    time::{Duration, Instant},
 };
 use windows::{
     core::{s, w, Interface, Result as WinResult, GUID, HRESULT},
@@ -13,14 +14,14 @@ use windows::{
         Foundation::*,
         Graphics::{
             Direct3D11::*,
-            Dxgi::{Common::DXGI_FORMAT_NV12, IDXGIDevice},
+            Dxgi::{Common::DXGI_FORMAT_NV12, IDXGIDevice, DXGI_ERROR_WAS_STILL_DRAWING},
         },
         Media::MediaFoundation::*,
         System::{
             Com::CoTaskMemFree,
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
             SystemInformation::GetTickCount64,
-            Threading::Sleep,
+            Threading::{Sleep, SwitchToThread},
             Variant::*,
         },
     },
@@ -45,6 +46,53 @@ pub(crate) unsafe fn write(dst: *mut u8, cap: i32, s: &str) {
         let n = s.len().min(cap as usize - 1);
         ptr::copy_nonoverlapping(s.as_ptr(), dst, n);
         *dst.add(n) = 0;
+    }
+}
+
+// Some hardware encoders accept only a CPU NV12 sample. Bound the wait for
+// the GPU copy just as for the synthetic readback probe. Flush once and
+// yield briefly before sleeping, even when a driver never becomes ready.
+pub(crate) unsafe fn read_map(
+    context: &ID3D11DeviceContext,
+    staging: &ID3D11Resource,
+) -> Result<D3D11_MAPPED_SUBRESOURCE> {
+    read_map_timeout(context, staging, Duration::from_secs(2))
+}
+pub(crate) unsafe fn read_map_timeout(
+    context: &ID3D11DeviceContext,
+    staging: &ID3D11Resource,
+    timeout: Duration,
+) -> Result<D3D11_MAPPED_SUBRESOURCE> {
+    let deadline = Instant::now() + timeout;
+    let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+    let mut attempts = 0;
+    loop {
+        match context.Map(
+            staging,
+            0,
+            D3D11_MAP_READ,
+            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+            Some(&mut map),
+        ) {
+            Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
+                if attempts == 0 {
+                    context.Flush();
+                }
+                if Instant::now() >= deadline {
+                    return Err("D3D11 readback timeout".into());
+                }
+                attempts += 1;
+                if attempts > 2 {
+                    Sleep(1);
+                } else {
+                    let _ = SwitchToThread();
+                }
+            }
+            status => {
+                status.at("D3D11 readback")?;
+                return Ok(map);
+            }
+        }
     }
 }
 
@@ -368,6 +416,7 @@ struct Encoder {
     credits: u32,
     hevc: bool,
     streaming: bool,
+    idle_deadline: Option<u64>,
     draining: bool,
     drained: bool,
     headers: Headers,
@@ -454,6 +503,7 @@ impl Encoder {
             credits: 0,
             hevc,
             streaming: false,
+            idle_deadline: None,
             draining: false,
             drained: false,
             headers: Headers::default(),
@@ -595,8 +645,15 @@ impl Encoder {
     unsafe fn make_input(&mut self, src: &ID3D11Texture2D) -> Result<IMFMediaBuffer> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         src.GetDesc(&mut desc);
-        if desc.Width != self.w || desc.Height != self.h || desc.Format != DXGI_FORMAT_NV12 {
-            return Err("Unexpected encoder texture format or size".into());
+        if desc.Width != self.w
+            || desc.Height != self.h
+            || desc.Format != DXGI_FORMAT_NV12
+            || desc.MipLevels != 1
+            || desc.ArraySize != 1
+            || desc.SampleDesc.Count != 1
+            || src.GetDevice().at("NV12 device")? != self.device
+        {
+            return Err("Unexpected encoder texture format, size or device".into());
         }
         let length = self.w * self.h * 3 / 2;
         desc.BindFlags = 0;
@@ -610,6 +667,7 @@ impl Encoder {
                 .at("allocate NV12 sample")?;
             let own = own.ok_or("allocate NV12 sample")?;
             self.dc.CopyResource(&own, src);
+            self.device.GetDeviceRemovedReason().at("copy NV12 input")?;
             MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &own, 0, false)
                 .at("wrap NV12 sample")?
         } else {
@@ -625,10 +683,7 @@ impl Encoder {
                 MFCreateAlignedMemoryBuffer(length.max(self.input.cbSize), self.input.cbAlignment)
                     .at("input memory")?;
             self.dc.CopyResource(t, src);
-            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            self.dc
-                .Map(t, 0, D3D11_MAP_READ, 0, Some(&mut map))
-                .at("read NV12")?;
+            let map = read_map(&self.dc, t)?;
             let (mut data, mut capacity) = (ptr::null_mut(), 0);
             let locked = b.Lock(&mut data, Some(&mut capacity), None).and_then(|_| {
                 if data.is_null()
@@ -639,13 +694,17 @@ impl Encoder {
                     let _ = b.Unlock();
                     return Err(E_UNEXPECTED.into());
                 }
-                let w = self.w as usize;
-                for y in 0..(self.h as usize * 3 / 2) {
-                    ptr::copy_nonoverlapping(
-                        map.pData.cast::<u8>().add(y * map.RowPitch as usize),
-                        data.add(y * w),
-                        w,
-                    );
+                if map.RowPitch == self.w {
+                    ptr::copy_nonoverlapping(map.pData.cast::<u8>(), data, length as usize);
+                } else {
+                    let w = self.w as usize;
+                    for y in 0..(self.h as usize * 3 / 2) {
+                        ptr::copy_nonoverlapping(
+                            map.pData.cast::<u8>().add(y * map.RowPitch as usize),
+                            data.add(y * w),
+                            w,
+                        );
+                    }
                 }
                 b.Unlock()
             });
@@ -684,10 +743,16 @@ impl Encoder {
                 self.read_header();
                 return Ok(());
             }
-            Ok(Output::NoSample | Output::Missing) => return Ok(()),
+            Ok(Output::NoSample) => return Ok(()),
+            Ok(Output::Missing) => {
+                return Err("Hardware MFT returned an empty output sample".into())
+            }
             Ok(Output::Sample(s)) => s,
             Err(e) => return Err(e).at("hardware ProcessOutput"),
         };
+        if self.received >= self.sent {
+            return Err("Hardware MFT returned an unrequested picture".into());
+        }
         if let Ok(time) = s.GetSampleTime() {
             if self.received == 0 {
                 self.first_time = time;
@@ -758,7 +823,9 @@ impl Encoder {
         Ok(())
     }
     unsafe fn wait(&mut self, input: bool) -> Result<()> {
-        let until = GetTickCount64() + 5000;
+        let until = self
+            .idle_deadline
+            .unwrap_or_else(|| GetTickCount64() + 5000);
         while if input {
             self.credits == 0
         } else {
@@ -890,6 +957,14 @@ pub unsafe extern "C" fn enc_open(
     }
     write(info, cap, &fault);
     ptr::null_mut()
+}
+/// Bound the entire optional idle drain, including subsequent packets.
+/// # Safety
+/// `h` must be a live, exclusively borrowed encoder on its creating thread.
+pub unsafe fn limit_idle_drain(h: Handle) {
+    if let Some(encoder) = h.cast::<Encoder>().as_mut() {
+        encoder.idle_deadline = Some(GetTickCount64() + 350);
+    }
 }
 unsafe fn next(
     h: Handle,

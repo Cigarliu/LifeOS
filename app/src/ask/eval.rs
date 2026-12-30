@@ -403,7 +403,7 @@ pub fn evaluate(root: &Path) -> Res<()> {
     }
     let file = std::env::current_exe()
         .map_err(|_| "无法定位程序")?
-        .with_file_name("LifeOS-070-Eval.json");
+        .with_file_name("LifeOS-071-Eval.json");
     let root = root.to_owned();
     let result = std::thread::Builder::new()
         .name("lifeos-agent-eval".into())

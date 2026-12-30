@@ -77,6 +77,7 @@ struct Board {
 
 thread_local! {
     static BOARDS:Cell<[Board;2]>=Cell::new([Board::default();2]);
+    static ROUNDS:Cell<i32>=const {Cell::new(50)};
     static STOPPED:Cell<bool>=const {Cell::new(false)};
 }
 // The capture thread may check eligibility but never owns UI state.
@@ -134,7 +135,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }) {
                     STOPPED.set(true);
                 }
-                format!("{:02} / 50", board.round)
+                format!("{:02} / {}", board.round, ROUNDS.get())
             } else if board.round != 0 {
                 "正在核对索引".into()
             } else {
@@ -167,6 +168,13 @@ pub unsafe extern "C" fn qa_close() {
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_open() -> i32 {
+    open_rounds(50)
+}
+pub unsafe fn open_rounds(rounds: i32) -> i32 {
+    if !matches!(rounds, 12 | 50) {
+        return 7;
+    }
+    ROUNDS.set(rounds);
     let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     STOPPED.set(false);
     let mut displays = Displays::default();
@@ -181,8 +189,20 @@ pub unsafe extern "C" fn qa_open() -> i32 {
     {
         return 5;
     }
-    if MessageBoxW(None,w!("将全屏显示 50 轮测试数字，临时采集两块真实桌面约 7 分钟。请关掉敏感窗口和通知，保持桌面解锁。\n\n只用内存测试库，报告只写测试数字和统计。按 Esc 中止。开始测试？"),
-        w!("LifeOS · 双屏记录与检索验证"),MB_OKCANCEL|MB_DEFBUTTON2|MB_ICONINFORMATION|MB_TOPMOST)!=IDOK {return 6;}
+    let prompt = if rounds == 12 {
+        w!("将全屏显示 12 轮测试数字，临时采集两块真实桌面约 2 分钟。请关掉敏感窗口和通知，保持桌面解锁。\n\n遵守排除规则。只用内存测试库，报告只写测试数字和统计。按 Esc 中止。开始快速测试？")
+    } else {
+        w!("将全屏显示 50 轮测试数字，临时采集两块真实桌面约 7 分钟。请关掉敏感窗口和通知，保持桌面解锁。\n\n遵守排除规则。只用内存测试库，报告只写测试数字和统计。按 Esc 中止。开始测试？")
+    };
+    if MessageBoxW(
+        None,
+        prompt,
+        w!("LifeOS · 双屏记录与检索验证"),
+        MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONINFORMATION | MB_TOPMOST,
+    ) != IDOK
+    {
+        return 6;
+    }
     let Ok(instance) = GetModuleHandleW(None) else {
         return 7;
     };

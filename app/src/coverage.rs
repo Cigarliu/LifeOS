@@ -17,8 +17,9 @@ use std::{
 };
 
 use crate::ui::shell::measurement_guard;
-use lifeos_win::coverage::{qa_active, qa_close, qa_draw, qa_foreground, qa_match, qa_open};
+use lifeos_win::coverage::{open_rounds, qa_active, qa_close, qa_draw, qa_foreground, qa_match};
 const ROUNDS: i32 = 50;
+const QUICK: i32 = 12;
 fn code(n: i32) -> i32 {
     12_375_493 + (n as i64 * 7_925_609 % 86_500_000) as i32
 }
@@ -27,15 +28,24 @@ enum Signal {
     Scene(i32, i64),
     Done,
 }
-fn display(tx: Sender<Signal>, rx: Receiver<()>) {
-    struct Close;
-    impl Drop for Close {
+fn display(tx: Sender<Signal>, rx: Receiver<()>, rounds: i32) {
+    // Never uncover the private desktop while the recorder is still
+    // acquiring a frame. Also applies to Escape during the first DDA wait.
+    struct Close<'a>(&'a Receiver<()>);
+    impl Drop for Close<'_> {
         fn drop(&mut self) {
+            crate::resident::cancel_coverage();
+            while !matches!(self.0.try_recv(), Err(TryRecvError::Disconnected)) {
+                unsafe {
+                    qa_active();
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
             unsafe { qa_close() }
         }
     }
-    let _close = Close;
-    let status = unsafe { qa_open() };
+    let _close = Close(&rx);
+    let status = unsafe { open_rounds(rounds) };
     if tx.send(Signal::Open(status)).is_err() || status != 0 {
         return;
     }
@@ -48,8 +58,8 @@ fn display(tx: Sender<Signal>, rx: Receiver<()>) {
             _ => return,
         }
         if next.is_some_and(|t| t <= Instant::now()) {
-            if i <= ROUNDS {
-                let (a, b) = if i < ROUNDS {
+            if i <= rounds {
+                let (a, b) = if i < rounds {
                     (code(i * 2), code(i * 2 + 1))
                 } else {
                     (0, 0)
@@ -58,7 +68,7 @@ fn display(tx: Sender<Signal>, rx: Receiver<()>) {
                 {
                     return;
                 }
-                next = Some(Instant::now() + Duration::from_secs(if i == ROUNDS { 32 } else { 8 }));
+                next = Some(Instant::now() + Duration::from_secs(if i == rounds { 32 } else { 8 }));
                 i += 1;
             } else {
                 // Keep both cards visible until the owner has stopped DDA.
@@ -191,7 +201,18 @@ impl Event {
         Ok((best, hit, status))
     }
 }
-fn record(tx: &Sender<()>, rx: &Receiver<Signal>) -> Res<(Archive, Vec<Event>)> {
+fn record(
+    tx: &Sender<()>,
+    rx: &Receiver<Signal>,
+    rounds: i32,
+) -> Res<(Archive, Vec<Event>, Value)> {
+    // This executable runs on its own. Load the shared exclusion rules before
+    // constructing a device, without opening the user's video archive.
+    let root = std::env::var_os("LOCALAPPDATA").ok_or("profile")?;
+    crate::privacy::init_measurement(
+        &std::path::PathBuf::from(root).join("LifeOS").join("Rewind"),
+    )?;
+    crate::privacy::check()?;
     let mut db = Archive::open(Path::new(":memory:"))?;
     let mut diag = json!({});
     let mut rec = Recorder::open(&mut diag, &mut Border::new(false, 0), 3)?;
@@ -225,10 +246,13 @@ fn record(tx: &Sender<()>, rx: &Receiver<Signal>) -> Res<(Archive, Vec<Event>)> 
             Err(TryRecvError::Empty) => (),
             _ => return Err("stopped".into()),
         }
-        if unsafe { qa_foreground() } != 1 {
+        if super::cancelled() || unsafe { qa_foreground() } != 1 {
             return Err("foreground".into());
         }
         rec.cycle(&mut db, &mut idx, &mut diag, false)?;
+        if super::cancelled() {
+            return Err("stopped".into());
+        }
         for e in events
             .iter_mut()
             .filter(|e| e.checked == 0 && now() >= e.end + 30000)
@@ -239,12 +263,37 @@ fn record(tx: &Sender<()>, rx: &Receiver<Signal>) -> Res<(Archive, Vec<Event>)> 
     }
     rec.finish(&db, &mut diag)?;
     idx.collect(&db)?;
-    if events.len() != 100 || events.iter().any(|e| !(30000..=31000).contains(&e.checked)) {
+    if events.len() != (rounds * 2) as usize
+        || events.iter().any(|e| !(30000..=31000).contains(&e.checked))
+    {
         return Err("invalid schedule".into());
     }
-    Ok((db, events))
+    Ok((db, events, rec.metrics()))
 }
-fn report(db: Archive, events: Vec<Event>) -> Res<()> {
+fn report(db: Archive, events: Vec<Event>, stats: Value) -> Res<()> {
+    let total = events.len();
+    let rounds = total / 2;
+    let quick = rounds == QUICK as usize;
+    let number = |key: &str, suffix: &str| {
+        stats[key]
+            .as_f64()
+            .filter(|v| *v >= 0.)
+            .map_or_else(|| "缺测".to_string(), |x| format!("{x:.2}{suffix}"))
+    };
+    let cpu = number("cpu", "%");
+    let lag = number("lag", " ms");
+    let submit = number("p95", " ms");
+    let peak = number("peakCpu", "%");
+    let codec = if stats["hevc"] == true {
+        "HEVC"
+    } else {
+        "H.264"
+    };
+    let n = |key: &str| stats[key].as_u64().unwrap_or(0);
+    let (sent, reused, committed) = (n("sent"), n("reuse"), n("committed"));
+    if sent != committed || sent + reused != n("samples") * 2 {
+        return Err("accounting".into());
+    }
     let mut rows = String::new();
     let mut visible = [0, 0];
     let mut searchable = [0, 0];
@@ -272,7 +321,9 @@ fn report(db: Archive, events: Vec<Event>) -> Res<()> {
     }
     let a = visible[0] + visible[1];
     let b = searchable[0] + searchable[1];
-    let verdict = if a >= 99 && b >= 95 {
+    let verdict = if quick {
+        "快速观察 · 不计入正式验收"
+    } else if a >= 99 && b >= 95 {
         "数字样本达标"
     } else {
         "数字样本未达标"
@@ -282,13 +333,20 @@ fn report(db: Archive, events: Vec<Event>) -> Res<()> {
     } else {
         "无".to_owned()
     };
+    let note = if quick {
+        "小样本用于快速排查。完整测试请运行 COVERAGE.cmd。"
+    } else {
+        "正式目标为画面正确至少 99 次、可检索至少 95 次。"
+    };
     let out = format!(
         r#"<!doctype html><html lang=zh-CN><meta charset=utf-8><title>LifeOS · 双屏记录与检索</title>
 <style>body{{max-width:780px;margin:6vh auto;color:#162538;font:16px/1.7 "Segoe UI",sans-serif;padding:12px}}h2{{color:#1450ad}}table{{width:100%;text-align:left;border-collapse:collapse}}td,th{{padding:8px;border-bottom:1px solid #dbe1eb}}p{{color:#42526b}}</style>
-<h1>双屏记录与检索 · {verdict}</h1><p>LifeOS 0.7.0 · {} · DDA · 双屏同时切换 50 轮，每轮 8 秒</p>
-<h2>画面正确 {a} / 100　·　可检索 {b} / 100</h2>
-<p>主屏 {} / 50 与 {} / 50　·　副屏 {} / 50 与 {} / 50。目标分别为 ≥99 和 ≥95。</p>
-<p>画面按实录解码后的数字墨迹核对。检索在每轮结束 30 秒后查询原数字，前五条内须命中正确屏幕、时间和画面。两项分母均为 100。此测试只覆盖高对比数字，不代表复杂桌面、小字或中文。</p>
+<h1>双屏记录与检索 · {verdict}</h1><p>LifeOS 0.7.1 · {} · DDA · {codec} · 双屏同时切换 {rounds} 轮，每轮 8 秒</p>
+<h2>画面正确 {a} / {total}　·　可检索 {b} / {total}</h2>
+<p>主屏 {} / {rounds} 与 {} / {rounds}　·　副屏 {} / {rounds} 与 {} / {rounds}。{note}</p>
+<p>提交 {sent} 帧，入库 {committed} 帧，复用 {reused} 次。采样提交 P95 {submit}，最大晚到 {lag}。</p>
+<p>测试进程 CPU 平均 {cpu}，秒采样峰值 {peak}。包含测试卡绘制、内存历史库与查询，实际办公负载请用 OFFICE.cmd 复测。</p>
+<p>画面按实录解码后的数字墨迹核对。检索在每轮结束 30 秒后查询原数字，前五条内须命中正确屏幕、时间和画面。两项分母均为 {total}。此测试只覆盖高对比数字，不代表复杂桌面、小字或中文。</p>
 <p>通过图像核对的首个样本中，最低数字区域绿通道 PSNR 为 {min}。0 表示未能验证。报告不含实际屏幕图像或识别原文。</p>
 <table><tr><th>屏幕<th>预定数字<th>查询延迟<th>PSNR (dB)<th>状态{rows}</table></html>"#,
         env!("BUILD_ID"),
@@ -299,18 +357,25 @@ fn report(db: Archive, events: Vec<Event>) -> Res<()> {
     );
     let path = std::env::current_exe()
         .map_err(|_| "path")?
-        .with_file_name("LifeOS-070-coverage.html");
+        .with_file_name(if quick {
+            "LifeOS-071-quick.html"
+        } else {
+            "LifeOS-071-coverage.html"
+        });
     std::fs::write(path, out).map_err(|_| "file".into())
 }
-pub fn run() -> i32 {
+pub fn run(quick: bool) -> i32 {
+    let rounds = if quick { QUICK } else { ROUNDS };
     if unsafe { measurement_guard() } != 1 {
         return 4;
     }
     let (signals, rx) = mpsc::channel();
     let (tx, control) = mpsc::channel();
-    let ui = thread::spawn(move || display(signals, control));
+    let ui = thread::spawn(move || display(signals, control, rounds));
     let outcome = match rx.recv() {
-        Ok(Signal::Open(0)) => record(&tx, &rx).map_err(|_| 8),
+        Ok(Signal::Open(0)) => {
+            record(&tx, &rx, rounds).map_err(|e| if e == crate::privacy::BLOCKED { 10 } else { 8 })
+        }
         Ok(Signal::Open(code)) => Err(code),
         _ => Err(7),
     };
@@ -319,8 +384,8 @@ pub fn run() -> i32 {
         return 7;
     }
     match outcome {
-        Ok((db, events)) => {
-            if report(db, events).is_ok() {
+        Ok((db, events, stats)) => {
+            if report(db, events, stats).is_ok() {
                 0
             } else {
                 9

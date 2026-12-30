@@ -33,6 +33,10 @@ static SEARCH: AtomicU64 = AtomicU64::new(0);
 static VIEW_EPOCH: AtomicU64 = AtomicU64::new(0);
 static DESIRED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static INTERRUPT: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "acceptance")]
+pub fn cancel_coverage() {
+    INTERRUPT.store(true, Ordering::Release);
+}
 pub fn cancelled() -> bool {
     INTERRUPT.load(Ordering::Acquire)
 }
@@ -139,7 +143,10 @@ fn message(mut v: Value) {
         }
         v["revision"] = json!(n);
     }
-    if matches!(v["cmd"].as_str(), Some("show" | "lock" | "pause" | "exit")) {
+    if matches!(
+        v["cmd"].as_str(),
+        Some("show" | "lock" | "pause" | "exit" | "displayChanged")
+    ) {
         INTERRUPT.store(true, Ordering::Release);
         lab::wake();
     }
@@ -186,6 +193,7 @@ struct State {
     error: String,
     retry: Instant,
     prune: Instant,
+    health: crate::health::Recovery,
 }
 impl State {
     fn new(path: PathBuf) -> Res<Self> {
@@ -198,7 +206,10 @@ impl State {
         };
         let mut db = Archive::open(&path)?;
         let retention = Retention::read(&db)?;
-        db.prune(now(), retention.days, retention.gib)?;
+        // Do not defer a user's retention policy indefinitely while paused.
+        // A cleanup error is reported separately and retried during idle time.
+        let gap = db.recover_gap(now());
+        let cleanup = db.prune(now(), retention.days, retention.gib);
         let paused = db.db.one("SELECT v FROM options WHERE id=1", &[])? != 0;
         let enabled = db.db.one("SELECT v FROM options WHERE id=2", &[])? == 0;
         let package = unsafe { has_identity() } == 1;
@@ -206,7 +217,17 @@ impl State {
             .db
             .one("SELECT v FROM options WHERE id=?", &[Border::key(package)])?;
         let backend = db.db.one("SELECT v FROM options WHERE id=7", &[])?;
-        let diag = json!({"系统":format!("Windows {} · x64",native::build()),"回放":"等待首次解码","版本":concat!(env!("CARGO_PKG_VERSION")," · ",env!("BUILD_ID"))});
+        let mut diag = json!({"系统":format!("Windows {} · x64",native::build()),"回放":"等待首次解码","版本":concat!(env!("CARGO_PKG_VERSION")," · ",env!("BUILD_ID"))});
+        let prune = match cleanup {
+            Ok(()) => Instant::now() + Duration::from_secs(120),
+            Err(e) => {
+                diag["历史维护异常"] = json!(e);
+                Instant::now() + Duration::from_secs(30)
+            }
+        };
+        if let Err(e) = gap {
+            diag["上次采集中断标记异常"] = json!(e);
+        }
         Ok(Self {
             border: Border::new(package, pref),
             announce_grant: false,
@@ -233,7 +254,8 @@ impl State {
             diag,
             error: String::new(),
             retry: Instant::now(),
-            prune: Instant::now(),
+            prune,
+            health: Default::default(),
         })
     }
     fn tray(&self) {
@@ -248,9 +270,22 @@ impl State {
         if reason != 1 {
             self.idx.reset();
         }
+        if reason != 4 {
+            self.health.interrupted();
+        }
         let at = now();
+        let mut gap_at = at;
+        let mut recorded = self.record.as_ref().is_some_and(Recorder::any_committed);
+        if let Some(session) = self.record.as_ref() {
+            gap_at = session.gap_start(at);
+        }
         if reason == 8 {
-            self.record = None;
+            if let Some(session) = self.record.take() {
+                // No drain, new picture or OCR commit on a blocked pair.
+                if let Err(e) = session.privacy_cut(&self.db, gap_at) {
+                    self.diag["隐私截断异常"] = json!(e);
+                }
+            }
         }
         if let Some(mut session) = self.record.take() {
             if let Err(e) = session.finish(&self.db, &mut self.diag) {
@@ -263,9 +298,10 @@ impl State {
                     self.error = e;
                 }
             }
+            recorded |= session.any_committed();
         }
         if self.started {
-            if let Err(e) = self.db.interruption(at, reason) {
+            if let Err(e) = self.db.mark_stop(gap_at, reason, recorded) {
                 self.error = e;
             }
         }
@@ -282,7 +318,7 @@ impl State {
             } else {
                 7
             };
-            if let Err(e) = self.db.interruption(now(), reason) {
+            if let Err(e) = self.db.mark_stop(now(), reason, false) {
                 self.error = e;
             }
         }
@@ -371,7 +407,13 @@ impl State {
     }
     fn read_window(&mut self, center: Option<i64>) -> Res<Value> {
         let started = Instant::now();
-        self.idx.collect(&self.db)?;
+        if let Err(e) = self.idx.collect(&self.db) {
+            self.diag["上次文字索引异常"] = json!(e);
+        }
+        self.diag["采集自动恢复"] = json!(self.health.summary());
+        if !self.health.last.is_empty() {
+            self.diag["上次采集异常"] = json!(self.health.last);
+        }
         self.diag["本地识别"] = json!(if self.idx.enabled {
             &self.idx.status
         } else {
@@ -455,7 +497,7 @@ impl State {
             "start" => {
                 self.started = true;
                 self.waiting();
-                if !self.paused && !self.locked {
+                if !self.paused && !self.locked && !self.shown {
                     self.request(false);
                 }
                 if !self.picking && !self.border.awaiting() {
@@ -505,6 +547,14 @@ impl State {
                 // Overlap the indexed timeline read with composition startup.
                 // Release the prepared data on hide, lock or any timeline mutation.
                 self.opening = self.read_timeline().ok();
+            }
+            "displayChanged" if self.started && !self.paused && !self.locked && !self.shown => {
+                // Windows broadcasts several events for one dock/undock.
+                // Drop stale adapters once and wait for the final layout.
+                if self.record.is_some() {
+                    self.interrupt(10);
+                }
+                self.retry = Instant::now() + Duration::from_millis(350);
             }
             "lock" => {
                 self.opening = None;
@@ -808,16 +858,20 @@ impl State {
         Ok(())
     }
     fn work(&mut self) -> Res<()> {
-        if self.prune.elapsed() > Duration::from_secs(120) {
-            self.db
-                .prune(now(), self.retention.days, self.retention.gib)?;
-            self.prune = Instant::now()
-        }
         if let Some(session) = &mut self.record {
-            session.cycle(&mut self.db, &mut self.idx, &mut self.diag, false)
+            session.cycle(&mut self.db, &mut self.idx, &mut self.diag, false)?;
+            if self.health.observe(Instant::now(), session.has_video()) && !self.error.is_empty() {
+                self.error.clear();
+                self.tray();
+            }
+            Ok(())
         } else {
             INTERRUPT.store(false, Ordering::Release);
             crate::privacy::check().map_err(|_| crate::privacy::BLOCKED.to_string())?;
+            // On clock rollback refuse to write overlapping time ranges.
+            if self.db.recording_floor()? > now() {
+                return Err("系统时间早于已有记录，等待时钟恢复".into());
+            }
             let granted = self.border.granted();
             let result = Recorder::open(&mut self.diag, &mut self.border, self.backend);
             if granted && !self.border.granted() {
@@ -825,9 +879,59 @@ impl State {
                 border_notice(3);
             }
             self.record = Some(result?);
-            self.error.clear();
-            self.tray();
             Ok(())
+        }
+    }
+    fn maintain_history(&mut self) {
+        if Instant::now() >= self.prune {
+            let labels = self
+                .record
+                .as_ref()
+                .map(Recorder::pending_labels)
+                .unwrap_or_default();
+            let wait = match self.db.prune_recording(
+                now(),
+                self.retention.days,
+                self.retention.gib,
+                &labels,
+            ) {
+                Ok(more) => {
+                    self.diag.as_object_mut().unwrap().remove("历史维护异常");
+                    if more {
+                        2
+                    } else {
+                        120
+                    }
+                }
+                Err(e) => {
+                    self.diag["历史维护异常"] = json!(e);
+                    30
+                }
+            };
+            self.prune = Instant::now() + Duration::from_secs(wait);
+        }
+    }
+    fn maintain(&mut self, next_index: &mut Instant) {
+        if cancelled()
+            || !self
+                .record
+                .as_ref()
+                .is_some_and(Recorder::maintenance_ready)
+        {
+            return;
+        }
+        if Instant::now() >= self.prune {
+            self.maintain_history();
+        } else if self.idx.enabled && Instant::now() >= *next_index {
+            let wait = match self.db.try_idle(|db| db.backfill(8)) {
+                Ok(0) => 30000,
+                Ok(_) => 500,
+                Err(e) => {
+                    self.diag["上次历史索引异常"] = json!(e);
+                    60000
+                }
+            };
+            *next_index = Instant::now() + Duration::from_millis(wait);
         }
     }
     fn serve(&mut self, rx: Receiver<Value>) {
@@ -869,20 +973,20 @@ impl State {
                         if e == crate::privacy::BLOCKED {
                             self.error = e;
                             self.interrupt(8);
+                            self.retry = Instant::now() + Duration::from_secs(4);
                         } else if !cancelled() {
+                            let delay = self.health.fail(Instant::now(), &e);
                             self.error = e;
+                            // Signal the fault before potentially waiting for MFT drain.
+                            self.tray();
                             self.interrupt(4);
+                            self.retry = Instant::now() + delay;
+                            if !cancelled() {
+                                self.maintain_history();
+                            }
                         }
-                        self.retry = Instant::now() + Duration::from_secs(4);
-                    } else if !cancelled() && self.idx.enabled && Instant::now() >= next_index {
-                        // The transaction holds at most eight OCR records and never
-                        // runs when paused, locked, viewing history or benchmarking.
-                        let wait = match self.db.backfill(8) {
-                            Ok(0) => 30000,
-                            Ok(_) => 500,
-                            Err(_) => 60000,
-                        };
-                        next_index = Instant::now() + Duration::from_millis(wait);
+                    } else {
+                        self.maintain(&mut next_index);
                     }
                 }
                 _ => {}
@@ -896,6 +1000,130 @@ fn fatal(e: &str) {
         json!({"type":"timeline","runs":[],"times":[[],[]],"icons":{},"stars":[],"paused":true,"ocr":false,"diag":{"历史库":"无法打开"},"error":e}),
     )
 }
+// A configured volume may not be mounted yet at logon. Wait for the user's
+// original archive. Do not create a fallback archive, manufacture consent or
+// replay stale commands. Until the saved state is known, pause is one-way.
+#[derive(Default)]
+struct Startup {
+    started: bool,
+    locked: bool,
+    shown: bool,
+    pause: bool,
+}
+impl Startup {
+    fn receive(&mut self, command: &str) {
+        match command {
+            "start" => self.started = true,
+            "lock" => self.locked = true,
+            "unlock" => self.locked = false,
+            "show" => self.shown = true,
+            "hide" => self.shown = false,
+            "pause" => self.pause = true,
+            _ => (),
+        }
+    }
+    fn restore(&self, state: &mut State) -> Res<()> {
+        state.locked = self.locked;
+        state.shown = self.shown;
+        if self.pause {
+            state.paused = true;
+            state
+                .db
+                .db
+                .exec("INSERT OR REPLACE INTO options VALUES(1,1)", &[])?;
+        }
+        if self.started {
+            state.control(&json!({"cmd":"start"}))?;
+        }
+        Ok(())
+    }
+}
+fn open_worker(path: PathBuf, rx: Receiver<Value>) {
+    let mut boot = Startup::default();
+    let mut retries = crate::health::Recovery::default();
+    loop {
+        let e = match State::new(path.clone()).and_then(|mut state| {
+            boot.restore(&mut state)?;
+            Ok(state)
+        }) {
+            Ok(mut state) => {
+                if !retries.last.is_empty() {
+                    state.diag["历史库重连"] = json!("原存储目录已恢复");
+                    if boot.shown && !boot.locked {
+                        if let Err(e) = state.timeline() {
+                            fatal(&e)
+                        }
+                    }
+                }
+                state.serve(rx);
+                return;
+            }
+            Err(e) => e,
+        };
+        let deadline = Instant::now() + retries.fail(Instant::now(), &e);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(v) => {
+                    let cmd = v["cmd"].as_str().unwrap_or("");
+                    boot.receive(cmd);
+                    match cmd {
+                        "exit" => return,
+                        "start" => {
+                            border_notice(0);
+                            update_tray(1, 1)
+                        }
+                        "ready" => fatal(&e),
+                        "pause" => post(json!({"message":"历史库尚未就绪，恢复后保持暂停"})),
+                        _ => (),
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+            }
+        }
+    }
+}
+
+#[test]
+fn startup_recovery_preserves_lock_pause_and_explicit_choice() {
+    let mut boot = Startup::default();
+    for cmd in ["start", "show", "pause", "lock", "hide"] {
+        boot.receive(cmd);
+    }
+    let mut s = State::new(":memory:".into()).unwrap();
+    boot.restore(&mut s).unwrap();
+    assert!(s.started && s.locked && s.paused && !s.picking && !s.shown);
+    for cmd in ["displayChanged", "unlock", "displayChanged"] {
+        s.control(&json!({"cmd":cmd})).unwrap();
+        assert!(s.paused && s.record.is_none() && !s.picking);
+    }
+    assert_eq!(
+        s.db.db
+            .one("SELECT v FROM options WHERE id=1", &[])
+            .unwrap(),
+        1
+    );
+    assert_eq!(s.backend, 0);
+}
+
+#[test]
+fn display_change_keeps_pause_reason_and_restarts_only_active_recorders() {
+    let mut s = State::new(":memory:".into()).unwrap();
+    s.started = true;
+    s.backend = 3;
+    let previous = s.retry;
+    s.paused = true;
+    s.control(&json!({"cmd":"displayChanged"})).unwrap();
+    assert_eq!(s.retry, previous);
+    s.paused = false;
+    s.locked = true;
+    s.control(&json!({"cmd":"displayChanged"})).unwrap();
+    assert_eq!(s.retry, previous);
+    s.locked = false;
+    s.control(&json!({"cmd":"displayChanged"})).unwrap();
+    assert!(s.retry > previous);
+}
+
 pub fn run() -> i32 {
     if unsafe { unique_instance() } != 1 {
         return 0;
@@ -909,22 +1137,7 @@ pub fn run() -> i32 {
     }
     let (tx, rx) = mpsc::channel();
     TX.set(tx.clone()).unwrap();
-    let worker = std::thread::spawn(move || match State::new(root.join("history.db")) {
-        Ok(mut s) => s.serve(rx),
-        Err(e) => {
-            while let Ok(v) = rx.recv() {
-                match v["cmd"].as_str() {
-                    Some("start") => {
-                        border_notice(0);
-                        update_tray(1, 1)
-                    }
-                    Some("ready") => fatal(&e),
-                    Some("exit") => break,
-                    _ => {}
-                }
-            }
-        }
-    });
+    let worker = std::thread::spawn(move || open_worker(root.join("history.db"), rx));
     let result = unsafe { shell("", message, Some(report_consent), Some(folder_selected)) };
     INTERRUPT.store(true, Ordering::Release);
     lab::wake();

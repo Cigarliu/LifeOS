@@ -18,6 +18,14 @@ const DICT: &str = include_str!("../model/dict.txt");
 const WEAK: f32 = 0.85;
 const TILE: usize = 48;
 
+fn check_budget() -> Res<()> {
+    #[cfg(any(windows, test))]
+    if !crate::budget::checkpoint() {
+        return Err("已取消识别".into());
+    }
+    Ok(())
+}
+
 fn unpack(mut bytes: &[u8], size: usize) -> Res<Vec<u8>> {
     // Trusted, embedded files only. Raw ranges alternate with blocks of 64
     // signed values and one f32 scale. No model or screenshot touches TEMP.
@@ -88,11 +96,14 @@ fn weights(input: &[u8], len: usize, size: usize) -> Res<Vec<u8>> {
     Err("内置识别模型长度不符".into())
 }
 pub(crate) fn models() -> Res<(Vec<u8>, Vec<u8>, String)> {
-    Ok((
-        weights(DET, 2712312, 9880512)?,
-        weights(REC, 1254199, 4462639)?,
-        DICT.to_owned(),
-    ))
+    // Cold starts used to run hashing, both decompressions, model
+    // setup and detector preprocessing before the first yield.
+    check_budget()?;
+    let det = weights(DET, 2712312, 9880512)?;
+    check_budget()?;
+    let rec = weights(REC, 1254199, 4462639)?;
+    check_budget()?;
+    Ok((det, rec, DICT.to_owned()))
 }
 // The unmodified 0.5.1 builder is retained only as a QA reference.
 #[cfg(test)]
@@ -396,6 +407,7 @@ impl<'a> Frame<'a> {
         }
     }
     fn read(&self, engine: &mut Session, roi: Rect) -> Res<Vec<Line>> {
+        check_budget()?;
         // Full automatic scans borrow the owned RGB readback in place.
         // Only incremental crops and the BGRA manual path need a copy.
         let result = match &self.pixels {
@@ -610,8 +622,11 @@ impl Scanner {
                     continue;
                 }
                 result.retried += 1;
-                if let Ok(options) = frame.read(engine, crop) {
-                    result.improved += usize::from(improve(line, options));
+                match frame.read(engine, crop) {
+                    Ok(options) => result.improved += usize::from(improve(line, options)),
+                    // A failed optional retry can keep the first pass.
+                    // Cancellation must never publish a partial cache.
+                    Err(_) => check_budget()?,
                 }
             }
             if roi == frame.all {
@@ -784,6 +799,54 @@ mod tests {
                 assert_eq!(wait, 0);
             }
         }
+    }
+
+    #[test]
+    #[ignore = "repeat full detection against the embedded reference in release mode"]
+    fn repeated_recognition_parity() {
+        use crate::inference::REC_HITS;
+        let mut reference = Scanner {
+            engine: Some(Session::Reference(reference().unwrap())),
+            ..Default::default()
+        };
+        let mut current = Scanner::default();
+        let mut rgb = Vec::new();
+        for &c in include_bytes!("../qa/samples/desk.gray") {
+            rgb.extend_from_slice(&[c, c, c]);
+        }
+        let mut elapsed = [0; 2];
+        let mut hits = 0;
+        for n in 0..7 {
+            // Opposite corners force detection on every iteration. The
+            // text pixels stay put, as in a window with changing chrome.
+            rgb[0] ^= 255;
+            *rgb.last_mut().unwrap() ^= 255;
+            let before = REC_HITS.get();
+            let old = reference.scan_rgb(0, (512, 384), rgb.clone()).unwrap();
+            let new = crate::budget::paced(
+                16,
+                |_| true, // measure work only, no intentional sleeps
+                || current.scan_rgb(0, (512, 384), rgb.clone()),
+            )
+            .0
+            .unwrap();
+            assert_eq!(new.kind, "全屏");
+            assert_eq!(
+                (new.text, new.chars, new.boxes),
+                (old.text, old.chars, old.boxes)
+            );
+            assert_eq!(current.screens[0].lines, reference.screens[0].lines);
+            assert_eq!((new.retried, new.improved), (old.retried, old.improved));
+            if n > 0 {
+                elapsed[0] += old.ms;
+                elapsed[1] += new.ms;
+                hits += REC_HITS.get() - before;
+            }
+        }
+        assert!(hits > 0);
+        eprintln!("6 repeat scans, reference/current work ms {elapsed:?}, line hits {hits}");
+        current.idle();
+        assert!(current.engine.is_none());
     }
 
     #[test]

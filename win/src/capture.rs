@@ -3,7 +3,7 @@
 //! encoder comparison uses the authored images after capture has ended.
 use crate::{
     desktop::{require, step, CaptureError, Result, STEP},
-    encode::write,
+    encode::{read_map, write},
     roi::{create, Decision},
     scene::{bitmap_info, Canvas},
 };
@@ -27,12 +27,12 @@ use windows::{
         Graphics::{
             Direct3D11::*,
             Dwm::DwmFlush,
-            Dxgi::{Common::*, IDXGIDevice, DXGI_ERROR_WAS_STILL_DRAWING},
+            Dxgi::{Common::*, IDXGIDevice},
             Gdi::*,
         },
         System::{
             LibraryLoader::GetModuleHandleW,
-            Threading::{Sleep, SwitchToThread},
+            Threading::Sleep,
             WinRT::{
                 Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
                 Graphics::Capture::IGraphicsCaptureItemInterop,
@@ -100,42 +100,6 @@ unsafe fn validate(frame: &ID3D11Texture2D, w: i32, h: i32) -> Result<()> {
             && desc.SampleDesc.Count == 1,
         "Unexpected BGRA texture size or format",
     )
-}
-
-// Bound readback latency, flushing only when the first nonblocking map stalls.
-unsafe fn read_map(
-    c: &ID3D11DeviceContext,
-    resource: &ID3D11Resource,
-) -> Result<D3D11_MAPPED_SUBRESOURCE> {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-    let mut attempts = 0;
-    loop {
-        match c.Map(
-            resource,
-            0,
-            D3D11_MAP_READ,
-            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
-            Some(&mut map),
-        ) {
-            Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
-                if attempts == 0 {
-                    c.Flush();
-                }
-                require(Instant::now() < deadline, "D3D11 readback timeout")?;
-                attempts += 1;
-                if attempts > 512 {
-                    Sleep(1);
-                } else {
-                    let _ = SwitchToThread();
-                }
-            }
-            status => {
-                status?;
-                return Ok(map);
-            }
-        }
-    }
 }
 
 // Compare every RGB level, without hashes or image readback.
@@ -221,7 +185,7 @@ impl Diff {
                 (self.w as u32).div_ceil(16),
                 (self.h as u32).div_ceil(16),
             );
-            let map = read_map(&self.context, &self.gpu.staging)?;
+            let map = read_map(&self.context, &self.gpu.staging).map_err(CaptureError::Detail)?;
             let value = map.pData.cast::<u32>().as_ref().copied();
             self.context.Unmap(&self.gpu.staging, 0);
             if value.ok_or("Missing GPU comparison result")? == 0 {
@@ -675,7 +639,7 @@ impl Capture {
         validate(&image, data.w, data.h)?;
         self.context.CopyResource(&self.staging, &image);
         step("D3D11.Map(staging)");
-        let map = read_map(&self.context, &self.staging)?;
+        let map = read_map(&self.context, &self.staging).map_err(CaptureError::Detail)?;
         let len = data.w as usize * 4;
         let ok = !map.pData.is_null() && (map.RowPitch as usize) >= len;
         let mut mismatch = Mismatch {

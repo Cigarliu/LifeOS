@@ -8,15 +8,15 @@ choice /C YN /N /M "Send synthetic test questions now? [Y/N] "
 if errorlevel 2 exit /b 1
 if not errorlevel 1 exit /b 1
 if not exist LifeOS-QA.exe exit /b 2
-if exist LifeOS-070-Agent.json del /Q LifeOS-070-Agent.json
-if exist LifeOS-070-Agent.json exit /b 2
+if exist LifeOS-071-Agent.json del /Q LifeOS-071-Agent.json
+if exist LifeOS-071-Agent.json exit /b 2
 start "" /wait "%~dp0LifeOS-QA.exe" --agent-check
 set "code=%errorlevel%"
-if not exist LifeOS-070-Agent.json (
+if not exist LifeOS-071-Agent.json (
  echo Missing test report.
  pause
  exit /b 2
 )
-start "" notepad.exe "%~dp0LifeOS-070-Agent.json"
+start "" notepad.exe "%~dp0LifeOS-071-Agent.json"
 popd
 exit /b %code%

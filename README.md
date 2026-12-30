@@ -19,9 +19,11 @@
   <sub>交互原型 · 拖动时间轴，切换双屏，搜索「山脊」回到 15:42:52</sub>
 </p>
 
-## 0.7.0 · Rust 原生预览
+## 0.7.1 · Rust 原生预览
 
-上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-rust) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
+上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-071) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
+
+这版重点检查双屏记录是否真正写入。硬件诊断里可以查自动恢复状态。硬件测试包增加了 **QUICK.cmd**，可在约两分钟内检查双屏回看和数字检索。
 
 **Ctrl + J** 在回溯旁打开 Ask。在设置里启用 OpenAI 兼容模型后可直接对话。选择「以后直接发送」可记住当前模型的文字授权。开启工具调用后，模型可以按需检索历史、查看指定时刻的文字。视觉权限可设为禁止、每轮询问或始终允许当前模型。获准后模型可自主查看历史画面与局部放大图。点引用回到原画面。离线搜索用 **Ctrl + K**。测试版请使用历史副本。
 

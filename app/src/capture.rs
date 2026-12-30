@@ -9,6 +9,7 @@ mod hevc_check;
 use crate::{
     archive::{Archive, Sample, Size},
     border::Border,
+    health::{self, OutputWatch, PERIOD},
     native::{self, Codec, Desktop, Device, Texture},
     now,
     platform::{self, Format, Media, Reconfigure, System},
@@ -39,6 +40,7 @@ struct Stream {
     size: Size,
     hevc: bool,
     idr_request: i64,
+    idle_drained: bool,
     adaptive: adaptive::Adaptive,
     stored: Stored,
 }
@@ -50,6 +52,9 @@ struct Stored {
     previous: Option<i64>,
     key: Option<i64>,
     failed: bool,
+    watch: OutputWatch,
+    // Actual last approved boundary for this lane, including static reuse.
+    covered: i64,
     video_bytes: u64,
     committed: u64,
 }
@@ -73,13 +78,16 @@ impl Stored {
         self.committed += 1;
         self.video_bytes += pkt.len() as u64;
         self.previous = Some(s.t);
+        self.covered = s.until;
         self.pending.pop_front();
+        self.watch
+            .committed(!self.pending.is_empty(), Instant::now());
         Ok(())
     }
     fn close(&self, db: &Archive, lane: i64, end: i64) -> Res<()> {
         if let Some(p) = self.previous {
             let stop = self.pending.front().map_or(end, |s| end.min(s.t));
-            db.extend(lane, p, stop.max(p + 1))?;
+            db.truncate_sample(lane, p, stop.min(self.covered))?;
         }
         Ok(())
     }
@@ -208,6 +216,7 @@ impl Stream {
             size,
             hevc,
             idr_request: 0,
+            idle_drained: false,
             adaptive: adaptive::Adaptive::new(
                 hevc && std::env::var_os("LIFEOS_ADAPTIVE_HEVC").as_deref()
                     == Some(std::ffi::OsStr::new("1")),
@@ -216,12 +225,23 @@ impl Stream {
         })
     }
     fn pump(&mut self, db: &Archive, drain: bool) -> Res<()> {
+        if self.idle_drained {
+            return Ok(());
+        }
+        if self.stored.failed {
+            return Err("编码或写入失败，已隔离剩余输出".into());
+        }
         let mut result = Ok(());
         loop {
             let packet = match System::poll(&mut self.codec, drain) {
                 Ok(Some(packet)) => packet,
                 Ok(None) => break,
-                Err(e) => return result.and(Err(e)),
+                Err(e) => {
+                    // The MFT may have consumed a packet before reporting the
+                    // error. Never assign later drain output to that FIFO head.
+                    self.stored.failed = true;
+                    return result.and(Err(e));
+                }
             };
             // Even if the write failed during the final drain, release all
             // remaining MFT outputs without publishing any dependent frames.
@@ -243,21 +263,37 @@ impl Stream {
         &mut self,
         device: &Device,
         (active, damage): (bool, Option<u32>),
+        foreground: Option<native::AppSnapshot>,
         db: &mut Archive,
         i: usize,
         t: i64,
     ) -> Res<bool> {
         if !active && self.idr_request != 0 {
             self.adaptive.observe(None, false, false);
+            // A look-ahead MFT can wait forever for one more input on a
+            // quiet display. Flush this lane once, not the whole recorder.
+            if self.stored.watch.flush_quiet(Instant::now()) {
+                self.codec.limit_idle_drain();
+                self.pump(db, true)?;
+                self.idle_drained = true;
+            }
             if let Some(s) = self.stored.pending.back_mut() {
-                s.until = t + 2000
+                s.until = t + PERIOD
             } else if let Some(p) = self.stored.previous {
-                db.extend(i as _, p, t + 2000)?;
+                db.extend(i as _, p, t + PERIOD)?;
+                self.stored.covered = t + PERIOD;
             }
             return Ok(false);
         }
+        if self.idle_drained {
+            System::restart(&mut self.codec, device, Format::from_hevc(self.hevc))?;
+            self.adaptive.reset(true);
+            self.stored.key = None;
+            self.idr_request = 0;
+            self.idle_drained = false;
+        }
         self.prepare(device, db, damage, t)?;
-        let app = native::app(db, i)?;
+        let app = native::save_app(db, foreground.ok_or("缺少屏幕应用标识")?)?;
         self.submit(db, i, t, app)?;
         Ok(true)
     }
@@ -321,13 +357,19 @@ impl Stream {
         self.stored.pending.push_back(Sample {
             m: i as _,
             t,
-            until: t + 2000,
+            until: t + PERIOD,
             app,
             size: self.size,
             hevc: self.hevc,
         });
-        if let Some(pkt) = System::submit(&mut self.codec, &self.tex)? {
-            self.stored.packet(db, pkt.bytes())?
+        self.stored.watch.submit(Instant::now());
+        match System::submit(&mut self.codec, &self.tex) {
+            Ok(Some(pkt)) => self.stored.packet(db, pkt.bytes())?,
+            Ok(None) => (),
+            Err(e) => {
+                self.stored.failed = true;
+                return Err(e);
+            }
         }
         if self.adaptive.quality == adaptive::MOTION {
             self.adaptive.at_motion += 1;
@@ -520,6 +562,40 @@ impl Recorder {
     pub fn displays(&self) -> usize {
         self.streams.len()
     }
+    pub fn has_video(&self) -> bool {
+        !self.streams.is_empty() && self.streams.iter().all(|s| s.stored.committed > 0)
+    }
+    pub fn pending_labels(&self) -> Vec<i64> {
+        self.streams
+            .iter()
+            .flat_map(|s| s.stored.pending.iter().map(|sample| sample.app))
+            .collect()
+    }
+    pub fn any_committed(&self) -> bool {
+        self.streams.iter().any(|s| s.stored.previous.is_some())
+    }
+    pub fn maintenance_ready(&self) -> bool {
+        self.has_video()
+            && self.streams.iter().all(|s| s.stored.pending.len() <= 2)
+            && self.next.saturating_duration_since(Instant::now()) >= Duration::from_millis(750)
+    }
+    pub fn gap_start(&self, at: i64) -> i64 {
+        if self.previous > 0 {
+            health::stop_boundary(self.previous, at)
+        } else {
+            at
+        }
+    }
+    pub fn privacy_cut(&self, db: &Archive, at: i64) -> Res<()> {
+        db.db.transaction(|| {
+            for (i, stream) in self.streams.iter().enumerate() {
+                if let Some(t) = stream.stored.previous {
+                    db.truncate_sample(i as _, t, at)?;
+                }
+            }
+            Ok(())
+        })
+    }
     pub fn due(&self) -> bool {
         Instant::now() >= self.next
     }
@@ -532,7 +608,16 @@ impl Recorder {
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(1).saturating_sub(self.cpu_at.elapsed()));
         if self.streams.iter().any(|s| !s.stored.pending.is_empty()) {
-            d.min(Duration::from_millis(60))
+            // The first check usually reaps the submitted packet. Bound the
+            // polling cost of delayed drivers without scheduling video late.
+            let poll = if self.next.saturating_duration_since(Instant::now())
+                > Duration::from_millis(1750)
+            {
+                60
+            } else {
+                200
+            };
+            d.min(Duration::from_millis(poll))
         } else {
             d
         }
@@ -572,7 +657,7 @@ impl Recorder {
                     .saturating_duration_since(Instant::now())
                     .as_nanos()
                     .div_ceil(1_000_000)
-                    .min(35) as i32,
+                    .min(if self.desktop.path == 2 { 100 } else { 35 }) as i32,
             );
             verify_state(before, guard_state())?;
             scope = Some(before);
@@ -586,6 +671,7 @@ impl Recorder {
         let before = Instant::now();
         let cpu0 = crate::budget::thread_ms();
         let mut frames = [(false, None); 2];
+        let mut foreground = [None, None];
         if capture {
             self.guarded = false;
             let identity = match scope {
@@ -594,6 +680,9 @@ impl Recorder {
             };
             let taken = self.streams.iter().enumerate().try_for_each(|(i, s)| {
                 frames[i] = System::take(&self.desktop, i, s.tex.clone())?;
+                if frames[i].0 || s.idr_request == 0 {
+                    foreground[i] = Some(native::foreground(i));
+                }
                 Ok::<(), String>(())
             });
             verify_state(identity, guard_state())?;
@@ -603,30 +692,43 @@ impl Recorder {
                 return Ok(());
             }
         }
-        if self.last_poll.elapsed() >= Duration::from_millis(60) {
+        // Timestamp the approved sample before any potentially slow storage work.
+        let t = if capture { now() } else { 0 };
+        if capture && !health::contiguous(self.previous, t) {
+            return Err("采样时钟中断，重新连接".into());
+        }
+        if self.last_poll.elapsed() >= Duration::from_millis(60) || capture {
             self.last_poll = Instant::now();
-            for s in &mut self.streams {
+            for (lane, s) in self.streams.iter_mut().enumerate() {
                 if !s.stored.pending.is_empty() {
-                    s.pump(db, false)?
+                    s.pump(db, false)?;
+                    // Let the due sample satisfy a one-more-input MFT. The next
+                    // non-capture poll still enforces the per-lane deadline.
+                    if !capture && s.stored.watch.stalled(Instant::now()) {
+                        return Err(format!("屏幕 {} 编码输出停滞超过 6 秒", lane + 1));
+                    }
                 }
             }
-            idx.collect_committed(
+            if let Err(e) = idx.collect_committed(
                 db,
                 std::array::from_fn(|m| self.streams.get(m).and_then(|s| s.stored.previous)),
-            )?;
+            ) {
+                // A failed annotation is not evidence that a video packet
+                // was lost. Keep the codec alive and surface the OCR error.
+                diag["上次文字索引异常"] = json!(e);
+            }
         }
         if !capture {
             return Ok(());
         }
-        let t = now();
-        if self.previous > 0 && (!(1..5000).contains(&(t - self.previous))) {
-            return Err("采样时钟中断，重新连接".into());
+        if super::cancelled() {
+            return Ok(());
         }
         self.previous = t;
         self.lag = self
             .lag
             .max(before.saturating_duration_since(self.next).as_secs_f64() * 1000.);
-        self.next = before + Duration::from_secs(2);
+        self.next = before + Duration::from_millis(PERIOD as u64);
         let mut changed = [false; 2];
         for (i, s) in self.streams.iter_mut().enumerate() {
             let device = if i == 1 {
@@ -634,7 +736,7 @@ impl Recorder {
             } else {
                 &self.device
             };
-            changed[i] = s.tick(device, frames[i], db, i, t)?;
+            changed[i] = s.tick(device, frames[i], foreground[i].take(), db, i, t)?;
             let age = self.desktop.stats(i)[9];
             if age > 0 {
                 self.ages.push_back((age - 1) as f64);
@@ -827,6 +929,7 @@ impl Recorder {
         json!({"path":self.desktop.path,"size":self.desktop.sizes,"hevc":self.streams[0].hevc,
             "ms":millis,"cpu":(self.cpu>=0.&&cpu>=0.).then_some(cpu),"loops":self.cycles,
             "signals":signals-self.warm[0],"timers":timers-self.warm[1],"encoders":paths,"samples":self.samples,"sent":self.submitted,"reuse":self.reused,
+            "committed":self.counts().0,"peakCpu":self.budget.p95().map(|_|self.budget.peak),
             "bytes":bytes,"peaks":self.peak,"copy":self.device.copy_peak(),"lanes":lanes,
             "p95":pct(&self.latencies),"age":(!self.ages.is_empty()).then(||pct(&self.ages)),
             "lag":self.lag,"skew":self.skew,"watts":(n>0).then(||watts/n as f64)})
@@ -843,7 +946,11 @@ impl Recorder {
             }
             // Attempt both drains even if closing the first interval
             // fails. Keep the first error for the tray diagnosis.
-            result = result.and(s.stored.close(db, m as _, end.min(self.previous + 2000)));
+            result = result.and(s.stored.close(
+                db,
+                m as _,
+                health::stop_boundary(self.previous, end),
+            ));
         }
         self.measure(diag);
         let (stored, pending) = self.counts();

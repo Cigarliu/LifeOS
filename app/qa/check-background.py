@@ -56,10 +56,10 @@ def check(folder):
         data = file.read_bytes()
         if not data.isascii() or b"\n" in data.replace(b"\r\n", b"") or b"chcp" in data.lower():
             raise RuntimeError(f"Expected code-page independent ASCII/CRLF: {file.name}")
-    for name in ("BACKGROUND", "OFFICE"):
+    for name in ("BACKGROUND", "OFFICE", "QUICK", "COVERAGE"):
         shutil.copy2(KIT / f"{name}.cmd", folder)
-    report = folder / "LifeOS-070-background.html"
-    for name in ("BACKGROUND", "OFFICE"):
+    report = folder / "LifeOS-071-background.html"
+    for name in ("BACKGROUND", "OFFICE", "QUICK", "COVERAGE"):
         launch(folder, 936, 2, "Extract the full", name)
     shutil.copy2(KIT / "LifeOS-QA.exe", folder)
     report.write_bytes(b"prior report")
@@ -78,7 +78,7 @@ def check(folder):
     subprocess.run(["rustc", "idle.rs", "-o", "LifeOS.exe"], cwd=folder, check=True)
     with subprocess.Popen([str(folder / "LifeOS.exe")], cwd=folder) as idle:
         try:
-            launch(folder, 936, 0, "Saved LifeOS-070-background.html")
+            launch(folder, 936, 0, "Saved LifeOS-071-background.html")
         finally:
             idle.terminate()
     html = report.read_text(encoding="utf-8")

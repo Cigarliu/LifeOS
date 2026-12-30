@@ -9,6 +9,9 @@ use std::{
 // Single OCR worker, whole-machine target 12/1000. Bound postponement
 // on low-core machines and after an unusually expensive first scan.
 const OCR_MAX_WAIT_MS: i64 = 12_000;
+const OCR_PER_MILLE: u64 = 12;
+const PROCESS_PER_MILLE: u64 = 18;
+const EXTRA_WAIT_MS: u64 = 250;
 
 #[derive(Default)]
 pub struct Budget {
@@ -58,7 +61,7 @@ impl Budget {
         }
         let wait = cpu_ms
             .saturating_mul(1000)
-            .div_ceil(12u64.saturating_mul(self.processors as u64))
+            .div_ceil(OCR_PER_MILLE.saturating_mul(self.processors as u64))
             .min(OCR_MAX_WAIT_MS as u64) as i64;
         self.ocr_due = Some(start.saturating_add(wait));
     }
@@ -85,16 +88,47 @@ impl Budget {
     }
 }
 
-// The admission gate averages 1.2% across scans. Within a scan, aim for
-// 1.4% of the machine, with one small burst allowance. Both clocks start
-// at dispatch so that yielding, preemption and actual work pay down the
-// same deadline. Never sleep after the final result is already available.
-fn pause_ms(cpu: u64, elapsed: u64, processors: usize) -> u64 {
-    cpu.saturating_sub(12)
-        .saturating_mul(1000)
-        .div_ceil(14u64.saturating_mul(processors.max(1) as u64))
-        .min(OCR_MAX_WAIT_MS as u64)
-        .saturating_sub(elapsed)
+// Account in CPU microseconds. Sleeping or getting preempted pays down
+// the work since the previous checkpoint, but can never bank more than
+// one small burst. Cap an individual wait, never the lifetime of a scan.
+struct Meter {
+    cpu: u64,
+    elapsed: u64,
+    debt: i64,
+    rate: i64,
+    limit: i64,
+}
+impl Meter {
+    const BURST: i64 = 6_000;
+    fn new(processors: usize, per_mille: u64, limit_ms: i64) -> Self {
+        let rate = processors.max(1) as i64 * per_mille as i64;
+        Self {
+            cpu: 0,
+            elapsed: 0,
+            debt: -Self::BURST,
+            rate,
+            limit: limit_ms * rate,
+        }
+    }
+    fn pause_ms(&mut self, cpu: u64, elapsed: u64) -> u64 {
+        let cost = i128::from(cpu.saturating_sub(self.cpu)) * 1000;
+        let allowance = i128::from(elapsed.saturating_sub(self.elapsed)) * i128::from(self.rate);
+        self.cpu = cpu;
+        self.elapsed = elapsed;
+        self.debt = (i128::from(self.debt) + cost - allowance)
+            .clamp(-i128::from(Self::BURST), i128::from(self.limit)) as i64;
+        (self.debt.max(0) as u64).div_ceil(self.rate as u64)
+    }
+}
+
+fn process_ms() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let ms = crate::native::cpu();
+        (ms >= 0. && ms.is_finite()).then_some(ms as u64)
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 // Inference is synchronous with one CPU worker and one recognition shard.
@@ -103,7 +137,10 @@ fn pause_ms(cpu: u64, elapsed: u64, processors: usize) -> u64 {
 struct Pacer {
     start: Instant,
     cpu: Option<u64>,
-    processors: usize,
+    process_cpu: Option<u64>,
+    worker: Meter,
+    process: Meter,
+    extra_left: u64,
     slept: Duration,
     wait: Box<dyn Fn(Duration) -> bool>,
 }
@@ -126,7 +163,13 @@ pub fn paced<T>(
         *p.borrow_mut() = Some(Pacer {
             start: Instant::now(),
             cpu: thread_ms(),
-            processors,
+            process_cpu: process_ms(),
+            worker: Meter::new(processors, OCR_PER_MILLE, OCR_MAX_WAIT_MS),
+            // Include concurrent capture/encoding in the pressure signal.
+            // Share the extra wait across the whole frame. A busy host
+            // cannot add a separate 250 ms penalty to every text line.
+            process: Meter::new(processors, PROCESS_PER_MILLE, EXTRA_WAIT_MS as i64),
+            extra_left: EXTRA_WAIT_MS,
             slept: Duration::ZERO,
             wait: Box::new(wait),
         })
@@ -135,6 +178,10 @@ pub fn paced<T>(
     let result = work();
     let slept = PACER.with(|p| p.borrow().as_ref().unwrap().slept);
     (result, slept.as_millis() as u64)
+}
+
+pub fn automatic() -> bool {
+    PACER.with(|p| p.borrow().is_some())
 }
 
 pub fn checkpoint() -> bool {
@@ -148,7 +195,16 @@ pub fn checkpoint() -> bool {
             || elapsed.saturating_sub(active.slept).as_millis() as u64,
             |(a, b)| b.saturating_sub(a),
         );
-        let delay = pause_ms(cpu, elapsed.as_millis() as u64, active.processors);
+        let elapsed = elapsed.as_millis() as u64;
+        let mut delay = active.worker.pause_ms(cpu, elapsed);
+        if active.extra_left > 0 {
+            if let Some((a, b)) = active.process_cpu.zip(process_ms()) {
+                let shared = active.process.pause_ms(b.saturating_sub(a), elapsed);
+                let extra = shared.saturating_sub(delay).min(active.extra_left);
+                active.extra_left -= extra;
+                delay += extra;
+            }
+        }
         let before = Instant::now();
         let keep = (active.wait)(Duration::from_millis(delay));
         if delay != 0 {
@@ -183,17 +239,29 @@ pub fn thread_ms() -> Option<u64> {
 mod tests {
     use super::*;
     #[test]
-    fn within_scan_pacing_shares_elapsed_time_and_bounds_delay() {
-        assert_eq!(pause_ms(12, 0, 16), 0);
-        assert_eq!(pause_ms(236, 300, 16), 700);
-        assert_eq!(pause_ms(236, 1000, 16), 0);
-        assert_eq!(pause_ms(236, 1000, 8), 1000);
-        assert_eq!(pause_ms(u64::MAX, 700, 1), 11_300);
-        assert_eq!(pause_ms(u64::MAX, 12_000, 1), 0);
+    fn long_scan_stays_paced_and_cannot_bank_preempted_time() {
+        let mut worker = Meter::new(16, OCR_PER_MILLE, OCR_MAX_WAIT_MS);
+        assert_eq!(worker.pause_ms(6, 0), 0);
+        assert_eq!(worker.pause_ms(198, 300), 700);
+        assert_eq!(worker.pause_ms(198, 1000), 0);
+        assert_eq!(worker.pause_ms(198, 20_000), 0);
+        assert_eq!(worker.pause_ms(396, 20_300), 700);
+        assert_eq!(worker.pause_ms(u64::MAX, 21_000), 12_000);
+        assert_eq!(worker.pause_ms(u64::MAX, 33_000), 0);
+    }
+    #[test]
+    fn process_pressure_overlaps_worker_wait_without_blocking_progress() {
+        let mut worker = Meter::new(8, OCR_PER_MILLE, OCR_MAX_WAIT_MS);
+        let mut process = Meter::new(8, PROCESS_PER_MILLE, 250);
+        assert_eq!(worker.pause_ms(54, 400), 100);
+        assert_eq!(process.pause_ms(150, 400), 250);
+        assert_eq!(worker.pause_ms(54, 650), 0);
+        assert_eq!(process.pause_ms(150, 650), 0);
     }
     #[test]
     fn cancellation_and_unwind_never_leak_into_manual_scan() {
         assert!(!paced(8, |_| false, checkpoint).0);
+        assert!(!automatic());
         assert!(checkpoint());
         let _ = std::panic::catch_unwind(|| paced(8, |_| false, || panic!("test")));
         assert!(checkpoint());

@@ -20,7 +20,7 @@ fn sections(report: &str) -> Sections<'_> {
             continue;
         }
         let has = |words: &[&str]| words.iter().any(|word| key.contains(word));
-        let index = if key == "异常" {
+        let index = if key.ends_with("异常") {
             0
         } else if has(&["CPU", "工作集", "本地识别"]) {
             1
@@ -161,7 +161,7 @@ impl Ui {
     pub fn diagnosticPanel(&mut self) {
         let (x, y, w, h) = (893., 70., 478., 740.);
         let (px, pw) = (x + 14., w - 28.);
-        self.panelShell(rect(x, y, w, h), "硬件诊断", "LifeOS  0.7.0");
+        self.panelShell(rect(x, y, w, h), "硬件诊断", "LifeOS  0.7.1");
         let mut at = y + 56.;
         self.panelAction(px, at, pw, "lab", "双屏采集对比", "A / B / C", 0x155ecbff);
         at += 40.;

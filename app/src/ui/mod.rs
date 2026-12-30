@@ -244,6 +244,7 @@ struct Ui {
     gpu: Option<ID3D11Device>,
     sessionReady: bool,
     sessionLocked: bool,
+    suspended: bool,
     disconnected: bool,
     icon: NOTIFYICONDATAW,
     windowIcons: icon::WindowIcons,

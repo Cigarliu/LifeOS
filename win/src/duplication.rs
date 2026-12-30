@@ -1,6 +1,6 @@
 //! Desktop Duplication. Each display owns its output, immediate context and
 //! metadata buffers. No CPU readback is needed to decide whether to copy.
-use crate::desktop::{require, step, CaptureError, Result};
+use crate::desktop::{metadata_missing, require, step, CaptureError, Result};
 use std::mem::size_of;
 use windows::{
     core::{Interface, Result as WinResult},
@@ -27,7 +27,7 @@ pub(super) struct Metrics {
     moves: u64,
     coalesced: u64,
     pointer: u64,
-    missing: u64,
+    pub missing: u64,
     timeouts: u64,
     accumulated: u64,
     pub age: u64,
@@ -95,6 +95,13 @@ const fn frame_action(seeded: bool, presented: bool) -> i32 {
     } else {
         2
     }
+}
+
+// A pointer-only update has all three fields clear. Some drivers omit the
+// timestamp even when they report accumulated desktop updates. The full
+// surface is still usable, but it cannot supply a reliable age.
+fn desktop_update(info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
+    info.LastPresentTime != 0 || info.AccumulatedFrames != 0 || info.TotalMetadataBufferSize != 0
 }
 
 // The largest valid rectangle is a conservative lower bound. Summing
@@ -175,7 +182,7 @@ impl Regions {
         }
         match result {
             Ok(Some(damage)) => Ok(damage),
-            Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => Err(error),
+            Err(error) if !metadata_missing(&error) => Err(error),
             _ => {
                 stats.missing += 1;
                 Ok(0)
@@ -197,8 +204,12 @@ impl Regions {
         }
         const MOVE: u32 = size_of::<DXGI_OUTDUPL_MOVE_RECT>() as u32;
         const BOX: u32 = size_of::<RECT>() as u32;
-        self.moves
-            .resize(size.div_ceil(MOVE) as usize, Default::default());
+        // The driver writes at most the supplied byte count. Keep ordinary
+        // buffers initialized across samples with alternating region counts.
+        let moves = size.div_ceil(MOVE) as usize;
+        if self.moves.len() < moves {
+            self.moves.resize(moves, Default::default());
+        }
         let m = api.moves(size, &mut self.moves)?;
         if m > size || m % MOVE != 0 {
             return Ok(None);
@@ -208,8 +219,10 @@ impl Regions {
         if remaining == 0 {
             return Ok(Some(0));
         }
-        self.dirty
-            .resize(remaining.div_ceil(BOX) as usize, RECT::default());
+        let boxes = remaining.div_ceil(BOX) as usize;
+        if self.dirty.len() < boxes {
+            self.dirty.resize(boxes, RECT::default());
+        }
         let n = api.dirty(remaining, &mut self.dirty)?;
         if n > remaining || n % BOX != 0 || (n == 0 && m == 0) {
             return Ok(None);
@@ -259,6 +272,7 @@ impl Output for IDXGIOutputDuplication {
 pub(super) struct DdaSession<A: Output = IDXGIOutputDuplication> {
     api: A,
     context: ID3D11DeviceContext,
+    device: ID3D11Device,
     regions: Regions,
     held: bool,
     seeded: bool,
@@ -322,6 +336,7 @@ impl<A: Output> DdaSession<A> {
         Ok(Self {
             api,
             context,
+            device: device.clone(),
             regions: Regions::default(),
             held: false,
             seeded: false,
@@ -337,6 +352,22 @@ impl<A: Output> DdaSession<A> {
 
     pub fn take(&mut self, target: Option<&ID3D11Texture2D>, stats: &mut Metrics) -> Result<i32> {
         self.damage = 0;
+        stats.age = 0;
+        let result = self.acquire(target, stats).and_then(|action| {
+            // CopyResource cannot report a device reset. Check the owning
+            // adapter even on timeout, before allowing an old image to extend.
+            step("DDA / GetDeviceRemovedReason");
+            unsafe { self.device.GetDeviceRemovedReason()? };
+            Ok(action)
+        });
+        if result.is_err() {
+            self.seeded = false;
+            self.damage = 0;
+        }
+        result
+    }
+
+    fn acquire(&mut self, target: Option<&ID3D11Texture2D>, stats: &mut Metrics) -> Result<i32> {
         // Retain ownership until the next sample. Texture references are
         // local to this call, so none survive ReleaseFrame.
         if self.held {
@@ -346,7 +377,6 @@ impl<A: Output> DdaSession<A> {
         }
         step("DDA / AcquireNextFrame");
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-        stats.age = 0;
         let raw = match self
             .api
             .acquire(if self.seeded { 0 } else { 32 }, &mut info)
@@ -359,7 +389,11 @@ impl<A: Output> DdaSession<A> {
         };
         self.held = true;
         stats.frames += 1;
-        if info.LastPresentTime == 0 {
+        if !desktop_update(&info) {
+            require(
+                info.LastMouseUpdateTime != 0,
+                "DDA update has no desktop or pointer data",
+            )?;
             stats.pointer += 1;
             return Ok(frame_action(self.seeded, false));
         }
@@ -378,6 +412,7 @@ impl<A: Output> DdaSession<A> {
             return Err("Missing DDA texture".into());
         };
         let frame: ID3D11Texture2D = raw.cast()?;
+        require(&frame != target, "DDA source aliases destination")?;
         for (which, texture) in [("Source", &frame), ("Destination", target)] {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { texture.GetDesc(&mut desc) };
@@ -389,8 +424,17 @@ impl<A: Output> DdaSession<A> {
                 self.width,
                 self.height,
             )?;
+            require(
+                desc.MipLevels == 1
+                    && desc.ArraySize == 1
+                    && desc.SampleDesc.Count == 1
+                    && unsafe { texture.GetDevice()? } == self.device,
+                "Incompatible DDA texture or device",
+            )?;
         }
-        stats.timestamp(info.LastPresentTime as f64 / frequency()?)?;
+        if info.LastPresentTime > 0 {
+            stats.timestamp(info.LastPresentTime as f64 / frequency()?)?;
+        }
         step("DDA / CopyResource");
         unsafe { self.context.CopyResource(target, &frame) };
         stats.copies += 1;
@@ -512,6 +556,16 @@ mod qa {
             Err(e) if e.code() != DXGI_ERROR_ACCESS_LOST => return 7,
             _ => {}
         }
+        for code in [
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_ACCESS_DENIED,
+        ] {
+            source.code = code;
+            if !matches!(read!().1, Err(e) if e.code() == code) {
+                return 19;
+            }
+        }
         source.code = S_OK;
         source.rect = 8192 * BOX;
         info.TotalMetadataBufferSize = MOVE + source.rect;
@@ -564,6 +618,7 @@ mod qa {
         desc: D3D11_TEXTURE2D_DESC,
         code: Cell<HRESULT>,
         pointer: Cell<bool>,
+        timestamp: Cell<bool>,
         metadata: Cell<bool>,
         owned: Cell<bool>,
         wait: Cell<u32>,
@@ -579,6 +634,7 @@ mod qa {
                 desc,
                 code: Cell::new(S_OK),
                 pointer: Cell::new(false),
+                timestamp: Cell::new(true),
                 metadata: Cell::new(true),
                 owned: Cell::new(false),
                 wait: Cell::new(0),
@@ -624,8 +680,12 @@ mod qa {
             self.wait.set(wait);
             self.code.get().ok()?;
             self.owned.set(true);
-            if !self.pointer.get() {
-                unsafe { QueryPerformanceCounter(&mut info.LastPresentTime)? };
+            if self.pointer.get() {
+                unsafe { QueryPerformanceCounter(&mut info.LastMouseUpdateTime)? };
+            } else {
+                if self.timestamp.get() {
+                    unsafe { QueryPerformanceCounter(&mut info.LastPresentTime)? };
+                }
                 info.TotalMetadataBufferSize = if self.metadata.get() { BOX } else { 0 };
                 info.AccumulatedFrames = 3;
                 info.RectsCoalesced = true.into();
@@ -687,7 +747,7 @@ mod qa {
                 0,
             );
         }
-        unsafe fn read(&self, dst: &ID3D11Texture2D) -> WinResult<u32> {
+        unsafe fn read(&self, dst: &ID3D11Texture2D) -> Result<u32> {
             self.context.CopySubresourceRegion(
                 &self.staging,
                 0,
@@ -698,9 +758,8 @@ mod qa {
                 0,
                 Some(&Self::CORNER),
             );
-            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            let map = crate::encode::read_map(&self.context, &self.staging)
+                .map_err(CaptureError::Detail)?;
             let pixel = map.pData.cast::<u32>().read();
             self.context.Unmap(&self.staging, 0);
             Ok(pixel)
@@ -768,6 +827,27 @@ mod qa {
         }
         if events.owned.get() || events.releases.get() != 4 {
             return Ok(9);
+        }
+        // An invalidated run cannot extend the previous surface on a
+        // timeout. A desktop update with only an accumulation count still
+        // supplies complete pixels. Never interpret it as a pointer event.
+        events.code.set(DXGI_ERROR_WAIT_TIMEOUT);
+        if take(&mut stats)? != 2 || events.wait.get() != 32 {
+            return Ok(11);
+        }
+        events.code.set(S_OK);
+        events.timestamp.set(false);
+        pixel.paint(src, 0xff817263);
+        if take(&mut stats)? != 1
+            || stats.age != 0
+            || stats.missing != 2
+            || pixel.read(dst)? != 0xff817263
+        {
+            return Ok(12);
+        }
+        events.metadata.set(true);
+        if session.take(Some(src), &mut stats).is_ok() || stats.copies != 3 {
+            return Ok(13);
         }
         Ok(0)
     }
@@ -909,23 +989,41 @@ mod qa {
     }
 
     #[test]
+    fn any_desktop_signal_prevents_pointer_reuse() {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO {
+            LastMouseUpdateTime: 1,
+            ..Default::default()
+        };
+        assert!(!desktop_update(&info));
+        for field in 1..8 {
+            info.LastPresentTime = field & 1;
+            info.AccumulatedFrames = (field & 2) as u32;
+            info.TotalMetadataBufferSize = (field & 4) as u32;
+            assert!(desktop_update(&info));
+        }
+    }
+
+    #[test]
     fn warp_d3d11_copies_and_dual_display_reopen() {
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
         unsafe {
-            let mut device = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_WARP,
-                Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            )
-            .unwrap();
-            let device = device.unwrap();
+            let new_device = || {
+                let mut device = None;
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    None,
+                )
+                .unwrap();
+                device.unwrap()
+            };
+            let device = new_device();
             let alloc = |width, height| {
                 let desc = D3D11_TEXTURE2D_DESC {
                     Width: width,
@@ -947,6 +1045,18 @@ mod qa {
             };
             let small = alloc(4, 4);
             assert_eq!(textures(&device, &small, &alloc(4, 4)).unwrap(), 0);
+            let mut stats = Metrics::default();
+            let mut other = DdaSession::bind(
+                Events::new(&small),
+                &new_device(),
+                4,
+                4,
+                &mut [0; 2],
+                &mut stats,
+            )
+            .unwrap();
+            assert!(other.take(Some(&alloc(4, 4)), &mut stats).is_err());
+            assert_eq!(stats.copies, 0);
             assert_eq!(
                 pair(
                     &device,

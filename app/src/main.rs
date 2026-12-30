@@ -19,6 +19,8 @@ mod coverage;
 #[cfg(any(windows, test))]
 mod db;
 #[cfg(any(windows, test))]
+mod health;
+#[cfg(any(windows, test))]
 mod indexing;
 mod inference;
 #[cfg(windows)]
@@ -96,7 +98,9 @@ fn main() {
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--stress")) {
         std::process::exit(resident::measure(true));
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--coverage")) {
-        std::process::exit(coverage::run());
+        std::process::exit(coverage::run(false));
+    } else if mode.as_deref() == Some(std::ffi::OsStr::new("--quick-coverage")) {
+        std::process::exit(coverage::run(true));
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--hevc-check")) {
         std::process::exit(capture::hevc_check());
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--hevc-child")) {

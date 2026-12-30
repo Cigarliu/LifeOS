@@ -1,6 +1,7 @@
 mod evidence;
 mod lookup;
 mod memory;
+mod prune;
 #[cfg(test)]
 mod qa;
 mod window;
@@ -293,6 +294,7 @@ pub struct Archive {
     pub db: Db,
     memory: Option<memory::Key>,
     pub apps: HashMap<i64, (String, String)>,
+    prune_after: Option<[i64; 2]>,
 }
 impl Archive {
     #[cfg(windows)]
@@ -301,6 +303,7 @@ impl Archive {
             db: Db::reader(path)?,
             memory: None,
             apps: HashMap::new(),
+            prune_after: None,
         })
     }
     pub fn reader(path: &Path) -> Res<Self> {
@@ -309,6 +312,7 @@ impl Archive {
             memory: memory::read_key(&db).ok().flatten(),
             db,
             apps: HashMap::new(),
+            prune_after: None,
         };
         a.reload()?;
         Ok(a)
@@ -330,10 +334,18 @@ impl Archive {
         "CREATE INDEX IF NOT EXISTS open_break ON breaks(b)",
         "CREATE TABLE IF NOT EXISTS options(id INTEGER PRIMARY KEY,v INTEGER)"
     ]{db.exec(sql,&[])?}
+        // Build the optional maintenance index before recording, never on a
+        // read-only open. A failed upgrade must not prevent recording. The
+        // idle purge can defer retiring orphan labels until a later open.
+        let _ = db.exec(
+            "CREATE INDEX IF NOT EXISTS frames_by_app ON frames(app)",
+            &[],
+        );
         let mut s = Self {
             memory: memory::prepare(&db).ok(),
             db,
             apps: HashMap::new(),
+            prune_after: None,
         };
         s.reload()?;
         Ok(s)
@@ -574,6 +586,7 @@ impl Archive {
         self.db.one("SELECT (page_count-(SELECT freelist_count FROM pragma_freelist_count))*(SELECT page_size FROM pragma_page_size) FROM pragma_page_count",&[])
     }
     pub fn erase(&mut self, cut: i64) -> Res<()> {
+        self.prune_after = None;
         self.db.transaction(|| {
             if cut <= 0 {
                 crate::chat_store::purge(&self.db)?;
@@ -599,6 +612,7 @@ impl Archive {
         )
     }
     pub fn prune(&mut self, now: i64, days: i64, gib: i64) -> Res<()> {
+        self.prune_after = None;
         let cutoff = now - days * 86400000;
         let limit = gib * 1073741824;
         self.db.exec("DELETE FROM breaks WHERE b<?", &[cutoff])?;
@@ -645,8 +659,8 @@ impl Archive {
             }
             self.sweep()
         })?;
-        self.db.exec("PRAGMA incremental_vacuum(1024)", &[])?;
-        self.reload()
+        self.reload()?;
+        self.db.exec("PRAGMA incremental_vacuum(1024)", &[])
     }
 }
 

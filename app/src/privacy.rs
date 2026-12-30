@@ -70,19 +70,44 @@ fn config(root: &Path) -> Res<Db> {
     )?;
     Ok(db)
 }
+#[cfg(all(windows, feature = "acceptance"))]
+pub fn init_measurement(root: &Path) -> Res<()> {
+    let path = root.join("location.db");
+    let mut p = POLICY.write().map_err(|_| BLOCKED)?;
+    *p = None;
+    let list = if path.try_exists().map_err(|_| BLOCKED)? {
+        let db = Db::reader(&path).map_err(|_| BLOCKED)?;
+        if db
+            .one(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='exclusions'",
+                &[],
+            )
+            .map_err(|_| BLOCKED)?
+            == 0
+        {
+            vec![]
+        } else {
+            read_rules(db).map_err(|_| BLOCKED)?
+        }
+    } else {
+        vec![]
+    };
+    *p = Some(list);
+    Ok(())
+}
+#[cfg(windows)]
+fn read_rules(db: Db) -> Res<Vec<String>> {
+    let mut list = vec![];
+    db.query("SELECT rules FROM exclusions WHERE id=1", &[], |r| {
+        list = serde_json::from_slice(&lifeos::crypt(r.bytes(0), false)?).map_err(|_| BLOCKED)?;
+        Ok(())
+    })?;
+    normalized(list)
+}
 #[cfg(windows)]
 pub fn init(root: &Path) {
-    let read = || -> Res<Vec<String>> {
-        let mut list = vec![];
-        config(root)?.query("SELECT rules FROM exclusions WHERE id=1", &[], |r| {
-            list =
-                serde_json::from_slice(&lifeos::crypt(r.bytes(0), false)?).map_err(|_| BLOCKED)?;
-            Ok(())
-        })?;
-        normalized(list)
-    };
     if let Ok(mut p) = POLICY.write() {
-        *p = read().ok();
+        *p = config(root).and_then(read_rules).ok();
     }
 }
 #[cfg(windows)]

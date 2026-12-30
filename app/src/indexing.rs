@@ -10,9 +10,10 @@ use std::{
         mpsc::{self, Receiver},
         Arc, Condvar, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 const IDLE: Duration = Duration::from_secs(20);
+const WRITE_ATTEMPTS: u8 = 3;
 struct Job {
     m: usize,
     t: i64,
@@ -185,6 +186,8 @@ struct Lane {
     earliest: Option<i64>,
     started: Option<i64>,
     charge: Option<(i64, u64)>,
+    retry_write: Option<Instant>,
+    write_failures: u8,
 }
 impl Lane {
     fn due(&mut self, t: i64, changed: bool) -> Option<i64> {
@@ -221,6 +224,7 @@ impl Lane {
         self.earliest = None;
         self.busy = true;
         self.started = Some(t);
+        self.write_failures = 0;
     }
     fn measured(&mut self, result: &Done) {
         // A result may be deferred across many ticks until its encoder
@@ -237,7 +241,12 @@ impl Lane {
                 },
                 v.ms.min(u64::MAX as u128) as u64,
             ),
-            Err(_) => (10_000, 0),
+            Err(_) => {
+                // No new capture may arrive after a transient failure.
+                // Keep the original timestamp unless a newer texture won.
+                self.wanted.get_or_insert(result.t);
+                (10_000, 0)
+            }
         };
         self.earliest = result.out.is_ok().then(|| start.saturating_add(4_000));
         self.next = start.saturating_add(delay);
@@ -397,28 +406,15 @@ impl Indexer {
     // A codec may keep a frame pending across ticks, even as the other display
     // commits. Only release the corresponding lane after its own frame exists.
     pub fn collect_committed(&mut self, db: &Archive, through: [Option<i64>; 2]) -> Res<()> {
+        let now = Instant::now();
+        let mut error = None;
         let previous = std::mem::take(&mut self.deferred);
         for result in previous.into_iter().flatten().chain(self.rx.try_iter()) {
             if result.generation != self.generation {
                 continue;
             }
             let m = result.m;
-            if result.manual.is_none() {
-                self.lanes[m].measured(&result);
-            }
-            if result.manual.is_none() && !through[m].is_some_and(|t| t >= result.t) {
-                self.deferred[m] = Some(result);
-                continue;
-            }
-            let Done {
-                t,
-                manual,
-                out,
-                cpu_ms,
-                waited_ms,
-                ..
-            } = result;
-            if let Some(id) = manual {
+            if let Some(id) = result.manual {
                 if self.last_manual != Some(id) {
                     continue;
                 }
@@ -426,28 +422,67 @@ impl Indexer {
                 #[cfg(windows)]
                 crate::resident::ocr_reply(
                     id,
-                    out.as_ref()
+                    result
+                        .out
+                        .as_ref()
                         .map(|v| v.text.as_str())
                         .unwrap_or_else(|e| e.as_str()),
                 );
                 if self.enabled {
-                    if let Ok(v) = out {
-                        db.annotate_ocr(m as i64, t, &v, true)?;
+                    if let Ok(v) = result.out {
+                        if let Err(e) =
+                            db.try_idle(|a| a.annotate_ocr(m as i64, result.t, &v, true))
+                        {
+                            error.get_or_insert(e);
+                        }
                     }
                 }
                 continue;
             }
-            self.lanes[m].busy = false;
+            let lane = &mut self.lanes[m];
+            lane.measured(&result);
             if !self.enabled {
+                lane.busy = false;
+                lane.retry_write = None;
                 continue;
             }
-            let v = match out {
+            // During recording, retry a write at most once per video
+            // interval. An explicit final drain can retry immediately.
+            if !through[m].is_some_and(|t| t >= result.t)
+                || (through[m] != Some(i64::MAX) && lane.retry_write.is_some_and(|at| at > now))
+            {
+                self.deferred[m] = Some(result);
+                continue;
+            }
+            lane.retry_write = None;
+            let v = match &result.out {
                 Ok(v) => v,
                 Err(e) => {
-                    self.status = e;
+                    lane.busy = false;
+                    self.status.clone_from(e);
                     continue;
                 }
             };
+            // Hold just the completed output. Do not re-read pixels,
+            // double-charge inference, or drop another screen on error.
+            if !v.text.is_empty() {
+                if let Err(e) = db.try_idle(|a| a.annotate_ocr(m as i64, result.t, v, false)) {
+                    lane.write_failures += 1;
+                    if lane.write_failures < WRITE_ATTEMPTS {
+                        lane.retry_write = Some(now + Duration::from_secs(2));
+                        self.deferred[m] = Some(result);
+                    } else {
+                        // A permanently bad row cannot pin the lane. Admit
+                        // its newest texture, or retry the same quiet frame
+                        // through the scanner's unchanged-pixel fast path.
+                        lane.busy = false;
+                        lane.wanted.get_or_insert(result.t);
+                    }
+                    error.get_or_insert(e);
+                    continue;
+                }
+            }
+            lane.busy = false;
             self.counts[match v.kind {
                 "全屏" => 0,
                 "增量" => 1,
@@ -456,9 +491,15 @@ impl Indexer {
             self.counts[3] += v.retried;
             self.counts[4] += v.improved;
             let [full, part, reused, tries, better] = self.counts;
-            let cpu = cpu_ms.map_or_else(|| "缺测".to_owned(), |v| format!("{v} ms"));
+            let cpu = result
+                .cpu_ms
+                .map_or_else(|| "缺测".to_owned(), |v| format!("{v} ms"));
+            let waited_ms = result.waited_ms;
             self.status=format!("屏 {} · {} {} ms · 线程 CPU {cpu} · 限速等待 {waited_ms} ms · 全屏 {full} / 增量 {part} / 复用 {reused} · 重试 {tries} / 采纳 {better}",m+1,v.kind,v.ms);
-            db.annotate_ocr(m as i64, t, &v, false)?;
+        }
+        if let Some(e) = error {
+            self.status = format!("本地文字写入失败 · {e}");
+            return Err(e);
         }
         Ok(())
     }
@@ -549,6 +590,115 @@ mod tests {
             assert!(!l.resumed && l.wanted.is_none());
         }
     }
+
+    #[test]
+    fn transient_scan_failure_retries_the_latest_frame_after_quiet() {
+        for changed in [false, true] {
+            let mut lane = Lane::default();
+            lane.sent(2_000);
+            assert_eq!(lane.due(4_000, changed), None);
+            let mut done = completed(0, Some(57), "全屏");
+            done.out = Err("transient".into());
+            lane.measured(&done);
+            lane.busy = false;
+            assert_eq!(lane.charge.take(), Some((2_000, 57)));
+            assert_eq!(lane.due(10_000, false), None);
+            assert_eq!(
+                lane.due(12_000, false),
+                Some(if changed { 4_000 } else { 0 })
+            );
+        }
+    }
+
+    #[test]
+    fn permanent_write_error_releases_lane_and_preserves_latest_origin() {
+        let db = Archive::open(std::path::Path::new(":memory:")).unwrap();
+        db.db.exec("PRAGMA busy_timeout=812", &[]).unwrap();
+        db.db.exec("DROP TABLE words", &[]).unwrap();
+        for newer in [false, true] {
+            let mut idx = Indexer::new(true);
+            idx.lanes[0].sent(1000);
+            idx.lanes[0].due(3000, newer);
+            let mut done = completed(1000, Some(25), "增量");
+            done.out.as_mut().unwrap().text = "文字".into();
+            idx.deferred[0] = Some(done);
+            for attempt in 1..=WRITE_ATTEMPTS {
+                assert!(idx.collect(&db).is_err());
+                assert_eq!(idx.lanes[0].busy, attempt < WRITE_ATTEMPTS);
+                assert_eq!(
+                    idx.lanes[0].charge.take(),
+                    (attempt == 1).then_some((1000, 25))
+                );
+                assert_eq!(db.db.one("PRAGMA busy_timeout", &[]).unwrap(), 812);
+            }
+            assert!(idx.deferred[0].is_none());
+            assert_eq!(
+                idx.lanes[0].due(11_000, false),
+                Some(if newer { 3000 } else { 1000 })
+            );
+            idx.reset();
+            assert_eq!(idx.lanes[0].due(13_000, false), None);
+        }
+    }
+
+    #[test]
+    fn write_failure_preserves_other_deferred_results_and_retries_without_rescanning() {
+        let mut db = Archive::open(std::path::Path::new(":memory:")).unwrap();
+        let app = db.label("synthetic".into(), String::new).unwrap();
+        let mut idx = Indexer::new(true);
+        let (tx, rx) = mpsc::channel();
+        idx.rx = rx;
+        for m in 0..2 {
+            let sample = crate::archive::Sample {
+                m: m as i64,
+                t: 1000,
+                until: 3000,
+                app,
+                size: (512, 384),
+                hevc: false,
+            };
+            db.store(&sample, 1000, None, &[1, 2, 3]).unwrap();
+            let mut done = completed(1000, Some(37), "增量");
+            done.m = m;
+            done.out.as_mut().unwrap().text = "验收报告".into();
+            idx.lanes[m].sent(1000);
+            tx.send(done).unwrap();
+        }
+        idx.collect_committed(&db, [None; 2]).unwrap();
+        for lane in &mut idx.lanes {
+            assert_eq!(lane.charge.take(), Some((1000, 37)));
+        }
+        db.db
+            .exec(
+                "CREATE TRIGGER fail_word BEFORE INSERT ON words WHEN NEW.m = 0
+             BEGIN SELECT RAISE(ABORT, 'transient'); END",
+                &[],
+            )
+            .unwrap();
+        assert!(idx.collect_committed(&db, [Some(1000); 2]).is_err());
+        assert!(idx.lanes[0].busy && !idx.lanes[1].busy);
+        assert_eq!(idx.counts[1], 1);
+        assert_eq!(
+            db.db
+                .one("SELECT COUNT(*) FROM words WHERE m=1", &[])
+                .unwrap(),
+            1
+        );
+        assert_eq!(idx.deferred[0].as_ref().unwrap().t, 1000);
+        db.db.exec("DROP TRIGGER fail_word", &[]).unwrap();
+        idx.collect(&db).unwrap();
+        assert_eq!(idx.counts[1], 2);
+        assert!(idx.lanes.iter().all(|l| !l.busy && l.charge.is_none()));
+        assert_eq!(db.db.one("SELECT COUNT(*) FROM words", &[]).unwrap(), 2);
+        assert_eq!(
+            db.find("验收报告", "", &serde_json::Value::Null, "", || false)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
     // Model two independent event streams. Advance the *real* admission
     // logic on each video tick. Feed it delayed scan completions and the
     // CPU charge only once work is done. A second screen may be offered on
@@ -587,7 +737,7 @@ mod tests {
                 idx.lanes[m].sent(t);
                 let full = observed[m].len() % 13 == 0;
                 let cpu = if full { full_cpu } else { incremental_cpu };
-                let end = t + (cpu * 1000).div_ceil(14 * 16) as i64;
+                let end = t + (cpu * 1000).div_ceil(12 * 16) as i64;
                 let done = completed(origin, Some(cpu), if full { "全屏" } else { "增量" });
                 pending = Some((end, m, done));
             }
@@ -786,9 +936,16 @@ mod tests {
                 Ok(rgb)
             });
         }
-        let start = std::time::Instant::now();
+        // Two actual, paced scans. Allow 3 CPU seconds in aggregate at
+        // 1.2% of the available logical processors, including 1-core CI.
+        let processors = std::thread::available_parallelism().map_or(1, usize::from);
+        let limit = Duration::from_secs(35.max(3000u64.div_ceil(12 * processors as u64)));
+        let start = Instant::now();
         while idx.lanes.iter().any(|l| l.busy) {
-            assert!(start.elapsed() < Duration::from_secs(35));
+            assert!(
+                start.elapsed() < limit,
+                "timed out after {limit:?} on {processors} processors"
+            );
             std::thread::sleep(Duration::from_millis(15));
             idx.collect(&db).unwrap()
         }
