@@ -23,10 +23,13 @@ const el=id=>document.getElementById(id), mk=(parent,tag,text,cls='')=>{const n=
 const rows=data.rows, names=['WGC 基线','WGC 限频','DXGI 桌面复制'];
 const fmt=(n,d=1,u='')=>Number.isFinite(n)&&n>=0?n.toFixed(d)+u:'—',ms=n=>fmt(n,2,' ms'),per=n=>fmt(n,2,'%'),mib=n=>fmt(n,2,' MiB');
 const good=rows.every(r=>!r.error&&r.samples===30&&r.rows===r.sent&&r.sent+r.reuse===60&&!r.rebuildError&&r.rebuild>0);
-const match=good&&rows.every(r=>['size','gpu','hevc','encoders'].every(k=>JSON.stringify(r[k])===JSON.stringify(rows[0][k])));
+const confirmed=q=>Number.isInteger(q)&&q>=0&&q<=100;
+const known=rows.every(r=>r.encoderDetails?.length===2&&r.encoderDetails.every(e=>confirmed(e.confirmedQuality)));
 el('meta').textContent='LifeOS '+data.version+'　/　Windows '+data.os+'　/　'+new Date(data.when).toLocaleString('zh-CN');
 const note=el('note');
-if(!match){note.className='warn';note.textContent=good?'三组配置有差异，请检查分辨率、适配器和编码器。':'部分采集或重建未通过，请查看分组详情。缺测项不参与比较。'}
+if(!good){note.className='warn';note.textContent='部分采集或重建未通过，请查看分组详情。缺测项不参与比较。'}
+else if(!data.sameConfiguration){note.className='warn';note.textContent='三组配置有差异，请检查分辨率、适配器和编码器。'}
+else if(!known){note.className='warn';note.textContent='三组双屏写入与重建通过。部分编码器未能回读质量，无法确认各组使用了相同画质。'}
 else{
  const a=rows[0],c=rows[2],rate=r=>r.loops/r.ms;
  note.textContent='三组双屏写入与重建通过。C 相比 A，每秒采集循环'+(rate(c)<=rate(a)?'减少 ':'增加 ')+per(Math.abs(rate(c)/rate(a)-1)*100)+(Number.isFinite(a.cpu)&&Number.isFinite(c.cpu)?'，进程平均 CPU '+(c.cpu<=a.cpu?'降低 ':'增加 ')+fmt(Math.abs(c.cpu-a.cpu),3,' 个百分点'):'')+'。';
@@ -35,8 +38,13 @@ for(const [i,r] of rows.entries()){
  let card=mk(el('heads'),'article','');mk(card,'em','ABC'[i]);mk(card,'b',names[i]);
  if(r.error){mk(card,'p',r.error,'warn');continue}
  mk(card,'strong',fmt(r.cpu,3,'%'));mk(card,'small','进程 CPU 均值　·　'+r.rows+' 帧入库');
- mk(card,'p',r.size.map(s=>s.join(' × ')).join('　/　'));mk(card,'small',(r.hevc?'HEVC':'H.264')+'　CQ 82　·　'+r.gpu.filter(Boolean).join('　/　'));
- mk(card,'small',[...new Set(r.encoders)].join('　/　'));
+ mk(card,'p',r.size.map(s=>s.join(' × ')).join('　/　'));mk(card,'small',(r.hevc?'HEVC':'H.264')+'　·　'+r.gpu.filter(Boolean).join('　/　'));
+ for(const [lane,e] of r.encoderDetails.entries()){
+  const q=e.confirmedQuality, knownQuality=confirmed(q);
+  const quality=knownQuality?'回读 Q'+q:'质量未确认';
+  mk(card,'small',(lane?'副屏':'主屏')+' · 请求 Q'+e.requestedQuality+' · '+quality,
+     knownQuality&&q===e.requestedQuality?'':'warn');
+ }
  if(r.rebuildError)mk(card,'p','重建失败　'+r.rebuildError,'warn');
 }
 function table(title,items){
@@ -58,6 +66,10 @@ table('时序与恢复',[
 for(let m=0;m<2;m++){
  const a=(r,n)=>r.lanes[m][n],dda=(r,n)=>r.path===3?a(r,n):'—';
  table(m?'副屏':'主屏',[
+  ['编码器',r=>r.encoderDetails[m].name],['适配器绑定',r=>r.encoderDetails[m].adapterPinned?'已指定':'未确认'],
+  ['编码输入',r=>r.encoderDetails[m].dxgi?'D3D11 NV12':'NV12 CPU 暂存'],
+  ['质量模式设置',r=>r.encoderDetails[m].qualityModeSet?'已接受':'未确认'],['质量值设置',r=>r.encoderDetails[m].qualitySet?'已接受':'未确认'],
+  ['GOP 30 设置',r=>r.encoderDetails[m].gopSet?'已接受':'未确认'],['禁用 B 帧设置',r=>r.encoderDetails[m].b0Set?'已接受':'未确认'],
   ['取帧 / 采样拷贝',r=>a(r,0)+' / '+a(r,1)],['脏矩形总数',r=>a(r,2)],['WGC 最小间隔回读',r=>r.path===2?ms(a(r,10)/1000):'—'],
   ['DDA 累计桌面帧',r=>dda(r,8)],['移动矩形',r=>dda(r,3)],['合并区域帧',r=>dda(r,4)],['仅指针帧',r=>dda(r,5)],['元数据缺失或异常',r=>dda(r,6)],['等帧超时',r=>dda(r,7)],['保护内容被遮罩',r=>dda(r,11)],['系统内存桌面',r=>r.path!==3?'—':a(r,12)?'是':'否']
  ]);

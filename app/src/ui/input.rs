@@ -166,13 +166,15 @@ impl Ui {
     pub fn replaceQuery(&mut self, text: impl AsRef<str>) {
         let mut text = text.as_ref();
         let m = &mut self.model;
-        if m.appsOpen {
-            if m.appSelected {
-                m.appSelected = false;
-                m.appTerm.clear();
+        if m.resultsView.appsOpen {
+            if m.resultsView.appSelected {
+                m.resultsView.appSelected = false;
+                m.resultsView.appTerm.clear();
             }
-            let limit = 120usize.saturating_sub(utf16_len(&m.appTerm));
-            m.appTerm.push_str(&inputText(text, limit, false));
+            let limit = 120usize.saturating_sub(utf16_len(&m.resultsView.appTerm));
+            m.resultsView
+                .appTerm
+                .push_str(&inputText(text, limit, false));
             m.composition.clear();
             m.matchApps();
             return;
@@ -212,7 +214,7 @@ impl Ui {
         m.editBufferMut().insert_str(at, &insert);
         m.caret = caret + utf16_len(&insert);
         m.composition.clear();
-        m.appsOpen = false;
+        m.resultsView.appsOpen = false;
         self.changedText();
     }
 
@@ -242,7 +244,7 @@ impl Ui {
         };
         let name = if field >= 0 {
             format!("cfg/field{field}")
-        } else if m.appsOpen {
+        } else if m.resultsView.appsOpen {
             "appFilter".into()
         } else if m.chatFinding() {
             "ask/find".into()
@@ -275,8 +277,8 @@ impl Ui {
         } else {
             let buffer = m.editBuffer();
             let mask;
-            let text = if m.appsOpen {
-                m.appTerm.as_str()
+            let text = if m.resultsView.appsOpen {
+                m.resultsView.appTerm.as_str()
             } else if field == 1 {
                 mask = "•".repeat(m.caret);
                 &mask
@@ -360,7 +362,7 @@ impl Ui {
 
     pub fn keyFocus(&mut self, reverse: bool) {
         let m = &mut self.model;
-        let chat = m.ask.chatOpen && !m.large && m.sheet == "-";
+        let chat = m.ask.chatOpen && !m.player.large && m.sheet == "-";
         let mut overlay = chat && !m.ask.chatPop.is_empty();
         let mut options = Vec::new();
         for hit in &self.surface.hits {
@@ -400,13 +402,13 @@ impl Ui {
         };
         m.focus = options[index].to_owned();
         if m.sheet == "time" {
-            m.field = match m.focus.as_str() {
+            m.calendarView.field = match m.focus.as_str() {
                 "t0" => 0,
                 "t1" => 1,
                 "t2" => 2,
                 _ => -1,
             };
-            m.digits = 0;
+            m.calendarView.digits = 0;
         }
     }
 
@@ -445,9 +447,9 @@ impl Ui {
     }
     pub fn keyStep(&mut self, shift: bool, next: bool) {
         let m = &mut self.model;
-        let from = m.pos;
-        if m.gliding {
-            m.pos = m.glideTarget;
+        let from = m.player.pos;
+        if m.player.gliding {
+            m.player.pos = m.player.glideTarget;
         }
         let op = match (shift, next) {
             (true, true) => "next2",
@@ -456,8 +458,8 @@ impl Ui {
             _ => "previous",
         };
         m.act(op, 0);
-        let target = m.pos;
-        m.pos = from;
+        let target = m.player.pos;
+        m.player.pos = from;
         m.glide(target, intro::motion() && !shift);
     }
     fn optionCount(&self) -> i32 {
@@ -686,39 +688,42 @@ impl Ui {
     fn appFilterKey(&mut self, w: HWND, key: VIRTUAL_KEY, keys: Keys) {
         let m = &mut self.model;
         if keys.ctrl && key == VK_A {
-            m.appSelected = true;
+            m.resultsView.appSelected = true;
         } else if keys.ctrl && key == VK_V {
             self.pasteQuery(w);
         } else if matches!(key, VK_BACK | VK_DELETE) {
-            if m.appSelected || key == VK_DELETE {
-                m.appTerm.clear();
+            if m.resultsView.appSelected || key == VK_DELETE {
+                m.resultsView.appTerm.clear();
             } else {
-                m.appTerm.pop();
+                m.resultsView.appTerm.pop();
             }
-            m.appSelected = false;
+            m.resultsView.appSelected = false;
             m.matchApps();
-        } else if !m.appMatches.is_empty() {
-            let matches = &m.appMatches;
+        } else if !m.resultsView.appMatches.is_empty() {
+            let matches = &m.resultsView.appMatches;
             let id = itemIndex(&m.focus, 4);
             let current = matches
                 .iter()
                 .position(|&i| i == id)
                 .map(|i| i as i32)
-                .unwrap_or(m.appOffset)
+                .unwrap_or(m.resultsView.appOffset)
                 .clamp(0, matches.len() as i32 - 1);
             if key == VK_RETURN && !keys.repeat {
                 m.act(&format!("app/{}", matches[current as usize]), 0);
             } else if matches!(key, VK_UP | VK_DOWN | VK_TAB | VK_PRIOR | VK_NEXT) {
                 let step = match key {
-                    VK_PRIOR => -m.visibleApps,
-                    VK_NEXT => m.visibleApps,
+                    VK_PRIOR => -m.resultsView.visibleApps,
+                    VK_NEXT => m.resultsView.visibleApps,
                     VK_UP => -1,
                     VK_TAB if keys.shift => -1,
                     _ => 1,
                 };
                 let index = (current + step).clamp(0, matches.len() as i32 - 1);
                 m.focus = format!("app/{}", matches[index as usize]);
-                m.appOffset = m.appOffset.clamp(index - m.visibleApps.max(1) + 1, index);
+                m.resultsView.appOffset = m
+                    .resultsView
+                    .appOffset
+                    .clamp(index - m.resultsView.visibleApps.max(1) + 1, index);
             }
         }
         self.imePosition(w);
@@ -741,8 +746,11 @@ impl Ui {
                     self.replaceQuery("");
                 }
             }
-            VK_C if keys.ctrl && m.editingSearch() && m.selected < m.results.len() as i32 => {
-                m.act(&format!("line/{}", m.selected), 0);
+            VK_C if keys.ctrl
+                && m.editingSearch()
+                && m.resultsView.selected < m.resultsView.results.len() as i32 =>
+            {
+                m.act(&format!("line/{}", m.resultsView.selected), 0);
             }
             VK_DELETE | VK_BACK => {
                 if m.selecting {
@@ -781,7 +789,7 @@ impl Ui {
                 } else {
                     1
                 };
-                m.selectResult(m.selected + step);
+                m.selectResult(m.resultsView.selected + step);
             }
             VK_PRIOR | VK_NEXT => m.act(
                 if key == VK_PRIOR {
@@ -791,7 +799,7 @@ impl Ui {
                 },
                 0,
             ),
-            VK_RETURN if !keys.repeat => m.act("result", m.selected as i64),
+            VK_RETURN if !keys.repeat => m.act("result", m.resultsView.selected as i64),
             _ => (),
         }
         if self.model.editingText() {
@@ -812,29 +820,29 @@ impl Ui {
                 _ => None,
             };
             if let Some(digit) = digit {
-                if m.field < 0 {
-                    m.field = 0;
+                if m.calendarView.field < 0 {
+                    m.calendarView.field = 0;
                 }
                 m.digit(digit as i32);
                 return;
             }
-            if key == VK_RETURN && m.field >= 0 {
+            if key == VK_RETURN && m.calendarView.field >= 0 {
                 m.jump();
                 return;
             }
-            if matches!(key, VK_UP | VK_DOWN) && m.field >= 0 {
+            if matches!(key, VK_UP | VK_DOWN) && m.calendarView.field >= 0 {
                 m.adjustTime(if key == VK_UP { 1 } else { -1 });
                 return;
             }
             if matches!(key, VK_LEFT | VK_RIGHT) {
-                let i = if m.field < 0 {
+                let i = if m.calendarView.field < 0 {
                     if key == VK_RIGHT {
                         0
                     } else {
                         2
                     }
                 } else {
-                    (m.field + if key == VK_RIGHT { 1 } else { 2 }) % 3
+                    (m.calendarView.field + if key == VK_RIGHT { 1 } else { 2 }) % 3
                 };
                 m.act(&format!("t{i}"), 0);
                 return;
@@ -853,7 +861,7 @@ impl Ui {
                 },
                 0,
             );
-            m.focus = if m.wgc { "mode2" } else { "mode3" }.into();
+            m.focus = if m.prefs.wgc { "mode2" } else { "mode3" }.into();
             return;
         }
         if keys.ctrl && key == VK_C && matches!(m.sheet.as_str(), "diag" | "text") {
@@ -899,7 +907,7 @@ impl Ui {
             repeat: lp.0 & (1 << 30) != 0,
         };
         let key = VIRTUAL_KEY(wp.0 as u16);
-        if self.model.watch {
+        if self.model.prefs.watch {
             if keys.repeat {
                 return true;
             }
@@ -936,8 +944,10 @@ impl Ui {
         if key == VK_ESCAPE {
             if !keys.repeat {
                 let m = &mut self.model;
-                let popup =
-                    m.ask.chatOpen && m.sheet == "-" && !m.large && !m.ask.chatPop.is_empty();
+                let popup = m.ask.chatOpen
+                    && m.sheet == "-"
+                    && !m.player.large
+                    && !m.ask.chatPop.is_empty();
                 m.act(if popup { "ask/dismiss" } else { "esc" }, 0);
             }
             return true;
@@ -972,22 +982,22 @@ impl Ui {
                 return true;
             }
             if m.editingSearch() {
-                m.act(&format!("line/{}", m.selected), 0);
+                m.act(&format!("line/{}", m.resultsView.selected), 0);
                 return true;
             }
-            if m.saved.valid && m.sheet == "-" && !m.ask.chatOpen {
+            if m.resultsView.saved.valid && m.sheet == "-" && !m.ask.chatOpen {
                 m.act("previewLine", 0);
                 return true;
             }
         }
         if self.model.ask.chatOpen
-            && !self.model.large
+            && !self.model.player.large
             && self.model.sheet == "-"
             && self.chatKey(w, key, keys)
         {
             return true;
         }
-        if self.model.editingSearch() && self.model.appsOpen {
+        if self.model.editingSearch() && self.model.resultsView.appsOpen {
             self.appFilterKey(w, key, keys);
             return true;
         }
@@ -1036,7 +1046,7 @@ impl Ui {
 impl Ui {
     fn updateCursor(&self) -> bool {
         let hover = self.surface.hover.as_str();
-        let cursor = if self.model.dragging {
+        let cursor = if self.model.pointer.dragging {
             IDC_SIZEWE
         } else if matches!(hover, "query" | "appFilter" | "ask/input" | "ask/find")
             || hover.starts_with("cfg/field")
@@ -1092,7 +1102,7 @@ impl Ui {
             }
             return;
         }
-        if self.model.ask.chatOpen && self.model.sheet == "-" && !self.model.large {
+        if self.model.ask.chatOpen && self.model.sheet == "-" && !self.model.player.large {
             let mut point = mousePoint(lp);
             unsafe {
                 let _ = ScreenToClient(w, &mut point);
@@ -1112,10 +1122,15 @@ impl Ui {
             self.model.option = (self.model.option + direction).clamp(0, self.optionCount() - 1);
         } else if self.model.editingSearch() {
             let m = &mut self.model;
-            if m.appsOpen {
-                let max = (m.appMatches.len() as i32 - m.visibleApps).max(0);
-                m.appOffset = (m.appOffset + direction).clamp(0, max);
-                if let Some(index) = m.appMatches.get(m.appOffset as usize) {
+            if m.resultsView.appsOpen {
+                let max =
+                    (m.resultsView.appMatches.len() as i32 - m.resultsView.visibleApps).max(0);
+                m.resultsView.appOffset = (m.resultsView.appOffset + direction).clamp(0, max);
+                if let Some(index) = m
+                    .resultsView
+                    .appMatches
+                    .get(m.resultsView.appOffset as usize)
+                {
                     m.focus = format!("app/{index}");
                 }
             } else {
@@ -1129,15 +1144,15 @@ impl Ui {
         } else if matches!(self.model.sheet.as_str(), "text" | "diag" | "line") {
             self.model.scroll =
                 (self.model.scroll + direction * 3).clamp(0, self.model.scrollMax.max(0));
-        } else if self.model.sheet == "-" && !self.model.dragging {
+        } else if self.model.sheet == "-" && !self.model.pointer.dragging {
             if wp.0 & MK_CONTROL != 0 {
                 self.model.act("wheel", direction as i64);
             } else {
                 let units = delta.abs().min(300) as i64;
-                let target = if self.model.gliding {
-                    self.model.glideTarget
+                let target = if self.model.player.gliding {
+                    self.model.player.glideTarget
                 } else {
-                    self.model.pos
+                    self.model.player.pos
                 };
                 self.model.glide(
                     target + direction as i64 * self.model.span() * units / 2600,
@@ -1158,37 +1173,41 @@ impl Ui {
         id: String,
     ) {
         let m = &mut self.model;
-        if !m.tracking {
+        if !m.pointer.tracking {
             let mut track = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
                 hwndTrack: w,
                 dwHoverTime: 0,
             };
-            m.tracking = unsafe { TrackMouseEvent(&mut track).is_ok() };
+            m.pointer.tracking = unsafe { TrackMouseEvent(&mut track).is_ok() };
         }
-        if m.dragging {
-            if (x - m.dragX).abs() > 3. {
-                m.dragMoved = true;
+        if m.pointer.dragging {
+            if (x - m.pointer.dragX).abs() > 3. {
+                m.pointer.dragMoved = true;
             }
-            if m.dragMoved {
+            if m.pointer.dragMoved {
                 m.moveTo(
-                    m.dragOrigin
-                        .saturating_add(((m.dragX - x) as f64 * step) as i64),
+                    m.pointer
+                        .dragOrigin
+                        .saturating_add(((m.pointer.dragX - x) as f64 * step) as i64),
                 );
                 repaint();
             }
             return;
         }
-        let at = m.pos.saturating_add(((x - W * 0.5) as f64 * step) as i64);
-        let hover = inRail && !m.playing && at >= m.first && at <= m.last;
-        if self.surface.hover != id || hover || m.hoverTime >= 0 {
-            m.hoverTime = if hover { at } else { -1 };
-            m.hoverX = x;
-            m.hoverLane = if m.lane == 2 {
+        let at = m
+            .player
+            .pos
+            .saturating_add(((x - W * 0.5) as f64 * step) as i64);
+        let hover = inRail && !m.player.playing && at >= m.timeline.first && at <= m.timeline.last;
+        if self.surface.hover != id || hover || m.pointer.hoverTime >= 0 {
+            m.pointer.hoverTime = if hover { at } else { -1 };
+            m.pointer.hoverX = x;
+            m.pointer.hoverLane = if m.player.lane == 2 {
                 i32::from(y > rail + 25.)
             } else {
-                m.lane
+                m.player.lane
             };
             self.surface.hover = id;
             repaint();
@@ -1198,42 +1217,42 @@ impl Ui {
     fn pressPointer(&mut self, w: HWND, x: f32, y: f32, inRail: bool, id: String) {
         let m = &mut self.model;
         m.focus.clear();
-        m.pressed = id;
+        m.pointer.pressed = id;
         if m.editingSearch() {
-            m.scrollTo(m.scrollY, false);
-            if m.pressed == "resultBar" {
+            m.scrollTo(m.resultsView.scrollY, false);
+            if m.pointer.pressed == "resultBar" {
                 let y0 = m.barY();
-                m.grabY = if y >= y0 && y <= y0 + m.barSize() {
+                m.resultsView.grabY = if y >= y0 && y <= y0 + m.barSize() {
                     y - y0
                 } else {
                     m.barSize() / 2.
                 };
-                m.slidingBar = true;
+                m.resultsView.slidingBar = true;
                 unsafe {
                     SetCapture(w);
                 }
                 m.scrollTo(
-                    (y - m.grabY - Model::clipTop) * m.maxScroll() / m.barRange(),
+                    (y - m.resultsView.grabY - Model::clipTop) * m.maxScroll() / m.barRange(),
                     false,
                 );
                 repaint();
                 return;
             }
         }
-        if m.watch {
+        if m.prefs.watch {
             m.act("esc", 0);
-            if m.pressed == format!("hot{}", m.hot) {
-                m.pressed.clear();
+            if m.pointer.pressed == format!("hot{}", m.prefs.hot) {
+                m.pointer.pressed.clear();
             }
         }
         if inRail {
-            m.gliding = false;
-            m.dragging = true;
-            m.dragMoved = false;
-            m.dragX = x;
-            m.dragOrigin = m.pos;
-            m.playing = false;
-            m.hoverTime = -1;
+            m.player.gliding = false;
+            m.pointer.dragging = true;
+            m.pointer.dragMoved = false;
+            m.pointer.dragX = x;
+            m.pointer.dragOrigin = m.player.pos;
+            m.player.playing = false;
+            m.pointer.hoverTime = -1;
             unsafe {
                 SetCapture(w);
             }
@@ -1287,7 +1306,7 @@ impl Ui {
         let value = if self.model.chatFinding() {
             &self.model.ask.chatFind
         } else {
-            &self.model.query
+            &self.model.resultsView.query
         };
         if value.is_empty() {
             return;
@@ -1312,7 +1331,7 @@ impl Ui {
     fn releaseControl(&mut self, w: HWND, id: &str, x: f32, y: f32) {
         if id.is_empty() {
             if self.model.picker != "-"
-                || self.model.appsOpen
+                || self.model.resultsView.appsOpen
                 || matches!(self.model.sheet.as_str(), "main" | "time" | "screens")
             {
                 self.model.act("esc", 0);
@@ -1331,7 +1350,7 @@ impl Ui {
         } else {
             self.model.act(id, 0);
         }
-        if self.model.appsOpen {
+        if self.model.resultsView.appsOpen {
             self.imePosition(w);
         }
         if self.model.editingProvider() && id.starts_with("cfg/field") {
@@ -1361,16 +1380,16 @@ impl Ui {
         let point = mousePoint(lp);
         let p = self.surface.point(point.x, point.y);
         let (x, y, rail) = (p.X, p.Y, 820. - self.surface.top);
-        if self.model.slidingBar && matches!(msg, WM_MOUSEMOVE | WM_LBUTTONUP) {
+        if self.model.resultsView.slidingBar && matches!(msg, WM_MOUSEMOVE | WM_LBUTTONUP) {
             let m = &mut self.model;
             if m.editingSearch() {
                 m.scrollTo(
-                    (y - m.grabY - Model::clipTop) * m.maxScroll() / m.barRange(),
+                    (y - m.resultsView.grabY - Model::clipTop) * m.maxScroll() / m.barRange(),
                     false,
                 );
             }
             if msg == WM_LBUTTONUP {
-                m.slidingBar = false;
+                m.resultsView.slidingBar = false;
                 unsafe {
                     let _ = ReleaseCapture();
                 }
@@ -1378,8 +1397,10 @@ impl Ui {
             repaint();
             return;
         }
-        let inRail =
-            self.model.sheet == "-" && !self.model.large && self.model.haveFrames() && y >= rail;
+        let inRail = self.model.sheet == "-"
+            && !self.model.player.large
+            && self.model.haveFrames()
+            && y >= rail;
         let id = self.controlAt(x, y);
         let step = self.model.span() as f64 / (W - 2. * self.surface.left).max(1.) as f64;
         match msg {
@@ -1399,28 +1420,30 @@ impl Ui {
             }
             WM_LBUTTONDOWN => self.pressPointer(w, x, y, inRail, id),
             WM_LBUTTONUP => {
-                if self.model.dragging {
+                if self.model.pointer.dragging {
                     let m = &mut self.model;
-                    m.dragging = false;
-                    if !m.dragMoved {
+                    m.pointer.dragging = false;
+                    if !m.pointer.dragMoved {
                         m.glide(
-                            m.dragOrigin
+                            m.pointer
+                                .dragOrigin
                                 .saturating_add(((x - W * 0.5) as f64 * step) as i64),
                             intro::motion(),
                         );
                     } else {
                         m.moveTo(
-                            m.dragOrigin
-                                .saturating_add(((m.dragX - x) as f64 * step) as i64),
+                            m.pointer
+                                .dragOrigin
+                                .saturating_add(((m.pointer.dragX - x) as f64 * step) as i64),
                         );
                     }
                     unsafe {
                         let _ = ReleaseCapture();
                     }
-                } else if self.model.pressed == id {
+                } else if self.model.pointer.pressed == id {
                     self.releaseControl(w, &id, x, y);
                 }
-                self.model.pressed.clear();
+                self.model.pointer.pressed.clear();
                 repaint();
             }
             _ => (),
@@ -1467,15 +1490,18 @@ impl Ui {
                 }
             }
             WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS => {
-                self.model.slidingBar = false;
-                self.model.dragging = false;
-                self.model.pressed.clear();
+                self.model.resultsView.slidingBar = false;
+                self.model.pointer.dragging = false;
+                self.model.pointer.pressed.clear();
                 if msg == WM_KILLFOCUS {
                     self.model.cfg.provider.showKey = false;
-                    self.model.hoverTime = -1;
+                    self.model.pointer.hoverTime = -1;
                     self.model.composition.clear();
                     self.model.pendingHigh = 0;
-                    if self.model.watch || self.model.picker != "-" || self.model.appsOpen {
+                    if self.model.prefs.watch
+                        || self.model.picker != "-"
+                        || self.model.resultsView.appsOpen
+                    {
                         self.model.act("esc", 0);
                     }
                     repaint();
@@ -1483,8 +1509,8 @@ impl Ui {
                 return false;
             }
             WM_MOUSELEAVE => {
-                self.model.tracking = false;
-                self.model.hoverTime = -1;
+                self.model.pointer.tracking = false;
+                self.model.pointer.hoverTime = -1;
                 self.surface.hover.clear();
                 repaint();
             }
@@ -1525,22 +1551,28 @@ mod tests {
         let input = |ui: &mut Ui, unit| assert!(ui.input(w, WM_CHAR, WPARAM(unit), LPARAM(0)));
         ui.model.pendingHigh = b'/' as _;
         input(&mut ui, b'/' as _);
-        assert!(ui.model.query.is_empty());
+        assert!(ui.model.resultsView.query.is_empty());
         ui.replaceQuery("中");
         input(&mut ui, 0xd83d);
-        assert_eq!(ui.model.query, "中");
+        assert_eq!(ui.model.resultsView.query, "中");
         input(&mut ui, 0xde00);
         input(&mut ui, b'b' as _);
-        assert_eq!(ui.model.query, "中😀b");
+        assert_eq!(ui.model.resultsView.query, "中😀b");
         assert_eq!(ui.model.caret, 4);
         ui.editorKey(w, VK_LEFT, Keys::default());
         ui.editorKey(w, VK_BACK, Keys::default());
-        assert_eq!((ui.model.query.as_str(), ui.model.caret), ("中b", 1));
+        assert_eq!(
+            (ui.model.resultsView.query.as_str(), ui.model.caret),
+            ("中b", 1)
+        );
         ui.editorKey(w, VK_DELETE, Keys::default());
-        assert_eq!(ui.model.query, "中");
+        assert_eq!(ui.model.resultsView.query, "中");
         ui.model.selecting = true;
         ui.replaceQuery("补充");
-        assert_eq!((ui.model.query.as_str(), ui.model.caret), ("补充", 2));
+        assert_eq!(
+            (ui.model.resultsView.query.as_str(), ui.model.caret),
+            ("补充", 2)
+        );
         assert!(!ui.model.selecting);
     }
 
@@ -1572,13 +1604,13 @@ mod tests {
         ui.model.cfg.provider.showKey = true;
         ui.model.composition = "ni".into();
         ui.model.pendingHigh = 0xd83d;
-        ui.model.dragging = true;
-        ui.model.pressed = "cfg/field1".into();
+        ui.model.pointer.dragging = true;
+        ui.model.pointer.pressed = "cfg/field1".into();
         assert!(!ui.input(HWND::default(), WM_KILLFOCUS, WPARAM(0), LPARAM(0)));
-        assert!(!ui.model.cfg.provider.showKey && !ui.model.dragging);
-        assert!(ui.model.composition.is_empty() && ui.model.pressed.is_empty());
+        assert!(!ui.model.cfg.provider.showKey && !ui.model.pointer.dragging);
+        assert!(ui.model.composition.is_empty() && ui.model.pointer.pressed.is_empty());
         assert_eq!(ui.model.pendingHigh, 0);
-        assert!(ui.model.query.is_empty());
+        assert!(ui.model.resultsView.query.is_empty());
     }
 
     #[test]
@@ -1614,18 +1646,18 @@ mod tests {
     fn rail_drag_threshold_and_wheel_direction_follow_win32_coordinates() {
         let mut ui = Ui::default();
         let w = HWND::default();
-        ui.model.first = 1000;
-        ui.model.last = 5000;
-        ui.model.tracking = true;
-        ui.model.dragging = true;
-        ui.model.dragOrigin = 3000;
-        ui.model.dragX = 700.;
-        ui.model.pos = 3000;
+        ui.model.timeline.first = 1000;
+        ui.model.timeline.last = 5000;
+        ui.model.pointer.tracking = true;
+        ui.model.pointer.dragging = true;
+        ui.model.pointer.dragOrigin = 3000;
+        ui.model.pointer.dragX = 700.;
+        ui.model.player.pos = 3000;
         ui.movePointer(w, 703., 850., 820., 20., true, String::new());
-        assert!(!ui.model.dragMoved);
+        assert!(!ui.model.pointer.dragMoved);
         ui.movePointer(w, 704., 850., 820., 20., true, String::new());
-        assert_eq!(ui.model.pos, 2920);
-        assert!(ui.model.dragMoved);
+        assert_eq!(ui.model.player.pos, 2920);
+        assert!(ui.model.pointer.dragMoved);
         ui.model.picker = "range".into();
         ui.model.option = 2;
         let up = WPARAM(120 << 16);

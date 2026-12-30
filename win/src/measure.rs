@@ -24,8 +24,7 @@ use windows::Win32::{
 };
 
 static STRESS: AtomicBool = AtomicBool::new(false);
-#[no_mangle]
-pub extern "C" fn benchmark_stress() {
+pub fn benchmark_stress() {
     STRESS.store(true, SeqCst);
 }
 #[derive(Default, Clone, Copy)]
@@ -53,8 +52,7 @@ static PROBE: Mutex<Probe> = Mutex::new(Probe {
 fn probe() -> std::sync::MutexGuard<'static, Probe> {
     PROBE.lock().unwrap_or_else(|e| e.into_inner())
 }
-#[no_mangle]
-pub unsafe extern "C" fn benchmark_retry(lane: i32, kind: i32, detail: *const u8) {
+pub unsafe fn benchmark_retry(lane: i32, kind: i32, detail: *const u8) {
     if !(0..=1).contains(&lane) {
         return;
     }
@@ -83,8 +81,7 @@ pub unsafe extern "C" fn benchmark_retry(lane: i32, kind: i32, detail: *const u8
         *p = text;
     }
 }
-#[no_mangle]
-pub extern "C" fn benchmark_frame(sql: f64, decrypt: f64, rest: f64) {
+pub fn benchmark_frame(sql: f64, decrypt: f64, rest: f64) {
     let mut p = probe();
     let i = p.totals.count;
     if i < p.durations.len() {
@@ -1035,11 +1032,11 @@ impl Session {
 
         let mut html = String::from(
             r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LifeOS 0.7.1 · 双屏回放</title><style>
+<title>LifeOS 0.8.0 · 双屏回放</title><style>
 body{margin:0 auto;max-width:850px;padding:44px 4vw;background:#f2f5fa;color:#18273d;font:15px/1.7 "Segoe UI","Microsoft YaHei",sans-serif}
 h1{font-size:30px;letter-spacing:-.6px;margin:12px 0}small,p,details{color:#50647e}table{border-collapse:collapse;width:100%;background:white;border-radius:13px;overflow:hidden;font-variant-numeric:tabular-nums}
 td,th{padding:10px 14px;text-align:right;border-bottom:1px solid #e7edf5}th{background:#233655;color:#fff}td:first-child,th:first-child{text-align:left}.ok{color:#007658}.na{color:#935909}.bad{color:#c23924}summary{cursor:pointer;margin-top:22px}details{overflow-wrap:anywhere}
-</style><small>LifeOS 0.7.1　/　Windows 原生回放　/　只读实测</small><h1>双屏回放表现</h1>"#,
+</style><small>LifeOS 0.8.0　/　Windows 原生回放　/　只读实测</small><h1>双屏回放表现</h1>"#,
         );
         html.push_str(if self.stress {
             "<p>隔离压力测试 · 合成 1080p AVC 双轨，每屏 930 帧，重复短 GOP。未读取个人历史。</p>"
@@ -1100,9 +1097,9 @@ td,th{padding:10px 14px;text-align:right;border-bottom:1px solid #e7edf5}th{back
         }
         html.push_str("</html>");
         let path = if self.stress {
-            "LifeOS-071-stress.html"
+            "LifeOS-080-stress.html"
         } else {
-            "LifeOS-071-results.html"
+            "LifeOS-080-results.html"
         };
         if std::fs::write(path, html).is_ok() {
             -1
@@ -1160,8 +1157,7 @@ impl Rows {
 }
 
 thread_local! {static SESSION:RefCell<Option<Session>>=const{RefCell::new(None)};}
-#[no_mangle]
-pub extern "C" fn benchmark_issued(now: f64) {
+pub fn benchmark_issued(now: f64) {
     SESSION.with_borrow_mut(|s| {
         if let Some(s) = s {
             s.issued = now;

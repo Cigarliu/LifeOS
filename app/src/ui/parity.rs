@@ -92,60 +92,60 @@ impl Ui {
         let origin = asLocal(2026, 12, 28, 15, 0, 0);
         let center = origin + 600000;
         let v = &mut self.model;
-        v.first = origin;
-        v.last = origin + 1199999;
-        v.pos = center;
-        v.timelineReady = true;
-        v.folder = "D:/LifeOS/History".into();
-        v.history = "12.8 MiB · 314 帧".into();
+        v.timeline.first = origin;
+        v.timeline.last = origin + 1199999;
+        v.player.pos = center;
+        v.timeline.timelineReady = true;
+        v.prefs.folder = "D:/LifeOS/History".into();
+        v.prefs.history = "12.8 MiB · 314 帧".into();
         let names = ["msedge", "Code", "WeChat", "explorer", "Notepad", "Photos"];
-        v.apps = ["Code", "Photos", "msedge", "Notepad", "explorer", "WeChat"]
+        v.timeline.apps = ["Code", "Photos", "msedge", "Notepad", "explorer", "WeChat"]
             .into_iter()
             .map(String::from)
             .collect();
         for m in 0..2 {
             for i in 0..12 {
                 let t = origin + i as i64 * 100000;
-                v.runs[m].push(Segment {
+                v.timeline.runs[m].push(Segment {
                     a: t,
                     b: t + 100000,
                     app: names[(i + 2 * m) % 6].into(),
                 });
             }
-            v.times[m] = (0..600).map(|i| origin + i * 2000).collect();
+            v.timeline.times[m] = (0..600).map(|i| origin + i * 2000).collect();
         }
         self.snap("single", true);
         let saved = self.model.clone();
         self.paritySidebar(center);
         self.model = saved;
-        self.model.lane = 1;
+        self.model.player.lane = 1;
         self.snap("secondary", true);
-        self.model.lane = 2;
+        self.model.player.lane = 2;
         self.snap("dual", true);
-        self.model.stars = vec![(2, center)];
+        self.model.timeline.stars = vec![(2, center)];
         self.snap("star", true);
-        self.model.stars.clear();
-        self.model.rate = 60;
-        self.model.zoom = 0;
+        self.model.timeline.stars.clear();
+        self.model.player.rate = 60;
+        self.model.player.zoom = 0;
         self.snap("zoom", true);
-        self.model.zoom = 1;
-        self.model.pos = center + 20000;
+        self.model.player.zoom = 1;
+        self.model.player.pos = center + 20000;
         self.presenter.displays[0].front = Some(self.paritySample("left10.bgra", None));
         self.presenter.displays[1].front = Some(self.paritySample("right10.bgra", None));
         self.snap("drag", true);
         self.presenter.displays[0].front = Some(left.clone());
         self.presenter.displays[1].front = Some(right);
-        self.model.pos = center;
-        self.model.lane = 0;
-        self.model.large = true;
+        self.model.player.pos = center;
+        self.model.player.lane = 0;
+        self.model.player.large = true;
         self.snap("enlarged", true);
-        self.model.large = false;
+        self.model.player.large = false;
         self.model.sheet = "time".into();
-        self.model.year = 2026;
-        self.model.month = 12;
-        self.model.day = 28;
-        self.model.entered[0] = 15;
-        self.model.entered[1] = 10;
+        self.model.calendarView.year = 2026;
+        self.model.calendarView.month = 12;
+        self.model.calendarView.day = 28;
+        self.model.calendarView.entered[0] = 15;
+        self.model.calendarView.entered[1] = 10;
         self.snap("calendar", true);
         self.model.sheet = "main".into();
         self.snap("menu", true);
@@ -157,35 +157,35 @@ impl Ui {
         self.model.option = 0;
         self.snap("picker", true);
         self.model.picker = "-".into();
-        self.model.watch = true;
+        self.model.prefs.watch = true;
         self.snap("hotkey", true);
-        self.model.watch = false;
+        self.model.prefs.watch = false;
         self.model.picker = "days".into();
         self.model.option = 2;
         self.snap("days", true);
         self.model.picker = "-".into();
-        self.model.days = 3;
+        self.model.prefs.days = 3;
         self.snap("warning", true);
         self.parityResults("search", "", "");
         self.parityResults("filter", "msedge", "");
-        self.model.pos = origin + 2000;
+        self.model.player.pos = origin + 2000;
         self.presenter.displays[0].front = Some(self.paritySample("left1.bgra", None));
         self.snap("result", true);
-        self.model.pos = center;
+        self.model.player.pos = center;
         self.presenter.displays[0].front = Some(left.clone());
-        self.model.days = 7;
-        self.model.lane = 2;
+        self.model.prefs.days = 7;
+        self.model.player.lane = 2;
         self.model.sheet = "text".into();
         self.model.ocrText = "山脊之上 · 航拍影像志".into();
         self.snap("text", true);
         self.model.sheet = "screens".into();
         self.snap("screens", true);
         self.model.sheet = "-".into();
-        self.model.lane = 0;
-        self.model.pos = origin + 504000;
+        self.model.player.lane = 0;
+        self.model.player.pos = origin + 504000;
         self.presenter.displays[0].front = Some(self.paritySample("left12.bgra", None));
         self.snap("jump", true);
-        self.model.pos = center;
+        self.model.player.pos = center;
         self.presenter.displays[0].front = Some(left);
         self.parityResults("code", "Code", "");
         self.model.sheet = "settings".into();
@@ -193,19 +193,19 @@ impl Ui {
         self.model.option = 1;
         self.snap("gib", true);
         self.model.picker = "-".into();
-        self.model.gib = 4;
-        self.model.keys[0] = 0x378;
-        self.model.hot = 1;
+        self.model.prefs.gib = 4;
+        self.model.prefs.keys[0] = 0x378;
+        self.model.prefs.hot = 1;
         self.model.notice("duplicate");
         self.snap("conflict", true);
         self.model.toast.clear();
-        self.model.keys[0] = 0x320;
-        self.model.hot = 0;
+        self.model.prefs.keys[0] = 0x320;
+        self.model.prefs.hot = 0;
         self.parityResults("typed", "", "code");
         self.model.sheet = "welcome".into();
-        self.model.lane = 2;
+        self.model.player.lane = 2;
         self.snap("welcome", true);
-        self.model.wgc = true;
+        self.model.prefs.wgc = true;
         self.snap("compatible", true);
     }
 
@@ -328,8 +328,8 @@ impl Ui {
 
     fn parityResults(&mut self, name: &str, application: &str, query: &str) {
         let v = &mut self.model;
-        v.app = application.into();
-        v.query = query.into();
+        v.resultsView.app = application.into();
+        v.resultsView.query = query.into();
         v.caret = utf16_len(query);
         v.sheet = if application.is_empty() {
             "search"
@@ -337,11 +337,11 @@ impl Ui {
             "filter"
         }
         .into();
-        v.results.clear();
+        v.resultsView.results.clear();
         let term = folded(query);
-        for (m, runs) in v.runs.iter().enumerate() {
+        for (m, runs) in v.timeline.runs.iter().enumerate() {
             for run in runs {
-                if v.results.len() >= 6 {
+                if v.resultsView.results.len() >= 6 {
                     break;
                 }
                 if !application.is_empty() && run.app != application {
@@ -350,8 +350,8 @@ impl Ui {
                 if !query.is_empty() && !folded(&run.app).contains(&term) {
                     continue;
                 }
-                let t = run.a + 2000 * (1 + v.results.len() as i64);
-                v.results.push(SearchResult {
+                let t = run.a + 2000 * (1 + v.resultsView.results.len() as i64);
+                v.resultsView.results.push(SearchResult {
                     lane: m as i32,
                     t,
                     text: run.app.clone(),
@@ -361,7 +361,7 @@ impl Ui {
             }
         }
         assert_eq!(
-            v.results.len(),
+            v.resultsView.results.len(),
             if application.is_empty() && query.is_empty() {
                 6
             } else {
@@ -372,10 +372,10 @@ impl Ui {
         self.snap(name, true);
         let v = &mut self.model;
         v.sheet = "-".into();
-        v.app.clear();
-        v.query.clear();
+        v.resultsView.app.clear();
+        v.resultsView.query.clear();
         v.caret = 0;
-        v.results.clear();
+        v.resultsView.results.clear();
     }
 }
 

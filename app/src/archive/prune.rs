@@ -152,6 +152,8 @@ impl Archive {
         // Publish cursor and cache changes only after COMMIT.
         for id in deleted {
             self.apps.remove(&id);
+            self.titles.remove(&id);
+            self.sources.retain(|_, v| *v != id);
         }
         self.prune_after = more.then_some(after);
         more |= breaks && expired()? != 0;

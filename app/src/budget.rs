@@ -121,16 +121,8 @@ impl Meter {
     }
 }
 
-fn process_ms() -> Option<u64> {
-    #[cfg(windows)]
-    {
-        let ms = crate::native::cpu();
-        (ms >= 0. && ms.is_finite()).then_some(ms as u64)
-    }
-    #[cfg(not(windows))]
-    None
-}
-
+use crate::platform::resources::process_ms;
+pub use crate::platform::resources::thread_ms;
 // Inference is synchronous with one CPU worker and one recognition shard.
 // Scope the controller to that thread so a manual scan, test or capture
 // cannot inherit an automatic job's throttling or cancellation state.
@@ -212,27 +204,6 @@ pub fn checkpoint() -> bool {
         }
         keep
     })
-}
-
-#[cfg(windows)]
-pub fn thread_ms() -> Option<u64> {
-    extern "system" {
-        fn GetCurrentThread() -> *mut std::ffi::c_void;
-        fn GetThreadTimes(
-            thread: *mut std::ffi::c_void,
-            start: *mut u64,
-            end: *mut u64,
-            kernel: *mut u64,
-            user: *mut u64,
-        ) -> i32;
-    }
-    let (mut a, mut b, mut k, mut u) = (0, 0, 0, 0);
-    let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u) };
-    (ok != 0).then_some((k + u) / 10_000)
-}
-#[cfg(not(windows))]
-pub fn thread_ms() -> Option<u64> {
-    None
 }
 
 #[cfg(test)]

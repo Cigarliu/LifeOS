@@ -268,8 +268,7 @@ unsafe fn stage_text(stage: *const c_char, track: i32, frame: i32) -> [u8; STAGE
     buffer
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn trace_mark(stage: *const c_char, track: i32, frame: i32) {
+pub unsafe fn trace_mark(stage: *const c_char, track: i32, frame: i32) {
     let view = VIEW.load(SeqCst);
     if view.is_null() || stage.is_null() || FAULT.load(SeqCst) {
         return;
@@ -277,8 +276,7 @@ pub unsafe extern "C" fn trace_mark(stage: *const c_char, track: i32, frame: i32
     let buffer = stage_text(stage, track, frame);
     ptr::copy_nonoverlapping(buffer.as_ptr(), view, STAGE);
 }
-#[no_mangle]
-pub unsafe extern "C" fn trace_init() -> i32 {
+pub unsafe fn trace_init() -> i32 {
     if !VIEW.load(SeqCst).is_null() {
         return 0;
     }

@@ -328,8 +328,9 @@ impl Ui {
                     continue;
                 }
                 let id = format!("ask/ref{}", span.source);
-                let picked =
-                    span.source == t.pick && r.t == self.model.pos && r.lane == self.model.lane;
+                let picked = span.source == t.pick
+                    && r.t == self.model.player.pos
+                    && r.lane == self.model.player.lane;
                 let tag = rect(
                     x + m.left + 2.,
                     y + m.top + (m.height - 18.) * 0.5,

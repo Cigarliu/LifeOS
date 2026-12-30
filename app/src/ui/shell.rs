@@ -29,7 +29,7 @@ struct Delivery {
     regular: bool,
     canRequest: bool,
     next: usize,
-    pending: HashMap<usize, (u32, Value)>,
+    pending: HashMap<usize, (u32, AppEvent)>,
 }
 fn delivery() -> std::sync::MutexGuard<'static, Delivery> {
     static QUEUE: OnceLock<Mutex<Delivery>> = OnceLock::new();
@@ -45,6 +45,9 @@ impl Delivery {
     }
 }
 pub(crate) fn post_json(value: Value, page: u32) {
+    post_event(AppEvent::Update(value), page)
+}
+pub(crate) fn post_event(value: AppEvent, page: u32) {
     let mut d = delivery();
     d.next = d.next.wrapping_add(1);
     let id = d.next;
@@ -151,8 +154,8 @@ impl Ui {
         }
     }
     fn submit(&self, value: Value) {
-        if let Some(cb) = self.receive {
-            cb(value)
+        if let (Some(cb), Some(request)) = (self.receive, AppCommand::ui(value)) {
+            cb(request)
         }
     }
     fn post(&self, msg: u32, b: isize) {
@@ -292,6 +295,19 @@ impl Ui {
         while let Some(effect) = COMMANDS.with_borrow_mut(|q| q.pop_front()) {
             match effect {
                 Effect::Send(cmd) => self.command(&cmd),
+                Effect::Request(cmd) => {
+                    if self.isolated || !self.open || self.locked || self.welcoming {
+                        continue;
+                    }
+                    if let AppCommand::Frame(f, _) = &cmd {
+                        if !self.entered && self.opening.requested < 0. && !f.small {
+                            self.opening.requested = intro::elapsed()
+                        }
+                    }
+                    if let Some(cb) = self.receive {
+                        cb(cmd)
+                    }
+                }
                 Effect::Forget => self.forgetFrames(),
             }
         }
@@ -359,11 +375,17 @@ impl Ui {
                     self.releaseGraphics(false);
                     self.resetMonitor();
                     self.model = Model {
-                        startup: self.model.startup,
-                        login: self.model.login,
                         textId: self.model.textId + 1,
-                        findId: self.model.findId + 1,
                         sheet: if moving { "settings" } else { "privacy" }.into(),
+                        prefs: PreferencesState {
+                            startup: self.model.prefs.startup,
+                            login: self.model.prefs.login,
+                            ..Default::default()
+                        },
+                        resultsView: ResultsState {
+                            findId: self.model.resultsView.findId + 1,
+                            ..Default::default()
+                        },
                         ..Default::default()
                     };
                     self.keyState(-1);
@@ -376,19 +398,12 @@ impl Ui {
                 }
                 if req["cmd"] == "retention" {
                     self.model.forgetAsk();
-                    self.model.saved = SavedSearch::default();
+                    self.model.resultsView.saved = SavedSearch::default();
                     self.forgetFrames();
                     self.surface.layouts.borrow_mut().clear();
                     self.clearAskMarkdown();
                     self.surface.badges.clear();
-                    self.model.timelineReady = false;
-                }
-                if !self.entered
-                    && self.opening.requested < 0.
-                    && req["cmd"] == "frame"
-                    && req["thumb"] == false
-                {
-                    self.opening.requested = intro::elapsed()
+                    self.model.timeline.timelineReady = false;
                 }
                 self.submit(req);
             }
@@ -414,7 +429,7 @@ impl Ui {
             && !initial
             && !self.locked
             && self.rebuilds == 0
-            && self.model.timelineReady
+            && self.model.timeline.timelineReady
             && !self.changingArchive;
         self.welcoming = false;
         self.welcomeChoice = None;
@@ -558,7 +573,7 @@ impl Ui {
             if self.instrument {
                 telemetry::telemetry_stop();
                 self.instrument = false;
-                self.model.diagnostics = std::mem::take(&mut self.baseDiagnostics)
+                self.model.prefs.diagnostics = std::mem::take(&mut self.baseDiagnostics)
             }
             return;
         }
@@ -566,7 +581,7 @@ impl Ui {
             telemetry::telemetry_start();
             self.instrument = true;
             self.lastStats = -10000.;
-            self.baseDiagnostics = self.model.diagnostics.clone();
+            self.baseDiagnostics = self.model.prefs.diagnostics.clone();
         }
         if ms() - self.lastStats < 1000. {
             return;
@@ -589,16 +604,16 @@ impl Ui {
         } else {
             "硬件 D3D11"
         };
-        self.model.diagnostics=format!("{}\n原生回溯    {path} · Direct2D / DirectWrite / DComp\n{}\n独立 / 共享显存 (MiB)    {} / {}\n解码 / 视频处理 / 3D / 拷贝 (%)    {} / {} / {} / {}\nPDH 状态    {} · 取消过期请求 {}",self.baseDiagnostics,self.presenter.decoder,val(v.dedicated),val(v.shared),val(v.decode),val(v.processing),val(v.gpu3d),val(v.copy),v.status,stats.cancelled);
+        self.model.prefs.diagnostics=format!("{}\n原生回溯    {path} · Direct2D / DirectWrite / DComp\n{}\n独立 / 共享显存 (MiB)    {} / {}\n解码 / 视频处理 / 3D / 拷贝 (%)    {} / {} / {} / {}\nPDH 状态    {} · 取消过期请求 {}",self.baseDiagnostics,self.presenter.decoder,val(v.dedicated),val(v.shared),val(v.decode),val(v.processing),val(v.gpu3d),val(v.copy),v.status,stats.cancelled);
         repaint();
     }
     fn animate(&self) -> bool {
         self.open
             && self.entered
             && !self.dialogOpen
-            && self.model.timelineReady
-            && (self.model.playing
-                || self.model.gliding
+            && self.model.timeline.timelineReady
+            && (self.model.player.playing
+                || self.model.player.gliding
                 || self.model.scrolling()
                 || self.model.askAnimating()
                 || ms() - self.reveal < 145.)
@@ -629,8 +644,8 @@ impl Ui {
             }
             let since = self.presenter.pendingSince;
             if self.model.sheet == "-"
-                && !self.model.playing
-                && !self.model.gliding
+                && !self.model.player.playing
+                && !self.model.player.gliding
                 && since >= 0.
                 && ms() < since + 7.
             {
@@ -655,7 +670,7 @@ impl Ui {
         if !self.open
             || self.gpu.is_none()
             || self.dialogOpen
-            || (!self.welcoming && !self.model.timelineReady)
+            || (!self.welcoming && !self.model.timeline.timelineReady)
         {
             return;
         }
@@ -677,7 +692,7 @@ impl Ui {
             return;
         }
         if self.model.onSearch() {
-            self.model.clipBottom = (self.viewport().bottom - 18.)
+            self.model.resultsView.clipBottom = (self.viewport().bottom - 18.)
                 .clamp(Model::clipTop + 320., Model::clipTop + Model::rowPitch * 3.);
             self.model.advanceScroll();
             self.model.moreResults()
@@ -792,10 +807,11 @@ impl Ui {
                 self.resetMonitor()
             }
             self.model.update(j);
-            if !self.entered && self.opening.timeline < 0. && self.model.timelineReady {
+            if !self.entered && self.opening.timeline < 0. && self.model.timeline.timelineReady {
                 self.opening.timeline = intro::elapsed()
             }
-            if self.entered && !self.model.timelineReady && !j["message"].str().is_empty() {
+            if self.entered && !self.model.timeline.timelineReady && !j["message"].str().is_empty()
+            {
                 send(r#"{"cmd":"ready"}"#)
             }
         }
@@ -865,9 +881,9 @@ impl Ui {
             self.model.cfg.provider.showKey = false;
             self.model.composition.clear();
             self.model.pendingHigh = 0;
-            self.model.dragging = false;
-            self.model.slidingBar = false;
-            self.model.pressed.clear();
+            self.model.pointer.dragging = false;
+            self.model.resultsView.slidingBar = false;
+            self.model.pointer.pressed.clear();
             repaint();
         }
         if self.testDir != "measure"
@@ -1065,7 +1081,18 @@ impl Ui {
             SEND => {
                 let entry = delivery().pending.remove(&(b.0 as usize));
                 if let Some((page, j)) = entry {
-                    self.message(page, &j)
+                    match j {
+                        AppEvent::Update(value) => self.message(page, &value),
+                        AppEvent::Hits(id, page_data)
+                            if self.open
+                                && !self.locked
+                                && !self.welcoming
+                                && (page == 0 || page == self.generation as u32) =>
+                        {
+                            self.model.readHits(id, page_data)
+                        }
+                        _ => (),
+                    }
                 }
             }
             WM_TIMER => self.timer(a.0),
@@ -1167,7 +1194,7 @@ impl Ui {
             && self.gpu.is_some()
             && !self.dialogOpen
             && DIRTY.get()
-            && (self.welcoming || self.model.timelineReady)
+            && (self.welcoming || self.model.timeline.timelineReady)
             && (self.entered || self.complete())
         {
             return;
@@ -1187,7 +1214,7 @@ impl Ui {
         if self.open
             && self.entered
             && !self.dialogOpen
-            && self.model.timelineReady
+            && self.model.timeline.timelineReady
             && self.model.askPulsing()
         {
             delay = delay.min((50. - (ms() - self.lastDraw)).ceil().max(1.) as u32)
@@ -1483,7 +1510,10 @@ fn pause_hotkey_respects_modal_owner_lock_and_repeat_guard() {
     let mut ui = Ui::default();
     ui.dialogOpen = true;
     ui.receive = Some(|payload| {
-        assert_eq!(payload["cmd"], "pause");
+        assert!(matches!(
+            payload,
+            AppCommand::Control(crate::protocol::Action::Pause, _)
+        ));
         CALLS.set(CALLS.get() + 1);
     });
     unsafe {

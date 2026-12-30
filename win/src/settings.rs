@@ -106,8 +106,7 @@ unsafe fn packaged_startup(op: i32) -> Result<i32> {
 }
 
 // Only queried by the engine worker in response to settings UI requests.
-#[no_mangle]
-pub unsafe extern "C" fn startup_setting(op: i32) -> i32 {
+pub unsafe fn startup_setting(op: i32) -> i32 {
     if crate::consent::has_identity() != 0 {
         return packaged_startup(op).unwrap_or(-1);
     }
@@ -173,8 +172,7 @@ pub unsafe fn choose_history(owner: HWND) -> Result<Option<Vec<u16>>> {
 
 // Production login_entry exercised only under a fresh, volatile non-Run key.
 #[cfg(any(test, feature = "qa"))]
-#[no_mangle]
-pub unsafe extern "C" fn test_startup_entry() -> i32 {
+pub unsafe fn test_startup_entry() -> i32 {
     use windows::Win32::System::Threading::GetCurrentProcessId;
     let path: Vec<u16> = format!("Software\\LifeOS-QA-{}\0", GetCurrentProcessId())
         .encode_utf16()

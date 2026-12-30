@@ -10,7 +10,7 @@ mod border;
 mod budget;
 #[cfg(any(windows, test))]
 mod calendar_native;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod capture;
 #[cfg(any(windows, test))]
 mod chat_store;
@@ -19,7 +19,9 @@ mod coverage;
 #[cfg(any(windows, test))]
 mod db;
 #[cfg(any(windows, test))]
-mod health;
+use lifeos_core::health;
+#[cfg(any(test, feature = "acceptance"))]
+mod fixtures;
 #[cfg(any(windows, test))]
 mod indexing;
 mod inference;
@@ -34,12 +36,14 @@ mod ocr;
 mod platform;
 #[cfg(any(windows, test))]
 mod privacy;
+#[cfg(any(windows, test))]
+mod protocol;
 #[cfg(windows)]
 mod resident;
 #[cfg(any(test, windows))]
 mod rich_text;
 #[cfg(any(windows, test))]
-mod storage;
+use archive::storage;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
@@ -81,20 +85,14 @@ fn main() {
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--measure")) {
         std::process::exit(resident::measure(false));
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--background")) {
-        extern "C" {
-            fn benchmark_background() -> i32;
-        }
+        use lifeos_win::background::benchmark_background;
         std::process::exit(unsafe { benchmark_background() });
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--office")) {
-        extern "C" {
-            fn benchmark_office() -> i32;
-        }
+        use lifeos_win::background::benchmark_office;
         std::process::exit(unsafe { benchmark_office() });
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--background-test")) {
-        extern "C" {
-            fn benchmark_background_test() -> i32;
-        }
-        std::process::exit(unsafe { benchmark_background_test() });
+        use lifeos_win::background::benchmark_background_test;
+        std::process::exit(benchmark_background_test());
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--stress")) {
         std::process::exit(resident::measure(true));
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--coverage")) {

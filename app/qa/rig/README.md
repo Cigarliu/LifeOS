@@ -3,12 +3,27 @@
 From the app directory on Linux, run the following with Python 3, Rust 1.97.1 or newer, pkg-config, OpenSSL and SQLite development files.
 
 ```sh
-python3 qa/check-rig.py
+python3 qa/check-rig.py --runtime rig
+python3 qa/check-rig.py --runtime yoagent
 ```
 
 The runner creates an isolated copy of the current app sources, adds Rig 0.47.2 with a dedicated Cargo.lock and changes the runtime selection in that copy. The Rig build removes the yoagent adapter, its unit tests and its entire dependency from the temporary source tree. Rig executes the requests. The Windows build keeps its original dependencies.
 
-Ten existing tests run against this selection. A loopback HTTP fixture emits OpenAI-compatible SSE responses. Rig owns the conversation and tool loop. LifeOS enforces scope, checks prior roles, serves the actual application discovery and history tools and verifies references. The cases cover corrections, an initial miss, alternate tool choices, empty results, revalidation before seek, tool-disabled requests, cancellation, reopening stored history, transcript limits and a seven-question protocol exercise. Names containing `yoagent` identify reused tests. The runner fails if any named test disappears. These results measure integration and isolation. The replies from the loopback provider are scripted.
+Both commands select the same 20 contract tests. A loopback HTTP fixture emits scripted OpenAI-compatible SSE responses. Each framework owns its conversation and tool loop. LifeOS prepares the authorized prompt and prior roles, supplies scoped tools, and verifies references before navigation. The tests cover corrections, alternate tool choices, empty results, tool-disabled requests, cancellation, reopening stored history, transcript limits and a seven-question protocol exercise. The runner fails if a named test disappears. Some reused test names contain `yoagent` even in the Rig build.
+
+One case records a localized product name at the selected time, with no matching OCR. A four-frame sample ends before that time. The test checks that the model receives the separate process observation and the sample limits and can request a fresh citation. Other cases check recording breaks, metadata redaction, changes to permissions and bounded history scans. The scripted responses test the integration. They cannot measure whether a particular model selects the right tools.
+
+## Runtime capabilities
+
+The host checks the adapter’s declarations before sending a question or presenting a consent prompt. It rejects unsupported settings and prevents unsupported live input from entering the queue. The yoagent command runs seven additional tests covering visual permissions, cancellation, live input and opt-in personalization.
+
+| Capability | yoagent | Rig test adapter |
+| --- | --- | --- |
+| Text, scoped tools, local compaction, cancellation | Supported | Supported |
+| Live steering and follow-up | Supported | Rejected |
+| Visual tools and manual attachments | Supported | Rejected |
+| Confirmed memory and profile preferences | Supported | Rejected |
+| Model summaries and reasoning options | Supported | Rejected |
 
 ## Optional external comparison
 
@@ -25,4 +40,4 @@ Each command requests a separate run. Quick uses seven generated questions. Eval
 
 ## Scope of this proof
 
-The Rig adapter keeps whole pairs within a conservative byte allowance and preserves separate user supplements. It accepts text and scoped tools. It rejects vision, attachments, account preferences, model summaries and live intervention. Rig streams response events internally. The adapter publishes tool progress and the final answer only. No desktop runtime switch is installed. A production swap would still require equivalent image consent, long-lived session behavior, interactive updates and Windows performance testing.
+The Rig adapter keeps whole pairs within a conservative byte allowance and preserves separate user supplements. Rig streams response events internally. The adapter publishes tool progress and the final answer only. No desktop runtime switch is installed. A production swap would still require equivalent image consent, long-lived session behavior, interactive updates and Windows performance testing.

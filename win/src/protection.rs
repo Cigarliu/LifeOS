@@ -71,8 +71,7 @@ unsafe fn inspect(snapshot: HANDLE, apps: &[&[u16]]) -> i32 {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn protected_processes(arg: *const u16) -> i32 {
+pub unsafe fn protected_processes(arg: *const u16) -> i32 {
     if arg.is_null() {
         return -1;
     }
@@ -110,8 +109,7 @@ extern "C" {
 // and tests). The desktop host registers its owner for modal UI only.
 static OWNER: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-#[no_mangle]
-pub extern "C" fn privacy_set_owner(owner: HWND) {
+pub fn privacy_set_owner(owner: HWND) {
     OWNER.store(owner.0, std::sync::atomic::Ordering::Release);
 }
 
@@ -150,32 +148,28 @@ pub fn local_instant([year, month, day, hour, min, sec]: [i32; 6]) -> Option<i64
     (stamp >= 0 && t.hour == hour && t.mday == day).then_some(stamp * 1000)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn calendar_bound(ms: i64, days: i32, hour: i32) -> i64 {
+pub fn calendar_bound(ms: i64, days: i32, hour: i32) -> Option<i64> {
     if !(0..=32_503_680_000_000).contains(&ms)
         || !(-3700..=3700).contains(&days)
         || !(0..=23).contains(&hour)
     {
-        return -1;
+        return None;
     }
-    let Some(mut t) = local_time(ms) else {
-        return -1;
-    };
+    let mut t = local_time(ms)?;
     t.mday += days;
     t.hour = hour;
     t.min = 0;
     t.sec = 0;
     t.isdst = -1;
-    _mktime64(&mut t) * 1000
+    let stamp = unsafe { _mktime64(&mut t) };
+    (stamp >= 0).then_some(stamp * 1000)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn calendar_label(ms: i64, out: *mut u8, n: usize) -> i32 {
-    if out.is_null() || n == 0 {
-        return 0;
-    }
-    let Some(t) = local_time(ms) else { return 0 };
-    let label = format!(
+pub fn calendar_label(ms: i64) -> String {
+    let Some(t) = local_time(ms) else {
+        return String::new();
+    };
+    format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         t.year + 1900,
         t.mon + 1,
@@ -183,14 +177,7 @@ pub unsafe extern "C" fn calendar_label(ms: i64, out: *mut u8, n: usize) -> i32 
         t.hour,
         t.min,
         t.sec
-    );
-    if label.len() >= n {
-        *out = 0;
-        return 0;
-    }
-    ptr::copy_nonoverlapping(label.as_ptr(), out, label.len());
-    *out.add(label.len()) = 0;
-    label.len() as i32
+    )
 }
 
 const ADD: i32 = 0;
@@ -694,8 +681,7 @@ unsafe fn editor(owner: HWND, buffer: &mut [u16]) -> Result<i32> {
     Ok(1)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn edit_protection(buf: *mut u16, len: usize) -> i32 {
+pub unsafe fn edit_protection(buf: *mut u16, len: usize) -> i32 {
     if buf.is_null() || len == 0 || len > isize::MAX as usize / 2 {
         return -1;
     }
@@ -754,15 +740,12 @@ mod tests {
     }
     #[test]
     fn local_day_boundary_and_invalid_parameters() {
-        unsafe {
-            assert_eq!(calendar_bound(-1, 0, 0), -1);
-            assert_eq!(calendar_bound(0, 3701, 0), -1);
-            assert_eq!(calendar_bound(0, 0, 24), -1);
-            let midnight = calendar_bound(1_700_000_000_000, 0, 0);
-            let mut label = [0; 20];
-            assert_eq!(calendar_label(midnight, label.as_mut_ptr(), 20), 19);
-            assert_eq!(&label[10..], b" 00:00:00\0");
-            assert_eq!(calendar_label(midnight, label.as_mut_ptr(), 19), 0);
-        }
+        assert_eq!(calendar_bound(-1, 0, 0), None);
+        assert_eq!(calendar_bound(0, 3701, 0), None);
+        assert_eq!(calendar_bound(0, 0, 24), None);
+        let midnight = calendar_bound(1_700_000_000_000, 0, 0).unwrap();
+        let label = calendar_label(midnight);
+        assert_eq!(label.len(), 19);
+        assert_eq!(&label[10..], " 00:00:00");
     }
 }

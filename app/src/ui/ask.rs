@@ -291,14 +291,17 @@ impl Model {
     }
     pub fn askAnimating(&self) -> bool {
         self.askRevealing()
-            || (self.ask.chatOpen && self.ask.chatGlide >= 0. && self.sheet == "-" && !self.large)
+            || (self.ask.chatOpen
+                && self.ask.chatGlide >= 0.
+                && self.sheet == "-"
+                && !self.player.large)
     }
     pub fn askPulsing(&self) -> bool {
         let a = &self.ask;
         intro::motion()
             && a.chatOpen
             && a.chatState == "working"
-            && !self.large
+            && !self.player.large
             && self.sheet == "-"
             && a.chatPop.is_empty()
             && !self.onSearch()
@@ -306,13 +309,13 @@ impl Model {
     }
     pub fn chatFinding(&self) -> bool {
         self.ask.chatOpen
-            && !self.large
+            && !self.player.large
             && self.sheet == "-"
             && matches!(self.ask.chatPop.as_str(), "history" | "tasks")
     }
     pub fn chatEditing(&self) -> bool {
         self.ask.chatOpen
-            && !self.large
+            && !self.player.large
             && self.sheet == "-"
             && self.ask.chatPop.is_empty()
             && self.ask.chatState != "confirm"
@@ -767,7 +770,10 @@ impl Model {
             a.chatScope = scope;
             a.chatAttached = false;
             a.chatNearbyText = false;
-            if !a.chatNewer && scope == 1 && (self.first..=self.last).contains(&at) {
+            if !a.chatNewer
+                && scope == 1
+                && (self.timeline.first..=self.timeline.last).contains(&at)
+            {
                 a.imageLane = lane;
                 a.imageAt = at;
                 a.chatNearbyText = text_only;
@@ -981,7 +987,7 @@ impl Model {
                 a.chatAttached = false;
                 a.chatImage = false;
                 a.chatNearbyText = false;
-                if t.scope == 1 && (self.first..=self.last).contains(&t.at) {
+                if t.scope == 1 && (self.timeline.first..=self.timeline.last).contains(&t.at) {
                     a.imageLane = t.lane;
                     a.imageAt = t.at;
                     a.chatNearbyText = t.textOnly;
@@ -1010,7 +1016,7 @@ impl Model {
             "帮我找一下刚才看到的报错".into(),
             "我在哪看到过会议安排？".into(),
         ];
-        if let Some(app) = self.apps.first() {
+        if let Some(app) = self.timeline.apps.first() {
             items.push(format!("我在 {app} 看过什么？"));
         }
         items.push("找一下今天的待办".into());
@@ -1120,9 +1126,9 @@ impl Model {
         }
         let mut entry = AskTurn {
             scope: self.ask.chatScope,
-            at: self.pos,
-            startPosition: self.pos,
-            startLane: self.lane,
+            at: self.player.pos,
+            startPosition: self.player.pos,
+            startLane: self.player.lane,
             revision: self.cfg.configRevision,
             issued: self.nextChatKey(),
             ..AskTurn::default()
@@ -1227,7 +1233,7 @@ impl Model {
         let cursor = if a.chatAttached || entry.image {
             entry.lane
         } else {
-            self.lane
+            self.player.lane
         };
         a.chatPayload = format!(
             r#""id":{},"q":{},"cid":{},"mid":{},"issued":{}{},"scope":{},"at":{},"cursorLane":{cursor},"textOnly":{},"image":{},"lane":{}"#,
@@ -1256,8 +1262,8 @@ impl Model {
         if let Some(t) = self.turnMut() {
             t.started = ms();
         }
-        self.playing = false;
-        self.gliding = false;
+        self.player.playing = false;
+        self.player.gliding = false;
         send(modelCommand(
             "ask",
             &format!("{},\"consent\":false", self.ask.chatPayload),
@@ -1431,17 +1437,17 @@ impl Model {
             && self.ask.chatOpen
             && self.sheet == "-"
             && self.ask.chatPop.is_empty()
-            && !self.large
-            && !self.playing
-            && !self.gliding
-            && self.pos == t.startPosition
-            && self.lane == t.startLane
+            && !self.player.large
+            && !self.player.playing
+            && !self.player.gliding
+            && self.player.pos == t.startPosition
+            && self.player.lane == t.startLane
             && t.revision == self.cfg.configRevision
         {
             if let Some(target) = t.refs.get(t.reveal as usize) {
-                self.lane = target.lane;
+                self.player.lane = target.lane;
                 self.moveTo(target.t);
-                self.pinned.clone_from(&target.marks);
+                self.player.pinned.clone_from(&target.marks);
                 t.pick = t.reveal;
             }
         }
@@ -1461,7 +1467,7 @@ impl Model {
             let m = image["lane"].num(-1);
             let at = image["at"].num(-1);
             if !(0..=1).contains(&m)
-                || !(self.first..=self.last).contains(&at)
+                || !(self.timeline.first..=self.timeline.last).contains(&at)
                 || t.views.len() >= 6
             {
                 continue;
@@ -1486,7 +1492,9 @@ impl Model {
         for r in j["refs"].as_array().into_iter().flatten() {
             let m = r["lane"].num(-1);
             let at = r["at"].num(-1);
-            if !(0..=1).contains(&m) || !(self.first..=self.last).contains(&at) || t.refs.len() >= 8
+            if !(0..=1).contains(&m)
+                || !(self.timeline.first..=self.timeline.last).contains(&at)
+                || t.refs.len() >= 8
             {
                 slots.push(-1);
                 continue;
@@ -1577,7 +1585,7 @@ impl Model {
     fn toggleAsk(&mut self) {
         if self.onSearch() {
             if !self.ask.chatOpen {
-                self.setDraft(self.query.clone());
+                self.setDraft(self.resultsView.query.clone());
             }
             self.clearSearch();
             self.caret = utf16_len(&self.ask.chatDraft);
@@ -1589,8 +1597,8 @@ impl Model {
         }
         self.ask.chatOpen = !self.ask.chatOpen;
         self.ask.chatPop.clear();
-        self.large = false;
-        self.playing = false;
+        self.player.large = false;
+        self.player.playing = false;
         self.composition.clear();
         if !self.ask.chatOpen {
             self.saveDraft(false);
@@ -1771,7 +1779,7 @@ impl Model {
                 if self.asking() || !self.cfg.providerLoaded || self.needsModel() {
                     return;
                 }
-                self.playing = false;
+                self.player.playing = false;
                 if previous != "attach" {
                     self.ask.chatPop = "attach".into();
                 }
@@ -1781,12 +1789,12 @@ impl Model {
                     return;
                 }
                 let a = &mut self.ask;
-                a.imageLane = self.lane;
-                a.imageAt = self.pos;
+                a.imageLane = self.player.lane;
+                a.imageAt = self.player.pos;
                 a.chatImage = false;
                 a.chatAttached = true;
                 a.chatNearbyText = true;
-                self.playing = false;
+                self.player.playing = false;
             }
             "image" | "image0" | "image1" => {
                 if self.asking() {
@@ -1806,21 +1814,21 @@ impl Model {
                 let m = match op {
                     "image0" => 0,
                     "image1" => 1,
-                    _ => self.lane,
+                    _ => self.player.lane,
                 };
                 if m == 2 {
                     self.tell("请选择主屏或副屏再附图");
                     return;
                 }
-                if self.frameAt(m, self.pos) < 0 {
+                if self.frameAt(m, self.player.pos) < 0 {
                     self.tell("此刻没有可附加的画面");
                     return;
                 }
                 self.ask.imageLane = m;
-                self.ask.imageAt = self.pos;
+                self.ask.imageAt = self.player.pos;
                 self.ask.chatImage = true;
                 self.ask.chatAttached = false;
-                self.playing = false;
+                self.player.playing = false;
             }
             _ if op.starts_with("here") || op.starts_with("ocr") => {
                 let m = itemIndex(op, if op.starts_with("here") { 4 } else { 3 });
@@ -1839,13 +1847,13 @@ impl Model {
                     self.tell("请在模型配置中开启工具调用或图片输入");
                     return;
                 }
-                self.lane = m;
-                self.playing = false;
+                self.player.lane = m;
+                self.player.playing = false;
                 if !self.cfg.historyTools {
                     self.ask.chatPop = "attach".into();
                     return;
                 }
-                self.ask.imageAt = self.pos;
+                self.ask.imageAt = self.player.pos;
                 self.ask.imageLane = m;
                 self.ask.chatImage = false;
                 self.ask.chatAttached = true;
@@ -2093,11 +2101,11 @@ impl Model {
                 let Some(frame) = t.views.get(itemIndex(op, 5) as usize).copied() else {
                     return;
                 };
-                self.lane = frame.lane;
+                self.player.lane = frame.lane;
                 self.moveTo(frame.at);
-                self.pinned.clear();
+                self.player.pinned.clear();
                 if frame.crop {
-                    self.pinned.push(frame.area);
+                    self.player.pinned.push(frame.area);
                 }
                 if let Some(t) = self.chatTurnMut(mid) {
                     t.pick = -1;
@@ -2109,9 +2117,9 @@ impl Model {
                     return;
                 };
                 let (lane, at, marks) = (r.lane, r.t, r.marks.clone());
-                self.lane = lane;
+                self.player.lane = lane;
                 self.moveTo(at);
-                self.pinned = marks;
+                self.player.pinned = marks;
                 if let Some(t) = self.chatTurnMut(mid) {
                     t.pick = i;
                 }
@@ -2124,8 +2132,8 @@ impl Model {
                 }
                 .clone();
                 self.act("search", 0);
-                self.query = query;
-                self.caret = utf16_len(&self.query);
+                self.resultsView.query = query;
+                self.caret = utf16_len(&self.resultsView.query);
                 self.find(true);
             }
             _ => {}

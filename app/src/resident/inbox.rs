@@ -1,0 +1,74 @@
+//! Assign revisions before enqueueing. Revoke obsolete reads immediately.
+use super::*;
+pub(super) fn message(command: AppCommand) {
+    let command = match command {
+        AppCommand::Frame(f, _) => {
+            if !(0..=1).contains(&f.lane) {
+                return;
+            }
+            if !f.small {
+                DESIRED[f.lane as usize].store(f.id as u64, Ordering::Release);
+            }
+            AppCommand::Frame(f, VIEW_EPOCH.load(Ordering::Acquire))
+        }
+        AppCommand::Find(q, _) => AppCommand::Find(q, SEARCH.fetch_add(1, Ordering::AcqRel) + 1),
+        AppCommand::Control(action, mut v) => {
+            use Action::*;
+            match action {
+                Consent | Folder | OcrReady => return,
+                AskInput => {
+                    if !crate::ask::interrupt(&v, ask_epoch().load(Ordering::Acquire)) {
+                        post(
+                            json!({"type":"askRejected","id":v["id"],"q":v["q"],"inputId":v["inputId"]}),
+                        );
+                    }
+                    return;
+                }
+                VisualDecision => {
+                    return crate::ask::visual_decision(ask_epoch().load(Ordering::Acquire), &v)
+                }
+                _ => (),
+            }
+            let destructive = matches!(action, Lock | Exit | Erase | MoveApproved | Retention);
+            if destructive
+                || matches!(action, Ask | CancelAsk | Privacy | ModelSave)
+                || (action == ChatStore
+                    && matches!(
+                        v["op"].as_str(),
+                        Some("delete" | "clear" | "forget" | "clearMemories")
+                    ))
+            {
+                let generation = ask_epoch().fetch_add(1, Ordering::AcqRel) + 1;
+                if action != Ask {
+                    crate::ask::reset();
+                } else if v["consent"] != true {
+                    crate::ask::revoke();
+                }
+                if action == CancelAsk {
+                    return;
+                }
+                v["askRevision"] = json!(generation);
+            }
+            if destructive || matches!(action, Window | Show | Hide) {
+                v["windowRevision"] = json!(WINDOW.fetch_add(1, Ordering::AcqRel) + 1)
+            }
+            if destructive || matches!(action, CancelFind | Hide) {
+                SEARCH.fetch_add(1, Ordering::AcqRel);
+                if action == CancelFind {
+                    return;
+                }
+            }
+            if matches!(action, Show | Lock | Pause | Exit | DisplayChanged) {
+                INTERRUPT.store(true, Ordering::Release);
+                lab::wake();
+            }
+            if destructive || matches!(action, Show | Hide) {
+                VIEW_EPOCH.fetch_add(1, Ordering::AcqRel);
+            }
+            AppCommand::Control(action, v)
+        }
+    };
+    if let Some(tx) = TX.get() {
+        let _ = tx.send(command);
+    }
+}

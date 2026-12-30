@@ -1,7 +1,6 @@
 //! The returned NV12 texture is borrowed until the next blit. The encoder
 //! must copy it to its own sample before asking for another conversion.
-use crate::encode::write;
-use std::{ffi::c_void, mem::ManuallyDrop, ptr::null_mut};
+use std::{ffi::c_void, mem::ManuallyDrop};
 use windows::{
     core::{Interface, Result as WinResult},
     Win32::{
@@ -26,7 +25,7 @@ struct Input {
     view: ID3D11VideoProcessorInputView,
 }
 
-struct Converter {
+pub struct Converter {
     video: ID3D11VideoDevice,
     context: ID3D11VideoContext1,
     formats: ID3D11VideoProcessorEnumerator,
@@ -43,7 +42,9 @@ struct Converter {
 }
 
 impl Converter {
-    unsafe fn open(raw: Handle, w: i32, h: i32) -> Result<Self> {
+    /// # Safety
+    /// The caller owns the D3D11 device and its apartment on this thread.
+    pub unsafe fn open(raw: Handle, w: i32, h: i32) -> Result<Self> {
         if raw.is_null() || !(2..=8192).contains(&w) || !(2..=8192).contains(&h) || (w | h) & 1 != 0
         {
             return Err("D3D11 NV12 requires a device and even dimensions".into());
@@ -163,7 +164,10 @@ impl Converter {
         })
     }
 
-    unsafe fn frame(&mut self, raw: Handle) -> Result<Handle> {
+    /// # Safety
+    /// `raw` must borrow a live ID3D11Texture2D on the converter device.
+    /// The output borrow prevents another blit until submission completes.
+    pub unsafe fn frame(&mut self, raw: Handle) -> Result<&ID3D11Texture2D> {
         let texture =
             ID3D11Texture2D::from_raw_borrowed(&raw).ok_or("D3D11 VideoProcessor input missing")?;
         #[cfg(feature = "playback")]
@@ -232,63 +236,11 @@ impl Converter {
             "blit",
         )?;
         self.index = self.index.wrapping_add(1);
-        Ok(self.target.as_raw())
+        Ok(&self.target)
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn convert_new(
-    device: Handle,
-    w: i32,
-    h: i32,
-    err: *mut u8,
-    cap: i32,
-) -> Handle {
-    match Converter::open(device, w, h) {
-        Ok(converter) => Box::into_raw(Box::new(converter)).cast(),
-        Err(e) => {
-            write(err, cap, &e);
-            null_mut()
-        }
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn convert_frame(
-    ctx: Handle,
-    bgra: Handle,
-    err: *mut u8,
-    cap: i32,
-) -> Handle {
-    let Some(converter) = ctx.cast::<Converter>().as_mut() else {
-        write(err, cap, "D3D11 conversion context missing");
-        return null_mut();
-    };
-    converter.frame(bgra).unwrap_or_else(|e| {
-        write(err, cap, &e);
-        null_mut()
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn convert_free(ctx: Handle) {
-    if !ctx.is_null() {
-        drop(Box::from_raw(ctx.cast::<Converter>()));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn reports_invalid_input_without_overwriting_error_capacity() {
-        let mut message = [255; 9];
-        unsafe {
-            assert!(convert_new(null_mut(), 3, 2, message.as_mut_ptr(), 8).is_null());
-            assert_eq!(&message[..8], b"D3D11 N\0");
-            assert_eq!(message[8], 255);
-            assert!(convert_frame(null_mut(), null_mut(), null_mut(), 0).is_null());
-            convert_free(null_mut());
-        }
-    }
+#[test]
+fn rejects_missing_d3d_device() {
+    assert!(unsafe { Converter::open(std::ptr::null_mut(), 128, 96) }.is_err());
 }

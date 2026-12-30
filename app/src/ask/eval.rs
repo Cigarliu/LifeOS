@@ -87,6 +87,9 @@ impl HostTool for Metered {
     }
 }
 impl runtime::Runtime for Audit {
+    fn capabilities(&self) -> runtime::Capabilities {
+        runtime::active().capabilities()
+    }
     fn run(&self, mut r: runtime::Request<'_>, events: &dyn Fn(Value)) -> Res<runtime::Answer> {
         r.tools = r
             .tools
@@ -403,7 +406,7 @@ pub fn evaluate(root: &Path) -> Res<()> {
     }
     let file = std::env::current_exe()
         .map_err(|_| "无法定位程序")?
-        .with_file_name("LifeOS-071-Eval.json");
+        .with_file_name("LifeOS-080-Eval.json");
     let root = root.to_owned();
     let result = std::thread::Builder::new()
         .name("lifeos-agent-eval".into())
@@ -556,11 +559,7 @@ fn synthetic_image_fixture_decodes_two_distinct_avc_frames_without_ocr() {
     let task = cases::build(151, now_ms());
     task.seed(&path).unwrap();
     assert_eq!(
-        Archive::reader(&path)
-            .unwrap()
-            .db
-            .one("SELECT count(*) FROM words", &[])
-            .unwrap(),
+        Archive::reader(&path).unwrap().test_word_count(0).unwrap(),
         0
     );
     let get = |at, region| crate::vision::inspect_source(&path, 0, at, at, 640, region);

@@ -1,7 +1,7 @@
 //! Only compiled by the isolated Linux proof. Rig owns every completion,
 //! decision, tool dispatch and transcript update. No custom agent loop.
 use super::{
-    field, instruction, runtime, string,
+    field, runtime,
     tools::{HostContext, HostTool},
     Res, Value, TIMEOUT,
 };
@@ -61,17 +61,13 @@ fn bind(
 }
 
 impl runtime::Runtime for Rig {
+    fn capabilities(&self) -> runtime::Capabilities {
+        runtime::Capabilities::default()
+    }
     fn run(&self, r: runtime::Request<'_>, progress: &dyn Fn(Value)) -> Res<runtime::Answer> {
-        // This test implementation has no screenshot transport, account
-        // memory, steering queue or third-party observability service.
         let ep = r.endpoint.profile;
-        if r.attachment.is_some()
-            || ep.vision
-            || ep.memories
-            || ep.summarize
-            || !ep.soul.is_empty()
-            || r.scope.expired()
-        {
+        self.capabilities().validate(&ep, r.input)?;
+        if r.attachment.is_some() || r.eyes.enabled() || r.control.expired() {
             return Err("unsupported or expired grant".into());
         }
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -82,14 +78,14 @@ impl runtime::Runtime for Rig {
         let _guard = active.clone().drop_guard();
         let calls = Arc::new(AtomicU64::new(0));
         let activity = Arc::new(Mutex::new(Vec::new()));
-        let limit = r.scope.discovery.calls() + 3;
+        let limit = r.control.max_turns(false) as u64;
         let tools = r
             .tools
             .into_iter()
             .map(|t| bind(t, active.clone(), calls.clone(), activity.clone(), limit))
             .collect::<Res<Vec<_>>>()?;
-        let preamble = instruction(r.scope, &ep, &r.eyes, None);
-        let prompt = string(r.input, "q");
+        let preamble = r.instructions;
+        let prompt = r.prompt;
         // Rig takes a bounded slice of whole, already authorized exchanges.
         // Reserve room for the preamble, schemas, tools and output. UTF-8
         // bytes are a conservative history allowance, not reported usage.
@@ -146,7 +142,7 @@ impl runtime::Runtime for Rig {
             // Poll only the framework's event stream and cancellation signal.
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
             let response = loop {
-                if r.scope.expired() {
+                if r.control.expired() {
                     return Err("rig cancelled".into());
                 }
                 let event = tokio::select! {

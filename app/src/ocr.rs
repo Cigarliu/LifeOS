@@ -57,42 +57,8 @@ fn weights(input: &[u8], len: usize, size: usize) -> Res<Vec<u8>> {
         return unpack(input, size);
     }
     #[cfg(all(windows, target_env = "msvc"))]
-    {
-        #[link(name = "cabinet")]
-        extern "system" {
-            fn CreateDecompressor(algorithm: u32, allocator: usize, result: *mut usize) -> i32;
-            fn Decompress(
-                h: usize,
-                src: *const u8,
-                n: usize,
-                dst: *mut u8,
-                capacity: usize,
-                written: *mut usize,
-            ) -> i32;
-            fn CloseDecompressor(h: usize) -> i32;
-        }
-        // One model at a time, once per recognition session. Preserve the
-        // exact quantized bytes, using the inbox MSZIP decoder in memory.
-        let (mut h, mut n) = (0, 0);
-        let mut buf = vec![0u8; len];
-        unsafe {
-            if CreateDecompressor(2, 0, &mut h) == 0 {
-                return Err("无法启动本地解压".into());
-            }
-            let ok = Decompress(
-                h,
-                input.as_ptr(),
-                input.len(),
-                buf.as_mut_ptr(),
-                len,
-                &mut n,
-            );
-            CloseDecompressor(h);
-            if ok != 0 && n == len {
-                return unpack(&buf, size);
-            }
-        }
-    }
+    return unpack(&crate::platform::resources::decompress(input, len)?, size);
+    #[cfg(not(all(windows, target_env = "msvc")))]
     Err("内置识别模型长度不符".into())
 }
 pub(crate) fn models() -> Res<(Vec<u8>, Vec<u8>, String)> {

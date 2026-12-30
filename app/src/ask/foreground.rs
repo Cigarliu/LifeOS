@@ -1,0 +1,187 @@
+//! Foreground observations belong to a screen and a recorded interval.
+//! They are independent of OCR, and never assert launch or user activity.
+use super::*;
+
+pub(super) fn label(raw: &str) -> String {
+    // The recorder supplies the executable stem only. Never forward a path
+    // or a forged multiple-line label from an old or imported archive.
+    if raw.contains(['/', '\\', ':', '@'])
+        || raw.chars().any(|ch| {
+            ch.is_control()
+                || matches!(ch,
+        '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{feff}')
+        })
+    {
+        return String::new();
+    }
+    cut(raw.trim(), 80)
+}
+
+impl Scope {
+    pub(super) fn coverage(&self, lo: i64, hi: i64, args: &Value) -> Value {
+        json!({
+            "local_from":Local::label(lo),"local_last":Local::label(hi-1),
+            "clipped":args["from"].as_i64().is_some_and(|t|t!=lo) ||
+                      args["until"].as_i64().is_some_and(|t|t!=hi),
+            "cursor_in_time_range":self.focus.map(|t| (lo..hi).contains(&t))
+        })
+    }
+}
+
+// Send only the current cursor, as untrusted user-role data. No automatic
+// search, OCR, image attachment, source allocation or permission widening.
+pub(super) fn prompt(
+    s: &Search,
+    ep: &crate::model_config::Config,
+    v: &Value,
+    eyes: &sight::Eyes,
+) -> (String, bool) {
+    let q = string(v, "q");
+    let mut data = json!({"question":q});
+    if !ep.soul.is_empty() {
+        data["soul"] = json!(ep.soul);
+    }
+    if ep.tools && !s.expired() {
+        if let Some((selected, at)) = eyes
+            .cursor()
+            .filter(|&(_, t)| v["at"] == t && (s.scope.from..s.scope.until).contains(&t))
+        {
+            let mut observed = vec![];
+            if let Ok(db) = Archive::cursor_snapshot(&s.path) {
+                for lane in 0..=1 {
+                    if selected >= 0 && selected != lane
+                        || s.scope.lane >= 0 && s.scope.lane != lane
+                    {
+                        continue;
+                    }
+                    let Ok((frame, name, product)) = db.ask_frame_at(lane, at) else {
+                        continue;
+                    };
+                    // A cursor explicitly bound during consent may not be
+                    // silently reassigned to another retained frame.
+                    let bound = &v["oldCursor"];
+                    if bound["lane"] == lane && bound["at"] == at && bound["start"] != frame.start {
+                        continue;
+                    }
+                    let Ok(stop) = db.ask_stop(frame.start, frame.stop.min(s.scope.until)) else {
+                        continue;
+                    };
+                    if stop <= at {
+                        continue;
+                    }
+                    observed.push(json!({"screen":lane+1,"app":label(&name),
+                        "product":product.as_deref().map(label),"from":frame.start.max(s.scope.from),"until":stop}));
+                }
+                if db.end_snapshot().is_err() {
+                    observed.clear();
+                }
+            }
+            data["cursor_foreground"] = json!({"at":at,"time":Local::label(at),"items":observed});
+        }
+    }
+    let with_cursor = data["cursor_foreground"].is_object();
+    if !with_cursor && ep.soul.is_empty() {
+        (q, false)
+    } else {
+        (data.to_string(), with_cursor)
+    }
+}
+
+struct App {
+    id: i64,
+    at: i64,
+    from: i64,
+    until: i64,
+    runs: usize,
+    duration: i64,
+    indexed: bool,
+}
+
+// Newest continuous run for each distinct app plus aggregate coverage over
+// scanned, valid intervals. Do not bridge gaps, other apps or interruptions.
+// An empty OCR result can request a smaller version in the same snapshot.
+pub(super) fn summary(
+    db: &Archive,
+    selected: i64,
+    range: std::ops::Range<i64>,
+    cap: usize,
+    budget: usize,
+    stopped: impl Fn() -> bool,
+) -> Res<Value> {
+    let (lo, hi) = (range.start, range.end);
+    let mut items = vec![];
+    let mut resume = vec![];
+    let mut screens = vec![];
+    for lane in 0..=1 {
+        if selected >= 0 && lane != selected {
+            continue;
+        }
+        let mut groups: Vec<App> = vec![];
+        let (mut count, mut recorded, mut indexed) = (0, 0, 0);
+        let (mut cursor, mut boundary, mut previous) = (hi, hi, None);
+        let mut more = false;
+        db.ask_recent(lane, lo, hi, budget + 1, |row, has_ocr| {
+            if stopped() {
+                return Err("已停止检索".into());
+            }
+            if more || count == budget {
+                more = true;
+                return Ok(());
+            }
+            let at = row.start;
+            let stop = row.stop.min(boundary);
+            let id = row.app;
+            if at < stop && db.ask_app(id).is_some() {
+                let duration = stop - at;
+                if let Some(g) = groups.iter_mut().find(|g| g.id == id) {
+                    if previous != Some(id) || stop != boundary {
+                        g.runs += 1;
+                    } else if g.runs == 1 {
+                        g.from = at;
+                    }
+                    g.duration += duration;
+                    g.indexed |= has_ocr;
+                } else if groups.len() >= cap {
+                    more = true;
+                    return Ok(());
+                } else {
+                    groups.push(App {
+                        id,
+                        at,
+                        from: at,
+                        until: stop,
+                        runs: 1,
+                        duration,
+                        indexed: has_ocr,
+                    });
+                }
+                previous = Some(id);
+                recorded += duration;
+                if has_ocr {
+                    indexed += duration
+                }
+            } else {
+                previous = None;
+            }
+            boundary = at;
+            count += 1;
+            cursor = at;
+            Ok(())
+        })?;
+        for app in groups {
+            items.push(json!({
+                "screen":lane+1,"app":label(db.ask_app(app.id).unwrap_or_default()),
+                "product":db.product_title(app.id).map(label),"at":app.at,"time":Local::label(app.at),"from":app.from,"until":app.until,
+                "runs":app.runs,"observed_ms":app.duration,"has_ocr":app.indexed
+            }));
+        }
+        if more && cursor > lo {
+            resume.push(json!({"screen":lane+1,"from":lo,"until":cursor}));
+        }
+        screens.push(
+            json!({"screen":lane+1,"scanned_from":if more {cursor}else{lo},
+            "recorded_ms":recorded,"with_ocr_ms":indexed,"frames_scanned":count}),
+        );
+    }
+    Ok(json!({"items":items,"partial":!resume.is_empty(),"resume":resume,"screens":screens}))
+}

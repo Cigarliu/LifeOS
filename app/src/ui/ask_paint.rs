@@ -228,11 +228,11 @@ impl Ui {
         );
         let (y0, y1) = (self.surface.top + 93., H - self.surface.top - 191.);
         for m in 0..2 {
-            if self.model.lane != 2 && self.model.lane != m {
+            if self.model.player.lane != 2 && self.model.player.lane != m {
                 continue;
             }
             let (mut a, mut b) = (y0, y1);
-            if self.model.lane == 2 {
+            if self.model.player.lane == 2 {
                 if m == 0 {
                     b = (a + b) / 2. - 24.;
                 } else {
@@ -247,13 +247,17 @@ impl Ui {
                     bottom: b,
                 },
                 m,
-                self.model.pos,
+                self.model.player.pos,
                 15.,
                 false,
                 None,
             );
             let y = r.bottom + 11.;
-            if let Some(app) = self.model.segment(m, self.model.pos).map(|s| s.app.clone()) {
+            if let Some(app) = self
+                .model
+                .segment(m, self.model.player.pos)
+                .map(|s| s.app.clone())
+            {
                 self.icon(rect(r.left + 2., y + 7., 18., 18.), &app);
                 self.text(
                     rect(r.left + 31., y, (r.right - r.left - 260.).max(80.), 32.),
@@ -931,7 +935,7 @@ impl Ui {
     }
 
     fn askAttachMenu(&mut self, x: f32, bottom: f32) {
-        let screens = if self.model.lane == 2 || !self.model.runs[1].is_empty() {
+        let screens = if self.model.player.lane == 2 || !self.model.timeline.runs[1].is_empty() {
             2
         } else {
             1
@@ -987,9 +991,9 @@ impl Ui {
             item(self, "ask/pin", "scan", "附近的文字", "前后 15 分钟", true);
         }
         if self.model.cfg.visionEnabled {
-            let stamp = clockLabel(self.model.pos, true);
+            let stamp = clockLabel(self.model.player.pos, true);
             for m in 0..screens {
-                let valid = self.model.frameAt(m, self.model.pos) >= 0;
+                let valid = self.model.frameAt(m, self.model.player.pos) >= 0;
                 item(
                     self,
                     &format!("ask/image{m}"),
@@ -1452,10 +1456,10 @@ impl Ui {
                     },
                     1.,
                 );
-                if i == 2 && !self.model.apps.is_empty() {
+                if i == 2 && !self.model.timeline.apps.is_empty() {
                     self.icon(
                         rect(r.left + 14., r.top + 12., 18., 18.),
-                        &self.model.apps[0].clone(),
+                        &self.model.timeline.apps[0].clone(),
                     );
                 } else {
                     self.askIcon(
@@ -1945,8 +1949,9 @@ impl Ui {
             let card = rect(l, a, 418., 60.);
             if card.top < end && card.bottom > y {
                 let id = format!("ask/ref{i}");
-                let selected =
-                    t.pick == i as i32 && item.t == self.model.pos && self.model.lane == item.lane;
+                let selected = t.pick == i as i32
+                    && item.t == self.model.player.pos
+                    && self.model.player.lane == item.lane;
                 let hot = self.surface.hover == id;
                 self.round(
                     card,
@@ -2085,14 +2090,14 @@ impl Ui {
             let screen = target.lane;
             let display = &self.presenter.displays[screen as usize];
             let actual = self.model.frameAt(screen, target.t);
-            let here = self.model.lane == screen && self.model.pos == target.t;
+            let here = self.model.player.lane == screen && self.model.player.pos == target.t;
             let ready = here
                 && actual >= 0
                 && display.front.is_some()
                 && display.frontAt == actual
                 && display.pending == 0;
             let failed = here
-                && (self.model.failedWindowAt == target.t
+                && (self.model.timeline.failedWindowAt == target.t
                     || (!self.model.outside(target.t)
                         && (actual < 0 || (display.pending == 0 && !display.failure.is_empty()))));
             let id = format!("ask/ref{}", t.reveal);

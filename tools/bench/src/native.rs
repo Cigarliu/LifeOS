@@ -1,51 +1,22 @@
-//! C ABI boundary. The parent never loads the GPU codecs. A worker owns one
+//! The parent never loads the GPU codecs. A worker owns one
 //! platform, and drops the individual surfaces / sessions before the device.
 use serde_json::{json, Value};
-use std::{
-    ffi::c_void,
-    ptr::{null, null_mut},
-};
+use std::{ffi::c_void, ptr::null_mut};
 type Ptr = *mut c_void;
 type Msg = [u8; 1024];
 fn msg(m: &[u8]) -> String {
     String::from_utf8_lossy(m.split(|b| *b == 0).next().unwrap()).into_owned()
 }
-extern "C" {
-    fn platform_open(warp: i32, dev: *mut Ptr, mf_ok: *mut i32, name: *mut u8, cap: i32) -> Ptr;
-    fn platform_close(p: Ptr);
-    fn texture_new(p: Ptr, w: i32, h: i32) -> Ptr;
-    fn texture_upload(p: Ptr, t: Ptr, pixels: *const u8, w: i32);
-    fn texture_free(t: Ptr);
-    fn sample(p: Ptr, values: *mut f64);
-    fn process_ms() -> f64;
-    fn win_build() -> i32;
-    fn render(data: *mut u8, w: i32, h: i32, phase: i32, step: i32) -> i32;
-    fn enc_open(device: Ptr, w: i32, h: i32, hevc: i32, cq: i32, info: *mut u8, cap: i32) -> Ptr;
-    fn enc_frame(
-        h: Ptr,
-        t: Ptr,
-        data: *mut *const u8,
-        len: *mut i32,
-        err: *mut u8,
-        cap: i32,
-    ) -> i32;
-    fn enc_flush(h: Ptr, data: *mut *const u8, len: *mut i32, err: *mut u8, cap: i32) -> i32;
-    fn convert_new(dev: Ptr, w: i32, h: i32, err: *mut u8, cap: i32) -> Ptr;
-    fn convert_frame(c: Ptr, t: Ptr, err: *mut u8, cap: i32) -> Ptr;
-    fn convert_free(c: Ptr);
-    fn enc_close(h: Ptr);
-    fn dec_open(device: Ptr, w: i32, h: i32, hevc: i32, info: *mut u8, cap: i32) -> Ptr;
-    fn dec_frame(h: Ptr, data: *const u8, size: i32, nv12: *mut u8, err: *mut u8, cap: i32) -> i32;
-    fn dec_close(h: Ptr);
-    fn diff_new(dev: Ptr, w: i32, h: i32, err: *mut u8, cap: i32) -> Ptr;
-    fn diff_test(d: Ptr, t: Ptr, err: *mut u8, cap: i32) -> i32;
-    fn diff_free(d: Ptr);
-    fn wgc_new(dev: Ptr, w: i32, h: i32, variant: i32, err: *mut u8, cap: i32) -> Ptr;
-    fn wgc_next(c: Ptr, bgra: *const u8, stride: i32, present: i32, err: *mut u8, cap: i32) -> i32;
-    fn wgc_free(c: Ptr);
-    fn wgc_probe(dev: Ptr, variant: i32, json: *mut u8, cap: i32) -> i32;
-}
-struct Handle(Ptr, unsafe extern "C" fn(Ptr));
+use lifeos_win::capture::{diff_free, diff_new, diff_test, wgc_free, wgc_new, wgc_next, wgc_probe};
+use lifeos_win::convert::Converter;
+use lifeos_win::decode::{dec_close, dec_frame, dec_open};
+use lifeos_win::encode::Session;
+use lifeos_win::platform::{
+    platform_close, platform_open, process_ms, sample, texture_free, texture_new, texture_upload,
+    win_build,
+};
+use lifeos_win::scene::render;
+struct Handle(Ptr, unsafe fn(Ptr));
 impl Drop for Handle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -53,7 +24,7 @@ impl Drop for Handle {
         }
     }
 }
-fn handle(p: Ptr, drop: unsafe extern "C" fn(Ptr), m: &Msg) -> Result<Handle, String> {
+fn handle(p: Ptr, drop: unsafe fn(Ptr), m: &Msg) -> Result<Handle, String> {
     if p.is_null() {
         Err(msg(m))
     } else {
@@ -190,8 +161,8 @@ impl<'a> Surface<'a> {
     }
 }
 pub struct Encoder<'a> {
-    enc: Handle,
-    conv: Handle,
+    enc: Session,
+    conv: Converter,
     s: Surface<'a>,
     pub info: String,
 }
@@ -204,71 +175,24 @@ impl<'a> Encoder<'a> {
         diff: bool,
     ) -> Result<Self, String> {
         let s = Surface::new(p, w, h, diff)?;
-        let mut e = [0; 1024];
         if p.mf_ok != 1 {
             return Err("Media Foundation startup failed".into());
         }
-        let conv = handle(
-            unsafe { convert_new(p.device()?, w as _, h as _, e.as_mut_ptr(), 1024) },
-            convert_free,
-            &e,
-        )?;
-        let enc = handle(
-            unsafe {
-                enc_open(
-                    p.device()?,
-                    w as _,
-                    h as _,
-                    hevc as _,
-                    82,
-                    e.as_mut_ptr(),
-                    1024,
-                )
-            },
-            enc_close,
-            &e,
-        )?;
-        Ok(Self {
-            enc,
-            conv,
-            s,
-            info: msg(&e),
-        })
+        let conv = unsafe { Converter::open(p.device()?, w as _, h as _)? };
+        let enc = unsafe { Session::open(p.device()?, w as _, h as _, hevc, 82)? };
+        let info = enc.info().to_string();
+        Ok(Self { enc, conv, s, info })
     }
     pub fn encode(&mut self, bgra: &[u8]) -> Result<(bool, Option<Vec<u8>>), String> {
         if !self.s.upload(bgra)? {
             return Ok((false, None));
         }
-        let mut e = [0; 1024];
-        let t = unsafe { convert_frame(self.conv.0, self.s.t.0, e.as_mut_ptr(), 1024) };
-        if t.is_null() {
-            return Err(msg(&e));
-        }
-        self.packet(t).map(|packet| (true, packet))
+        let t = unsafe { self.conv.frame(self.s.t.0)? };
+        let packet = self.enc.submit(t)?.map(|p| p.into_vec());
+        Ok((true, packet))
     }
     pub fn flush(&mut self) -> Result<Option<Vec<u8>>, String> {
-        self.packet(null_mut())
-    }
-    fn packet(&mut self, t: Ptr) -> Result<Option<Vec<u8>>, String> {
-        let mut e = [0; 1024];
-        let mut data = null();
-        let mut len = 0;
-        let result = unsafe {
-            if t.is_null() {
-                enc_flush(self.enc.0, &mut data, &mut len, e.as_mut_ptr(), 1024)
-            } else {
-                enc_frame(self.enc.0, t, &mut data, &mut len, e.as_mut_ptr(), 1024)
-            }
-        };
-        if result == 2 {
-            return Ok(None);
-        }
-        if result != 1 || data.is_null() || len <= 0 {
-            return Err(msg(&e));
-        }
-        Ok(Some(
-            unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec(),
-        ))
+        Ok(self.enc.poll(true)?.map(|p| p.into_vec()))
     }
 }
 pub struct Decoder {

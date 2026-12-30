@@ -2,10 +2,16 @@ use super::*;
 
 fn open_chat(turns: Value, has_newer: bool, confirm_text: bool) -> Model {
     let mut m = Model {
-        first: 1,
-        last: 500,
-        pos: 140,
-        lane: 0,
+        timeline: TimelineState {
+            first: 1,
+            last: 500,
+            ..Default::default()
+        },
+        player: PlaybackState {
+            pos: 140,
+            lane: 0,
+            ..Default::default()
+        },
         ..Default::default()
     };
     m.update(&json!({

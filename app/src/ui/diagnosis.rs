@@ -161,25 +161,25 @@ impl Ui {
     pub fn diagnosticPanel(&mut self) {
         let (x, y, w, h) = (893., 70., 478., 740.);
         let (px, pw) = (x + 14., w - 28.);
-        self.panelShell(rect(x, y, w, h), "硬件诊断", "LifeOS  0.7.1");
+        self.panelShell(rect(x, y, w, h), "硬件诊断", "LifeOS  0.8.0");
         let mut at = y + 56.;
         self.panelAction(px, at, pw, "lab", "双屏采集对比", "A / B / C", 0x155ecbff);
         at += 40.;
-        if self.model.report {
+        if self.model.prefs.report {
             self.panelAction(px, at, pw, "labOpen", "打开上次对比报告", "", 0x253853ff);
             at += 40.;
         }
-        let (id, title, hint) = match self.model.backend {
+        let (id, title, hint) = match self.model.prefs.backend {
             3 => ("prefs", "更改采集方式", "DDA"),
             0 => ("prefs", "选择采集方式", "未选择"),
             _ => (
                 "access",
-                if self.model.border == "allowed" {
+                if self.model.prefs.border == "allowed" {
                     "恢复系统黄边"
                 } else {
                     "申请无黄边采集"
                 },
-                if self.model.border == "pending" {
+                if self.model.prefs.border == "pending" {
                     "等待授权"
                 } else {
                     "WGC"
@@ -190,16 +190,16 @@ impl Ui {
         at += 44.;
         let footer = y + h - 94.;
         let mut stop = footer;
-        if !self.model.probeNote.is_empty() {
+        if !self.model.probe.probeNote.is_empty() {
             stop -= 40.;
             self.paragraph(
                 rect(px + 10., stop + 2., pw - 14., 38.),
-                &self.model.probeNote.clone(),
+                &self.model.probe.probeNote.clone(),
                 12.,
                 false,
             );
         }
-        let groups = sections(&self.model.diagnostics);
+        let groups = sections(&self.model.prefs.diagnostics);
         let available = stop - at;
         let area = rect(px, at, pw, available);
         let total = self.diagnosticRows(&groups, area, false, 0.);
@@ -229,7 +229,7 @@ impl Ui {
             footer + 4.,
             pw,
             "measure",
-            if self.model.measuring {
+            if self.model.probe.measuring {
                 "停止自测"
             } else {
                 "随机定位自测"
@@ -252,7 +252,7 @@ impl Ui {
         self.panelShell(rect(993., 70., 378., 258.), "本机历史", "Windows DPAPI");
         self.text(
             rect(1017., 126., 320., 22.),
-            &self.model.history,
+            &self.model.prefs.history,
             13.,
             500,
             0x192338ff,
@@ -260,7 +260,7 @@ impl Ui {
         );
         self.paragraph(rect(1017.,156.,330.,63.),&format!(
             "保留最近 {} 天，目标上限 {} GiB。自动清理会保留收藏所在的视频段。手动删除也会移除范围内的收藏。",
-            self.model.days,self.model.gib),12.5,false);
+            self.model.prefs.days,self.model.prefs.gib),12.5,false);
         self.round(rect(1017., 224., 330., 1.), 0., 0x354b741f, 0.);
         self.panelAction(
             1005.,

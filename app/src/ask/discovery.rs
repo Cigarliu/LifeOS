@@ -48,7 +48,8 @@ pub(super) fn describe(instruction: &mut String) {
         "追问时结合上文理解省略和指代，以用户最新纠正为准。旧答案和已确认的偏好只作线索，不能代替本轮证据。",
         "缩写、昵称、译名和屏幕上的名称可能不同。结合上下文提出候选，用记录核实，避免把同名对象混为一谈。",
         "遇到简称或拼写不准的应用名，可先看 list_apps，结合首字母、全称、中文和英文译名、拼写相近的应用提出候选。字面未命中时尝试短词、别名或用 keywords 并查不同写法。名称相似只作线索，再按应用、当前屏幕、时段或画面核实。",
-        "应用名与文字筛选会取交集，可分别尝试。无文字不代表无画面，部分扫描不代表全部历史。",
+        "判断打开或使用了什么应用，先核对 list_apps 的前台进程名和产品名，而非只搜 OCR。应用名和文字筛选取交集。用 read_moment 或 sample_timeline 按时刻核对来源。前台只说明该屏当时可见，不能推断启动、操作或后台状态。桌面标签也可能表示未知。",
+        "核对时区、查询范围和光标。cursor_in_time_range=false 表明本次查询未涵盖光标。OCR 未命中、部分扫描、有限抽样或缺口不能证明没有打开或没有发生，只说明实际查过的时段、屏幕和证据局限。",
         "证据有歧义时说明不同可能，必要时只追问一个关键区别。只使用当前可用的工具，记忆提议仍需用户确认。"
     ));
 }
@@ -134,6 +135,13 @@ impl Search {
         let words = terms(args)?;
         let browse = words[0].is_empty();
         let app = string(args, "app");
+        let priority = self.scope.focus.filter(|&t| {
+            (lo..hi).contains(&t)
+                && browse
+                && app.is_empty()
+                && args.get("from").is_none()
+                && args.get("until").is_none()
+        });
         let stopped = || self.expired() || cancel();
         self.take_lookup()?;
         if stopped() {
@@ -143,9 +151,9 @@ impl Search {
         if self.ids.lock().map_err(|_| "来源暂不可用")?.len() >= limit {
             return Err("来源已满，请使用现有来源".into());
         }
-        let db = Archive::reader(&self.path)?;
-        db.db.exec("BEGIN", &[])?;
+        let db = Archive::read_snapshot(&self.path)?;
         let mut partial = false;
+        let mut resume = Vec::new();
         let mut hits = Vec::new();
         for word in &words {
             let mut page = db.ask(word, &app, selected, lo, hi, None, 6, stopped)?;
@@ -153,14 +161,21 @@ impl Search {
                 return Err("已停止检索".into());
             }
             partial |= !page["next"].is_null();
+            // A cursor-first preview may displace rows from the chronological
+            // page. Only advertise a continuation for unchanged page order.
+            if browse && priority.is_none() {
+                for bounds in page["resume"].as_array().into_iter().flatten() {
+                    let mut next = bounds.clone();
+                    if app.is_empty() {
+                        next["keyword"] = json!("");
+                    } else {
+                        next["app"] = json!(app);
+                    }
+                    resume.push(next);
+                }
+            }
             let mut rows = std::mem::take(page["items"].as_array_mut().ok_or("来源不可用")?);
-            if let Some(t) = self.scope.focus.filter(|&t| {
-                (lo..hi).contains(&t)
-                    && browse
-                    && app.is_empty()
-                    && args.get("from").is_none()
-                    && args.get("until").is_none()
-            }) {
+            if let Some(t) = priority {
                 for m in 0..=1 {
                     if selected < 0 || m == selected {
                         if let Ok(row) = db.moment(m, t) {
@@ -189,13 +204,27 @@ impl Search {
             {
                 continue;
             }
-            let stop = row["stop"].as_i64().ok_or("无效来源")?.min(hi);
-            if at >= stop || at >= timeline::clip(&db, start, stop, hi)? {
+            let mut row = row;
+            // moment() already applied recorded interruptions to browse rows.
+            let mut stop = row["stop"].as_i64().ok_or("无效来源")?.min(hi);
+            if !browse {
+                stop = db.ask_stop(start, stop)?;
+            }
+            row["stop"] = json!(stop);
+            if at >= stop {
                 continue;
             }
             unique.push((lane, start, at, word, row));
         }
-        db.db.exec("COMMIT", &[])?;
+        // A miss is about the literal filter, not about what was visible.
+        // Include a small independent process inventory. No new source ids,
+        // decrypted OCR excerpts, other displays or out-of-range frames.
+        let candidates = if unique.is_empty() && (!browse || !app.is_empty()) {
+            Some(foreground::summary(&db, selected, lo..hi, 4, 512, stopped)?)
+        } else {
+            None
+        };
+        db.end_snapshot()?;
         let mut refs = self.ids.lock().map_err(|_| "无法保存来源")?;
         if stopped() {
             return Err("已停止检索".into());
@@ -203,39 +232,66 @@ impl Search {
         let mut items = Vec::new();
         partial |= unique.len() > 6;
         for (lane, start, at, word, row) in unique.into_iter().take(6) {
+            let label = foreground::label(&string(&row, "app"));
+            let excerpt = cut(&string(&row, "text"), 200);
             let idx = if let Some(i) = refs.iter().position(|r| {
-                r["at"] == at && r["lane"] == lane && r["keyword"] == *word && r["sampled"] != true
+                r["at"] == at
+                    && r["lane"] == lane
+                    && r["keyword"] == *word
+                    && r["sampled"] != true
+                    && r["start"] == start
+                    && r["app"] == label
+                    && r["text"] == excerpt
+                    && r["marks"] == row["marks"]
             }) {
                 i
             } else if refs.len() < limit {
-                refs.push(json!({"start":start,"at":at,"lane":lane,"marks":row["marks"],
-                    "app":cut(&string(&row,"app"),80),"text":cut(&string(&row,"text"),200),"keyword":word}));
+                refs.push(
+                    json!({"start":start,"at":at,"lane":lane,"marks":row["marks"],
+                    "app":label,"text":excerpt,"keyword":word}),
+                );
                 refs.len() - 1
             } else {
                 partial = true;
                 continue;
             };
             let r = &refs[idx];
-            items.push(
-                json!({"id":idx+1,"at":at,"time":Local::label(at),"screen":lane+1,
-                "app":r["app"],"ocr":r["text"],"keyword":word}),
-            );
+            let mut item = json!({"id":idx+1,"at":at,"time":Local::label(at),"screen":lane+1,
+                "app":r["app"],"product":row["product"].as_str().map(foreground::label),
+                "from":at,"until":row["stop"],"ocr":r["text"],"keyword":word});
+            if row["ocr_unavailable"] == true {
+                item["ocr_unavailable"] = json!(true);
+            }
+            items.push(item);
         }
         if items.is_empty() && refs.len() >= limit {
             return Err("来源已满，请使用现有来源".into());
         }
         let status = if !items.is_empty() {
             "matched"
+        } else if partial {
+            "incomplete"
         } else if browse {
             "no_matching_record"
         } else {
             "no_literal_match"
         };
         self.completed.fetch_add(1, Ordering::Relaxed);
-        Ok(
-            json!({"from":lo,"until":hi,"items":items,"remaining":limit-refs.len(),
-            "status":status,"partial":partial}),
-        )
+        let mut page = json!({"from":lo,"until":hi,"items":items,"remaining":limit-refs.len(),
+            "coverage":self.scope.coverage(lo,hi,args),
+            "evidence":if browse {"foreground_and_optional_ocr"} else {"literal_ocr"},
+            "status":status,"partial":partial});
+        if !resume.is_empty() {
+            page["resume"] = json!(resume);
+            page["note"] = json!(
+                "本页未查完整个时段。可将 resume 中每一项分别作为 search_history 的参数继续查找。"
+            );
+        }
+        if let Some(mut candidates) = candidates {
+            candidates["note"] = json!("同一时段的前台候选，独立于检索条件，非文字命中。用 list_apps 或按应用复查。文字未命中不能判断未打开。");
+            page["foreground"] = candidates;
+        }
+        Ok(page)
     }
 }
 
@@ -247,76 +303,30 @@ impl Search {
     pub(super) fn list_apps(&self, args: &Value, cancel: impl Fn() -> bool) -> Res<Value> {
         let (lo, hi, selected) = self.bounds(args, false)?;
         self.take_lookup()?;
-        let check = || -> Res<()> {
-            if cancel() || self.expired() {
-                return Err("已停止检索".into());
-            }
-            Ok(())
-        };
-        check()?;
-        let db = Archive::reader(&self.path)?;
-        db.db.exec("BEGIN", &[])?;
-        let mut items = vec![];
-        let mut resume = vec![];
-        let cap = self.discovery.limit().min(12);
-        // Bounded recent windows on the covering index. Never return a
-        // global application catalogue, executable paths or raw OCR here.
-        for lane in 0..=1 {
-            if selected >= 0 && lane != selected {
-                continue;
-            }
-            let mut group: Vec<(i64, i64, bool)> = vec![];
-            let mut cursor = hi;
-            let mut more = false;
-            let mut count = 0;
-            let min = db.db.one(
-                "SELECT COALESCE((SELECT t FROM frames INDEXED BY moments
-                WHERE m=?1 AND t<=?2 ORDER BY t DESC LIMIT 1),?2)",
-                &[lane, lo],
-            )?;
-            // Like sight::record, reject a held frame crossing a break. Use
-            // one prepared statement per screen, even with a full page.
-            const RECENT: &str = "SELECT t,stop,app,
-                EXISTS(SELECT 1 FROM words w WHERE w.m=f.m AND w.t=f.t),
-                EXISTS(SELECT 1 FROM breaks WHERE a=(
-                    SELECT max(a) FROM breaks WHERE a<=max(f.t,?4) AND (b IS NULL OR b>a))
-                    AND (b IS NULL OR b>f.t))
-                FROM frames AS f INDEXED BY moments
-                WHERE m=?1 AND t>=?2 AND t<?3 ORDER BY t DESC LIMIT 2049";
-            db.db.query(RECENT, &[lane, min, hi, lo], |row| {
-                check()?;
-                if more || count == 2048 {
-                    more = true;
-                    return Ok(());
-                }
-                count += 1;
-                let (t, stop, id) = (row.n(0), row.n(1).min(hi), row.n(2));
-                let at = t.max(lo);
-                if at < stop && db.apps.contains_key(&id) && row.n(4) == 0 {
-                    if let Some(entry) = group.iter_mut().find(|r| r.0 == id) {
-                        entry.2 |= row.n(3) != 0;
-                    } else if group.len() >= cap {
-                        more = true;
-                        return Ok(());
-                    } else {
-                        group.push((id, at, row.n(3) != 0));
-                    }
-                }
-                cursor = at;
-                Ok(())
-            })?;
-            for (id, at, indexed) in group {
-                items.push(json!({"app":cut(&db.apps[&id].0,80),"screen":lane+1,
-                    "at":at,"time":Local::label(at),"has_ocr":indexed}));
-            }
-            if more && cursor > lo {
-                resume.push(json!({"screen":lane+1,"from":lo,"until":cursor}));
-            }
+        let stopped = || cancel() || self.expired();
+        if stopped() {
+            return Err("已停止检索".into());
         }
-        db.db.exec("COMMIT", &[])?;
-        check()?;
+        let db = Archive::read_snapshot(&self.path)?;
+        let mut page = foreground::summary(
+            &db,
+            selected,
+            lo..hi,
+            self.discovery.limit().min(12),
+            2048,
+            stopped,
+        )?;
+        db.end_snapshot()?;
+        if stopped() {
+            return Err("已停止检索".into());
+        }
+        page["from"] = json!(lo);
+        page["until"] = json!(hi);
+        page["coverage"] = self.scope.coverage(lo, hi, args);
+        page["evidence"] = json!("recorded_foreground");
+        page["note"] = json!("仅表示录制时可见的前台应用。区间为各应用最近一段，统计限本页。缺失记录、后台或其他屏幕无法据此排除。");
         self.completed.fetch_add(1, Ordering::Relaxed);
-        Ok(json!({"from":lo,"until":hi,"items":items,"partial":!resume.is_empty(),"resume":resume}))
+        Ok(page)
     }
 }
 
@@ -329,7 +339,7 @@ impl HostTool for Apps {
         "查看应用记录"
     }
     fn description(&self) -> &str {
-        "查看授权范围内近期出现的应用名，每屏附最近记录时刻和所查片段是否有文字索引。时间为 Unix 毫秒。可核对别名或缩写。仅返回应用元数据，不能当作来源。partial 表示仅扫描了部分记录，可按 resume 继续。"
+        "按屏核对前台应用，无需 OCR。app 为进程名，product 为可选产品名。每项含最近连续区间 [from,until)、复查点 at、出现段数 runs、累计 observed_ms。screens 给出记录和文字索引覆盖毫秒数。仅元数据，不是来源，引用须按 at 用 read_moment 或 sample_timeline 复查。partial 时按 resume 继续。"
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","properties":{"screen":{"type":"integer","enum":[1,2]},

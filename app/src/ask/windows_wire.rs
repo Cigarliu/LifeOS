@@ -62,12 +62,7 @@ fn visual_wire_reads_dual_frames_zoom_and_earlier_moment_without_ocr() {
         )
         .unwrap();
     }
-    assert_eq!(
-        f.1.db
-            .one("SELECT count(*) FROM words WHERE t>=8100", &[])
-            .unwrap(),
-        0
-    );
+    assert_eq!(f.1.test_word_count(8100).unwrap(), 0);
     let image =
         |m, t, start, region| crate::vision::inspect_source(&f.0.path, m, t, start, 640, region);
     let left = match image(0, 11000, 10100, None) {

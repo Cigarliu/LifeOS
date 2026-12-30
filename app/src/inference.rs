@@ -23,7 +23,8 @@ use std::{
 
 // Idle bytes are free tensor blocks only, not a process memory limit.
 // Return detector scratch before yielding between individual text lines.
-const IDLE_BYTES: usize = 8 << 20;
+const IDLE_BYTES: usize = 2 << 20;
+const STAGE_BYTES: usize = 8 << 20;
 struct ReleaseScratch;
 impl Drop for ReleaseScratch {
     fn drop(&mut self) {
@@ -319,8 +320,16 @@ impl DeviceSession for Stages {
     fn run(&self, mut inputs: Vec<(String, Tensor)>) -> Result<Vec<Tensor>> {
         for (i, stage) in self.0.iter().enumerate() {
             #[cfg(any(windows, test))]
-            if !budget::checkpoint() {
-                return Err(Error::Device("已取消识别".into()));
+            {
+                // A paced worker may stay parked for hundreds of milliseconds.
+                // Retire only free scratch before yielding. Do not touch the
+                // live intermediate outputs, weights or recognition cache.
+                if i != 0 && budget::automatic() {
+                    qppocr_kernels::buf::trim_free(STAGE_BYTES);
+                }
+                if !budget::checkpoint() {
+                    return Err(Error::Device("已取消识别".into()));
+                }
             }
             let tensors = stage.run(inputs)?;
             if i + 1 == self.0.len() {

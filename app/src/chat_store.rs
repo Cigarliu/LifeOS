@@ -380,13 +380,7 @@ fn check_sources(db: &Db, row: &mut Value) -> Res<()> {
     let visible = |r: &Value, key: &str| -> Res<bool> {
         match (r["lane"].as_i64(), r["at"].as_i64(), r[key].as_i64()) {
             (Some(lane @ (0 | 1)), Some(at), Some(start)) if start > 0 && at >= start => {
-                Ok(db.one(
-                    "SELECT 1 FROM frames WHERE m=?1 AND t=?2 AND stop>?3
-                       AND t=(SELECT max(t) FROM frames WHERE m=?1 AND t<=?3)
-                       AND NOT EXISTS (SELECT 1 FROM breaks WHERE a=(SELECT max(a) FROM breaks
-                         WHERE a<=?3 AND (b IS NULL OR b>a)) AND (b IS NULL OR b>?2))",
-                    &[lane, start, at],
-                )? != 0)
+                crate::archive::visible_source(db, lane, start, at)
             }
             _ => Ok(false),
         }

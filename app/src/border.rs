@@ -211,9 +211,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn both_screens_set_before_start_and_failure_is_local() {
-        extern "C" {
-            fn check_session_policy() -> i32;
-        }
+        use lifeos_win::desktop::check_session_policy;
         assert_eq!(unsafe { check_session_policy() }, 0)
     }
 }

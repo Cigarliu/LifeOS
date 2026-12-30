@@ -1,6 +1,11 @@
 //! Isolated hardware field test. Exercise the actual encoder, DPAPI archive
 //! and decoder without opening a real desktop capture or user history.
 use super::*;
+use crate::{
+    native::{Decoder, Device},
+    now,
+};
+
 use std::{
     ffi::CStr,
     fs,
@@ -10,26 +15,17 @@ use std::{
 };
 
 const SIZE: Size = (1920, 1080);
-const REPORT: &str = "LifeOS-071-HEVC.json";
-extern "C" {
-    fn trace_init() -> i32;
-    fn trace_mark(stage: *const std::ffi::c_char, lane: i32, frame: i32);
-    fn enc_shutdown_stats(out: *mut u32);
-    fn enc_take_quality_failure(out: *mut u32) -> *const std::ffi::c_char;
-    fn enc_probe_unknown_quality();
-    fn enc_probe_count() -> u32;
-}
+const REPORT: &str = "LifeOS-080-HEVC.json";
+use lifeos_win::encode::{
+    enc_probe_count, enc_probe_unknown_quality, enc_shutdown_stats, enc_take_quality_failure,
+};
+use lifeos_win::trace::{trace_init, trace_mark};
 fn blocked_at(frame: i32, pending: usize) -> Value {
-    let mut fields = [0u32; 4];
-    // Same worker as Stream::prepare. The native side returns a string literal
-    // and copies HRESULT, expected value, VARTYPE and numeric readback.
-    let ptr = unsafe { enc_take_quality_failure(fields.as_mut_ptr()) };
     let mut event = json!({"frame":frame, "pending":pending});
-    if ptr.is_null() {
+    let Some((stage, fields)) = enc_take_quality_failure() else {
         event["stage"] = json!("stream.restartWithoutControlFailure");
         return event;
-    }
-    let stage = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+    };
     event["stage"] = json!(stage);
     if stage != "ICodecAPI.unavailable" {
         event["hresult"] = json!(format!("0x{:08X}", fields[0]));
@@ -221,8 +217,7 @@ fn probe(frames: i32, blocked: &mut [Value; 2]) -> Res<Value> {
             return Err("DPAPI mismatch".into());
         }
     }
-    let mut shutdown = [0u32; 3];
-    unsafe { enc_shutdown_stats(shutdown.as_mut_ptr()) }
+    let shutdown = enc_shutdown_stats();
     let mut probes = Vec::new();
     for lane in 0..2 {
         for n in [0, 29, 30, 59, 60].into_iter().filter(|n| *n < frames) {
@@ -279,12 +274,12 @@ pub fn hevc_child() -> i32 {
         && std::env::var("LIFEOS_ADAPTIVE_HEVC").as_deref() == Ok("1")
         && std::env::var("LIFEOS_QA_NOTIMPL").as_deref() == Ok("1")
     {
-        unsafe { enc_probe_unknown_quality() };
+        enc_probe_unknown_quality();
     }
     let mut blocked = [Value::Null, Value::Null];
     let mut result = probe(frames, &mut blocked)
         .unwrap_or_else(|e| json!({"ok":false,"error":e,"firstBlock":blocked[0]}));
-    result["bypassCount"] = json!(unsafe { enc_probe_count() });
+    result["bypassCount"] = json!(enc_probe_count());
     if fs::File::create_new("result.json")
         .and_then(|mut file| std::io::Write::write_all(&mut file, result.to_string().as_bytes()))
         .is_err()

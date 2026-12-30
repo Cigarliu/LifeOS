@@ -24,7 +24,7 @@ impl Ui {
         }
         let a = asLocal(2024, 2, 29, 15, 0, 0);
         macro_rules! sendHit{($id:expr)=>{x.update(&json!({"type":"hits","id":$id,"rows":[[0,a+100000,"文档",0]]}))}}
-        macro_rules! page{($offset:expr,$more:expr)=>{x.update(&json!({"type":"hits","id":x.findId,"rows":[[0,a+$offset,"摘要",0,[],"完整命中行",1,a+$offset,"notepad"]],"next":if $more {json!([99,98])}else{Value::Null}}))}}
+        macro_rules! page{($offset:expr,$more:expr)=>{x.update(&json!({"type":"hits","id":x.resultsView.findId,"rows":[[0,a+$offset,"摘要",0,[],"完整命中行",1,a+$offset,"notepad"]],"next":if $more {json!([99,98])}else{Value::Null}}))}}
         macro_rules! loadEmpty{()=>{x.update(&json!({"type":"chatStore","op":"load","request":x.ask.chatLoad,"cid":0,"turns":[]}))}}
         macro_rules! payload {
             () => {
@@ -52,11 +52,11 @@ impl Ui {
         let timeline="{\"type\":\"timeline\",\"runs\":[[".to_owned()+&(a+0).to_string()+","+&(a+100000).to_string()+",0,\"code\"],["+&(a+100000).to_string()+","+&(a+250000).to_string()+",0,\"msedge\"],["+&(a+300000).to_string()+","+&(a+1200000).to_string()+",0,\"notepad\"],["+&(a+0).to_string()+","+&(a+1200000).to_string()+",1,\"wechat\"]],\"times\":[["+&(a+0).to_string()+","+&(a+50000).to_string()+","+&(a+100000).to_string()+","+&(a+300000).to_string()+","+&(a+600000).to_string()+"],["+&(a+0).to_string()+","+&(a+600000).to_string()+"]],\"gaps\":[["+&(a+250000).to_string()+","+&(a+300000).to_string()+",3]],\"stars\":[[2,"+&(a+600000).to_string()+"]],\"prefs\":{\"days\":7,\"gib\":2,\"folder\":\"Local\"},\"diag\":{\"历史库\":\"1 MiB\"},\"backend\":3,\"icons\":{\"notepad\":\"test\"}}";
         receiveTest!(timeline);
         test!(
-            x.timelineReady && x.pos == a + 1199999,
+            x.timeline.timelineReady && x.player.pos == a + 1199999,
             "last visible millisecond"
         );
         test!(
-            x.runs[0].len() == 3 && x.runs[1].len() == 1,
+            x.timeline.runs[0].len() == 3 && x.timeline.runs[1].len() == 1,
             "two timelines"
         );
         test!(
@@ -65,19 +65,22 @@ impl Ui {
         );
         {
             let mut one = x.clone();
-            one.runs[1].clear();
-            one.times[1].clear();
+            one.timeline.runs[1].clear();
+            one.timeline.times[1].clear();
             one.act("play", 0);
             one.act("screens", 0);
             test!(
-                !one.playing && one.enabled("@0") && !one.enabled("@1") && !one.enabled("@2"),
+                !one.player.playing
+                    && one.enabled("@0")
+                    && !one.enabled("@1")
+                    && !one.enabled("@2"),
                 "single screen options"
             );
             one.act("esc", 0);
             one.act("play", 0);
             one.act("status", 0);
             test!(
-                !one.playing && one.statusLeft && one.sheet == "main",
+                !one.player.playing && one.statusLeft && one.sheet == "main",
                 "status menu anchor and pause"
             );
             one.act("esc", 0);
@@ -106,11 +109,11 @@ impl Ui {
         );
         test!(x.gap(0, a + 260000).contains("锁屏"), "gap explanation");
         test!(
-            x.folder == "Local" && x.history == "1 MiB",
+            x.prefs.folder == "Local" && x.prefs.history == "1 MiB",
             "history settings"
         );
         test!(
-            x.apps.len() == 4 && x.icons["notepad"] == "test",
+            x.timeline.apps.len() == 4 && x.timeline.icons["notepad"] == "test",
             "application registry"
         );
         test!(
@@ -118,40 +121,49 @@ impl Ui {
             "application aliases"
         );
         x.act("oldest", 0);
-        test!(x.pos == a, "oldest");
+        test!(x.player.pos == a, "oldest");
         test!(
             !x.enabled("previous") && x.enabled("next"),
             "oldest disables previous"
         );
         x.act("next", 0);
-        test!(x.pos == a + 100000, "next application");
+        test!(x.player.pos == a + 100000, "next application");
         x.act("next", 0);
-        test!(x.pos == a + 300000, "skip gap");
+        test!(x.player.pos == a + 300000, "skip gap");
         x.act("previous", 0);
-        test!(x.pos == a + 100000, "previous application");
+        test!(x.player.pos == a + 100000, "previous application");
         x.act("seek", a + 280000);
         x.act("gapPrev0", 0);
-        test!(x.pos == a + 249999, "previous gap boundary");
+        test!(x.player.pos == a + 249999, "previous gap boundary");
         x.act("seek", a + 280000);
         x.act("gapNext0", 0);
-        test!(x.pos == a + 300000, "next gap boundary");
+        test!(x.player.pos == a + 300000, "next gap boundary");
         x.glide(a + 320000, true);
-        test!(x.gliding && x.pos == a + 300000, "deferred smooth step");
-        x.glideAt -= 200.;
         test!(
-            x.tick() && !x.gliding && x.pos == a + 320000,
+            x.player.gliding && x.player.pos == a + 300000,
+            "deferred smooth step"
+        );
+        x.player.glideAt -= 200.;
+        test!(
+            x.tick() && !x.player.gliding && x.player.pos == a + 320000,
             "bounded easing"
         );
         x.act("seek", a + 600000);
         test!(!x.starred(), "dual bookmark scope");
         x.act("tab", 0);
-        test!(x.lane == 1, "secondary");
+        test!(x.player.lane == 1, "secondary");
         x.act("tab", 0);
-        test!(x.lane == 2 && x.starred(), "dual and bookmark");
+        test!(x.player.lane == 2 && x.starred(), "dual and bookmark");
         x.act("next2", 0);
-        test!(x.pos == a + 602000 && !x.starred(), "plus two seconds");
+        test!(
+            x.player.pos == a + 602000 && !x.starred(),
+            "plus two seconds"
+        );
         x.act("prev2", 0);
-        test!(x.pos == a + 600000 && x.starred(), "minus two seconds");
+        test!(
+            x.player.pos == a + 600000 && x.starred(),
+            "minus two seconds"
+        );
         x.act("star", 0);
         test!(x.starred(), "bookmark waits for storage confirmation");
         receiveTest!("{\"type\":\"stars\",\"stars\":[]}");
@@ -161,59 +173,65 @@ impl Ui {
         );
         test!(x.starred(), "bookmark confirmation");
         x.act("speed", 0);
-        test!(x.rate == 60, "speed 60");
+        test!(x.player.rate == 60, "speed 60");
         x.act("speed", 0);
-        test!(x.rate == 120, "speed 120");
+        test!(x.player.rate == 120, "speed 120");
         x.act("speed", 0);
-        test!(x.rate == 1, "real time");
+        test!(x.player.rate == 1, "real time");
         x.act("speed", 0);
-        test!(x.rate == 10, "speed 10");
+        test!(x.player.rate == 10, "speed 10");
         x.act("speed", 0);
-        test!(x.rate == 30, "speed wrap");
+        test!(x.player.rate == 30, "speed wrap");
         x.act("in", 0);
-        test!(x.zoom == 0 && x.span() == 600000, "zoom in");
+        test!(x.player.zoom == 0 && x.span() == 600000, "zoom in");
         x.act("in", 0);
-        test!(x.zoom == 0, "zoom limit");
+        test!(x.player.zoom == 0, "zoom limit");
         test!(!x.enabled("in") && x.enabled("out"), "zoom button limit");
         x.act("out", 0);
-        test!(x.zoom == 1 && x.span() == 1800000, "zoom out");
+        test!(x.player.zoom == 1 && x.span() == 1800000, "zoom out");
         x.act("wheel", 1);
-        test!(x.zoom == 2 && x.span() == 3600000, "wheel");
+        test!(x.player.zoom == 2 && x.span() == 3600000, "wheel");
         x.act("scale", 0);
-        test!(x.zoom == 3 && x.span() >= x.last - x.first, "fit history");
-        x.act("scale", 0);
-        test!(x.zoom == 0, "zoom cycle");
-        x.act("slide", 20000);
-        test!(x.pos == a + 620000, "drag");
-        x.act("slide", 9999999);
-        test!(x.pos == x.last, "drag bound");
-        x.act("play", 0);
-        test!(x.playing && x.pos == a, "restart at start");
-        x.lastTick -= 100.;
         test!(
-            x.tick() && x.pos > a && x.pos <= a + 4200,
+            x.player.zoom == 3 && x.span() >= x.timeline.last - x.timeline.first,
+            "fit history"
+        );
+        x.act("scale", 0);
+        test!(x.player.zoom == 0, "zoom cycle");
+        x.act("slide", 20000);
+        test!(x.player.pos == a + 620000, "drag");
+        x.act("slide", 9999999);
+        test!(x.player.pos == x.timeline.last, "drag bound");
+        x.act("play", 0);
+        test!(x.player.playing && x.player.pos == a, "restart at start");
+        x.player.lastTick -= 100.;
+        test!(
+            x.tick() && x.player.pos > a && x.player.pos <= a + 4200,
             "bounded playback delta"
         );
         x.act("space", 0);
-        test!(!x.playing, "pause");
+        test!(!x.player.playing, "pause");
         x.act("play", 0);
         x.act("seek", a + 600000);
-        test!(!x.playing, "seek interrupts playback");
+        test!(!x.player.playing, "seek interrupts playback");
         x.act("dbl", 1);
-        test!(x.lane == 1 && !x.large, "dual detail");
+        test!(x.player.lane == 1 && !x.player.large, "dual detail");
         x.act("dbl", 0);
-        test!(x.large, "enlarge");
+        test!(x.player.large, "enlarge");
         x.act("esc", 0);
-        test!(!x.large, "leave zoom");
+        test!(!x.player.large, "leave zoom");
         x.act("backtab", 0);
-        test!(x.lane == 0, "reverse lane");
+        test!(x.player.lane == 0, "reverse lane");
         x.act("screens", 0);
         test!(x.sheet == "screens", "display selector");
         x.act("@2", 0);
-        test!(x.lane == 2 && x.sheet == "-", "select dual");
+        test!(x.player.lane == 2 && x.sheet == "-", "select dual");
         x.act("when", 0);
         test!(
-            x.sheet == "time" && x.year == 2024 && x.month == 2 && x.day == 29,
+            x.sheet == "time"
+                && x.calendarView.year == 2024
+                && x.calendarView.month == 2
+                && x.calendarView.day == 29,
             "leap day"
         );
         test!(
@@ -221,34 +239,49 @@ impl Ui {
             "one month archive"
         );
         x.act("monthNext", 0);
-        test!(x.month == 2 && x.day == 29, "reject out of range month");
+        test!(
+            x.calendarView.month == 2 && x.calendarView.day == 29,
+            "reject out of range month"
+        );
         {
             let mut next = x.clone();
-            next.last = asLocal(2024, 3, 31, 1, 0, 0);
+            next.timeline.last = asLocal(2024, 3, 31, 1, 0, 0);
             next.act("monthNext", 0);
-            test!(next.month == 3 && next.day == 29, "calendar next");
+            test!(
+                next.calendarView.month == 3 && next.calendarView.day == 29,
+                "calendar next"
+            );
             next.act("monthPrev", 0);
-            test!(next.month == 2 && next.day == 29, "calendar previous");
+            test!(
+                next.calendarView.month == 2 && next.calendarView.day == 29,
+                "calendar previous"
+            );
             next.act("t0", 0);
-            next.entered[0] = 23;
+            next.calendarView.entered[0] = 23;
             next.adjustTime(1);
-            test!(next.entered[0] == 0, "hour wrap");
+            test!(next.calendarView.entered[0] == 0, "hour wrap");
             next.act("t2", 0);
-            next.entered[2] = 0;
+            next.calendarView.entered[2] = 0;
             next.adjustTime(-1);
-            test!(next.entered[2] == 59, "second wrap");
-            next.entered[0] = 1;
+            test!(next.calendarView.entered[2] == 59, "second wrap");
+            next.calendarView.entered[0] = 1;
             next.jump();
             test!(next.sheet == "time", "keep out-of-range request editable");
         }
         x.act("t1", 0);
         x.digit(0);
         x.digit(8);
-        test!(x.field == 2 && x.entered[1] == 8, "calendar auto advance");
+        test!(
+            x.calendarView.field == 2 && x.calendarView.entered[1] == 8,
+            "calendar auto advance"
+        );
         x.digit(2);
         x.digit(4);
         x.act("jumpGo", 0);
-        test!(x.sheet == "-" && x.pos == a + 504000, "calendar jump");
+        test!(
+            x.sheet == "-" && x.player.pos == a + 504000,
+            "calendar jump"
+        );
         x.act("more", 0);
         test!(x.sheet == "main", "menu");
         x.act("keys", 0);
@@ -259,7 +292,7 @@ impl Ui {
         test!(x.sheet == "main", "status menu");
         x.act("prefs", 0);
         test!(
-            x.sheet == "settings" && x.days == 7 && x.gib == 2,
+            x.sheet == "settings" && x.prefs.days == 7 && x.prefs.gib == 2,
             "settings"
         );
         x.act("backend", 0);
@@ -272,7 +305,10 @@ impl Ui {
         x.act("days", 0);
         test!(x.option == 2 && x.picker == "days", "day options");
         x.act("opt1", 0);
-        test!(x.days == 3 && x.originalDays == 7, "pending reduction");
+        test!(
+            x.prefs.days == 3 && x.prefs.originalDays == 7,
+            "pending reduction"
+        );
         x.act("apply", 0);
         test!(
             x.sheet == "confirm" && x.focus == "cancel",
@@ -280,69 +316,84 @@ impl Ui {
         );
         x.act("cancel", 0);
         test!(
-            x.sheet == "settings" && x.originalDays == 7,
+            x.sheet == "settings" && x.prefs.originalDays == 7,
             "cancel reduction"
         );
         x.act("esc", 0);
-        test!(x.days == 7, "discard unsaved changes");
+        test!(x.prefs.days == 7, "discard unsaved changes");
         x.act("prefs", 0);
         x.act("gib", 0);
         test!(x.option == 1 && x.picker == "gib", "size options");
         x.act("select", 2);
-        test!(x.gib == 4 && x.originalGib == 2, "pending increase");
+        test!(
+            x.prefs.gib == 4 && x.prefs.originalGib == 2,
+            "pending increase"
+        );
         receiveTest!("{\"type\":\"startup\",\"code\":1}");
-        test!(x.login, "startup enabled");
+        test!(x.prefs.login, "startup enabled");
         receiveTest!("{\"type\":\"startup\",\"code\":0}");
-        test!(!x.login, "startup disabled");
+        test!(!x.prefs.login, "startup disabled");
         x.act("hot0", 0);
-        test!(x.watch && x.hot == 0, "listen rewind");
+        test!(x.prefs.watch && x.prefs.hot == 0, "listen rewind");
         x.act("esc", 0);
-        test!(!x.watch && x.sheet == "settings", "cancel capture");
+        test!(!x.prefs.watch && x.sheet == "settings", "cancel capture");
         x.act("hot0", 0);
         x.act("chord", 0x7b);
-        test!(x.watch && x.keys[0] == 0x320, "reject reserved F12");
+        test!(
+            x.prefs.watch && x.prefs.keys[0] == 0x320,
+            "reject reserved F12"
+        );
         x.act("chord", 0xba);
-        test!(!x.watch && x.keys[0] == 0x320, "OEM awaits confirmation");
+        test!(
+            !x.prefs.watch && x.prefs.keys[0] == 0x320,
+            "OEM awaits confirmation"
+        );
         receiveTest!("{\"type\":\"keys\",\"values\":[954,848],\"active\":[1,1],\"result\":0}");
-        test!(x.keys[0] == 0x3ba && x.toast == "saved", "OEM confirmation");
+        test!(
+            x.prefs.keys[0] == 0x3ba && x.toast == "saved",
+            "OEM confirmation"
+        );
         x.act("hot1", 0);
-        test!(x.watch && x.hot == 1, "listen pause");
+        test!(x.prefs.watch && x.prefs.hot == 1, "listen pause");
         receiveTest!("{\"type\":\"keys\",\"values\":[954,848],\"active\":[1,1],\"result\":2}");
         test!(
-            !x.watch && x.toast == "duplicate" && x.keys[1] == 0x350,
+            !x.prefs.watch && x.toast == "duplicate" && x.prefs.keys[1] == 0x350,
             "duplicate binding"
         );
         receiveTest!("{\"type\":\"keys\",\"values\":[954,848],\"active\":[0,1],\"result\":3}");
         test!(
-            x.failed[0] && !x.failed[1] && x.keys[1] == 0x350,
+            x.player.failed[0] && !x.player.failed[1] && x.prefs.keys[1] == 0x350,
             "registration failure"
         );
         x.act("hot1", 0);
         x.act("chord", 0x6b);
-        test!(!x.watch, "numeric keypad");
+        test!(!x.prefs.watch, "numeric keypad");
         x.act("hot1", 0);
         x.act("chord", 0x25);
-        test!(!x.watch, "arrow shortcut");
+        test!(!x.prefs.watch, "arrow shortcut");
         x.act("hot1", 0);
         x.act("chord", 8);
-        test!(!x.watch, "backspace shortcut");
+        test!(!x.prefs.watch, "backspace shortcut");
         x.act("resetKey0", 0);
         receiveTest!("{\"type\":\"keys\",\"values\":[800,848],\"active\":[1,1],\"result\":0}");
-        test!(x.keys[0] == 0x320 && !x.failed[0], "reset binding");
+        test!(
+            x.prefs.keys[0] == 0x320 && !x.player.failed[0],
+            "reset binding"
+        );
         x.act("dismissNotice", 0);
         test!(x.toast.is_empty(), "dismiss feedback");
         x.act("esc", 0);
         x.act("search", 0);
         test!(
-            x.onSearch() && x.searching && x.results.is_empty(),
+            x.onSearch() && x.resultsView.searching && x.resultsView.results.is_empty(),
             "start search"
         );
 
-        sendHit!(x.findId - 1);
-        test!(x.results.is_empty(), "ignore stale response");
-        sendHit!(x.findId);
+        sendHit!(x.resultsView.findId - 1);
+        test!(x.resultsView.results.is_empty(), "ignore stale response");
+        sendHit!(x.resultsView.findId);
         test!(
-            x.results.len() == 1 && x.results[0].text == "文档",
+            x.resultsView.results.len() == 1 && x.resultsView.results[0].text == "文档",
             "Chinese result"
         );
         x.act("status", 0);
@@ -351,105 +402,129 @@ impl Ui {
             "status above search"
         );
         x.act("esc", 0);
-        test!(x.editingSearch() && x.results.len() == 1, "restore results");
+        test!(
+            x.editingSearch() && x.resultsView.results.len() == 1,
+            "restore results"
+        );
         x.act("appSelect", 0);
         test!(
-            x.appsOpen && x.appMatches.len() == x.apps.len(),
+            x.resultsView.appsOpen && x.resultsView.appMatches.len() == x.timeline.apps.len(),
             "expand apps"
         );
-        x.appTerm = "微信".into();
+        x.resultsView.appTerm = "微信".into();
         x.matchApps();
         test!(
-            x.appMatches.len() == 1 && x.apps[x.appMatches[0] as usize] == "wechat",
+            x.resultsView.appMatches.len() == 1
+                && x.timeline.apps[x.resultsView.appMatches[0] as usize] == "wechat",
             "filter localized app aliases"
         );
-        x.appTerm = "CoDe".into();
+        x.resultsView.appTerm = "CoDe".into();
         x.matchApps();
         test!(
-            x.appMatches.len() == 1 && x.apps[x.appMatches[0] as usize] == "code",
+            x.resultsView.appMatches.len() == 1
+                && x.timeline.apps[x.resultsView.appMatches[0] as usize] == "code",
             "case-insensitive app match"
         );
-        x.appTerm = "not installed".into();
+        x.resultsView.appTerm = "not installed".into();
         x.matchApps();
         test!(
-            x.appMatches.is_empty() && x.focus.is_empty(),
+            x.resultsView.appMatches.is_empty() && x.focus.is_empty(),
             "empty app matches"
         );
-        x.appTerm.clear();
+        x.resultsView.appTerm.clear();
         x.matchApps();
         test!(
-            x.appMatches.len() == 4 && x.focus == "app/0",
+            x.resultsView.appMatches.len() == 4 && x.focus == "app/0",
             "reset app filter"
         );
         x.act("app/0", 0);
         test!(
-            !x.appsOpen && x.app == x.apps[0] && x.sheet == "filter",
+            !x.resultsView.appsOpen
+                && x.resultsView.app == x.timeline.apps[0]
+                && x.sheet == "filter",
             "choose app"
         );
         x.act("all", 0);
-        test!(x.app.is_empty() && x.sheet == "search", "clear app");
+        test!(
+            x.resultsView.app.is_empty() && x.sheet == "search",
+            "clear app"
+        );
         x.act("filter1", 0);
-        test!(x.filter == "0", "filter primary");
+        test!(x.resultsView.filter == "0", "filter primary");
         x.act("filter2", 0);
-        test!(x.filter == "1", "filter secondary");
+        test!(x.resultsView.filter == "1", "filter secondary");
         x.act("filter3", 0);
-        test!(x.filter == "star", "filter bookmarks");
-        x.query = "2024-02-29 15:10".into();
+        test!(x.resultsView.filter == "star", "filter bookmarks");
+        x.resultsView.query = "2024-02-29 15:10".into();
         x.find(true);
         test!(
-            x.results.len() == 1 && x.results[0].lane == 2,
+            x.resultsView.results.len() == 1 && x.resultsView.results[0].lane == 2,
             "time and bookmark query"
         );
         x.act("filter0", 0);
         test!(
-            x.results.len() == 2 && x.filter.is_empty(),
+            x.resultsView.results.len() == 2 && x.resultsView.filter.is_empty(),
             "unfiltered timestamp"
         );
         x.act("result", 0);
         test!(
-            !x.onSearch() && x.query.is_empty() && x.pos == a + 600000,
+            !x.onSearch() && x.resultsView.query.is_empty() && x.player.pos == a + 600000,
             "open result"
         );
-        sendHit!(x.findId);
-        test!(x.results.is_empty(), "ignore result after dismissal");
+        sendHit!(x.resultsView.findId);
+        test!(
+            x.resultsView.results.is_empty(),
+            "ignore result after dismissal"
+        );
         x.act("search", 0);
-        x.query = "记事本".into();
+        x.resultsView.query = "记事本".into();
         x.find(false);
-        test!(x.findDue > 0., "query debounce");
+        test!(x.resultsView.findDue > 0., "query debounce");
         x.act("searchEnd", 0);
-        test!(!x.onSearch() && x.findDue == 0., "cancel pending query");
+        test!(
+            !x.onSearch() && x.resultsView.findDue == 0.,
+            "cancel pending query"
+        );
         x.act("search", 0);
-        sendHit!(x.findId);
+        sendHit!(x.resultsView.findId);
         x.act("hit0", 0);
-        test!(x.lane == 0 && x.pos == a + 100000, "navigate hit");
-        test!(x.pinned.is_empty(), "legacy hit never guesses an area");
+        test!(
+            x.player.lane == 0 && x.player.pos == a + 100000,
+            "navigate hit"
+        );
+        test!(
+            x.player.pinned.is_empty(),
+            "legacy hit never guesses an area"
+        );
         x.act("search", 0);
         receiveTest!(
             "{\"type\":\"hits\",\"id\":".to_owned()
-                + &(x.findId).to_string()
+                + &(x.resultsView.findId).to_string()
                 + ",\"rows\":[[0,"
                 + &(a + 100000).to_string()
                 + ",\"文档\",0,[[0,100,200,300,400],[1,10,20,30,40],[0,-5,0,90,800]]]]}"
         );
         test!(
-            x.results.len() == 1 && x.results[0].marks.len() == 1,
+            x.resultsView.results.len() == 1 && x.resultsView.results[0].marks.len() == 1,
             "reject wrong screen and invalid bounds"
         );
-        x.results.resize(60, x.results[0].clone());
+        x.resultsView
+            .results
+            .resize(60, x.resultsView.results[0].clone());
         x.scrollTo(99999., false);
         test!(
-            x.resultOffset >= 48 && x.visibleResults <= 12,
+            x.resultsView.resultOffset >= 48 && x.resultsView.visibleResults <= 12,
             "last virtual row"
         );
         x.scrollBy(-111., false);
         test!(
-            x.scrollY < x.maxScroll() && x.scrollY > 0.,
+            x.resultsView.scrollY < x.maxScroll() && x.resultsView.scrollY > 0.,
             "reverse partial wheel"
         );
         x.scrollTo(0., false);
         x.act("hit0", 0);
         test!(
-            x.pinned.len() == 1 && x.pinned[0].at == a + 100000,
+            x.player.pinned.len() == 1 && x.player.pinned[0].at == a + 100000,
             "pin by frame"
         );
         x.act("ocrtext", 0);
@@ -463,7 +538,7 @@ impl Ui {
         x.act("esc", 0);
         x.act("diag", 0);
         test!(
-            x.sheet == "diag" && !x.diagnostics.is_empty(),
+            x.sheet == "diag" && !x.prefs.diagnostics.is_empty(),
             "diagnostics"
         );
         x.act("lab", 0);
@@ -496,75 +571,84 @@ impl Ui {
         // Bounded metadata and off-window hit routing. This test must never
         // dispatch a frame, a network request, or a consent dialog.
         x.act("search", 0);
-        x.query = "昨天下午 验收报告".into();
+        x.resultsView.query = "昨天下午 验收报告".into();
         x.caret = 5;
         x.find(true);
         test!(
-            x.rangeLabel == "昨天下午"
-                && clockParts(x.from).hour == 12
-                && clockParts(x.until).hour == 18,
+            x.resultsView.rangeLabel == "昨天下午"
+                && clockParts(x.resultsView.from).hour == 12
+                && clockParts(x.resultsView.until).hour == 18,
             "local interval + keyword"
         );
         x.act("literal", 0);
-        test!(x.literal && x.rangeLabel.is_empty(), "undo inferred time");
+        test!(
+            x.resultsView.literal && x.resultsView.rangeLabel.is_empty(),
+            "undo inferred time"
+        );
         x.act("textOnly", 0);
         x.act("filter1", 0);
         x.act("favoriteFilter", 0);
         test!(
-            x.textOnly && x.filter == "star0",
+            x.resultsView.textOnly && x.resultsView.filter == "star0",
             "intersect favorite screen and text"
         );
         x.act("timeSearch", 0);
         x.act("opt3", 0);
-        test!(x.period == 3 && x.from == x.pos - 900000, "manual range");
+        test!(
+            x.resultsView.period == 3 && x.resultsView.from == x.player.pos - 900000,
+            "manual range"
+        );
 
         page!(600000, true);
         x.moreResults();
-        test!(x.appending, "request another page");
+        test!(x.resultsView.appending, "request another page");
         page!(300000, false);
         test!(
-            x.results.len() == 2 && x.nextPage.is_empty(),
+            x.resultsView.results.len() == 2 && x.resultsView.nextPage.is_empty(),
             "append verified rows"
         );
         x.act("hit1", 0);
         x.act("previewLine", 0);
         test!(
-            x.previewing() && x.fullLine == "完整命中行",
+            x.previewing() && x.resultsView.fullLine == "完整命中行",
             "preview full line"
         );
         x.act("esc", 0);
         x.act("esc", 0);
         test!(
-            x.selected == 1
+            x.resultsView.selected == 1
                 && x.caret == 5
-                && x.filter == "star0"
-                && x.results.len() == 2
-                && x.period == 3,
+                && x.resultsView.filter == "star0"
+                && x.resultsView.results.len() == 2
+                && x.resultsView.period == 3,
             "restore cursor, filters and hit"
         );
         x.act("esc", 0);
         x.act("prefs", 0);
         x.act("days", 0);
         x.act("opt7", 0);
-        test!(x.days == 1095, "long history");
+        test!(x.prefs.days == 1095, "long history");
         x.act("gib", 0);
         x.act("opt9", 0);
-        test!(x.gib == 512, "large capacity");
+        test!(x.prefs.gib == 512, "large capacity");
         x.act("esc", 0);
-        x.earlier = true;
-        x.windowStart = a + 300000;
-        x.windowEnd = x.last + 1;
+        x.timeline.earlier = true;
+        x.timeline.windowStart = a + 300000;
+        x.timeline.windowEnd = x.timeline.last + 1;
         x.moveTo(a);
         x.checkWindow();
-        let revision = x.windowId;
+        let revision = x.timeline.windowId;
         test!(
-            x.waitingWindow && x.thumbAt(0, a) == a,
+            x.timeline.waitingWindow && x.thumbAt(0, a) == a,
             "off-window thumbnail key"
         );
         receiveTest!(
             "{\"type\":\"timeline\",\"windowId\":".to_owned() + &(revision + 1).to_string() + "}"
         );
-        test!(x.waitingWindow && x.pos == a, "stale window ignored");
+        test!(
+            x.timeline.waitingWindow && x.player.pos == a,
+            "stale window ignored"
+        );
         receiveTest!(
             timeline[..timeline.len() - 1].to_string()
                 + ",\"windowId\":"
@@ -572,18 +656,18 @@ impl Ui {
                 + "}"
         );
         test!(
-            !x.waitingWindow && x.pos == a && x.frameAt(0, a) == a,
+            !x.timeline.waitingWindow && x.player.pos == a && x.frameAt(0, a) == a,
             "recenter without jumping to end"
         );
         {
             let mut trial = x.clone();
             let dayMs = 86400000;
-            trial.first = a - 60 * dayMs;
-            trial.last = a + 60 * dayMs;
-            trial.earlier = true;
-            trial.later = true;
-            trial.windowStart = a - dayMs;
-            trial.windowEnd = a + 2 * dayMs;
+            trial.timeline.first = a - 60 * dayMs;
+            trial.timeline.last = a + 60 * dayMs;
+            trial.timeline.earlier = true;
+            trial.timeline.later = true;
+            trial.timeline.windowStart = a - dayMs;
+            trial.timeline.windowEnd = a + 2 * dayMs;
             use DayState as Day;
             test!(
                 trial.calendarDay(a, a + dayMs) == Day::Recorded,
@@ -594,13 +678,16 @@ impl Ui {
                 "known empty interval disabled"
             );
             test!(
-                trial.calendarDay(trial.first, trial.first + dayMs) == Day::Unknown
-                    && trial.calendarDay(trial.last - dayMs, trial.last + 1) == Day::Unknown,
+                trial.calendarDay(trial.timeline.first, trial.timeline.first + dayMs)
+                    == Day::Unknown
+                    && trial.calendarDay(trial.timeline.last - dayMs, trial.timeline.last + 1)
+                        == Day::Unknown,
                 "both unloaded sides navigable"
             );
             test!(
-                trial.calendarDay(trial.first - dayMs, trial.first) == Day::Empty
-                    && trial.calendarDay(trial.last + 1, trial.last + dayMs) == Day::Empty,
+                trial.calendarDay(trial.timeline.first - dayMs, trial.timeline.first) == Day::Empty
+                    && trial.calendarDay(trial.timeline.last + 1, trial.timeline.last + dayMs)
+                        == Day::Empty,
                 "archive bounds respected"
             );
             trial.act("when", 0);
@@ -609,7 +696,8 @@ impl Ui {
             trial.act("jumpGo", 0);
             trial.checkWindow();
             test!(
-                trial.waitingWindow && trial.requestedAt == asLocal(2024, 1, 15, 15, 0, 0),
+                trial.timeline.waitingWindow
+                    && trial.timeline.requestedAt == asLocal(2024, 1, 15, 15, 0, 0),
                 "cross-month jump requests just the target window"
             );
         }
@@ -636,10 +724,10 @@ impl Ui {
         test!(x.sheet == "-", "model editor only accessible from settings");
         x.act("ask/local", 0);
         test!(
-            x.onSearch() && x.query.is_empty(),
+            x.onSearch() && x.resultsView.query.is_empty(),
             "independent local search"
         );
-        x.query = "local only".into();
+        x.resultsView.query = "local only".into();
         x.act("ask/toggle", 0);
         test!(
             x.chatEditing() && x.ask.chatDraft == "你好" && x.caret == 2,
@@ -874,12 +962,12 @@ impl Ui {
             );
             askReply!(x.ask.chatId,"\"state\":\"done\",\"text\":\"ok\",\"searched\":true,\"views\":[{\"lane\":1,\"at\":".to_owned()+&(a+100000).to_string()+",\"bounds\":[100,200,7000,8000],\"crop\":true},{\"lane\":1,\"at\":"+&(a+100000).to_string()+",\"bounds\":[100,0,20000,500]}]");
             test!(
-                x.turn().unwrap().views.len() == 1 && x.pos == a + 600000,
+                x.turn().unwrap().views.len() == 1 && x.player.pos == a + 600000,
                 "keep validated receipt without implicit navigation"
             );
             x.act("ask/seen/0", 0);
             test!(
-                x.lane == 1 && x.pos == a + 100000 && x.pinned.len() == 1,
+                x.player.lane == 1 && x.player.pos == a + 100000 && x.player.pinned.len() == 1,
                 "view exact source with crop"
             );
             x = pending.clone();
@@ -890,7 +978,7 @@ impl Ui {
             );
             x = before.clone();
         }
-        let originalPos = x.pos;
+        let originalPos = x.player.pos;
         x.act("ask/send", 0);
         askReply!(x.ask.chatId,"\"state\":\"done\",\"text\":\"嗨 [1]\",\"searched\":false,\"refs\":[{\"lane\":0,\"at\":".to_owned()+&(a+100000).to_string()+"}]");
         test!(
@@ -899,7 +987,7 @@ impl Ui {
                 && x.turn().unwrap().refs.is_empty()
                 && x.turn().unwrap().answer == "嗨 [1]"
                 && x.suggestions().is_empty()
-                && x.pos == originalPos,
+                && x.player.pos == originalPos,
             "plain conversation, no synthetic sources or follow-ups"
         );
         {
@@ -1299,7 +1387,7 @@ impl Ui {
             x.turn().unwrap().searched
                 && x.turn().unwrap().searches == 2
                 && x.turn().unwrap().refs.is_empty()
-                && x.pos == originalPos,
+                && x.player.pos == originalPos,
             "real search without matching rows"
         );
         x.act("prefs", 0);
@@ -1399,7 +1487,7 @@ impl Ui {
         askReply!(x.ask.chatId,"\"state\":\"done\",\"text\":\"找到两个时刻\",\"searched\":true,\"searches\":1,\"refs\":[{\"lane\":0,\"at\":".to_owned()+&(a+100000).to_string()+"},{\"lane\":2,\"at\":"+&(a+0).to_string()+"},{\"lane\":1,\"at\":"+&(a+600000).to_string()+"}]");
         test!(
             x.turn().unwrap().refs.len() == 2
-                && x.pos == originalPos
+                && x.player.pos == originalPos
                 && x.turn().unwrap().answer == "找到两个时刻",
             "valid sources without implicit seek or injected citations"
         );
@@ -1440,7 +1528,7 @@ impl Ui {
                 "invalid citations cannot shift a valid source or duplicate text"
             );
             test!(
-                x.pos == a + 600000 && x.lane == 1 && x.turn().unwrap().reveal == 0,
+                x.player.pos == a + 600000 && x.player.lane == 1 && x.turn().unwrap().reveal == 0,
                 "verified reveal seeks on the requested monitor"
             );
             x = original.clone();
@@ -1448,20 +1536,29 @@ impl Ui {
             x.moveTo(a + 51000);
             askReply!(x.ask.chatId, done);
             test!(
-                x.pos == a + 51000 && x.turn().unwrap().reveal == 0,
+                x.player.pos == a + 51000 && x.turn().unwrap().reveal == 0,
                 "manual seek outranks pending reveal"
             );
             x = original.clone();
             submit!();
             x.act("ask/stop", 0);
             askReply!(x.ask.chatId - 1, done);
-            test!(x.pos == originalPos, "cancelled request cannot navigate");
+            test!(
+                x.player.pos == originalPos,
+                "cancelled request cannot navigate"
+            );
             x = original.clone();
         }
         x.act("ask/ref0", 0);
-        test!(x.pos == a + 100000, "explicit citation selection seeks");
+        test!(
+            x.player.pos == a + 100000,
+            "explicit citation selection seeks"
+        );
         x.act("ask/ref1", 0);
-        test!(x.lane == 1 && x.pos == a + 600000, "cross-display citation");
+        test!(
+            x.player.lane == 1 && x.player.pos == a + 600000,
+            "cross-display citation"
+        );
         x.act("ask/follow", 0);
         test!(x.turn().unwrap().follow, "follow the selected answer");
         x.act("ask/new", 0);
@@ -1699,13 +1796,13 @@ impl Ui {
             );
             x.suspendAsk();
             x.act("ask/toggle", 0);
-            store!("load",x.ask.chatLoad,"\"cid\":99,\"turns\":[{\"mid\":98,\"scope\":\"here\",\"at\":".to_owned()+&(x.first).to_string()+
-            ",\"lane\":0,\"q\":\"旧\",\"text\":\"已完成\"}],\"active\":{\"scope\":\"here\",\"lane\":1,\"textOnly\":true,\"at\":"+&(x.last).to_string()+
+            store!("load",x.ask.chatLoad,"\"cid\":99,\"turns\":[{\"mid\":98,\"scope\":\"here\",\"at\":".to_owned()+&(x.timeline.first).to_string()+
+            ",\"lane\":0,\"q\":\"旧\",\"text\":\"已完成\"}],\"active\":{\"scope\":\"here\",\"lane\":1,\"textOnly\":true,\"at\":"+&(x.timeline.last).to_string()+
             ",\"state\":\"working\",\"id\":100,\"q\":\"待续\",\"partial\":\"正在处理\"}");
             test!(
                 x.ask.chatAttached
                     && x.ask.imageLane == 1
-                    && x.ask.imageAt == x.last
+                    && x.ask.imageAt == x.timeline.last
                     && x.ask.chatNearbyText
                     && !x.ask.chatImage,
                 "active screen and text grant override prior session pin"
@@ -2044,18 +2141,21 @@ impl Ui {
             "{\"type\":\"timeline\",\"times\":[[],[]],\"runs\":[],\"stars\":[],\"paused\":true}"
         );
         test!(
-            !x.haveFrames() && x.gap(0, x.pos) == "已暂停记录",
+            !x.haveFrames() && x.gap(0, x.player.pos) == "已暂停记录",
             "empty paused history"
         );
         x.act("play", 0);
-        test!(!x.playing && x.shortHistory(), "disable empty playback");
+        test!(
+            !x.player.playing && x.shortHistory(),
+            "disable empty playback"
+        );
         x.sheet = "welcome".into();
         x.act("mode2", 0);
-        test!(x.wgc, "choose compatibility");
+        test!(x.prefs.wgc, "choose compatibility");
         x.act("prefs", 0);
         test!(x.sheet == "welcome", "welcome isolation");
         x.act("mode3", 0);
-        test!(!x.wgc, "choose DDA");
+        test!(!x.prefs.wgc, "choose DDA");
         test!(checks >= 81, "interaction coverage");
 
         assert_eq!(checks, 332, "the full interaction baseline must run");

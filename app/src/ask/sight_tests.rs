@@ -148,12 +148,8 @@ fn visual_permission_cancel_does_not_start_next_request() {
 fn visual_record_checks_interruptions_and_scope_clock() {
     let f = fixture();
     assert!(sight::record(&f.1, 0, 2500).is_ok());
-    f.1.db
-        .exec(
-            "INSERT INTO breaks(a,b,reason) VALUES(2100,2200,1),(2400,2400,1)",
-            &[],
-        )
-        .unwrap();
+    f.1.test_break(2100, 2200).unwrap();
+    f.1.test_break(2400, 2400).unwrap();
     assert!(sight::record(&f.1, 0, 2500).is_err());
     assert!(sight::record(&f.1, 0, 2000).is_ok());
     assert!(sight::record(&f.1, 0, 3200).is_err());

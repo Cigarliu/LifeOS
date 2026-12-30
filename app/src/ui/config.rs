@@ -235,7 +235,7 @@ impl Model {
         } else if self.chatEditing() {
             &self.ask.chatDraft
         } else {
-            &self.query
+            &self.resultsView.query
         }
     }
     pub fn editBufferMut(&mut self) -> &mut String {
@@ -246,7 +246,7 @@ impl Model {
         } else if self.chatEditing() {
             &mut self.ask.chatDraft
         } else {
-            &mut self.query
+            &mut self.resultsView.query
         }
     }
 }
@@ -683,8 +683,8 @@ impl Model {
             self.cancelAsk();
             self.ask.chatImage = false;
             self.ask.chatPop.clear();
-            self.playing = false;
-            self.large = false;
+            self.player.playing = false;
+            self.player.large = false;
             self.cfg.configReturn = std::mem::replace(&mut self.sheet, "model".into());
             self.cfg.provider = ProviderEdit::default();
             self.cfg.provider.note("正在读取本机配置…", false);

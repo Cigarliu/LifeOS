@@ -45,8 +45,7 @@ unsafe fn eight(y: *const u8, uv: *const u8, out: *mut u8, width: usize) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn pb_bgra(src: *const u8, dst: *mut u8, width: i32, height: i32) {
+pub unsafe fn pb_bgra(src: *const u8, dst: *mut u8, width: i32, height: i32) {
     if src.is_null() || dst.is_null() || width <= 0 || height <= 0 || (width | height) & 1 != 0 {
         return;
     }

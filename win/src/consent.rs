@@ -12,12 +12,11 @@ use windows::{
 };
 use windows_future::{AsyncOperationCompletedHandler, AsyncStatus};
 
-type Complete = unsafe extern "C" fn(u32, i32);
+type Complete = fn(u32, i32);
 
 /// # Safety
-/// This ABI entry point takes no caller-owned resources.
-#[no_mangle]
-pub unsafe extern "C" fn has_identity() -> i32 {
+/// Takes no caller-owned resources.
+pub unsafe fn has_identity() -> i32 {
     (GetCurrentPackageFullName(&mut 0, None) == ERROR_INSUFFICIENT_BUFFER) as i32
 }
 
@@ -63,8 +62,7 @@ unsafe fn request_access(request: u32, complete: Complete) -> Result<()> {
 /// # Safety
 /// Call on the Win32 STA. The callback must remain valid for asynchronous
 /// completion, accept calls from WinRT and never unwind across the ABI.
-#[no_mangle]
-pub unsafe extern "C" fn border_dialog(request: u32, complete: Complete) {
+pub unsafe fn border_dialog(request: u32, complete: Complete) {
     if let Err(error) = request_access(request, complete) {
         complete(request, failure(error));
     }
@@ -72,8 +70,7 @@ pub unsafe extern "C" fn border_dialog(request: u32, complete: Complete) {
 
 /// # Safety
 /// Call from a thread initialized for WinRT.
-#[no_mangle]
-pub unsafe extern "C" fn check_border_access() -> i32 {
+pub unsafe fn check_border_access() -> i32 {
     AppCapability::Create(h!("graphicsCaptureWithoutBorder"))
         .and_then(|cap| cap.CheckAccess())
         .map(|status| status.0)

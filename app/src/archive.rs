@@ -1,9 +1,16 @@
+mod identity;
+pub(crate) use access::visible_source;
+mod access;
+pub(crate) mod ask_read;
 mod evidence;
 mod lookup;
 mod memory;
 mod prune;
 #[cfg(test)]
 mod qa;
+mod recovery;
+mod replay;
+pub(crate) mod storage;
 mod window;
 use crate::db::Db;
 #[cfg(windows)]
@@ -201,32 +208,22 @@ pub mod timing {
         METRICS.set(m);
     }
     pub fn finish(start: Instant) {
-        extern "C" {
-            fn benchmark_frame(sql: f64, decrypt: f64, rest: f64);
-        }
+        use lifeos_win::measure::benchmark_frame;
         let [sql, decrypt] = METRICS.get();
-        unsafe {
-            benchmark_frame(
-                sql,
-                decrypt,
-                (start.elapsed().as_secs_f64() * 1000. - sql - decrypt).max(0.),
-            );
-        }
+        benchmark_frame(
+            sql,
+            decrypt,
+            (start.elapsed().as_secs_f64() * 1000. - sql - decrypt).max(0.),
+        );
     }
 }
-pub type Size = (i32, i32);
+pub use lifeos_core::replay::{Clip, Size};
 #[derive(Clone, Debug)]
 pub struct Sample {
     pub m: i64,
     pub t: i64,
     pub until: i64,
     pub app: i64,
-    pub size: Size,
-    pub hevc: bool,
-}
-pub struct Clip {
-    pub key: i64,
-    pub t: i64,
     pub size: Size,
     pub hevc: bool,
 }
@@ -291,27 +288,43 @@ impl Drop for PacketWindow {
     }
 }
 pub struct Archive {
-    pub db: Db,
+    #[cfg(any(test, feature = "acceptance"))]
+    pub(crate) db: Db,
+    #[cfg(not(any(test, feature = "acceptance")))]
+    db: Db,
     memory: Option<memory::Key>,
-    pub apps: HashMap<i64, (String, String)>,
+    titles: HashMap<i64, String>,
+    sources: HashMap<[u8; 32], i64>,
+    apps: HashMap<i64, (String, String)>,
     prune_after: Option<[i64; 2]>,
 }
 impl Archive {
-    #[cfg(windows)]
     pub(crate) fn media_reader(path: &Path) -> Res<Self> {
         Ok(Self {
             db: Db::reader(path)?,
             memory: None,
             apps: HashMap::new(),
+            titles: HashMap::new(),
+            sources: HashMap::new(),
             prune_after: None,
         })
     }
     pub fn reader(path: &Path) -> Res<Self> {
         let db = Db::reader(path)?;
+        Self::load_reader(db)
+    }
+    pub fn read_snapshot(path: &Path) -> Res<Self> {
+        let db = Db::reader(path)?;
+        db.exec("BEGIN", &[])?;
+        Self::load_reader(db)
+    }
+    fn load_reader(db: Db) -> Res<Self> {
         let mut a = Self {
             memory: memory::read_key(&db).ok().flatten(),
             db,
             apps: HashMap::new(),
+            titles: HashMap::new(),
+            sources: HashMap::new(),
             prune_after: None,
         };
         a.reload()?;
@@ -334,6 +347,11 @@ impl Archive {
         "CREATE INDEX IF NOT EXISTS open_break ON breaks(b)",
         "CREATE TABLE IF NOT EXISTS options(id INTEGER PRIMARY KEY,v INTEGER)"
     ]{db.exec(sql,&[])?}
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS app_titles(id INTEGER PRIMARY KEY,body BLOB NOT NULL)",
+            &[],
+        )?;
+        db.exec("CREATE TRIGGER IF NOT EXISTS drop_app_title AFTER DELETE ON apps BEGIN DELETE FROM app_titles WHERE id=OLD.id; END", &[])?;
         // Build the optional maintenance index before recording, never on a
         // read-only open. A failed upgrade must not prevent recording. The
         // idle purge can defer retiring orphan labels until a later open.
@@ -345,6 +363,8 @@ impl Archive {
             memory: memory::prepare(&db).ok(),
             db,
             apps: HashMap::new(),
+            titles: HashMap::new(),
+            sources: HashMap::new(),
             prune_after: None,
         };
         s.reload()?;
@@ -357,12 +377,17 @@ impl Archive {
                 serde_json::from_slice(&crypt(r.bytes(1), false)?).map_err(|e| e.to_string())?;
             self.apps.insert(r.n(0), label);
             Ok(())
-        })
+        })?;
+        self.load_titles();
+        Ok(())
     }
     pub fn label(&mut self, name: String, icon: impl FnOnce() -> String) -> Res<i64> {
         if let Some((&id, _)) = self.apps.iter().find(|(_, v)| v.0 == name) {
             return Ok(id);
         }
+        self.insert_label(name, icon)
+    }
+    fn insert_label(&mut self, name: String, icon: impl FnOnce() -> String) -> Res<i64> {
         let pair = (name, icon());
         let data = serde_json::to_vec(&pair).map_err(|e| e.to_string())?;
         self.db.put(
@@ -494,7 +519,7 @@ impl Archive {
             "SELECT g,t,w,h,hv,stop FROM frames WHERE m=? AND t<=? ORDER BY t DESC LIMIT 1",
             &[m, t],
             |r| {
-                if t < r.n(5) {
+                if t < r.n(5) && !self.interrupted(r.n(1), t)? {
                     clip = Some(Clip {
                         key: r.n(0),
                         t: r.n(1),

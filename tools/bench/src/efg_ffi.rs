@@ -9,46 +9,18 @@ use std::{
 };
 type P = *mut c_void;
 type Error = [u8; 1024];
-extern "C" {
-    fn platform_open(warp: i32, dev: *mut P, mf: *mut i32, name: *mut u8, cap: i32) -> P;
-    fn platform_close(h: P);
-    fn live_sample(p: P, v: *mut f64);
-    fn live_reset(p: P);
-    fn gpu_headroom(p: P) -> f64;
-    fn win_build() -> i32;
-    fn process_ms() -> f64;
-    fn texture_new(p: P, w: i32, h: i32) -> P;
-    fn texture_free(t: P);
-    #[cfg(test)]
-    fn texture_upload(p: P, t: P, bgra: *const u8, w: i32);
-    fn desk_open(dev: P, ci: i32, dims: *mut i32, err: *mut u8, cap: i32) -> P;
-    fn desk_ready(h: P) -> i32;
-    fn desk_pump(h: P, wait: i32, err: *mut u8, cap: i32) -> i32;
-    fn desk_take(
-        h: P,
-        s: i32,
-        tex: P,
-        mask: *mut u8,
-        n: i32,
-        counts: *mut i32,
-        err: *mut u8,
-        cap: i32,
-    ) -> i32;
-    fn desk_close(h: P);
-    fn roi_open(dev: P, w: i32, h: i32, err: *mut u8, cap: i32) -> P;
-    fn roi_submit(h: P, old: P, new: P, mask: *const u8, len: i32, err: *mut u8, cap: i32) -> i32;
-    fn roi_poll(h: P, wait: i32, err: *mut u8, cap: i32) -> i32;
-    fn roi_close(h: P);
-    #[cfg(test)]
-    fn roi_test(dev: P, err: *mut u8, cap: i32) -> i32;
-    fn convert_new(dev: P, w: i32, h: i32, err: *mut u8, cap: i32) -> P;
-    fn convert_frame(h: P, tex: P, err: *mut u8, cap: i32) -> P;
-    fn convert_free(h: P);
-    fn enc_open(dev: P, w: i32, h: i32, hevc: i32, cq: i32, info: *mut u8, cap: i32) -> P;
-    fn enc_frame(h: P, t: P, data: *mut *const u8, len: *mut i32, err: *mut u8, cap: i32) -> i32;
-    fn enc_flush(h: P, data: *mut *const u8, len: *mut i32, err: *mut u8, cap: i32) -> i32;
-    fn enc_close(h: P);
-}
+use lifeos_win::convert::Converter;
+use lifeos_win::desktop::Capture;
+use lifeos_win::encode::Session;
+#[cfg(test)]
+use lifeos_win::platform::texture_upload;
+use lifeos_win::platform::{
+    gpu_headroom, live_reset, live_sample, platform_close, platform_open, process_ms, texture_free,
+    texture_new, win_build,
+};
+#[cfg(test)]
+use lifeos_win::roi::roi_test;
+use lifeos_win::roi::{roi_close, roi_open, roi_poll, roi_submit};
 pub fn cpu() -> f64 {
     unsafe { process_ms() }
 }
@@ -58,13 +30,13 @@ pub fn build() -> i32 {
 fn msg(e: &Error) -> String {
     String::from_utf8_lossy(e.split(|b| *b == 0).next().unwrap()).into_owned()
 }
-struct Handle(P, unsafe extern "C" fn(P));
+struct Handle(P, unsafe fn(P));
 impl Drop for Handle {
     fn drop(&mut self) {
         unsafe { (self.1)(self.0) }
     }
 }
-fn own(h: P, close: unsafe extern "C" fn(P), err: &Error) -> Res<Handle> {
+fn own(h: P, close: unsafe fn(P), err: &Error) -> Res<Handle> {
     if h.is_null() {
         Err(msg(err))
     } else {
@@ -140,7 +112,7 @@ impl Texture {
     }
 }
 pub struct Desktop {
-    h: Handle,
+    h: Capture,
     pub sizes: Vec<Size>,
 }
 impl Desktop {
@@ -149,24 +121,7 @@ impl Desktop {
         if single && !cfg!(test) {
             return Err("需要两台扩展显示器".into());
         }
-        let (mut dims, mut e) = ([0; 4], [0; 1024]);
-        let h = own(
-            unsafe {
-                desk_open(
-                    device.dev,
-                    single as _,
-                    dims.as_mut_ptr(),
-                    e.as_mut_ptr(),
-                    1024,
-                )
-            },
-            desk_close,
-            &e,
-        )?;
-        let mut sizes = vec![(dims[0], dims[1])];
-        if !single {
-            sizes.push((dims[2], dims[3]))
-        }
+        let (h, sizes) = unsafe { Capture::open(device.dev, null_mut(), single, 1, false, None)? };
         for &(w, h) in &sizes {
             if !(2..=8192).contains(&w) || !(2..=8192).contains(&h) || (w | h) & 1 != 0 {
                 return Err(format!("NV12 硬件编码需要偶数宽高，检测到 {w} × {h}"));
@@ -174,7 +129,7 @@ impl Desktop {
         }
         let s = Self { h, sizes };
         let start = Instant::now();
-        while unsafe { desk_ready(s.h.0) } != 1 {
+        while !s.h.ready() {
             if start.elapsed() > Duration::from_secs(8) {
                 return Err("等待所有显示器的 WGC 首帧超时".into());
             }
@@ -184,33 +139,14 @@ impl Desktop {
         Ok(s)
     }
     pub fn pump(&self, wait: i32) -> Res<()> {
-        let mut e = [0; 1024];
-        if unsafe { desk_pump(self.h.0, wait, e.as_mut_ptr(), 1024) } == 1 {
-            Ok(())
-        } else {
-            Err(msg(&e))
-        }
+        self.h.pump(wait)
     }
     pub fn take(&self, index: usize, tex: Rc<Texture>) -> Res<Sample> {
         let size = self.sizes[index];
         let mut mask = vec![0; super::tiles(size)];
-        let mut c = [0; 5];
-        let mut e = [0; 1024];
-        let ok = unsafe {
-            desk_take(
-                self.h.0,
-                index as _,
-                tex.ptr(),
-                mask.as_mut_ptr(),
-                mask.len() as _,
-                c.as_mut_ptr(),
-                e.as_mut_ptr(),
-                1024,
-            )
-        };
-        if ok != 1 {
-            return Err(format!("WGC 屏幕 {} 取样失败 · {}", index + 1, msg(&e)));
-        }
+        let c = unsafe { self.h.snapshot(index, tex.ptr(), Some(&mut mask)) }
+            .map_err(|e| format!("WGC 屏幕 {} 取样失败 · {e}", index + 1))?
+            .counts;
         if c[4] as usize != mask.iter().filter(|&&x| x != 0).count() {
             return Err("WGC tile count mismatch".into());
         }
@@ -259,28 +195,16 @@ impl Compare {
     }
 }
 pub struct Codec {
-    enc: Handle,
-    conv: Handle,
+    enc: Session,
+    conv: Converter,
     pub info: String,
     pub bits: Bitstream,
 }
 impl Codec {
     pub fn open(d: &Device, (w, h): Size) -> Res<Self> {
-        let mut e = [0; 1024];
-        let conv = own(
-            unsafe { convert_new(d.dev, w, h, e.as_mut_ptr(), 1024) },
-            convert_free,
-            &e,
-        )?;
-        let enc = own(
-            unsafe { enc_open(d.dev, w, h, 1, 82, e.as_mut_ptr(), 1024) },
-            enc_close,
-            &e,
-        )?;
-        let info = msg(&e);
-        if !info.starts_with("HW MFT / ") {
-            return Err("未协商到硬件编码器".into());
-        }
+        let conv = unsafe { Converter::open(d.dev, w, h)? };
+        let enc = unsafe { Session::open(d.dev, w, h, true, 82)? };
+        let info = enc.info().to_string();
         Ok(Self {
             enc,
             conv,
@@ -289,34 +213,15 @@ impl Codec {
         })
     }
     pub fn submit(&mut self, src: &Texture) -> Res<()> {
-        let mut e = [0; 1024];
-        let t = unsafe { convert_frame(self.conv.0, src.ptr(), e.as_mut_ptr(), 1024) };
-        if t.is_null() {
-            return Err(msg(&e));
+        let t = unsafe { self.conv.frame(src.ptr())? };
+        if let Some(packet) = self.enc.submit(t)? {
+            self.bits.add(packet.as_ref())?;
         }
-        self.packet(Some(t))?;
         Ok(())
     }
-    fn packet(&mut self, src: Option<P>) -> Res<bool> {
-        let (mut data, mut len, mut e) = (null(), 0, [0; 1024]);
-        let r = unsafe {
-            match src {
-                Some(t) => enc_frame(self.enc.0, t, &mut data, &mut len, e.as_mut_ptr(), 1024),
-                None => enc_flush(self.enc.0, &mut data, &mut len, e.as_mut_ptr(), 1024),
-            }
-        };
-        if r == 2 {
-            return Ok(false);
-        }
-        if r != 1 || data.is_null() || len < 4 {
-            return Err(format!("HEVC 输出失败 · {}", msg(&e)));
-        }
-        self.bits
-            .add(unsafe { std::slice::from_raw_parts(data, len as usize) })?;
-        Ok(true)
-    }
     pub fn drain(&mut self, expected: usize) -> Res<()> {
-        while self.packet(None)? {
+        while let Some(packet) = self.enc.poll(true)? {
+            self.bits.add(packet.as_ref())?;
             if self.bits.count > expected {
                 return Err("HEVC 多余数据包".into());
             }
@@ -326,11 +231,7 @@ impl Codec {
 }
 // Independent dense 16x16 implementation from the prior A–F bench. Never
 // shares the sparse dispatcher's tile list, shader or previous-frame state.
-extern "C" {
-    fn diff_new(dev: P, w: i32, h: i32, err: *mut u8, cap: i32) -> P;
-    fn diff_test(h: P, tex: P, err: *mut u8, cap: i32) -> i32;
-    fn diff_free(h: P);
-}
+use lifeos_win::capture::{diff_free, diff_new, diff_test};
 pub struct Oracle(Handle);
 impl Oracle {
     pub fn new(d: &Device, (w, h): Size) -> Res<Self> {

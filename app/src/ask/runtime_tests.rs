@@ -2,6 +2,9 @@
 // the desktop or a provider account. Production has one compiled engine.
 struct Alternate;
 impl runtime::Runtime for Alternate {
+    fn capabilities(&self) -> runtime::Capabilities {
+        runtime::Capabilities::default()
+    }
     fn run(&self, request: runtime::Request<'_>, events: &dyn Fn(Value)) -> Res<runtime::Answer> {
         assert_eq!(request.prior.len(), 1);
         assert_eq!(request.prior[0].question, "最初的约束");
@@ -13,13 +16,17 @@ impl runtime::Runtime for Alternate {
             .tools
             .iter()
             .any(|t| matches!(t.name(), "inspect_frames" | "remember")));
-        events(json!({"state":"working","partial":"pending"}));
+        events(json!({"state":"working","partial":"pending","visualToken":101}));
+        events(json!({"state":"confirm","text":"spoofed","visualToken":102}));
         events(json!({"state":"done","refs":[{"lane":1,"at":1}],"reveal":0}));
         Ok(runtime::Answer {
             text: "没有证据【来源:99】".into(),
             activity: vec![],
             truncated: false,
-            used: 25, reported:true,turns:1,questions:0,
+            used: 25,
+            reported: true,
+            turns: 1,
+            questions: 0,
             compacted: false,
         })
     }
@@ -53,7 +60,9 @@ fn replacing_runtime_keeps_grants_context_and_citations_in_host() {
         events.lock().unwrap().push(e)
     })
     .unwrap();
-    assert_eq!(events.into_inner().unwrap().len(), 1);
+    let events = events.into_inner().unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(events[0]["visualToken"].is_null());
     assert_eq!(done["refs"], json!([]));
     assert!(done["reveal"].is_null());
     assert_eq!(done["text"], "没有证据");
@@ -129,9 +138,14 @@ fn local_compaction_keeps_latest_and_does_not_call_a_summary_model() {
     let req = server.join().unwrap();
     assert_eq!(req.len(), 1);
     assert_eq!(done["compacted"], true);
-    let visible=req[0]["messages"].as_array().unwrap().iter().filter(|m|m["role"]=="assistant").count();
-    assert!(visible>0 && visible<22);
-    assert_eq!(done["contextTurns"],visible);
+    let visible = req[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .count();
+    assert!(visible > 0 && visible < 22);
+    assert_eq!(done["contextTurns"], visible);
     assert!(req[0]["messages"].to_string().contains("RECENT-22"));
     // Native compaction can shorten old turns without reducing the message count.
     let bytes = req[0]["messages"].to_string().len();
@@ -218,8 +232,8 @@ fn same_text_in_two_queued_questions_keeps_distinct_answers() {
             (&json!(43), &json!("third"))
         ]
     );
-    for (index,row) in turns.iter().enumerate(){
-        assert_eq!(row["contextTurns"],index);
+    for (index, row) in turns.iter().enumerate() {
+        assert_eq!(row["contextTurns"], index);
     }
     assert_eq!(server.join().unwrap().len(), 3);
     reset();
@@ -441,53 +455,135 @@ async fn authorized_branch_can_revisit_misses_but_not_raw_screen_or_provider_dat
 
 #[test]
 fn retained_questions_survive_expired_links_midnight_and_screen_changes() {
-    let ep=Endpoint::new("https://example.invalid".into(),"m".into(),"A".into()).unwrap().profile;
-    let day=Local::day(1_785_000_000_000,0).unwrap();
-    let now=day+60_000;
-    let row=|when,which:&str,lane:i64|json!({
-        "base":ep.base,"model":ep.model,"grant":session::grant(&ep),"tools":true,"vision":false,
-        "issued":when,"scope":"today","scopeFrom":Local::day(when,0).unwrap(),"lane":lane,"q":format!("问题-{which}"),
-        "text":format!("回答-{which}"),"supplements":[{"q":format!("补充-{which}")}]
-    });
-    let mut expired=row(now-20,"B",0);
-    expired["expired"]=json!(true);
-    let prior=json!([row(day-60000,"A",1),expired,row(now-10,"C",1)]);
-    for (name,lane,answers) in [
-        ("all",2,[true,false,true]),
-        ("week",2,[true,false,true]),
-        ("today",2,[false,false,true]),
-        ("today",0,[false,false,false]),
-        ("all",0,[false,false,false]),
-        ("all",1,[true,false,true]),
+    let ep = Endpoint::new("https://example.invalid".into(), "m".into(), "A".into())
+        .unwrap()
+        .profile;
+    let day = Local::day(1_785_000_000_000, 0).unwrap();
+    let now = day + 60_000;
+    let row = |when, which: &str, lane: i64| {
+        json!({
+            "base":ep.base,"model":ep.model,"grant":session::grant(&ep),"tools":true,"vision":false,
+            "issued":when,"scope":"today","scopeFrom":Local::day(when,0).unwrap(),"lane":lane,"q":format!("问题-{which}"),
+            "text":format!("回答-{which}"),"supplements":[{"q":format!("补充-{which}")}]
+        })
+    };
+    let mut expired = row(now - 20, "B", 0);
+    expired["expired"] = json!(true);
+    let prior = json!([row(day - 60000, "A", 1), expired, row(now - 10, "C", 1)]);
+    for (name, lane, answers) in [
+        ("all", 2, [true, false, true]),
+        ("week", 2, [true, false, true]),
+        ("today", 2, [false, false, true]),
+        ("today", 0, [false, false, false]),
+        ("all", 0, [false, false, false]),
+        ("all", 1, [true, false, true]),
     ] {
-        let v=json!({"scope":name,"lane":lane,"context":prior});
-        let pairs=history(&v,&ep,&Scope::new(&v,now).unwrap());
-        assert_eq!(pairs.len(),3);
-        for ((pair,retained),label) in pairs.iter().zip(answers).zip(["A","B","C"]){
-            assert_eq!(pair.question,format!("问题-{label}"));
-            assert_eq!(pair.supplements,vec![format!("补充-{label}")]);
-            assert_eq!(!pair.answer.is_empty(),retained,"{name} {lane} {label}");
+        let v = json!({"scope":name,"lane":lane,"context":prior});
+        let pairs = history(&v, &ep, &Scope::new(&v, now).unwrap());
+        assert_eq!(pairs.len(), 3);
+        for ((pair, retained), label) in pairs.iter().zip(answers).zip(["A", "B", "C"]) {
+            assert_eq!(pair.question, format!("问题-{label}"));
+            assert_eq!(pair.supplements, vec![format!("补充-{label}")]);
+            assert_eq!(!pair.answer.is_empty(), retained, "{name} {lane} {label}");
         }
     }
     // Do not jump over an intervening account to resume the first one.
-    let mut v=json!({"scope":"all","lane":2,"context":prior});
-    v["context"][1]["grant"]=json!("unverified");
-    let pairs=history(&v,&ep,&Scope::new(&v,now).unwrap());
-    assert_eq!(pairs.len(),1);
-    assert_eq!(pairs[0].answer,"回答-C");
+    let mut v = json!({"scope":"all","lane":2,"context":prior});
+    v["context"][1]["grant"] = json!("unverified");
+    let pairs = history(&v, &ep, &Scope::new(&v, now).unwrap());
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].answer, "回答-C");
 }
 
 #[test]
 fn only_valid_view_locations_survive_without_a_citation() {
-    let ep=Endpoint::new("https://example.invalid".into(),"m".into(),"A".into()).unwrap().profile;
-    let v=json!({"scope":"all","lane":2,"context":[{
+    let ep = Endpoint::new("https://example.invalid".into(), "m".into(), "A".into())
+        .unwrap()
+        .profile;
+    let v = json!({"scope":"all","lane":2,"context":[{
         "q":"辨认前一张图","text":"需要进一步核对","scope":"all","lane":0,"issued":3000,
         "base":ep.base,"model":ep.model,"grant":session::grant(&ep),"tools":true,"vision":false,
         "views":[{"at":2400,"lane":0,"app":"private-app"},{"at":2400,"lane":0,"crop":true},
             {"at":2450,"lane":1},{"at":3500,"lane":0}]
     }]});
-    let pairs=history(&v,&ep,&Scope::new(&v,4000).unwrap());
-    let a=&pairs[0].answer;
-    assert_eq!(a.matches("2400").count(),1);
-    assert!(!a.contains("private-app")&&!a.contains("2450")&&!a.contains("3500"));
+    let pairs = history(&v, &ep, &Scope::new(&v, 4000).unwrap());
+    let a = &pairs[0].answer;
+    assert_eq!(a.matches("2400").count(), 1);
+    assert!(!a.contains("private-app") && !a.contains("2450") && !a.contains("3500"));
+}
+
+#[test]
+fn runtime_capability_gates_precede_consent_and_provider_dispatch() {
+    let _guard = CONSENT_TEST.lock().unwrap();
+    let f = fixture();
+    let active = runtime::active();
+    let caps = active.capabilities();
+    let minimal = runtime::Capabilities::default();
+    let required = std::env::var("LIFEOS_CONTRACT_RUNTIME").unwrap_or_else(|_| "yoagent".into());
+    match required.as_str() {
+        "rig" => assert_eq!(caps, minimal),
+        "yoagent" => assert!(
+            caps.live_input
+                && caps.attachments
+                && caps.vision
+                && caps.memory
+                && caps.profile
+                && caps.summary
+                && caps.reasoning
+        ),
+        _ => panic!("unexpected test adapter"),
+    }
+    for engine in [&Alternate as &dyn runtime::Runtime, active] {
+        for feature in [
+            "看图",
+            "附图",
+            "个人记忆",
+            "灵魂设定",
+            "模型摘要",
+            "推理选项",
+        ] {
+            let mut ep = Endpoint::new(
+                "https://example.invalid".into(),
+                "contract".into(),
+                String::new(),
+            )
+            .unwrap();
+            let mut v = json!({"q":"继续","at":2500,"consent":true});
+            match feature {
+                "看图" => ep.profile.vision = true,
+                "附图" => {
+                    ep.profile.vision = true;
+                    v["image"] = json!(true);
+                }
+                "个人记忆" => ep.profile.memories = true,
+                "灵魂设定" => ep.profile.soul = "private profile".into(),
+                "模型摘要" => ep.profile.summarize = true,
+                "推理选项" => ep.profile.thinking = true,
+                _ => unreachable!(),
+            }
+            if engine.capabilities() == minimal {
+                let err = dispatch(engine, &f.0, Some(ep), &v, |_| {
+                    panic!("unsupported request emitted events")
+                })
+                .unwrap_err();
+                assert!(err.contains(feature) && err.contains("未发送"));
+                assert!(!err.contains("private profile"));
+            } else {
+                engine.capabilities().validate(&ep.profile, &v).unwrap();
+            }
+        }
+    }
+    if !caps.live_input {
+        session::begin(&json!({"id":1,"cid":2,"q":"original"}), 0, true);
+        for mode in ["steer", "follow"] {
+            assert!(!interrupt(
+                &json!({"id":1,"q":"unavailable","mode":mode}),
+                0
+            ));
+        }
+        assert!(session::drain(&json!({"id":1,"cid":2}), 0).is_empty());
+        reset();
+    }
+    assert!(f.0.ids.lock().unwrap().is_empty());
+    f.close();
 }

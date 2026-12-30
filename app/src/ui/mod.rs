@@ -4,6 +4,7 @@
 use crate::calendar_native::{
     as_local as asLocal, month_length as monthLength, ui_clock as clockParts,
 };
+use crate::protocol::{AppCommand, AppEvent};
 use lifeos_win::{intro, playback, shortcuts, telemetry};
 use serde_json::{json, Value};
 use std::{
@@ -170,6 +171,7 @@ fn nativeStyle() -> &'static str {
     })
 }
 enum Effect {
+    Request(AppCommand),
     Send(String),
     Forget,
 }
@@ -181,6 +183,9 @@ static REQUEST:Cell<i64>=const{Cell::new(0)};
 }
 fn send(cmd: impl AsRef<str>) {
     COMMANDS.with_borrow_mut(|q| q.push_back(Effect::Send(cmd.as_ref().to_owned())))
+}
+fn dispatch(cmd: AppCommand) {
+    COMMANDS.with_borrow_mut(|q| q.push_back(Effect::Request(cmd)))
 }
 fn repaint() {
     DIRTY.set(true)
@@ -200,9 +205,15 @@ fn requestFrame(m: i32, at: i64, small: bool, fast: bool) -> i64 {
     if !small {
         unsafe { playback::pb_ui_expect(m, id) }
     }
-    let extra = if fast { ",\"fast\":true" } else { "" };
-    send(format!(
-        "{{\"cmd\":\"frame\",\"m\":{m},\"t\":{at},\"thumb\":{small}{extra},\"id\":{id}}}"
+    dispatch(AppCommand::Frame(
+        lifeos_core::search::Frame {
+            lane: m as _,
+            at,
+            id,
+            small,
+            fast,
+        },
+        0,
     ));
     id
 }
@@ -231,8 +242,8 @@ impl Default for OpenTiming {
         }
     }
 }
-type Callback = fn(Value);
-type Complete = extern "C" fn(u32, i32);
+type Callback = fn(AppCommand);
+type Complete = fn(u32, i32);
 type Picked = fn(&[u16]);
 #[derive(Default)]
 struct Ui {

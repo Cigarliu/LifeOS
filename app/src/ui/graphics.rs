@@ -294,7 +294,7 @@ impl Ui {
                     != 0,
             "missing per-pixel composition"
         );
-        let saved = self.model.transparency;
+        let saved = self.model.prefs.transparency;
         let sheet = self.model.sheet.clone();
         self.checkTransparency = true;
         let mut original = [0u8; 3];
@@ -309,7 +309,7 @@ impl Ui {
             if menu {
                 self.model.sheet = "main".to_owned();
             }
-            self.model.transparency = amount;
+            self.model.prefs.transparency = amount;
             self.native(1.);
             let pixels = self.read(false);
             let (w, h) = (self.surface.width as usize, self.surface.height as usize);
@@ -330,7 +330,7 @@ impl Ui {
             }
         }
         self.model.sheet = sheet;
-        self.model.transparency = saved;
+        self.model.prefs.transparency = saved;
         self.checkTransparency = false;
         self.native(1.);
         eprintln!("Backdrop: opaque, 14%, 35%, menu, video alpha and RGB verified");

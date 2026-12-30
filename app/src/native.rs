@@ -2,6 +2,7 @@
 use super::archive::{Archive, Clip, Size};
 use lifeos::Res;
 use std::{
+    cell::RefCell,
     ffi::c_void,
     ptr::{null, null_mut},
     rc::Rc,
@@ -9,62 +10,18 @@ use std::{
 };
 type P = *mut c_void;
 type Error = [u8; 1024];
-extern "C" {
-    fn platform_open(warp: i32, dev: *mut P, mf: *mut i32, name: *mut u8, cap: i32) -> P;
-    fn platform_close(h: P);
-    fn live_sample(p: P, v: *mut f64);
-    fn win_build() -> i32;
-    fn process_ms() -> f64;
-    fn texture_new(p: P, w: i32, h: i32) -> P;
-    fn texture_free(t: P);
-    fn shares_display(device: P, lane: i32) -> i32;
-    fn gpu_copy(device: P) -> f64;
-    fn capture_waits(h: P, out: *mut u64);
-    fn capture_metrics(h: P, i: i32, out: *mut u64);
-    fn duplicate_take(h: P, i: i32, tex: P, e: *mut u8, cap: i32) -> i32;
-    fn capture_open(
-        dev: P,
-        second: P,
-        ci: i32,
-        path: i32,
-        dims: *mut i32,
-        granted: i32,
-        states: *mut i32,
-        err: *mut u8,
-        cap: i32,
-    ) -> P;
-    fn desk_ready(h: P) -> i32;
-    fn desk_pump(h: P, wait: i32, err: *mut u8, cap: i32) -> i32;
-    fn desk_take(
-        h: P,
-        s: i32,
-        tex: P,
-        mask: *mut u8,
-        n: i32,
-        counts: *mut i32,
-        err: *mut u8,
-        cap: i32,
-    ) -> i32;
-    fn desk_close(h: P);
-    fn convert_new(dev: P, w: i32, h: i32, err: *mut u8, cap: i32) -> P;
-    fn convert_frame(h: P, tex: P, err: *mut u8, cap: i32) -> P;
-    fn convert_free(h: P);
-    fn enc_open(dev: P, w: i32, h: i32, hevc: i32, cq: i32, info: *mut u8, cap: i32) -> P;
-    fn enc_frame(h: P, t: P, data: *mut *const u8, len: *mut i32, err: *mut u8, cap: i32) -> i32;
-    fn enc_flush(h: P, data: *mut *const u8, len: *mut i32, err: *mut u8, cap: i32) -> i32;
-    fn enc_close(h: P);
-    fn enc_release_packet(h: P);
-    fn enc_poll(h: P, data: *mut *const u8, len: *mut i32, err: *mut u8, cap: i32) -> i32;
-    fn dec_open(dev: P, w: i32, h: i32, hevc: i32, info: *mut u8, cap: i32) -> P;
-    fn dec_frame(h: P, data: *const u8, n: i32, out: *mut u8, err: *mut u8, cap: i32) -> i32;
-    fn dec_close(h: P);
-    fn monitors() -> i32;
-    fn read_rgb(tex: P, out: *mut u8, w: i32, h: i32) -> i32;
-    #[cfg(test)]
-    fn read_bgra(tex: P, out: *mut u8, w: i32, h: i32) -> i32;
-    fn app_label(screen: i32, label: *mut u8, file: *mut u16);
-    fn app_icon(file: *const u16, out: *mut u8) -> i32;
-}
+#[cfg(test)]
+use lifeos_win::bridge::read_bgra;
+use lifeos_win::bridge::{app_icon, app_label, local_app_title, monitors, read_rgb};
+use lifeos_win::convert::Converter;
+use lifeos_win::decode::{dec_close, dec_frame, dec_open};
+use lifeos_win::desktop::{Capture, DdaFrame};
+pub use lifeos_win::encode::Packet;
+use lifeos_win::encode::{EncoderInfo, QualityChange, Session};
+use lifeos_win::platform::{
+    gpu_copy, live_sample, platform_close, platform_open, process_ms, shares_display, texture_free,
+    texture_new, win_build,
+};
 // Keep foreground metadata inside the same permission window as the pixels.
 // No labels are persisted before both displays have passed the final check.
 pub struct AppSnapshot {
@@ -72,24 +29,30 @@ pub struct AppSnapshot {
     path: [u16; 1024],
 }
 pub fn foreground(m: usize) -> AppSnapshot {
-    let mut name = [0; 512];
-    let mut path = [0; 1024];
-    unsafe { app_label(m as _, name.as_mut_ptr(), path.as_mut_ptr()) }
-    let n = String::from_utf8_lossy(name.split(|b| *b == 0).next().unwrap()).to_string();
-    AppSnapshot {
-        name: if n.is_empty() { "桌面".into() } else { n },
-        path,
-    }
+    let (name, path) = app_label(m as i32).unwrap_or_else(|| ("桌面".into(), [0; 1024]));
+    AppSnapshot { name, path }
 }
 pub fn save_app(db: &mut Archive, AppSnapshot { name, path }: AppSnapshot) -> Res<i64> {
-    db.label(name, || {
-        let mut pix = [0; 4096];
-        if unsafe { app_icon(path.as_ptr(), pix.as_mut_ptr()) } == 1 {
-            encode_icon(&pix)
-        } else {
-            String::new()
-        }
-    })
+    use sha2::{Digest, Sha256};
+    let mut key = Sha256::new();
+    key.update(name.as_bytes());
+    key.update([0]);
+    for unit in path.iter().take_while(|&&c| c != 0) {
+        key.update(unit.to_le_bytes());
+    }
+    db.label_observed(
+        name,
+        key.finalize().into(),
+        || local_app_title(&path),
+        || {
+            let mut pix = [0; 4096];
+            if app_icon(&path, &mut pix) {
+                encode_icon(&pix)
+            } else {
+                String::new()
+            }
+        },
+    )
 }
 pub fn cpu() -> f64 {
     unsafe { process_ms() }
@@ -100,13 +63,13 @@ pub fn build() -> i32 {
 fn msg(e: &Error) -> String {
     String::from_utf8_lossy(e.split(|b| *b == 0).next().unwrap()).into_owned()
 }
-struct Handle(P, unsafe extern "C" fn(P));
+struct Handle(P, unsafe fn(P));
 impl Drop for Handle {
     fn drop(&mut self) {
         unsafe { (self.1)(self.0) }
     }
 }
-fn own(h: P, close: unsafe extern "C" fn(P), err: &Error) -> Res<Handle> {
+fn own(h: P, close: unsafe fn(P), err: &Error) -> Res<Handle> {
     if h.is_null() {
         Err(msg(err))
     } else {
@@ -169,9 +132,7 @@ pub struct Texture(Handle);
 impl Texture {
     #[cfg(feature = "acceptance")]
     pub fn test_upload(&self, device: &Device, pixels: &[u8], w: i32) {
-        extern "C" {
-            fn texture_upload(p: P, t: P, src: *const u8, w: i32);
-        }
+        use lifeos_win::platform::texture_upload;
         assert_eq!((w, pixels.len()), (1920, 1920 * 1080 * 4));
         unsafe { texture_upload(device.p.0, self.ptr(), pixels.as_ptr(), w) }
     }
@@ -180,7 +141,7 @@ impl Texture {
     }
 }
 pub struct Desktop {
-    h: Handle,
+    h: Capture,
     pub sizes: Vec<Size>,
     pub path: i32,
 }
@@ -198,28 +159,16 @@ impl Desktop {
             2 => false,
             _ => return Err("需要一个或两个活动显示器".into()),
         };
-        let (mut dims, mut e) = ([0; 4], [0; 1024]);
-        let h = own(
-            unsafe {
-                capture_open(
-                    device.dev,
-                    secondary.map_or(null_mut(), |d| d.dev),
-                    single as _,
-                    path,
-                    dims.as_mut_ptr(),
-                    granted as i32,
-                    states.as_mut_ptr(),
-                    e.as_mut_ptr(),
-                    1024,
-                )
-            },
-            desk_close,
-            &e,
-        )?;
-        let mut sizes = vec![(dims[0], dims[1])];
-        if !single {
-            sizes.push((dims[2], dims[3]))
-        }
+        let (h, sizes) = unsafe {
+            Capture::open(
+                device.dev,
+                secondary.map_or(null_mut(), |d| d.dev),
+                single,
+                path,
+                granted,
+                Some(states),
+            )?
+        };
         for &(w, h) in &sizes {
             if !(2..=8192).contains(&w) || !(2..=8192).contains(&h) || (w | h) & 1 != 0 {
                 return Err(format!("NV12 硬件编码需要偶数宽高，检测到 {w} × {h}"));
@@ -230,7 +179,7 @@ impl Desktop {
             return Ok(s);
         }
         let start = Instant::now();
-        while unsafe { desk_ready(s.h.0) } != 1 {
+        while !s.h.ready() {
             if start.elapsed() > Duration::from_secs(8) {
                 return Err("等待所有显示器的 WGC 首帧超时".into());
             }
@@ -242,22 +191,13 @@ impl Desktop {
         Ok(s)
     }
     pub fn waits(&self) -> [u64; 2] {
-        let mut result = [0; 2];
-        unsafe { capture_waits(self.h.0, result.as_mut_ptr()) }
-        result
+        self.h.waits()
     }
     pub fn stats(&self, i: usize) -> [u64; 13] {
-        let mut stats = [0; 13];
-        unsafe { capture_metrics(self.h.0, i as _, stats.as_mut_ptr()) };
-        stats
+        self.h.metrics(i)
     }
     pub fn pump(&self, wait: i32) -> Res<()> {
-        let mut e = [0; 1024];
-        if unsafe { desk_pump(self.h.0, wait, e.as_mut_ptr(), 1024) } == 1 {
-            Ok(())
-        } else {
-            Err(msg(&e))
-        }
+        self.h.pump(wait)
     }
     #[cfg(test)]
     pub fn take(&self, index: usize, tex: Rc<Texture>) -> Res<bool> {
@@ -265,52 +205,24 @@ impl Desktop {
     }
     pub fn take_motion(&self, index: usize, tex: Rc<Texture>) -> Res<(bool, Option<u32>)> {
         if self.path == 3 {
-            let mut e = [0; 1024];
             let start = Instant::now();
             loop {
-                match unsafe {
-                    duplicate_take(self.h.0, index as _, tex.ptr(), e.as_mut_ptr(), 1024)
-                } {
-                    0 => return Ok((false, None)),
-                    1 => {
-                        extern "C" {
-                            fn duplicate_damage(h: P, i: i32) -> u32;
-                        }
-                        return Ok((
-                            true,
-                            Some(unsafe { duplicate_damage(self.h.0, index as _) }),
-                        ));
-                    }
-                    2 if super::cancelled() => return Err("已暂停".into()),
-                    2 if start.elapsed() < Duration::from_secs(4) => continue,
-                    2 => return Err("DDA 首帧超时，请检查显示器或选用 WGC".into()),
-                    _ => return Err(msg(&e)),
+                match unsafe { self.h.duplicate(index, tex.ptr())? } {
+                    DdaFrame::Reused => return Ok((false, None)),
+                    DdaFrame::Copied { damage } => return Ok((true, Some(damage))),
+                    DdaFrame::Waiting if super::cancelled() => return Err("已暂停".into()),
+                    DdaFrame::Waiting if start.elapsed() < Duration::from_secs(4) => continue,
+                    DdaFrame::Waiting => return Err("DDA 首帧超时，请检查显示器或选用 WGC".into()),
                 }
             }
         }
-        let size = self.sizes[index];
-        let mut mask = vec![0; (size.0 as usize).div_ceil(32) * (size.1 as usize).div_ceil(32)];
-        let mut c = [0; 5];
-        let mut e = [0; 1024];
-        let ok = unsafe {
-            desk_take(
-                self.h.0,
-                index as _,
-                tex.ptr(),
-                mask.as_mut_ptr(),
-                mask.len() as _,
-                c.as_mut_ptr(),
-                e.as_mut_ptr(),
-                1024,
-            )
-        };
-        if ok != 1 {
-            return Err(format!("WGC 屏幕 {} 取样失败 · {}", index + 1, msg(&e)));
-        }
-        if c[4] as usize != mask.iter().filter(|&&x| x != 0).count() {
+        let snap = unsafe { self.h.snapshot(index, tex.ptr(), None) }
+            .map_err(|e| format!("WGC 屏幕 {} 取样失败 · {e}", index + 1))?;
+        let c = snap.counts;
+        if snap.tiles == 0 || c[4] as usize > snap.tiles {
             return Err("WGC tile count mismatch".into());
         }
-        let area = (c[3] == 0 && c[1] > 0).then(|| (c[4] as usize * 1000 / mask.len()) as u32);
+        let area = (c[3] == 0 && c[1] > 0).then(|| (c[4] as usize * 1000 / snap.tiles) as u32);
         Ok((c[0] > 0 || c[4] > 0, area))
     }
 }
@@ -320,50 +232,29 @@ impl Desktop {
 struct Conversion {
     device: P,
     size: Size,
-    handle: Handle,
+    converter: RefCell<Converter>,
 }
 pub struct Codec {
-    enc: Handle,
+    enc: Session,
     conv: Rc<Conversion>,
     pub info: String,
 }
-// Keep the exclusive borrow until SQLite has consumed the encrypted sample.
-// This prevents a second encoder call from replacing the packet mid-read.
-pub struct Packet<'a> {
-    codec: &'a mut Codec,
-    data: *const u8,
-    len: usize,
-}
-impl Packet<'_> {
-    pub fn bytes(&self) -> &[u8] {
-        // SAFETY: next() returns the encoder-owned vector and its exact
-        // length on success. Its lifetime ends in Drop below.
-        unsafe { std::slice::from_raw_parts(self.data, self.len) }
-    }
-}
-impl Drop for Packet<'_> {
-    fn drop(&mut self) {
-        unsafe { enc_release_packet(self.codec.enc.0) }
-    }
-}
 impl Codec {
-    pub fn limit_idle_drain(&mut self) {
-        unsafe { lifeos_win::encode::limit_idle_drain(self.enc.0) }
+    pub fn telemetry(&self) -> &EncoderInfo {
+        self.enc.info()
     }
-    pub fn quality(&mut self, q: u32) -> i32 {
-        extern "C" {
-            fn enc_quality(h: P, q: u32) -> i32;
-        }
-        unsafe { enc_quality(self.enc.0, q) }
+    pub fn limit_idle_drain(&mut self) {
+        self.enc.limit_idle_drain()
+    }
+    pub fn quality(&mut self, q: u32) -> QualityChange {
+        let result = self.enc.quality(q);
+        self.info = self.enc.info().to_string();
+        result
     }
     pub fn force_key(&mut self) {
-        extern "C" {
-            fn enc_force(h: P);
-        }
-        unsafe { enc_force(self.enc.0) }
+        self.enc.force_key()
     }
     pub fn open(d: &Device, (w, h): Size, hevc: bool, peer: Option<&Self>) -> Res<Self> {
-        let mut e = [0; 1024];
         let conv =
             if let Some(other) = peer.filter(|c| c.conv.device == d.dev && c.conv.size == (w, h)) {
                 other.conv.clone()
@@ -371,22 +262,13 @@ impl Codec {
                 Rc::new(Conversion {
                     device: d.dev,
                     size: (w, h),
-                    handle: own(
-                        unsafe { convert_new(d.dev, w, h, e.as_mut_ptr(), 1024) },
-                        convert_free,
-                        &e,
-                    )?,
+                    // SAFETY: Device owns this D3D11 device on the engine thread.
+                    converter: RefCell::new(unsafe { Converter::open(d.dev, w, h)? }),
                 })
             };
-        let enc = own(
-            unsafe { enc_open(d.dev, w, h, hevc as _, 82, e.as_mut_ptr(), 1024) },
-            enc_close,
-            &e,
-        )?;
-        let info = msg(&e);
-        if !info.starts_with("HW MFT / ") {
-            return Err("未协商到硬件编码器".into());
-        }
+        // SAFETY: the engine drops its streams before the owning MF runtime.
+        let enc = unsafe { Session::open(d.dev, w, h, hevc, 82)? };
+        let info = enc.info().to_string();
         Ok(Self { enc, conv, info })
     }
     pub fn shared(&self) -> bool {
@@ -394,45 +276,26 @@ impl Codec {
     }
     pub fn restart(&mut self, d: &Device, hevc: bool) -> Res<()> {
         // Release the drained MFT before opening another hardware session.
-        // enc_close(nullptr) is safe and enc_flush rejects a null handle.
-        drop(std::mem::replace(
-            &mut self.enc,
-            Handle(null_mut(), enc_close),
-        ));
+        self.enc.close();
         *self = Self::open(d, self.conv.size, hevc, Some(self))?;
         Ok(())
     }
     pub fn submit(&mut self, src: &Texture) -> Res<Option<Packet<'_>>> {
-        let mut e = [0; 1024];
-        let t = unsafe { convert_frame(self.conv.handle.0, src.ptr(), e.as_mut_ptr(), 1024) };
-        if t.is_null() {
-            return Err(msg(&e));
-        }
-        self.packet(Some(t), false)
+        let mut converter = self
+            .conv
+            .converter
+            .try_borrow_mut()
+            .map_err(|_| "转换器正在使用")?;
+        // SAFETY: src retains the BGRA texture for this synchronous blit.
+        let t = unsafe { converter.frame(src.ptr())? };
+        self.enc
+            .submit(t)
+            .map_err(|e| format!("硬编输出失败 · {e}"))
     }
     pub fn poll(&mut self, drain: bool) -> Res<Option<Packet<'_>>> {
-        self.packet(None, drain)
-    }
-    fn packet(&mut self, src: Option<P>, drain: bool) -> Res<Option<Packet<'_>>> {
-        let (mut data, mut len, mut e) = (null(), 0, [0; 1024]);
-        let r = unsafe {
-            match src {
-                Some(t) => enc_frame(self.enc.0, t, &mut data, &mut len, e.as_mut_ptr(), 1024),
-                None if !drain => enc_poll(self.enc.0, &mut data, &mut len, e.as_mut_ptr(), 1024),
-                None => enc_flush(self.enc.0, &mut data, &mut len, e.as_mut_ptr(), 1024),
-            }
-        };
-        if r == 2 {
-            return Ok(None);
-        }
-        if r != 1 || data.is_null() || len < 4 {
-            return Err(format!("硬编输出失败 · {}", msg(&e)));
-        }
-        Ok(Some(Packet {
-            codec: self,
-            data,
-            len: len as usize,
-        }))
+        self.enc
+            .poll(drain)
+            .map_err(|e| format!("硬编输出失败 · {e}"))
     }
 }
 impl Texture {
@@ -464,9 +327,7 @@ impl Texture {
 }
 #[test]
 fn ocr_readback_preserves_every_channel_and_skips_row_padding() {
-    extern "C" {
-        fn texture_upload(p: P, t: P, pixels: *const u8, w: i32);
-    }
+    use lifeos_win::platform::texture_upload;
     let dev = Device::open(true).unwrap();
     let size = (18, 7);
     let tex = dev.alloc(size).unwrap();
@@ -485,8 +346,8 @@ fn ocr_readback_preserves_every_channel_and_skips_row_padding() {
 }
 pub struct Decoder {
     handle: Handle,
-    pub size: Size,
-    pub hevc: bool,
+    size: Size,
+    hevc: bool,
     pub info: String,
 }
 pub(crate) enum Decoded {
@@ -534,18 +395,7 @@ impl Decoder {
         c: &Clip,
         crop: Option<[u32; 6]>,
     ) -> Res<Decoded> {
-        extern "C" {
-            fn pb_inspect(
-                decoder: P,
-                data: *const u8,
-                size: i32,
-                fallback: *mut u8,
-                error: *mut u8,
-                cap: i32,
-                rect: *const u32,
-                bgr: *mut u8,
-            ) -> i32;
-        }
+        use lifeos_win::playback::pb_inspect;
         if self.size != c.size || self.hevc != c.hevc || !(0..=1).contains(&m) {
             return Err("解码器与所选画面不匹配".into());
         }
@@ -629,543 +479,282 @@ impl Decoder {
 }
 // Replay is confined to the resident database thread. The native sink owns
 // the shared device and CPU staging is used only for OCR or decoder fallback.
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-pub struct ReplayStats {
-    pub direct: u64,
-    pub staged: u64,
-    pub hits: u64,
-    pub bytes: u64,
-    pub cancelled: u64,
-    pub warps: u64,
-    pub decode_ms: f64,
-    pub failure: i32,
-    pub sequential: u64,
-    pub avoided: u64,
-    pub retries: u64,
-    pub submitted: u64,
-    pub budget: u64,
-    pub first_decoder_ms: f64,
-}
-
-extern "C" {
-    fn pb_open(device: *mut P) -> P;
-    fn pb_close(handle: P);
-    fn pb_bound(handle: P) -> i32;
-    fn pb_valid(handle: P) -> i32;
-    fn pb_cancel(handle: P);
-    fn pb_epoch(handle: P) -> u64;
-    fn pb_dual(handle: P) -> i32;
-    fn pb_archive_changed(handle: P);
-    fn pb_opened(handle: P, ms: f64);
-    fn pb_account(handle: P, inputs: u64, baseline: u64, resumed: i32, retried: i32);
-    fn pb_begin(
-        handle: P,
-        lane: i32,
-        at: i64,
-        id: i64,
-        thumb: i32,
-        w: i32,
-        h: i32,
-        tw: i32,
-        th: i32,
-    ) -> i32;
-    fn pb_target(
-        handle: P,
-        decoder: P,
-        data: *const u8,
-        n: i32,
-        fallback: *mut u8,
-        err: *mut u8,
-        cap: i32,
-    ) -> i32;
-    fn pb_commit(handle: P, fallback: *const u8, ms: f64) -> i32;
-    fn pb_step(
-        handle: P,
-        decoder: P,
-        data: *const u8,
-        n: i32,
-        ordinal: u32,
-        target: u32,
-        fallback: *mut u8,
-    ) -> i32;
-    fn pb_stats(stats: *mut ReplayStats);
-    fn dec_cancel(handle: P) -> i32;
-    fn dec_inputs(handle: P) -> u64;
-}
+use crate::platform::ReplayStats;
+use lifeos_win::decode::{dec_cancel, dec_inputs};
+use lifeos_win::playback::{
+    pb_account, pb_archive_changed, pb_begin, pb_bound, pb_cancel, pb_close, pb_commit, pb_dual,
+    pb_epoch, pb_open, pb_opened, pb_stats, pb_step, pb_target, pb_valid,
+};
 pub fn replay_stats() -> ReplayStats {
     let mut info = ReplayStats::default();
     unsafe { pb_stats(&mut info) };
     info
 }
 
-// An ordinal is one-based inside a single IDR group. Zero means a completed
-// conventional seek, with no reference pictures retained in this MFT.
-#[derive(Clone, Copy)]
-struct Position {
-    key: i64,
-    at: i64,
-    size: Size,
-    hevc: bool,
-    ordinal: u32,
-    staged: bool,
-}
-impl Position {
-    // A forward IDR starts a new ordered stream, never a cross-GOP reference.
-    fn ordered_from(&self, c: &Clip, fast: bool) -> Option<u32> {
-        if self.size != c.size
-            || self.hevc != c.hevc
-            || c.t <= self.at
-            || c.t.saturating_sub(self.at) > 8_000
-        {
-            return None;
-        }
-        if self.key == c.key {
-            return Some(self.ordinal);
-        }
-        (fast && self.at < c.key && c.key <= c.t && c.size.0 * c.size.1 <= 1920 * 1200).then_some(0)
-    }
-}
+use crate::platform::replay::{Begin, Report, Sink, Step};
+#[cfg(test)]
+type Playback = crate::platform::replay::Playback<FrameSink>;
 
-#[derive(Clone, Copy, PartialEq)]
-enum FrameKind {
-    Normal,
-    Fast,
-    Thumbnail,
-}
-
-// An invalid output poisons this decoder and its GOP, never every future
-// picture of that size. After repeated failures skip 1, 3, then at most 7
-// *additional* groups between probes. A new format starts without a penalty.
-#[derive(Default)]
-struct RetryWindow {
-    failed: Option<(Size, bool, i64)>,
-    level: u8,
-    skip: u8,
-}
-impl RetryWindow {
-    fn suppress(&mut self, c: &Clip) -> bool {
-        let Some((size, hevc, key)) = &mut self.failed else {
-            return false;
-        };
-        if (*size, *hevc) != (c.size, c.hevc) {
-            *self = Self::default();
-            return false;
-        }
-        if *key == c.key {
-            return true;
-        }
-        if self.skip == 0 {
-            return false;
-        }
-        *key = c.key;
-        self.skip -= 1;
-        true
-    }
-    fn fail(&mut self, c: &Clip) {
-        self.failed = Some((c.size, c.hevc, c.key));
-        self.skip = (1 << self.level) - 1;
-        self.level = (self.level + 1).min(3);
-    }
-}
-
-#[derive(Default)]
-struct Track {
-    decoder: Option<Decoder>,
-    previous: Option<Position>,
-    // Failure to allocate the second MFT is independent of a bad sample.
-    pool_limited: Option<(Size, bool, i64)>,
-    retry: RetryWindow,
-}
-impl Track {
-    fn active(&self) -> bool {
-        self.previous.is_some_and(|p| p.ordinal > 0)
-    }
-    fn flush(&mut self) {
-        self.previous = None;
-        if self
-            .decoder
-            .as_ref()
-            .is_some_and(|d| unsafe { dec_cancel(d.handle.0) == 0 })
-        {
-            self.decoder = None;
-        }
-    }
-}
-
-#[derive(Default)]
-struct Work {
-    inputs: u64,
-    baseline: u64,
-    resumed: bool,
-    retried: bool,
-}
-
-pub struct Playback {
-    // Rust drops fields in declaration order. Stop the decoder before MFShutdown.
-    tracks: [Track; 2],
-    sink: Handle,
+pub struct FrameSink {
+    handle: Handle,
     device: P,
     scratch: Vec<u8>,
     cpu_bgra: Vec<u8>,
-    packets: [crate::archive::PacketWindow; 2],
-    epoch: u64,
-    archive: Option<*const Archive>,
-    #[cfg(test)]
-    exercise_ordered: bool,
-    #[cfg(test)]
-    exercise_seek: bool,
+    allow_staging: bool,
+    target: Option<(Size, Size)>,
 }
-impl Playback {
-    pub fn new() -> Res<Self> {
+
+impl Sink for FrameSink {
+    type Decoder = Decoder;
+    fn open() -> Res<Self> {
         let mut device = null_mut();
         let sink = unsafe { pb_open(&mut device) };
         if sink.is_null() {
             return Err("回放设备尚未就绪或已关闭".into());
         }
         Ok(Self {
-            tracks: Default::default(),
-            sink: Handle(sink, pb_close),
+            handle: Handle(sink, pb_close),
             device,
             scratch: Vec::new(),
             cpu_bgra: Vec::new(),
-            packets: Default::default(),
-            epoch: 0,
-            archive: None,
-            #[cfg(test)]
-            exercise_ordered: false,
-            #[cfg(test)]
-            exercise_seek: false,
+            allow_staging: false,
+            target: None,
         })
     }
-    pub fn is_bound(&self) -> bool {
-        unsafe { pb_bound(self.sink.0) != 0 }
+    fn bound(&self) -> bool {
+        unsafe { pb_bound(self.handle.0) != 0 }
     }
-    fn exercise(&self) -> bool {
-        #[cfg(test)]
-        return self.exercise_ordered;
-        #[cfg(not(test))]
-        false
+    fn valid(&self) -> bool {
+        unsafe { pb_valid(self.handle.0) != 0 }
     }
-    fn ensure_decoder(&mut self, lane: usize, c: &Clip) -> Res<()> {
-        let other = lane ^ 1;
-        let compatible = |d: &Decoder| d.size == c.size && d.hevc == c.hevc;
-        // A single warmed decoder serves both screens for isolated seeks,
-        // large pictures, software output and low-memory devices.
-        let dual = self.tracks[lane].pool_limited != Some((c.size, c.hevc, c.key))
-            && (self.exercise()
-                || (unsafe { pb_dual(self.sink.0) } != 0
-                    && c.size.0 * c.size.1 <= 1920 * 1200
-                    && self.tracks[other]
-                        .decoder
-                        .as_ref()
-                        .is_some_and(|d| d.size.0 * d.size.1 <= 1920 * 1200)));
-        if !dual && self.tracks[other].active() {
-            self.tracks[other].flush();
-        }
-        if !self.tracks[lane].decoder.as_ref().is_some_and(compatible) {
-            self.tracks[lane].decoder = None;
-            if !self.tracks[other].active()
-                && self.tracks[other].decoder.as_ref().is_some_and(compatible)
-            {
-                self.tracks[lane].decoder = self.tracks[other].decoder.take();
-            }
-        }
-        if !dual {
-            self.tracks[other].decoder = None;
-        }
-        if self.tracks[lane].decoder.is_none() {
-            let start = Instant::now();
-            let opened = Decoder::on_device(self.device, c.size, c.hevc);
-            let d = match opened {
-                Ok(d) => d,
-                Err(_) if self.tracks[other].decoder.is_some() => {
-                    // Some system decoders cannot open a second pool.
-                    self.tracks[lane].pool_limited = Some((c.size, c.hevc, c.key));
-                    self.tracks[other].flush();
-                    return self.ensure_decoder(lane, c);
-                }
-                Err(e) => return Err(e),
-            };
-            unsafe { pb_opened(self.sink.0, start.elapsed().as_secs_f64() * 1000.) };
-            self.tracks[lane].decoder = Some(d);
-        }
-        Ok(())
+    fn dual(&self) -> bool {
+        unsafe { pb_dual(self.handle.0) != 0 }
     }
-    pub fn read(&mut self, db: &Archive, lane: i64, c: &Clip) -> Res<Vec<u8>> {
-        let i = lane as usize;
-        if i > 1 {
-            return Err("无效屏幕".into());
-        }
-        if self.tracks[i].active() {
-            self.tracks[i].flush()
-        }
-        self.ensure_decoder(i, c)?;
-        let result = self.tracks[i].decoder.as_mut().unwrap().read(db, lane, c);
-        if result.is_err() {
-            self.tracks[i].decoder = None;
-        }
-        result
+    fn archive_changed(&mut self) {
+        unsafe { pb_archive_changed(self.handle.0) }
     }
-    // A full 4096 x 2304 dual-screen pair fits in the bounded GPU cache.
-    // Keep thumbnails small even when the underlying packets are 4K.
-    fn output_size((w, h): Size, thumb: bool) -> Res<Size> {
-        if !(2..=8192).contains(&w) || !(2..=8192).contains(&h) || (w | h) & 1 != 0 {
-            return Err("画面尺寸无效".into());
-        }
-        let max_edge = if thumb { 384 } else { 4096 };
-        let max_area = if thumb { 384 * 384 } else { 4096 * 2304 };
-        let scale = (max_edge as f64 / w.max(h) as f64)
-            .min((max_area as f64 / f64::from(w * h)).sqrt())
-            .min(1.);
-        let dim = |x| ((f64::from(x) * scale) as i32 & !1).max(2);
-        Ok((dim(w), dim(h)))
+    fn epoch(&self) -> u64 {
+        unsafe { pb_epoch(self.handle.0) }
     }
-    pub fn frame(
-        &mut self,
-        db: &Archive,
-        lane: i64,
-        c: &Clip,
-        thumb: bool,
-        id: i64,
-        start: Instant,
-    ) -> Res<Option<String>> {
-        let kind = if thumb {
-            FrameKind::Thumbnail
-        } else {
-            FrameKind::Normal
-        };
-        self.render(db, lane, c, kind, id, start)
-    }
-    pub fn frame_fast(
-        &mut self,
-        db: &Archive,
-        lane: i64,
-        c: &Clip,
-        id: i64,
-        start: Instant,
-    ) -> Res<Option<String>> {
-        self.render(db, lane, c, FrameKind::Fast, id, start)
-    }
-    fn render(
-        &mut self,
-        db: &Archive,
-        lane: i64,
-        c: &Clip,
-        kind: FrameKind,
-        id: i64,
-        start: Instant,
-    ) -> Res<Option<String>> {
-        let (w, h) = c.size;
-        let thumb = kind == FrameKind::Thumbnail;
-        let size = Self::output_size(c.size, thumb)?;
-        let sink = self.sink.0;
-        if !(0..=1).contains(&lane) {
-            return Err("无效屏幕".into());
-        }
-        if self
-            .archive
-            .replace(db)
-            .is_some_and(|last| !std::ptr::eq(last, db))
+    fn begin(&mut self, lane: i64, c: &Clip, id: i64, thumb: bool, output: Size) -> Begin {
+        self.target = None;
+        self.scratch.clear();
+        self.allow_staging = false;
+        if !(0..=1).contains(&lane)
+            || lifeos_core::replay::output_size(c.size, thumb).ok() != Some(output)
         {
-            unsafe { pb_archive_changed(sink) };
-            for track in &mut self.tracks {
-                track.retry = RetryWindow::default();
-                track.pool_limited = None;
-            }
+            return Begin::Unavailable;
         }
-        let status = unsafe {
+        match unsafe {
             pb_begin(
-                sink,
+                self.handle.0,
                 lane as i32,
                 c.t,
                 id,
                 thumb as i32,
-                w,
-                h,
-                size.0,
-                size.1,
+                c.size.0,
+                c.size.1,
+                output.0,
+                output.1,
             )
-        };
-        let epoch = unsafe { pb_epoch(sink) };
-        if self.epoch != epoch {
-            self.epoch = epoch;
-            for track in &mut self.tracks {
-                if track.active() {
-                    track.flush()
-                }
-                track.previous = None;
+        } {
+            2 => Begin::Hit,
+            1 => {
+                self.target = Some((c.size, output));
+                Begin::Decode
             }
-            self.tracks[1].decoder = None;
-            self.packets = Default::default();
+            -1 => Begin::Cancelled,
+            _ => Begin::Unavailable,
         }
-        match status {
-            2 => return Ok(None),
-            1 => {}
-            -1 => {
-                unsafe { pb_cancel(sink) };
-                return Err("回放请求已取消".into());
-            }
-            _ => return Err("无法创建回放纹理".into()),
-        }
-        let i = lane as usize;
-        let mut work = Work::default();
-        let result = self.submit(db, i, c, (size, kind), start, &mut work);
-        let success = result.is_ok();
-        unsafe {
-            pb_account(
-                sink,
-                work.inputs,
-                if success { work.baseline } else { 0 },
-                i32::from(success && work.resumed),
-                i32::from(work.retried),
-            )
-        };
-        if !success {
-            if unsafe { pb_valid(sink) } == 0 {
-                self.tracks[i].flush();
-            } else {
-                self.tracks[i].previous = None;
-                self.tracks[i].decoder = None;
-            }
-            unsafe { pb_cancel(sink) };
-        }
-        result.map(Some)
     }
-    fn submit(
-        &mut self,
-        db: &Archive,
-        i: usize,
-        c: &Clip,
-        (size, kind): (Size, FrameKind),
-        start: Instant,
-        work: &mut Work,
-    ) -> Res<String> {
-        let sink = self.sink.0;
-        let thumb = kind == FrameKind::Thumbnail;
-        let fast = kind == FrameKind::Fast
-            && (self.exercise() || unsafe { pb_dual(sink) } != 0)
-            && self.tracks[i ^ 1]
-                .decoder
-                .as_ref()
-                .is_none_or(|d| d.size.0 * d.size.1 <= 1920 * 1200);
-        // Permit a CPU destination only after a successful staged seek on
-        // this lane. A single retained decoder also works on WARP. Never
-        // override the device's dual-pool decision or grow a 4K reference set.
-        let small_fast = kind == FrameKind::Fast && c.size.0 * c.size.1 <= 1920 * 1200;
-        let staged = small_fast
-            && self.tracks[i].previous.is_some_and(|p| p.staged)
-            && (fast || (self.tracks[i].decoder.is_some() && self.tracks[i ^ 1].decoder.is_none()));
-        let exercise = self.exercise();
-        let lane = &mut self.tracks[i];
-        let previous = lane
-            .previous
-            .filter(|prev| !thumb && (!prev.staged || staged || exercise))
-            .and_then(|prev| prev.ordered_from(c, fast || staged))
-            .filter(|_| {
-                lane.pool_limited != Some((c.size, c.hevc, c.key)) && !lane.retry.suppress(c)
-            });
-        #[cfg(test)]
-        let previous = previous.filter(|_| !self.exercise_seek);
-        // Flush delayed samples before starting at ordinal one. Going through
-        // seek() here would drain the new GOP's first target, then feed its
-        // entire prefix a second time on the following request.
-        if previous.unwrap_or(0) == 0 && self.tracks[i].active() {
-            self.tracks[i].flush();
+    fn cancel(&mut self) {
+        self.target = None;
+        unsafe { pb_cancel(self.handle.0) }
+    }
+    fn account(&mut self, inputs: u64, baseline: u64, resumed: bool, retried: bool) {
+        unsafe { pb_account(self.handle.0, inputs, baseline, resumed as _, retried as _) }
+    }
+    fn stats() -> Report {
+        let s = replay_stats();
+        Report {
+            direct: s.direct,
+            staged: s.staged,
+            hits: s.hits,
+            bytes: s.bytes,
+            cancelled: s.cancelled,
+            warps: s.warps,
+            decode_ms: s.decode_ms,
+            failure: s.failure,
+            sequential: s.sequential,
+            avoided: s.avoided,
+            retries: s.retries,
+            budget: s.budget,
         }
-        self.ensure_decoder(i, c)?;
-        let previous =
-            previous.filter(|_| self.tracks[i].pool_limited != Some((c.size, c.hevc, c.key)));
-        let mut ordinal = 0;
-        let mut ready = None;
-        if let Some(prev) = previous {
-            let d = self.tracks[i].decoder.as_ref().unwrap().handle.0;
-            let before = unsafe { dec_inputs(d) };
-            let trial = self.advance(db, i, c, d, prev, staged || exercise);
-            work.inputs += unsafe { dec_inputs(d) } - before;
-            if unsafe { pb_valid(sink) } == 0 {
-                return Err("回放请求已取消".into());
-            }
-            match trial {
-                Ok((target, direct)) => {
-                    work.baseline = u64::from(target);
-                    work.resumed = prev > 0;
-                    self.tracks[i].retry = RetryWindow::default();
-                    ordinal = target;
-                    ready = Some((
-                        if direct {
-                            "DXGI NV12 · D3D11 顺序解码"
-                        } else {
-                            "MF NV12 · 顺序解码 · CPU 回退"
-                        }
-                        .into(),
-                        direct,
-                    ));
-                }
-                Err(_reason) => {
-                    #[cfg(any(test, feature = "acceptance"))]
-                    {
-                        extern "C" {
-                            fn dec_issue(handle: P, out: *mut u8, cap: i32);
-                            #[cfg(feature = "acceptance")]
-                            fn benchmark_retry(lane: i32, kind: i32, detail: *const u8);
-                        }
-                        let mut issue = [0; 1024];
-                        unsafe { dec_issue(d, issue.as_mut_ptr(), 256) };
-                        #[cfg(test)]
-                        eprintln!("Ordered decode retry, lane {i}: {_reason} {}", msg(&issue));
-                        // Never export arbitrary archive or OS error text.
-                        #[cfg(feature = "acceptance")]
-                        {
-                            let kind = match _reason.as_str() {
-                                "无法验证输出帧顺序" => 1,
-                                "视频解码器延迟过大" => 2,
-                                "预读帧序号不连续" | "视频段时间不连续" => 3,
-                                _ => 0,
-                            };
-                            unsafe { benchmark_retry(i as i32, kind, issue.as_ptr()) };
-                        }
-                    }
-                    // No pixels have been committed. Never continue a decoder
-                    // after unexpected timing, unbounded delay or read failure.
-                    work.retried = true;
-                    self.tracks[i].previous = None;
-                    self.tracks[i].decoder = None;
-                    self.tracks[i].retry.fail(c);
-                    self.ensure_decoder(i, c)?;
-                }
-            }
+    }
+    fn decoder(&mut self, c: &Clip) -> Res<Decoder> {
+        let start = Instant::now();
+        let decoder = Decoder::on_device(self.device, c.size, c.hevc)?;
+        unsafe { pb_opened(self.handle.0, start.elapsed().as_secs_f64() * 1000.) };
+        Ok(decoder)
+    }
+    fn format(d: &Decoder) -> (Size, bool) {
+        (d.size, d.hevc)
+    }
+    fn inputs(d: &Decoder) -> u64 {
+        unsafe { dec_inputs(d.handle.0) }
+    }
+    fn reset(d: &mut Decoder) -> bool {
+        unsafe { dec_cancel(d.handle.0) != 0 }
+    }
+    fn read(d: &mut Decoder, db: &Archive, lane: i64, c: &Clip) -> Res<Vec<u8>> {
+        d.read(db, lane, c)
+    }
+    fn prepare_ordered(&mut self, (w, h): Size, allow_staging: bool) -> Res<()> {
+        if self.target.map(|p| p.0) != Some((w, h)) {
+            return Err("回放画面尺寸不符".into());
         }
-        let (info, direct) = if let Some(pair) = ready {
-            pair
+        self.allow_staging = false;
+        if allow_staging {
+            self.scratch.clear();
+            self.scratch
+                .try_reserve_exact(w as usize * h as usize * 3 / 2)
+                .map_err(|_| "无法分配兼容解码缓冲区")?;
+        }
+        self.allow_staging = allow_staging;
+        Ok(())
+    }
+    fn step(&mut self, decoder: &mut Decoder, data: &[u8], ordinal: u32, target: u32) -> Res<Step> {
+        if self.target.map(|p| p.0) != Some(decoder.size) {
+            return Err("回放画面尺寸不符".into());
+        }
+        let fallback = if self.allow_staging {
+            self.scratch.as_mut_ptr()
         } else {
-            let d = self.tracks[i].decoder.as_ref().unwrap().handle.0;
-            let before = unsafe { dec_inputs(d) };
-            let decoded = self.seek(db, i as i64, c, d);
-            work.baseline = unsafe { dec_inputs(d) } - before;
-            work.inputs += work.baseline;
-            decoded?
+            null_mut()
         };
-        self.tracks[i].previous =
-            (!thumb && (direct || exercise || small_fast)).then_some(Position {
-                key: c.key,
-                at: c.t,
-                size: c.size,
-                hevc: c.hevc,
+        let n = i32::try_from(data.len()).map_err(|_| "视频包过大")?;
+        match unsafe {
+            pb_step(
+                self.handle.0,
+                decoder.handle.0,
+                data.as_ptr(),
+                n,
                 ordinal,
-                staged: !direct,
-            });
-        if unsafe { pb_valid(sink) } == 0 {
-            return Err("回放请求已取消".into());
+                target,
+                fallback,
+            )
+        } {
+            0 => Err("无法验证输出帧顺序".into()),
+            1 => Ok(Step::Delayed),
+            2 => Ok(Step::Direct),
+            3 if self.allow_staging => {
+                // SAFETY: prepare_ordered reserved packed NV12 for this exact
+                // decoder size. Status 3 confirms a completed readback.
+                unsafe {
+                    self.scratch
+                        .set_len((decoder.size.0 * decoder.size.1 * 3 / 2) as usize)
+                };
+                Ok(Step::Staged)
+            }
+            _ => Err("无法验证输出帧顺序".into()),
         }
-        let (w, h) = c.size;
+    }
+    fn ordered_label(direct: bool) -> &'static str {
+        if direct {
+            "DXGI NV12 · D3D11 顺序解码"
+        } else {
+            "MF NV12 · 顺序解码 · CPU 回退"
+        }
+    }
+    #[cfg(any(test, feature = "acceptance"))]
+    fn retry(decoder: &Decoder, i: usize, _reason: &str) {
+        let d = decoder.handle.0;
+        {
+            use lifeos_win::decode::dec_issue;
+            #[cfg(feature = "acceptance")]
+            use lifeos_win::measure::benchmark_retry;
+            let mut issue = [0; 1024];
+            unsafe { dec_issue(d, issue.as_mut_ptr(), 256) };
+            #[cfg(test)]
+            eprintln!("Ordered decode retry, lane {i}: {_reason} {}", msg(&issue));
+            // Never export arbitrary archive or OS error text.
+            #[cfg(feature = "acceptance")]
+            {
+                let kind = match _reason {
+                    "无法验证输出帧顺序" => 1,
+                    "视频解码器延迟过大" => 2,
+                    "预读帧序号不连续" | "视频段时间不连续" => 3,
+                    _ => 0,
+                };
+                unsafe { benchmark_retry(i as i32, kind, issue.as_ptr()) };
+            }
+        }
+    }
+    fn seek_packet(
+        &mut self,
+        d: &mut Decoder,
+        data: &[u8],
+        last: bool,
+        (w, h): Size,
+    ) -> Res<Option<(String, bool)>> {
+        if self.target.map(|p| p.0) != Some(d.size) || (w, h) != d.size {
+            return Err("回放画面尺寸不符".into());
+        }
+        let sink = self.handle.0;
+        let decoder = d.handle.0;
+        let mut info = [0; 1024];
+        let n = i32::try_from(data.len()).map_err(|_| "视频包过大")?;
+        let status = if last {
+            // Never zero-fill a full NV12 frame on the direct path. The MFT
+            // bridge writes only to this reserved capacity on a CPU fallback.
+            self.scratch.clear();
+            self.scratch
+                .try_reserve_exact(w as usize * h as usize * 3 / 2)
+                .map_err(|_| "无法分配兼容解码缓冲区")?;
+            unsafe {
+                pb_target(
+                    sink,
+                    decoder,
+                    data.as_ptr(),
+                    n,
+                    self.scratch.as_mut_ptr(),
+                    info.as_mut_ptr(),
+                    1024,
+                )
+            }
+        } else {
+            unsafe {
+                dec_frame(
+                    decoder,
+                    data.as_ptr(),
+                    n,
+                    null_mut(),
+                    info.as_mut_ptr(),
+                    1024,
+                )
+            }
+        };
+        if status == 0 {
+            return Err(msg(&info));
+        }
+
+        if last && status == 1 {
+            // SAFETY: pb_target filled both planes of this reserved NV12 buffer.
+            unsafe { self.scratch.set_len((w * h * 3 / 2) as usize) };
+        }
+        Ok(last.then(|| (msg(&info), status == 2)))
+    }
+    fn commit(&mut self, direct: bool, (w, h): Size, size: Size, start: Instant) -> Res<()> {
+        if self.target.take() != Some(((w, h), size)) {
+            return Err("回放目标已失效".into());
+        }
+        let sink = self.handle.0;
         let scaled;
         let data = if direct {
             null()
         } else {
-            // Only a confirmed readback initializes the packed NV12 planes.
-            unsafe {
-                self.scratch.set_len(w as usize * h as usize * 3 / 2);
+            if self.scratch.len() != (w * h * 3 / 2) as usize {
+                return Err("回放缓冲区未就绪".into());
             }
             if size == (w, h) && w * h <= 1920 * 1200 {
                 // One shared, lazily allocated destination for both tracks.
@@ -1178,168 +767,17 @@ impl Playback {
             }
         };
         match unsafe { pb_commit(sink, data, start.elapsed().as_secs_f64() * 1000.) } {
-            1 => Ok(info),
+            1 => Ok(()),
             -1 => Err("回放请求已取消".into()),
             _ => Err("回放设备已失效".into()),
         }
-    }
-
-    // A retained lane consumes only new access units. For delayed decoders,
-    // feed only as many future packets as needed within this one GOP. The
-    // Windows AVC decoder can hold more than six inputs before frame one.
-    // Keep the compressed prefix cache bounded and validate each ordinal
-    // and synthetic PTS before conversion, including delayed tail samples.
-    fn advance(
-        &mut self,
-        db: &Archive,
-        i: usize,
-        c: &Clip,
-        d: P,
-        previous: u32,
-        allow_staging: bool,
-    ) -> Res<(u32, bool)> {
-        let sink = self.sink.0;
-        let lane = i as i64;
-        let mut index = 0u32;
-        let mut status = 0;
-        let fallback = if allow_staging {
-            self.scratch.clear();
-            self.scratch
-                .try_reserve_exact(c.size.0 as usize * c.size.1 as usize * 3 / 2)
-                .map_err(|_| "无法分配兼容解码缓冲区")?;
-            self.scratch.as_mut_ptr()
-        } else {
-            null_mut()
-        };
-        let step = |data: &[u8], ordinal, target| -> Res<i32> {
-            let n = i32::try_from(data.len()).map_err(|_| "视频包过大")?;
-            let status = unsafe { pb_step(sink, d, data.as_ptr(), n, ordinal, target, fallback) };
-            if status == 0 {
-                return Err("无法验证输出帧顺序".into());
-            }
-            Ok(status)
-        };
-        self.packets[i].stream(db, lane, c, |data, last| {
-            index += 1;
-            if index <= previous {
-                return Ok(());
-            }
-            status = step(data, index, if last { index } else { 0 })?;
-            Ok(())
-        })?;
-        if index <= previous || status == 0 {
-            return Err("视频段时间不连续".into());
-        }
-        if status == 1 {
-            // One extra timestamp distinguishes hitting the bounded lookahead
-            // limit from reaching the last packet, where draining is safe.
-            let limit = if c.hevc { 4usize } else { 16 };
-            let mut following = Vec::with_capacity(limit + 1);
-            let mut ended = false;
-            db.db.query(
-                "SELECT t,g,w,h,hv FROM frames WHERE m=? AND t>? ORDER BY t LIMIT ?",
-                &[lane, c.t, (limit + 1) as i64],
-                |row| {
-                    ended |= row.n(1) != c.key;
-                    if !ended {
-                        if row.n(2) != i64::from(c.size.0)
-                            || row.n(3) != i64::from(c.size.1)
-                            || row.n(4) != i64::from(c.hevc)
-                        {
-                            return Err("预读画面参数不一致".into());
-                        }
-                        following.push(row.n(0));
-                    }
-                    Ok(())
-                },
-            )?;
-            for (n, at) in following.iter().take(limit).enumerate() {
-                let next = Clip { t: *at, ..*c };
-                let mut seen = 0;
-                self.packets[i].stream(db, lane, &next, |data, last| {
-                    seen += 1;
-                    if last {
-                        if seen != index + n as u32 + 1 {
-                            return Err("预读帧序号不连续".into());
-                        }
-                        status = step(data, seen, index)?;
-                    }
-                    Ok(())
-                })?;
-                if status != 1 {
-                    break;
-                }
-            }
-            if status == 1 {
-                if following.len() > limit {
-                    return Err("视频解码器延迟过大".into());
-                }
-                status = step(&[], 0, index)?;
-                if status == 1 {
-                    return Err("缺少目标画面".into());
-                }
-            }
-        }
-        Ok((index, status == 2))
-    }
-    fn seek(&mut self, db: &Archive, lane: i64, c: &Clip, decoder: P) -> Res<(String, bool)> {
-        let sink = self.sink.0;
-        let (w, h) = c.size;
-        let mut info = [0; 1024];
-        let mut direct = None;
-        self.packets[lane as usize].stream(db, lane, c, |data, last| {
-            if unsafe { pb_valid(sink) } == 0 {
-                return Err("回放请求已取消".into());
-            }
-            let n = i32::try_from(data.len()).map_err(|_| "视频包过大")?;
-            let status = if last {
-                // Never zero-fill a full NV12 frame on the direct path. The MFT
-                // bridge writes only to this reserved capacity on a CPU fallback.
-                self.scratch.clear();
-                self.scratch
-                    .try_reserve_exact(w as usize * h as usize * 3 / 2)
-                    .map_err(|_| "无法分配兼容解码缓冲区")?;
-                unsafe {
-                    pb_target(
-                        sink,
-                        decoder,
-                        data.as_ptr(),
-                        n,
-                        self.scratch.as_mut_ptr(),
-                        info.as_mut_ptr(),
-                        1024,
-                    )
-                }
-            } else {
-                unsafe {
-                    dec_frame(
-                        decoder,
-                        data.as_ptr(),
-                        n,
-                        null_mut(),
-                        info.as_mut_ptr(),
-                        1024,
-                    )
-                }
-            };
-            if status == 0 {
-                return Err(msg(&info));
-            }
-            if last {
-                direct = Some(status == 2);
-            }
-            Ok(())
-        })?;
-        Ok((msg(&info), direct.ok_or("视频段没有目标帧")?))
     }
 }
 
 // Only new application labels use this legacy JPEG envelope. The replay
 // stream never leaves the native texture path to build image strings.
 fn encode_icon(pixels: &[u8; 4096]) -> String {
-    extern "C" {
-        fn pb_encode_icon(bgra: *const u8, text: *mut u8, capacity: u32) -> u32;
-    }
+    use lifeos_win::playback::pb_encode_icon;
     let mut text = [0; 12288];
     let n = unsafe { pb_encode_icon(pixels.as_ptr(), text.as_mut_ptr(), text.len() as _) };
     text.get(..n as usize)
@@ -1348,9 +786,7 @@ fn encode_icon(pixels: &[u8; 4096]) -> String {
         .into()
 }
 fn convert_420(src: &[u8], dst: &mut Vec<u8>, w: i32, h: i32) -> Res<()> {
-    extern "C" {
-        fn pb_bgra(src: *const u8, dst: *mut u8, w: i32, h: i32);
-    }
+    use lifeos_win::nv12::pb_bgra;
     if !(2..=8192).contains(&w)
         || !(2..=8192).contains(&h)
         || (w | h) & 1 != 0
@@ -1514,88 +950,24 @@ pub(crate) mod integration {
     }
 
     #[test]
-    fn retry_only_after_a_new_group_and_at_bounded_intervals() {
-        let mut r = RetryWindow::default();
-        let mut c = Clip {
-            key: 1,
-            t: 1,
-            size: (1920, 1080),
-            hevc: false,
-        };
-        for delay in [0, 1, 3, 7, 7, 7] {
-            assert!(!r.suppress(&c));
-            r.fail(&c);
-            for _ in 0..=delay {
-                assert!(r.suppress(&c));
-                c.t += 2000;
-                assert!(r.suppress(&c));
-                c.key = c.t;
-            }
-        }
-        r.fail(&c);
-        c.hevc = true;
-        assert!(!r.suppress(&c));
-        c.hevc = false;
-        assert!(!r.suppress(&c));
-    }
-
-    #[test]
-    fn fast_idr_requires_recent_direct_position_and_compatible_format() {
-        for hevc in [false, true] {
-            let mut prev = Position {
-                key: 1,
-                at: 4001,
-                size: (1920, 1080),
-                hevc,
-                ordinal: 3,
-                staged: false,
-            };
-            let mut c = Clip {
-                key: 1,
-                t: 6001,
-                size: prev.size,
-                hevc,
-            };
-            assert_eq!(prev.ordered_from(&c, false), Some(3));
-            c.key = 6001;
-            assert_eq!(prev.ordered_from(&c, false), None);
-            assert_eq!(prev.ordered_from(&c, true), Some(0));
-            c.t = 12001;
-            assert_eq!(prev.ordered_from(&c, true), Some(0));
-            c.t += 1;
-            assert_eq!(prev.ordered_from(&c, true), None);
-            c.t = 1;
-            assert_eq!(prev.ordered_from(&c, true), None);
-            c.t = 6001;
-            c.hevc = !hevc;
-            assert_eq!(prev.ordered_from(&c, true), None);
-            c.hevc = hevc;
-            c.size = (3840, 2160);
-            assert_eq!(prev.ordered_from(&c, true), None);
-            prev.size = c.size;
-            assert_eq!(prev.ordered_from(&c, true), None);
-        }
-    }
-
-    #[test]
     fn replay_dimensions_and_software_thumbnail_are_bounded() {
         assert_eq!(std::mem::size_of::<ReplayStats>(), 112);
         assert_eq!(
-            Playback::output_size((1920, 1080), false).unwrap(),
+            lifeos_core::replay::output_size((1920, 1080), false).unwrap(),
             (1920, 1080)
         );
         assert_eq!(
-            Playback::output_size((1920, 1080), true).unwrap(),
+            lifeos_core::replay::output_size((1920, 1080), true).unwrap(),
             (384, 216)
         );
         for (w, h) in [(1920, 1080), (2160, 3840), (8192, 8192), (6720, 2880)] {
-            let (x, y) = Playback::output_size((w, h), true).unwrap();
+            let (x, y) = lifeos_core::replay::output_size((w, h), true).unwrap();
             assert!(x.max(y) <= 384 && (x | y) & 1 == 0);
-            let (x, y) = Playback::output_size((w, h), false).unwrap();
+            let (x, y) = lifeos_core::replay::output_size((w, h), false).unwrap();
             assert!(x * y * 4 * 2 <= 96 * 1024 * 1024);
         }
-        assert!(Playback::output_size((1919, 1080), false).is_err());
-        assert!(Playback::output_size((0, 0), true).is_err());
+        assert!(lifeos_core::replay::output_size((1919, 1080), false).is_err());
+        assert!(lifeos_core::replay::output_size((0, 0), true).is_err());
         let mut nv = vec![16; 4 * 4];
         nv[0] = 235;
         nv.extend([128u8; 8]);
@@ -1607,16 +979,10 @@ pub(crate) mod integration {
 
     #[test]
     fn native_surface_seek_cache_cancel_and_pinned_pair() {
-        extern "C" {
-            fn pb_test_attach(device: P) -> i32;
-            fn pb_test_expect(lane: i32, id: i64);
-            fn pb_test_pin(lane: i32, at: i64, thumb: i32) -> P;
-            fn pb_test_texture(lease: P) -> P;
-            fn pb_test_unpin(lease: P);
-            fn pb_test_texture_stats(out: *mut u64);
-            fn pb_test_clear();
-            fn pb_test_prune();
-        }
+        use lifeos_win::playback::{
+            pb_test_attach, pb_test_clear, pb_test_expect, pb_test_pin, pb_test_prune,
+            pb_test_texture, pb_test_texture_stats, pb_test_unpin,
+        };
         struct Detach;
         impl Drop for Detach {
             fn drop(&mut self) {
@@ -1666,7 +1032,7 @@ pub(crate) mod integration {
         // Cancel an already submitted IDR before the following P frame. The
         // next successful seek must restart from the keyframe, even in this MFT.
         assert_eq!(
-            unsafe { pb_begin(playback.sink.0, 0, 2001, 30, 0, 128, 96, 128, 96) },
+            unsafe { pb_begin(playback.sink.handle.0, 0, 2001, 30, 0, 128, 96, 128, 96) },
             1
         );
         let dec = playback.tracks[0].decoder.as_ref().unwrap().handle.0;
@@ -1688,10 +1054,10 @@ pub(crate) mod integration {
         unsafe {
             pb_test_expect(0, 31);
         }
-        assert_eq!(unsafe { pb_valid(playback.sink.0) }, 0);
+        assert_eq!(unsafe { pb_valid(playback.sink.handle.0) }, 0);
         assert_eq!(unsafe { dec_cancel(dec) }, 1);
         unsafe {
-            pb_cancel(playback.sink.0);
+            pb_cancel(playback.sink.handle.0);
         }
         let show = |p: &mut Playback, lane, c: &Clip, thumb, id| {
             p.frame(&a, lane, c, thumb, id, Instant::now()).unwrap()
@@ -1742,7 +1108,7 @@ pub(crate) mod integration {
         // destination on a cancelled write, then clear all cache ownership.
         let originals = [l.pixels((128, 96)).unwrap(), r.pixels((128, 96)).unwrap()];
         let [created, reused, _] = texture_stats();
-        let sink = playback.sink.0;
+        let sink = playback.sink.handle.0;
         for n in 0..64 {
             let lane = (n % 2) as i32;
             let id = 100 + n;
@@ -1787,7 +1153,7 @@ pub(crate) mod integration {
         let name = b.label("Synthetic 1080p".into(), String::new).unwrap();
         let size = (1920, 1080);
         for m in 0..2 {
-            for (n, data) in crate::resident::stress_packets(m)
+            for (n, data) in crate::fixtures::stress_packets(m)
                 .unwrap()
                 .iter()
                 .enumerate()
@@ -1887,7 +1253,7 @@ pub(crate) mod integration {
         }
         let before = replay_stats();
         let key = 30_001;
-        for (n, data) in crate::resident::stress_packets(0)
+        for (n, data) in crate::fixtures::stress_packets(0)
             .unwrap()
             .iter()
             .enumerate()
@@ -1939,7 +1305,7 @@ pub(crate) mod integration {
         let start = 60_001;
         let ordinals = [0, 1, 0, 1, 2, 0, 0, 1];
         for m in 0..2 {
-            let packets = crate::resident::stress_packets(m).unwrap();
+            let packets = crate::fixtures::stress_packets(m).unwrap();
             for (step, n) in ordinals.iter().copied().enumerate() {
                 let t = start + step as i64 * 2000;
                 b.store(
@@ -2035,8 +1401,7 @@ pub(crate) mod integration {
         show(&mut playback, 0, &a.clip(0, 1).unwrap(), false, 31);
         assert_eq!(replay_stats().bytes, 128 * 96 * 4);
         assert!(pin(0, 1).pixels((128, 96)).unwrap()[0] < 45);
-        b.db.exec("UPDATE frames SET payload=x'00' WHERE m=1 AND t=2001", &[])
-            .unwrap();
+        b.corrupt_packet_for_test(1, 2001).unwrap();
         assert!(playback
             .frame(&b, 1, &b.clip(1, 2001).unwrap(), false, 40, Instant::now())
             .is_err());
@@ -2091,16 +1456,12 @@ pub(crate) mod integration {
     }
     #[test]
     fn dda_seed_move_dirty_and_access_loss() {
-        extern "C" {
-            fn test_dda_policy() -> i32;
-        }
+        use lifeos_win::duplication::qa::test_dda_policy;
         assert_eq!(unsafe { test_dda_policy() }, 0)
     }
     #[test]
     fn dda_copies_only_new_desktop_pixels_on_real_d3d11_textures() {
-        extern "C" {
-            fn test_dda_textures(dev: P, src: P, dst: P) -> i32;
-        }
+        use lifeos_win::duplication::qa::test_dda_textures;
         let d = Device::open(true).unwrap();
         let src = d.alloc((4, 4)).unwrap();
         let dst = d.alloc((4, 4)).unwrap();
@@ -2108,9 +1469,7 @@ pub(crate) mod integration {
     }
     #[test]
     fn dda_dual_1080p_bind_first_copy_release_and_reopen() {
-        extern "C" {
-            fn test_dda_pair(dev: P, src: *const P, dst: *const P, small: P) -> i32;
-        }
+        use lifeos_win::duplication::qa::test_dda_pair;
         let d = Device::open(true).unwrap();
         let surface = || d.alloc((1920, 1080)).unwrap();
         let src = [surface(), surface()];

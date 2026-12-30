@@ -85,12 +85,11 @@ fn trial(path: i32, full: bool) -> Res<Value> {
     if path == 3 {
         stats["timers"] = json!(ticks);
     }
-    let rows = db.db.one("SELECT COUNT(*) FROM frames", &[])?;
-    if rows!=stats["sent"].as_i64().unwrap_or(-1)
-        || rows+stats["reuse"].as_i64().unwrap_or(-1)!=i64::from(target)*2
-        || db.db.one("SELECT COUNT(DISTINCT m) FROM frames",&[])?!=2
-        || db.db.one("SELECT COUNT(*) FROM frames f JOIN frames p ON p.m=f.m AND p.t=(SELECT MAX(t) FROM frames WHERE m=f.m AND t<f.t) WHERE p.stop<>f.t",&[])?!=0 {
-        return Err("两屏入库帧数或相邻区间校验失败".into())
+    let rows = db.dual_trial_rows()?;
+    if rows != stats["sent"].as_i64().unwrap_or(-1)
+        || rows + stats["reuse"].as_i64().unwrap_or(-1) != i64::from(target) * 2
+    {
+        return Err("两屏入库帧数或相邻区间校验失败".into());
     }
     stats["init"] = json!(init);
     stats["ready"] = json!(ready);
@@ -101,6 +100,18 @@ fn trial(path: i32, full: bool) -> Res<Value> {
 pub(crate) fn html(data: &Value) -> String {
     include_str!("../ui/abc.html").replace("__DATA__", &data.to_string().replace('<', "\\u003c"))
 }
+
+// Compare the two ordered sets of driver observations. Display labels may
+// change independently, and a driver name can itself contain a quality tag.
+fn same_configuration(a: &Value, b: &Value) -> bool {
+    a["encoderDetails"]
+        .as_array()
+        .is_some_and(|lanes| lanes.len() == 2 && lanes.iter().all(Value::is_object))
+        && ["size", "hevc", "gpu", "encoderDetails"]
+            .iter()
+            .all(|&key| !a[key].is_null() && a[key] == b[key])
+}
+
 pub fn run(root: &Path) -> Res<PathBuf> {
     complete(4);
     wait(Duration::from_secs(5))?;
@@ -114,11 +125,7 @@ pub fn run(root: &Path) -> Res<PathBuf> {
         check()?;
         if row["error"].is_null() {
             match trial(method, false) {
-                Ok(rebuilt)
-                    if ["size", "hevc", "gpu", "encoders"]
-                        .iter()
-                        .all(|key| rebuilt[*key] == row[*key]) =>
-                {
+                Ok(rebuilt) if same_configuration(&row, &rebuilt) => {
                     row["rebuild"] = rebuilt["ready"].clone()
                 }
                 Ok(_) => row["rebuildError"] = json!("重建后显示或编码配置变化"),
@@ -130,7 +137,8 @@ pub fn run(root: &Path) -> Res<PathBuf> {
     check()?;
     let stamp = now();
     let name = root.join(format!("LifeOS-ABC-{stamp}.html"));
-    let data = json!({"when":stamp,"version":concat!(env!("CARGO_PKG_VERSION")," · ",env!("BUILD_ID")),"os":native::build(),"rows":rows});
+    let matched = rows.iter().all(|row| same_configuration(&rows[0], row));
+    let data = json!({"when":stamp,"version":concat!(env!("CARGO_PKG_VERSION")," · ",env!("BUILD_ID")),"os":native::build(),"rows":rows,"sameConfiguration":matched});
     let mut out = std::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -146,4 +154,31 @@ fn report_escapes_script_terminators() {
     assert_eq!(html.matches("</script>").count(), 1);
     assert!(!html.contains("__DATA__"));
     assert!(html.contains("\\u003c/script>"));
+    assert!(!html.contains("CQ 82"));
+}
+#[test]
+fn report_compares_each_encoder_by_its_observed_configuration() {
+    let a = json!({
+        "size":[[1920,1080],[1920,1080]], "hevc":true, "gpu":["GPU", null],
+        "encoders":["DXGI Q82","DXGI Q82"],
+        "encoderDetails":[
+            {"name":"DXGI Q82","dxgi":true,"requestedQuality":82,"confirmedQuality":82},
+            {"name":"DXGI Q82","dxgi":false,"requestedQuality":82,"confirmedQuality":null}
+        ]
+    });
+    let mut b = a.clone();
+    b["encoders"][1] = json!("different display label");
+    assert!(same_configuration(&a, &b));
+    for (path, replacement) in [
+        ("/encoderDetails/1/confirmedQuality", json!(82)),
+        ("/encoderDetails/0/confirmedQuality", json!(70)),
+        ("/encoderDetails/1/dxgi", json!(true)),
+        ("/encoderDetails", Value::Null),
+        ("/gpu/0", json!("another adapter")),
+    ] {
+        let mut changed = a.clone();
+        *changed.pointer_mut(path).unwrap() = replacement;
+        assert!(!same_configuration(&a, &changed), "{path}");
+    }
+    assert!(!same_configuration(&Value::Null, &Value::Null));
 }

@@ -54,18 +54,23 @@ impl ThumbnailWindow {
         let mut next = Self::default();
         if model.onSearch() {
             for result in model
+                .resultsView
                 .results
                 .iter()
-                .skip(model.resultOffset.max(0) as usize)
-                .take(model.visibleResults.clamp(0, 12) as usize)
+                .skip(model.resultsView.resultOffset.max(0) as usize)
+                .take(model.resultsView.visibleResults.clamp(0, 12) as usize)
             {
                 next.include(model, result.thumbLane, result.t);
             }
         } else {
-            if model.hoverTime >= 0 {
-                next.include(model, model.hoverLane, model.hoverTime);
+            if model.pointer.hoverTime >= 0 {
+                next.include(model, model.pointer.hoverLane, model.pointer.hoverTime);
             }
-            if model.ask.chatOpen && !model.large && model.sheet == "-" && model.turn().is_some() {
+            if model.ask.chatOpen
+                && !model.player.large
+                && model.sheet == "-"
+                && model.turn().is_some()
+            {
                 for &(lane, at) in &model.ask.chatThumbs {
                     next.include(model, lane, at);
                 }
@@ -244,7 +249,7 @@ impl Ui {
             return;
         }
         let p = &mut self.presenter;
-        let mut changed = p.pendingSince >= 0. || p.pairedPosition != self.model.pos;
+        let mut changed = p.pendingSince >= 0. || p.pairedPosition != self.model.player.pos;
         for (m, d) in p.displays.iter_mut().enumerate() {
             changed |= d.frontAt != d.target;
             if d.front.as_deref() != d.next.as_deref() {
@@ -253,11 +258,11 @@ impl Ui {
             }
             d.front = d.next.clone();
             d.frontAt = d.target;
-            self.model.frameError[m].clone_from(&d.failure);
+            self.model.player.frameError[m].clone_from(&d.failure);
         }
         if changed {
             self.lastPairReady = ms();
-            p.pairedPosition = self.model.pos;
+            p.pairedPosition = self.model.player.pos;
             if !self.entered
                 && self.opening.decoded < 0.
                 && p.displays.iter().any(|d| d.front.is_some())
@@ -322,15 +327,15 @@ impl Ui {
 
     pub fn fastPlay(&self) -> bool {
         self.entered
-            && self.model.playing
-            && self.model.rate == 60
+            && self.model.player.playing
+            && self.model.player.rate == 60
             && self.model.sheet == "-"
-            && !self.model.measuring
-            && self.model.timelineReady
+            && !self.model.probe.measuring
+            && self.model.timeline.timelineReady
             && self.complete()
     }
     pub fn selectedLane(&self, i: i32) -> bool {
-        self.model.lane == 2 || self.model.lane == i
+        self.model.player.lane == 2 || self.model.player.lane == i
     }
     pub fn continuous(&self, i: i32, mut from: i64, to: i64) -> bool {
         while from < to {
@@ -350,17 +355,18 @@ impl Ui {
             return false;
         }
         let valid = self.fastPlay()
-            && self.model.playRun == ahead.run
-            && self.model.lane == ahead.lane
-            && self.model.pos >= ahead.from
+            && self.model.player.playRun == ahead.run
+            && self.model.player.lane == ahead.lane
+            && self.model.player.pos >= ahead.from
             && !ahead.failed
-            && (0..2)
-                .all(|i| !self.selectedLane(i) || self.continuous(i, ahead.from, self.model.pos));
+            && (0..2).all(|i| {
+                !self.selectedLane(i) || self.continuous(i, ahead.from, self.model.player.pos)
+            });
         if !valid {
             self.presenter.ahead.cancel();
             return false;
         }
-        if self.model.pos < ahead.due || !ahead.ready() {
+        if self.model.player.pos < ahead.due || !ahead.ready() {
             return true;
         }
         let mut pair = std::mem::take(&mut self.presenter.ahead);
@@ -376,7 +382,7 @@ impl Ui {
         #[cfg(feature = "acceptance")]
         {
             self.presenter.playbackTrace.published += 1;
-            if self.model.pos - pair.due > 2000 {
+            if self.model.player.pos - pair.due > 2000 {
                 self.presenter.playbackTrace.late += 1;
             }
         }
@@ -391,28 +397,28 @@ impl Ui {
         if !self.fastPlay() || self.presenter.ahead.active() || self.presenter.thumbId != 0 {
             return;
         }
-        let mut due = self.model.last + 1;
+        let mut due = self.model.timeline.last + 1;
         for (i, d) in self.presenter.displays.iter().enumerate() {
             if !self.selectedLane(i as i32) {
                 continue;
             }
-            if d.front.is_none() || d.frontAt < 0 || d.frontAt > self.model.pos {
+            if d.front.is_none() || d.frontAt < 0 || d.frontAt > self.model.player.pos {
                 return;
             }
-            let times = &self.model.times[i];
+            let times = &self.model.timeline.times[i];
             let next = times.partition_point(|&time| time <= d.frontAt);
             if let Some(&at) = times.get(next) {
                 due = due.min(at);
             }
         }
-        if due > self.model.last || due > self.model.pos + 2500 {
+        if due > self.model.timeline.last || due > self.model.player.pos + 2500 {
             return;
         }
-        let target = due.max(self.model.pos);
+        let target = due.max(self.model.player.pos);
         let mut plan = Ahead {
-            lane: self.model.lane,
-            run: self.model.playRun,
-            from: self.model.pos,
+            lane: self.model.player.lane,
+            run: self.model.player.playRun,
+            from: self.model.player.pos,
             due: target,
             ..Default::default()
         };
@@ -441,7 +447,7 @@ impl Ui {
         #[cfg(feature = "acceptance")]
         {
             self.presenter.playbackTrace.issued += 1;
-            if due < self.model.pos
+            if due < self.model.player.pos
                 && (0..2)
                     .any(|lane| self.model.frameAt(lane, due) != self.model.frameAt(lane, target))
             {
@@ -451,7 +457,7 @@ impl Ui {
     }
 
     pub fn scheduleFrames(&mut self) {
-        if self.model.measuring || !self.model.timelineReady {
+        if self.model.probe.measuring || !self.model.timeline.timelineReady {
             return;
         }
         self.presenter.syncThumbs(&self.model);
@@ -459,12 +465,12 @@ impl Ui {
             return;
         }
         // Never flash an old end frame when playback wraps back to the start.
-        if self.model.playing
+        if self.model.player.playing
             && self
                 .presenter
                 .displays
                 .iter()
-                .any(|d| d.frontAt > self.model.pos)
+                .any(|d| d.frontAt > self.model.player.pos)
         {
             for (i, d) in self.presenter.displays.iter_mut().enumerate() {
                 if d.pending != 0 {
@@ -476,11 +482,11 @@ impl Ui {
             }
         }
         // Play completes the current pair. Scrubs supersede stale GOPs.
-        let playing_pair = self.model.playing && !self.complete();
+        let playing_pair = self.model.player.playing && !self.complete();
         for i in 0..2 {
             let lane = i as i32;
             let at = if self.selectedLane(lane) {
-                self.model.frameAt(lane, self.model.pos)
+                self.model.frameAt(lane, self.model.player.pos)
             } else {
                 -1
             };
@@ -492,7 +498,7 @@ impl Ui {
                     }
                 }
                 *d = Display::default();
-                self.model.frameError[i].clear();
+                self.model.player.frameError[i].clear();
                 continue;
             }
             if playing_pair || d.target == at {
@@ -556,7 +562,7 @@ mod tests {
     #[test]
     fn receipts_match_the_request_and_publish_the_pair_together() {
         let mut ui = Ui::default();
-        ui.model.pos = 110;
+        ui.model.player.pos = 110;
         for (i, d) in ui.presenter.displays.iter_mut().enumerate() {
             d.pending = 10 + i as i64;
             d.frontAt = 40;
@@ -569,11 +575,11 @@ mod tests {
         ui.acceptFrame(&json!({"type":"frame","id":10,"m":1,"at":100}));
         assert!(!ui.complete());
         assert_eq!(ui.presenter.displays[0].frontAt, 40);
-        assert!(ui.model.frameError[0].is_empty());
+        assert!(ui.model.player.frameError[0].is_empty());
         ui.acceptFrame(&json!({"type":"frame","id":11,"error":"读取失败"}));
         assert!(ui.complete() && complete());
-        assert!(ui.model.frameError[0].contains("重新定位"));
-        assert_eq!(ui.model.frameError[1], "读取失败");
+        assert!(ui.model.player.frameError[0].contains("重新定位"));
+        assert_eq!(ui.model.player.frameError[1], "读取失败");
         assert_eq!(ui.presenter.pairedPosition, 110);
         assert!(ui
             .presenter
@@ -586,13 +592,19 @@ mod tests {
     fn thumbnail_requests_are_deduplicated_per_lane_and_bounded_by_viewport() {
         let mut m = Model {
             sheet: "search".into(),
-            earlier: true,
-            windowStart: 200,
-            visibleResults: 4,
-            resultOffset: 1,
+            timeline: TimelineState {
+                earlier: true,
+                windowStart: 200,
+                ..Default::default()
+            },
+            resultsView: ResultsState {
+                visibleResults: 4,
+                resultOffset: 1,
+                ..Default::default()
+            },
             ..Default::default()
         };
-        m.results = [(0, 20), (0, 40), (0, 40), (1, 40), (0, 60), (0, 80)]
+        m.resultsView.results = [(0, 20), (0, 40), (0, 40), (1, 40), (0, 60), (0, 80)]
             .map(|(thumbLane, t)| SearchResult {
                 thumbLane,
                 t,
@@ -627,13 +639,13 @@ mod tests {
         assert!(!ui.continuous(0, 10, 40));
         assert!(ui.continuous(1, 10, 40));
         ui.entered = true;
-        ui.model.rate = 60;
-        ui.model.lane = 2;
+        ui.model.player.rate = 60;
+        ui.model.player.lane = 2;
         ui.model.moveTo(15);
         ui.model.act("space", 0);
         ui.presenter.ahead = Ahead {
             lane: 2,
-            run: ui.model.playRun,
+            run: ui.model.player.playRun,
             from: 10,
             due: 20,
             ..Default::default()
@@ -647,12 +659,12 @@ mod tests {
         assert!(!ui.presenter.ahead.active());
         ui.presenter.ahead = Ahead {
             lane: 2,
-            run: ui.model.playRun,
+            run: ui.model.player.playRun,
             from: 10,
             due: 20,
             ..Default::default()
         };
-        ui.model.pos = 40;
+        ui.model.player.pos = 40;
         assert!(!ui.useAhead());
         assert!(!ui.presenter.ahead.active());
     }

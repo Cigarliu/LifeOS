@@ -1,5 +1,7 @@
 //! Win32 operations used by the capture engine, vault and local index.
+mod title;
 use std::{ffi::c_void, mem::size_of, ptr, slice};
+pub use title::local_app_title;
 use windows::{
     core::{Interface, BOOL, PCWSTR, PWSTR},
     Win32::{
@@ -13,7 +15,6 @@ use windows::{
         Security::Cryptography::{
             CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
         },
-        Storage::FileSystem::GetDriveTypeW,
         System::{
             Power::{CallNtPowerInformation, SystemBatteryState, SYSTEM_BATTERY_STATE},
             ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
@@ -22,7 +23,6 @@ use windows::{
                 PROCESS_QUERY_LIMITED_INFORMATION,
             },
             WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
-            WindowsProgramming::DRIVE_FIXED,
         },
         UI::{
             Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON},
@@ -31,29 +31,20 @@ use windows::{
     },
 };
 
-#[no_mangle]
-pub unsafe extern "C" fn monitors() -> i32 {
+pub unsafe fn monitors() -> i32 {
     GetSystemMetrics(SM_CMONITORS)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn mta() -> i32 {
+pub unsafe fn mta() -> i32 {
     RoInitialize(RO_INIT_MULTITHREADED).is_ok().into()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn uninit() {
+pub unsafe fn uninit() {
     RoUninitialize();
 }
 
 // Transfer ownership of the DPAPI allocation to the caller's LocalBlob.
-#[no_mangle]
-pub unsafe extern "C" fn protect_blob(
-    encrypt: i32,
-    p: *const u8,
-    len: u32,
-    q: *mut *mut u8,
-) -> i32 {
+pub unsafe fn protect_blob(encrypt: i32, p: *const u8, len: u32, q: *mut *mut u8) -> i32 {
     if q.is_null() || (p.is_null() && len != 0) {
         return -1;
     }
@@ -95,8 +86,7 @@ pub unsafe extern "C" fn protect_blob(
     dst.cbData as i32
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn release_blob(p: *mut u8) {
+pub unsafe fn release_blob(p: *mut u8) {
     if !p.is_null() {
         let _ = LocalFree(Some(HLOCAL(p.cast())));
     }
@@ -157,18 +147,15 @@ unsafe fn read_pixels(raw: *mut c_void, out: *mut u8, w: i32, h: i32, rgb: bool)
     valid.then_some(())
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn read_bgra(texture: *mut c_void, out: *mut u8, w: i32, h: i32) -> i32 {
+pub unsafe fn read_bgra(texture: *mut c_void, out: *mut u8, w: i32, h: i32) -> i32 {
     read_pixels(texture, out, w, h, false).is_some().into()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn read_rgb(texture: *mut c_void, out: *mut u8, w: i32, h: i32) -> i32 {
+pub unsafe fn read_rgb(texture: *mut c_void, out: *mut u8, w: i32, h: i32) -> i32 {
     read_pixels(texture, out, w, h, true).is_some().into()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn resident_memory(mib: *mut f64) -> i32 {
+pub unsafe fn resident_memory(mib: *mut f64) -> i32 {
     let cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
     let mut mem = PROCESS_MEMORY_COUNTERS_EX {
         cb,
@@ -221,103 +208,94 @@ unsafe extern "system" fn visible(h: HWND, param: LPARAM) -> BOOL {
     false.into()
 }
 
-// The icon lookup needs a transient path. Only the executable stem is indexed.
-#[no_mangle]
-pub unsafe extern "C" fn app_label(screen: i32, label: *mut u8, file: *mut u16) {
-    if label.is_null() || file.is_null() {
-        return;
-    }
-    *label = 0;
-    *file = 0;
-    let mut loc = Location {
-        screen,
-        hwnd: HWND::default(),
-    };
-    let _ = EnumWindows(Some(visible), LPARAM(ptr::addr_of_mut!(loc) as isize));
-    let (mut id, mut n) = (0, 1024);
-    if loc.hwnd.is_invalid() || GetWindowThreadProcessId(loc.hwnd, Some(&mut id)) == 0 {
-        return;
-    }
-    let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) else {
-        return;
-    };
-    let status = QueryFullProcessImageNameW(process, Default::default(), PWSTR(file), &mut n);
-    let _ = CloseHandle(process);
-    if status.is_err() || n >= 1024 {
-        *file = 0;
-        return;
-    }
-    let path = slice::from_raw_parts(file, n as usize);
-    let Some(start) = path.iter().rposition(|&c| c == b'\\' as u16) else {
-        return;
-    };
-    let name = &path[start + 1..];
-    let end = name
-        .iter()
-        .rposition(|&c| c == b'.' as u16)
-        .unwrap_or(name.len());
-    let text = String::from_utf16_lossy(&name[..end]);
-    if text.len() < 512 {
-        crate::encode::write(label, 512, &text);
+// Icon and version lookups use a transient path, never the window title.
+pub fn app_label(screen: i32) -> Option<(String, [u16; 1024])> {
+    let mut file = [0u16; 1024];
+    // SAFETY: both callbacks and the process query are synchronous. The
+    // caller receives an owned path, with space for its terminating NUL.
+    unsafe {
+        let mut loc = Location {
+            screen,
+            hwnd: HWND::default(),
+        };
+        let _ = EnumWindows(Some(visible), LPARAM(ptr::addr_of_mut!(loc) as isize));
+        let (mut id, mut n) = (0, 1024);
+        if loc.hwnd.is_invalid() || GetWindowThreadProcessId(loc.hwnd, Some(&mut id)) == 0 {
+            return None;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) else {
+            return None;
+        };
+        let status = QueryFullProcessImageNameW(
+            process,
+            Default::default(),
+            PWSTR(file.as_mut_ptr()),
+            &mut n,
+        );
+        let _ = CloseHandle(process);
+        if status.is_err() || n >= 1024 {
+            return None;
+        }
+        let path = &file[..n as usize];
+        let start = path.iter().rposition(|&c| c == b'\\' as u16)?;
+        let name = &path[start + 1..];
+        let end = name
+            .iter()
+            .rposition(|&c| c == b'.' as u16)
+            .unwrap_or(name.len());
+        let text = String::from_utf16_lossy(&name[..end]);
+        (!text.is_empty() && text.len() < 512).then_some((text, file))
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn app_icon(file: *const u16, out: *mut u8) -> i32 {
-    if file.is_null() || out.is_null() {
-        return 0;
-    }
-    let file_path = PCWSTR(file);
-    let path = file_path.as_wide();
-    if path.len() < 3 || path[0] == b'\\' as u16 {
-        return 0;
-    }
-    let root = [path[0], path[1], path[2], 0];
-    if GetDriveTypeW(PCWSTR(root.as_ptr())) != DRIVE_FIXED {
-        return 0;
-    }
-    let mut info = SHFILEINFOW::default();
-    if SHGetFileInfoW(
-        PCWSTR(file),
-        Default::default(),
-        Some(&mut info),
-        size_of::<SHFILEINFOW>() as u32,
-        SHGFI_ICON | SHGFI_LARGEICON,
-    ) == 0
-    {
-        return 0;
-    }
-    let dc = CreateCompatibleDC(None);
-    let mut bi = BITMAPINFO::default();
-    bi.bmiHeader = BITMAPINFOHEADER {
-        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: 32,
-        biHeight: -32,
-        biPlanes: 1,
-        biBitCount: 32,
-        ..Default::default()
+pub fn app_icon(file: &[u16], out: &mut [u8; 4096]) -> bool {
+    let Some(path) = title::local_path(file) else {
+        return false;
     };
-    let mut bits = ptr::null_mut();
-    let mut ok = false;
-    if let Ok(bitmap) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
-        if !bits.is_null() && !dc.is_invalid() {
-            let prev = SelectObject(dc, bitmap.into());
-            ptr::write_bytes(bits.cast::<u8>(), 255, 4096);
-            ok = DrawIconEx(dc, 0, 0, info.hIcon, 32, 32, 0, None, DI_NORMAL).is_ok();
-            let _ = GdiFlush();
-            ptr::copy_nonoverlapping(bits.cast::<u8>(), out, 4096);
-            SelectObject(dc, prev);
+    // SAFETY: the DIB is 32 x 32 x 4 bytes and out has that exact extent.
+    unsafe {
+        let mut info = SHFILEINFOW::default();
+        if SHGetFileInfoW(
+            PCWSTR(path.as_ptr()),
+            Default::default(),
+            Some(&mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        ) == 0
+        {
+            return false;
         }
-        let _ = DeleteObject(bitmap.into());
+        let dc = CreateCompatibleDC(None);
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: 32,
+            biHeight: -32,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        };
+        let mut bits = ptr::null_mut();
+        let mut ok = false;
+        if let Ok(bitmap) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            if !bits.is_null() && !dc.is_invalid() {
+                let prev = SelectObject(dc, bitmap.into());
+                ptr::write_bytes(bits.cast::<u8>(), 255, 4096);
+                ok = DrawIconEx(dc, 0, 0, info.hIcon, 32, 32, 0, None, DI_NORMAL).is_ok();
+                let _ = GdiFlush();
+                ptr::copy_nonoverlapping(bits.cast::<u8>(), out.as_mut_ptr(), 4096);
+                SelectObject(dc, prev);
+            }
+            let _ = DeleteObject(bitmap.into());
+        }
+        let _ = DeleteDC(dc);
+        let _ = DestroyIcon(info.hIcon);
+        ok
     }
-    let _ = DeleteDC(dc);
-    let _ = DestroyIcon(info.hIcon);
-    ok.into()
 }
 
 // Optional whole-machine discharge rate, never a process power estimate.
-#[no_mangle]
-pub unsafe extern "C" fn battery_watts() -> f64 {
+pub unsafe fn battery_watts() -> f64 {
     let mut state = SYSTEM_BATTERY_STATE::default();
     if CallNtPowerInformation(
         SystemBatteryState,

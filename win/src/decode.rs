@@ -18,7 +18,7 @@ use windows::{
 type Handle = *mut c_void;
 type Result<T> = std::result::Result<T, HRESULT>;
 #[cfg(feature = "playback")]
-type Publish = Option<unsafe extern "C" fn(Handle, Handle, u32) -> i32>;
+type Publish = Option<unsafe fn(Handle, Handle, u32) -> i32>;
 
 // These strings are also emitted by the archive acceptance diagnostics.
 macro_rules! check {
@@ -678,8 +678,7 @@ unsafe fn planes(dst: *mut u8, src: *const u8, w: u32, h: u32, pitch: u32, lines
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dec_open(
+pub unsafe fn dec_open(
     device: Handle,
     w: i32,
     h: i32,
@@ -707,8 +706,7 @@ pub unsafe extern "C" fn dec_open(
         }
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn dec_frame(
+pub unsafe fn dec_frame(
     h: Handle,
     data: *const u8,
     n: i32,
@@ -735,16 +733,14 @@ pub unsafe extern "C" fn dec_frame(
     }
     1
 }
-#[no_mangle]
-pub unsafe extern "C" fn dec_close(h: Handle) {
+pub unsafe fn dec_close(h: Handle) {
     if !h.is_null() {
         drop(Box::from_raw(h.cast::<Decoder>()));
     }
 }
 
 #[cfg(feature = "playback")]
-#[no_mangle]
-pub unsafe extern "C" fn dec_surface(
+pub unsafe fn dec_surface(
     h: Handle,
     data: *const u8,
     n: i32,
@@ -766,8 +762,7 @@ pub unsafe extern "C" fn dec_surface(
     r
 }
 #[cfg(feature = "playback")]
-#[no_mangle]
-pub unsafe extern "C" fn dec_cancel(h: Handle) -> i32 {
+pub unsafe fn dec_cancel(h: Handle) -> i32 {
     let Some(d) = h.cast::<Decoder>().as_mut() else {
         return 0;
     };
@@ -781,13 +776,11 @@ pub unsafe extern "C" fn dec_cancel(h: Handle) -> i32 {
     1
 }
 #[cfg(feature = "playback")]
-#[no_mangle]
-pub unsafe extern "C" fn dec_inputs(h: Handle) -> u64 {
+pub unsafe fn dec_inputs(h: Handle) -> u64 {
     h.cast::<Decoder>().as_ref().map_or(0, |d| d.play.inputs)
 }
 #[cfg(feature = "playback")]
-#[no_mangle]
-pub unsafe extern "C" fn dec_issue(h: Handle, out: *mut u8, cap: i32) {
+pub unsafe fn dec_issue(h: Handle, out: *mut u8, cap: i32) {
     if let Some(d) = h.cast::<Decoder>().as_ref() {
         write(
             out,
@@ -800,8 +793,7 @@ pub unsafe extern "C" fn dec_issue(h: Handle, out: *mut u8, cap: i32) {
     }
 }
 #[cfg(feature = "playback")]
-#[no_mangle]
-pub unsafe extern "C" fn dec_step(
+pub unsafe fn dec_step(
     h: Handle,
     data: *const u8,
     n: i32,

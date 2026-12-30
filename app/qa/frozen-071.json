@@ -1,0 +1,15 @@
+{
+  "ref": "cf79d38009f55b08c39cb47e7be778bc4ba3162b",
+  "run": 52649845394,
+  "visual_archive": "70a4245ecb1b508f66b1f40ec674cf925ca1b0560e58e0c72c6fd8566dac92e4",
+  "sha256": {
+    "model/det.bin": "1bfa79b8986150a034d1fdadbd673888f160f30ad6870a3ddaf6fe22c2cc3324",
+    "model/rec.bin": "f2a90bb25e76c75673c79de5caff5d91c6dc252ab43309e1d4e16f16d6084ce4",
+    "model/dict.txt": "c5cbe34ef40c29c4df07ed012bf96569cb69a2d2a01a07027e9f13cb832bd9cd",
+    "native/LifeOS.ico": "c6e7f8c004bd18b775e2a5ed01e3812accc992e02ef30f9a63cb84f7a4cd7191",
+    "qa/samples/desk.gray": "4decefd9b5ca02b6c571ba7636f7b0b9c62305aaee5b16e13743620fcc3b3a2b",
+    "qa/samples/left.avc": "8ef076ca284db61d9670bcfad989124c2d457476d5cc5236598c602802e4755a",
+    "qa/samples/right.avc": "21bf7b990b4d49c498954b02c3a1c6cb81abcafbe99e443a90482b248c90f820",
+    "qa/compare-parity.py": "43b98f2865e3f0c76eea4a642d12df994774e901703ad38be7009aeac0746679"
+  }
+}

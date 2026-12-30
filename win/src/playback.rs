@@ -145,8 +145,7 @@ fn invalidate(replace: bool, mut device: Option<ID3D11Device>, software: bool) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn pb_ui_attach(raw: Handle) -> bool {
+pub unsafe fn pb_ui_attach(raw: Handle) -> bool {
     let Some(d) = ID3D11Device::from_raw_borrowed(&raw) else {
         return false;
     };
@@ -172,22 +171,18 @@ pub unsafe extern "C" fn pb_ui_attach(raw: Handle) -> bool {
     invalidate(true, Some(d.clone()), software);
     true
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_ui_detach() {
+pub unsafe fn pb_ui_detach() {
     invalidate(true, None, false);
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_ui_clear() {
+pub unsafe fn pb_ui_clear() {
     invalidate(false, None, false);
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_ui_expect(lane: i32, id: i64) {
+pub unsafe fn pb_ui_expect(lane: i32, id: i64) {
     if let Some(latest) = LATEST.get(lane as usize) {
         latest.store(id, SeqCst);
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_ui_prune(keys: *const ThumbKey, n: usize) {
+pub unsafe fn pb_ui_prune(keys: *const ThumbKey, n: usize) {
     let mut retired: Cache = Default::default();
     let mut ui = lock();
     ui.filtered = true;
@@ -213,8 +208,7 @@ pub fn picture(lane: i32, at: i64, thumb: bool) -> Option<Picture> {
     lock().lookup(ThumbKey { lane, at }, thumb).cloned()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn pb_ui_get(lane: i32, at: i64, thumb: bool) -> Handle {
+pub unsafe fn pb_ui_get(lane: i32, at: i64, thumb: bool) -> Handle {
     picture(lane, at, thumb).map_or(ptr::null_mut(), |p| Arc::into_raw(p).cast_mut().cast())
 }
 
@@ -491,7 +485,7 @@ fn budget(full: [u64; 2], cost: u64, headroom: Option<u64>) -> u64 {
     cost.max(limit)
 }
 
-unsafe extern "C" fn convert(sink: Handle, input: Handle, index: u32) -> i32 {
+unsafe fn convert(sink: Handle, input: Handle, index: u32) -> i32 {
     let w = &mut *sink.cast::<Worker>();
     let Some(tex) = ID3D11Texture2D::from_raw_borrowed(&input) else {
         return 0;
@@ -587,7 +581,7 @@ unsafe fn inspect_texture(task: &Inspection, tex: &ID3D11Texture2D, index: u32) 
     gfx.context.Unmap(&staging, 0);
     Ok(valid)
 }
-unsafe extern "C" fn inspect(sink: Handle, input: Handle, index: u32) -> i32 {
+unsafe fn inspect(sink: Handle, input: Handle, index: u32) -> i32 {
     let task = &mut *sink.cast::<Inspection>();
     let Some(tex) = ID3D11Texture2D::from_raw_borrowed(&input) else {
         return 0;
@@ -595,8 +589,7 @@ unsafe extern "C" fn inspect(sink: Handle, input: Handle, index: u32) -> i32 {
     task.direct = inspect_texture(task, tex, index).unwrap_or(false);
     task.direct as _
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_inspect(
+pub unsafe fn pb_inspect(
     decoder: Handle,
     data: *const u8,
     n: i32,
@@ -634,8 +627,7 @@ pub unsafe extern "C" fn pb_inspect(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn pb_open(out: *mut Handle) -> Handle {
+pub unsafe fn pb_open(out: *mut Handle) -> Handle {
     if out.is_null() {
         return ptr::null_mut();
     }
@@ -680,32 +672,26 @@ pub unsafe extern "C" fn pb_open(out: *mut Handle) -> Handle {
     }))
     .cast()
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_close(h: Handle) {
+pub unsafe fn pb_close(h: Handle) {
     if !h.is_null() {
         drop(Box::from_raw(h.cast::<Worker>()));
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_bound(h: Handle) -> i32 {
+pub unsafe fn pb_bound(h: Handle) -> i32 {
     h.cast::<Worker>()
         .as_ref()
         .is_some_and(|w| w.bound(&lock())) as i32
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_valid(h: Handle) -> i32 {
+pub unsafe fn pb_valid(h: Handle) -> i32 {
     h.cast::<Worker>().as_ref().is_some_and(Worker::valid) as i32
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_epoch(h: Handle) -> u64 {
+pub unsafe fn pb_epoch(h: Handle) -> u64 {
     h.cast::<Worker>().as_ref().map_or(0, |w| w.epoch)
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_dual(h: Handle) -> i32 {
+pub unsafe fn pb_dual(h: Handle) -> i32 {
     h.cast::<Worker>().as_ref().is_some_and(|w| w.dual) as i32
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_archive_changed(h: Handle) {
+pub unsafe fn pb_archive_changed(h: Handle) {
     let w = &*h.cast::<Worker>();
     let _retired;
     let mut ui = lock();
@@ -716,22 +702,14 @@ pub unsafe extern "C" fn pb_archive_changed(h: Handle) {
     _retired = std::mem::take(&mut ui.cache);
     ui.stats.bytes = 0;
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_opened(h: Handle, elapsed: f64) {
+pub unsafe fn pb_opened(h: Handle, elapsed: f64) {
     let w = &*h.cast::<Worker>();
     let mut ui = lock();
     if w.bound(&ui) && ui.stats.first_decoder_ms == 0.0 {
         ui.stats.first_decoder_ms = elapsed;
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_account(
-    h: Handle,
-    inputs: u64,
-    baseline: u64,
-    resumed: i32,
-    retried: i32,
-) {
+pub unsafe fn pb_account(h: Handle, inputs: u64, baseline: u64, resumed: i32, retried: i32) {
     let w = &*h.cast::<Worker>();
     let mut ui = lock();
     if !w.bound(&ui) {
@@ -743,8 +721,7 @@ pub unsafe extern "C" fn pb_account(
     ui.from_key += baseline;
     ui.stats.avoided = ui.from_key.saturating_sub(ui.stats.submitted);
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_cancel(h: Handle) {
+pub unsafe fn pb_cancel(h: Handle) {
     let w = &mut *h.cast::<Worker>();
     w.gfx.output = None;
     let mut ui = lock();
@@ -754,8 +731,7 @@ pub unsafe extern "C" fn pb_cancel(h: Handle) {
 }
 
 // 2 cache hit, 1 submit packets, 0 invalid or allocation failure, -1 superseded.
-#[no_mangle]
-pub unsafe extern "C" fn pb_begin(
+pub unsafe fn pb_begin(
     h: Handle,
     lane: i32,
     at: i64,
@@ -829,8 +805,7 @@ pub unsafe extern "C" fn pb_begin(
         -1
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_target(
+pub unsafe fn pb_target(
     h: Handle,
     decoder: Handle,
     data: *const u8,
@@ -850,8 +825,7 @@ pub unsafe extern "C" fn pb_target(
         1
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_step(
+pub unsafe fn pb_step(
     h: Handle,
     decoder: Handle,
     data: *const u8,
@@ -885,8 +859,7 @@ pub unsafe extern "C" fn pb_step(
         status
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_commit(h: Handle, bgra: *const u8, ms: f64) -> i32 {
+pub unsafe fn pb_commit(h: Handle, bgra: *const u8, ms: f64) -> i32 {
     let w = &mut *h.cast::<Worker>();
     let Some(texture) = w.gfx.output.as_deref() else {
         return 0;
@@ -941,13 +914,11 @@ pub unsafe extern "C" fn pb_commit(h: Handle, bgra: *const u8, ms: f64) -> i32 {
     ui.stats.decode_ms = ms;
     1
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_stats(out: *mut Stats) {
+pub unsafe fn pb_stats(out: *mut Stats) {
     *out = lock().stats;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn pb_test_attach(d: Handle) -> i32 {
+pub unsafe fn pb_test_attach(d: Handle) -> i32 {
     if d.is_null() {
         pb_ui_detach();
         1
@@ -955,39 +926,32 @@ pub unsafe extern "C" fn pb_test_attach(d: Handle) -> i32 {
         pb_ui_attach(d) as i32
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_test_expect(lane: i32, id: i64) {
+pub unsafe fn pb_test_expect(lane: i32, id: i64) {
     pb_ui_expect(lane, id);
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_test_pin(lane: i32, at: i64, thumb: i32) -> Handle {
+pub unsafe fn pb_test_pin(lane: i32, at: i64, thumb: i32) -> Handle {
     pb_ui_get(lane, at, thumb != 0)
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_test_texture(pin: Handle) -> Handle {
+pub unsafe fn pb_test_texture(pin: Handle) -> Handle {
     pin.cast::<ID3D11Texture2D>()
         .as_ref()
         .map_or(ptr::null_mut(), |tex| tex.clone().into_raw())
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_test_unpin(pin: Handle) {
+pub unsafe fn pb_test_unpin(pin: Handle) {
     if !pin.is_null() {
         drop(Arc::from_raw(pin.cast::<ID3D11Texture2D>()));
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_test_texture_stats(out: *mut u64) {
+pub unsafe fn pb_test_texture_stats(out: *mut u64) {
     let ui = lock();
     let t = &ui.textures;
     out.cast::<[u64; 3]>()
         .write([t.created, t.reused, t.peak_bytes]);
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_test_clear() {
+pub unsafe fn pb_test_clear() {
     pb_ui_clear();
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_test_prune() {
+pub unsafe fn pb_test_prune() {
     pb_ui_prune(ptr::null(), 0);
 }
 
@@ -1059,8 +1023,7 @@ unsafe fn encode_icon(bgra: *const u8, text: *mut u8, mut cap: u32) -> Result<u3
     }
     Ok(cap)
 }
-#[no_mangle]
-pub unsafe extern "C" fn pb_encode_icon(bgra: *const u8, text: *mut u8, capacity: u32) -> u32 {
+pub unsafe fn pb_encode_icon(bgra: *const u8, text: *mut u8, capacity: u32) -> u32 {
     let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
     if hr.is_err() && hr != RPC_E_CHANGED_MODE {
         return 0;

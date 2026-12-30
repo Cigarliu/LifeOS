@@ -286,7 +286,7 @@ impl Bindings {
 }
 
 #[cfg(any(test, feature = "qa"))]
-mod qa {
+pub mod qa {
     use super::*;
     use windows::Win32::{
         System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
@@ -394,8 +394,7 @@ mod qa {
         }
         0
     }
-    #[no_mangle]
-    pub unsafe extern "C" fn test_shortcuts() -> i32 {
+    pub unsafe fn test_shortcuts() -> i32 {
         let status = logic();
         if status != 0 {
             return status;
@@ -453,8 +452,7 @@ mod qa {
         status
     }
     // Only the isolated UI test window's queue, never system input.
-    #[no_mangle]
-    pub unsafe extern "C" fn post_hotkey_burst() -> i32 {
+    pub unsafe fn post_hotkey_burst() -> i32 {
         let Ok(w) = FindWindowW(w!("LifeOS.Rewind.4"), None) else {
             return 0;
         };

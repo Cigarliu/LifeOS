@@ -2,3 +2,6 @@ model/*.bin binary
 model/dict.txt -text
 qa/samples/*.gray binary
 qa/*.cmd text eol=crlf
+qa/compare-parity.py text eol=lf
+qa/samples/*.avc binary
+native/*.ico binary

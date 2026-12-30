@@ -31,10 +31,7 @@ fn normalized(names: Vec<String>) -> Res<Vec<String>> {
     Ok(out)
 }
 #[cfg(windows)]
-extern "C" {
-    fn protected_processes(list: *const u16) -> i32;
-    fn edit_protection(list: *mut u16, len: usize) -> i32;
-}
+use lifeos_win::protection::{edit_protection, protected_processes};
 pub fn rules() -> Res<Vec<String>> {
     POLICY
         .read()

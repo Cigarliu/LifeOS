@@ -17,9 +17,7 @@ use windows::{
     },
 };
 
-// Field order is the app's capture_metrics ABI.
 #[derive(Default)]
-#[repr(C)]
 pub(super) struct Metrics {
     pub frames: u64,
     pub copies: u64,
@@ -35,7 +33,6 @@ pub(super) struct Metrics {
     masked: u64,
     system: u64,
 }
-const _: () = assert!(size_of::<Metrics>() == 13 * size_of::<u64>());
 
 fn frequency() -> WinResult<f64> {
     let mut hz = 0;
@@ -44,6 +41,25 @@ fn frequency() -> WinResult<f64> {
 }
 
 impl Metrics {
+    // Preserve the report schema without depending on field layout.
+    pub fn values(&self) -> [u64; 13] {
+        [
+            self.frames,
+            self.copies,
+            self.rects,
+            self.moves,
+            self.coalesced,
+            self.pointer,
+            self.missing,
+            self.timeouts,
+            self.accumulated,
+            self.age,
+            self.interval,
+            self.masked,
+            self.system,
+        ]
+    }
+
     pub fn timestamp(&mut self, seconds: f64) -> WinResult<()> {
         let mut now = 0;
         unsafe { QueryPerformanceCounter(&mut now)? };
@@ -444,7 +460,7 @@ impl<A: Output> DdaSession<A> {
 }
 
 #[cfg(any(test, feature = "qa"))]
-mod qa {
+pub mod qa {
     use super::*;
     use std::{
         cell::{Cell, RefCell},
@@ -486,8 +502,7 @@ mod qa {
         }
     }
 
-    #[no_mangle]
-    pub unsafe extern "C" fn test_dda_policy() -> i32 {
+    pub unsafe fn test_dda_policy() -> i32 {
         const _: () = {
             assert!(frame_action(false, false) == 2);
             assert!(frame_action(true, false) == 0);
@@ -852,8 +867,7 @@ mod qa {
         Ok(0)
     }
 
-    #[no_mangle]
-    pub unsafe extern "C" fn test_dda_textures(device: Raw, src: Raw, dst: Raw) -> i32 {
+    pub unsafe fn test_dda_textures(device: Raw, src: Raw, dst: Raw) -> i32 {
         match (
             ID3D11Device::from_raw_borrowed(&device),
             ID3D11Texture2D::from_raw_borrowed(&src),
@@ -949,13 +963,7 @@ mod qa {
         Ok(0)
     }
 
-    #[no_mangle]
-    pub unsafe extern "C" fn test_dda_pair(
-        device: Raw,
-        src: *const Raw,
-        dst: *const Raw,
-        small: Raw,
-    ) -> i32 {
+    pub unsafe fn test_dda_pair(device: Raw, src: *const Raw, dst: *const Raw, small: Raw) -> i32 {
         let Some(device) = ID3D11Device::from_raw_borrowed(&device) else {
             return 11;
         };

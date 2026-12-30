@@ -2,6 +2,21 @@
 //! filters never supply text, frame positions, process names or permissions.
 use super::evidence::{Cursor, Scope};
 use super::*;
+use lifeos_core::search::{Hit as SearchHit, Page, Query};
+
+// No app-leading index is required in a legacy archive. Bound the total
+// examined frames even when a filter never matches the authorized history.
+const BROWSE_SCAN_LIMIT: usize = 8192;
+
+fn optional_excerpt(blob: &[u8]) -> Option<String> {
+    if blob.is_empty() {
+        return None;
+    }
+    let body = crypt(blob, false).ok()?;
+    let plain = body.split(|b| *b == 0xff).next()?;
+    let text = std::str::from_utf8(plain).ok()?;
+    Some(text.chars().take(256).collect())
+}
 
 impl Archive {
     // A static screen can be on screen at the left edge of a time filter.
@@ -15,24 +30,38 @@ impl Archive {
     fn app_name(&self, app: i64) -> &str {
         self.apps.get(&app).map_or("", |s| s.0.as_str())
     }
+    #[cfg(test)]
+    pub(crate) fn test_corrupt_ocr(&self, lane: i64, t: i64) -> Res<()> {
+        // Invalid DPAPI on Windows and invalid UTF-8 in plaintext test builds.
+        self.db
+            .exec("UPDATE words SET body=x'80' WHERE m=? AND t=?", &[lane, t])
+    }
     pub fn moment(&self, m: i64, t: i64) -> Res<Value> {
         if !(0..=1).contains(&m) || t < 0 {
             return Err("时间或屏幕无效".into());
         }
         let mut out = None;
-        self.db.query("SELECT f.t,f.stop,f.app,w.body FROM frames f INDEXED BY moments
-            LEFT JOIN words w ON w.m=f.m AND w.t=f.t WHERE f.m=? AND f.t<=? ORDER BY f.t DESC LIMIT 1",&[m,t],|r|{
-                let at=r.n(0);
-                if t>=r.n(1) {return Ok(());}
-                let bytes=r.bytes(3);
-                let text=if bytes.is_empty(){String::new()}else{
-                    let body=crypt(bytes,false)?;
-                    let plain=body.split(|b|*b==255).next().unwrap_or_default();
-                    std::str::from_utf8(plain).unwrap_or_default().chars().take(256).collect::<String>()
-                };
-                out=Some(json!({"id":format!("{m}:{at}"),"m":m,"t":at,"stop":r.n(1),"app":self.app_name(r.n(2)),"text":text,"marks":[],"count":1,"oldest":at}));
-                Ok(())
-            })?;
+        const MOMENT: &str = "SELECT f.t,f.stop,f.app,w.body,w.t IS NOT NULL
+            FROM frames f INDEXED BY moments LEFT JOIN words w ON w.m=f.m AND w.t=f.t
+            WHERE f.m=? AND f.t<=? ORDER BY f.t DESC LIMIT 1";
+        self.db.query(MOMENT, &[m, t], |r| {
+            let at = r.n(0);
+            let stop = self.ask_stop(at, r.n(1))?;
+            if t >= stop {
+                return Ok(());
+            }
+            // A damaged annotation cannot erase a foreground observation.
+            // Literal searches still require live, decodable text evidence.
+            let text = optional_excerpt(r.bytes(3));
+            let unavailable = r.n(4) != 0 && text.is_none();
+            out = Some(json!({
+                "id":format!("{m}:{at}"),"m":m,"t":at,"stop":stop,
+                "app":self.app_name(r.n(2)),"product":self.product_title(r.n(2)),
+                "text":text.unwrap_or_default(),"ocr_unavailable":unavailable,
+                "marks":[],"count":1,"oldest":at
+            }));
+            Ok(())
+        })?;
         out.ok_or_else(|| "该来源已删除、过期或不在记录范围".into())
     }
     #[allow(clippy::too_many_arguments)]
@@ -59,44 +88,59 @@ impl Archive {
         let limit = limit.min(60);
         let term = q.trim().to_lowercase();
         let app = app.trim().to_lowercase();
-        let apps = self
-            .apps
-            .iter()
-            .filter(|(_, pair)| pair.0.to_lowercase().contains(&app))
-            .map(|(&id, _)| (id, false))
-            .collect::<HashMap<_, _>>();
         let empty = || json!({"items":[],"next":null});
-        if apps.is_empty() || cancel() {
+        if cancel() {
             return Ok(empty());
         }
         if term.is_empty() {
+            // Resolve names only for encountered, authorized rows. In particular,
+            // don't fast-return if a name is absent from the global catalog.
+            let mut names = HashMap::new();
             let mut keys = vec![];
             let mut more = false;
+            let mut scanned = 0;
             let mut cursor = before.unwrap_or([until; 2]);
-            let lo = [self.lower(0, from)?, self.lower(1, from)?];
+            let mut lo = [until; 2];
+            for m in 0..2 {
+                if lane < 0 || lane == m as i64 {
+                    lo[m] = self.lower(m as i64, from)?;
+                }
+                cursor[m] = cursor[m].min(until);
+            }
+            const BROWSE: &str = "SELECT m,t,app,stop FROM frames INDEXED BY moments
+                WHERE m=0 AND t<?1 AND t>=?3
+                UNION ALL SELECT m,t,app,stop FROM frames INDEXED BY moments
+                WHERE m=1 AND t<?2 AND t>=?4 ORDER BY 2 DESC,1 DESC LIMIT 128";
             loop {
                 let mut n = 0;
-                let up = |m: usize| {
-                    if lane < 0 || lane == m as i64 {
-                        cursor[m].min(until)
-                    } else {
-                        0
-                    }
-                };
-                self.db.query("SELECT m,t,app,stop FROM frames INDEXED BY moments WHERE m=0 AND t<?1 AND t>=?3
-                    UNION ALL SELECT m,t,app,stop FROM frames INDEXED BY moments WHERE m=1 AND t<?2 AND t>=?4
-                    ORDER BY 2 DESC,1 DESC LIMIT 128",&[up(0),up(1),lo[0],lo[1]],|r|{
-                    if more||cancel(){return Ok(());}
-                    n+=1;
-                    let m=r.n(0);
-                    if apps.contains_key(&r.n(2))&&r.n(3)>from{if keys.len()==limit{more=true;return Ok(());}keys.push((m,r.n(1)));}
-                    cursor[m as usize]=r.n(1);
-                    Ok(())
-                })?;
+                self.db
+                    .query(BROWSE, &[cursor[0], cursor[1], lo[0], lo[1]], |r| {
+                        if more || cancel() {
+                            return Ok(());
+                        }
+                        let (m, t, id) = (r.n(0), r.n(1), r.n(2));
+                        let stop = r.n(3).min(until);
+                        if stop > from.max(t)
+                            && *names
+                                .entry(id)
+                                .or_insert_with(|| self.matches_app(id, &app))
+                            && self.ask_stop(t, stop)? > from.max(t)
+                        {
+                            if keys.len() == limit {
+                                more = true;
+                                return Ok(());
+                            }
+                            keys.push((m, t));
+                        }
+                        cursor[m as usize] = t;
+                        n += 1;
+                        Ok(())
+                    })?;
                 if cancel() {
                     return Ok(empty());
                 }
-                if more || n < 128 {
+                scanned += n;
+                if more || n < 128 || scanned >= BROWSE_SCAN_LIMIT {
                     break;
                 }
             }
@@ -105,15 +149,38 @@ impl Archive {
                 if cancel() {
                     return Ok(empty());
                 }
-                if let Ok(item) = self.moment(m, t) {
-                    if item["t"] == t {
-                        items.push(item);
+                let item = self.moment(m, t)?;
+                if item["t"] == t {
+                    items.push(item);
+                }
+            }
+            // Exclusive, per-screen upper bounds preserve ties on dual displays.
+            // A held frame's physical start can precede the grant. Never export
+            // that timestamp or offer a continuation for a finished screen.
+            let mut resume = Vec::new();
+            if more || scanned >= BROWSE_SCAN_LIMIT {
+                for m in 0..2 {
+                    if cursor[m] > from
+                        && cursor[m] > lo[m]
+                        && self.db.one(
+                            "SELECT stop>?4 FROM frames INDEXED BY moments
+                             WHERE m=?1 AND t>=?2 AND t<?3 ORDER BY t DESC LIMIT 1",
+                            &[m as i64, lo[m], cursor[m], from],
+                        )? != 0
+                    {
+                        resume.push(json!({"screen":m+1,"from":from,"until":cursor[m]}));
                     }
                 }
             }
-            let next = more.then_some(cursor);
-            return Ok(json!({"items":items,"next":next}));
+            let next = (!resume.is_empty()).then_some(cursor);
+            return Ok(json!({"items":items,"next":next,"resume":resume}));
         }
+        let apps = self
+            .apps
+            .iter()
+            .filter(|(id, _)| self.matches_app(**id, &app))
+            .map(|(&id, _)| (id, false))
+            .collect::<HashMap<_, _>>();
         let scope = Scope {
             lane,
             from,
@@ -128,7 +195,7 @@ impl Archive {
             .into_iter()
             .map(|r| {
                 let (m, t) = (r.key.lane, r.key.at);
-                json!({"id":format!("{m}:{t}"),"m":m,"t":t,"stop":r.stop,"app":self.app_name(r.app),
+                json!({"id":format!("{m}:{t}"),"m":m,"t":t,"stop":r.stop,"app":self.app_name(r.app),"product":self.product_title(r.app),
                 "text":r.hit.0,"marks":r.hit.1,"count":r.count,"oldest":r.oldest})
             })
             .collect::<Vec<_>>();
@@ -173,7 +240,48 @@ impl Archive {
         before: Option<[i64; 2]>,
         cancel: impl Fn() -> bool,
     ) -> Res<Value> {
-        let empty = || json!({"rows":[],"next":null});
+        let page = self.search_page(
+            &Query {
+                text: q.into(),
+                filter: filter.into(),
+                app: selected.into(),
+                aliases: aliases
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect(),
+                from,
+                until,
+                before,
+                id: 0,
+            },
+            cancel,
+        )?;
+        // Compatibility for the coverage kit and historical fixtures only.
+        let rows = page
+            .rows
+            .into_iter()
+            .map(|r| {
+                json!([
+                    r.lane,
+                    r.at,
+                    r.text,
+                    r.thumbnail,
+                    r.boxes,
+                    r.line,
+                    r.count,
+                    r.oldest,
+                    r.app
+                ])
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"rows":rows,"next":page.next}))
+    }
+    pub fn search_page(&self, query: &Query, cancel: impl Fn() -> bool) -> Res<Page> {
+        let (q, filter, selected) = (&query.text, query.filter.as_str(), &query.app);
+        let (from, until, before) = (query.from, query.until, query.before);
+        let empty = Page::default;
         if until <= from || cancel() {
             return Ok(empty());
         }
@@ -192,11 +300,8 @@ impl Archive {
                 if !selected.is_empty() && selected != lower {
                     return None;
                 }
-                let named = lower.contains(&q)
-                    || aliases.as_array().is_some_and(|list| {
-                        list.iter()
-                            .any(|a| a.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name)))
-                    });
+                let named = self.matches_app(id, &q)
+                    || query.aliases.iter().any(|a| a.eq_ignore_ascii_case(name));
                 Some((id, named && !text_only))
             })
             .collect::<HashMap<_, _>>();
@@ -216,19 +321,22 @@ impl Archive {
             let (hits, more) = self.evidence(scope, &q, &candidates, 60, &cancel)?;
             for r in hits {
                 let m = r.key.lane;
-                rows.push(json!([
-                    m,
-                    r.key.at,
-                    r.hit.0,
-                    m,
-                    r.hit.1,
-                    r.line,
-                    r.count,
-                    r.oldest,
-                    self.app_name(r.app)
-                ]));
+                rows.push(SearchHit {
+                    lane: m,
+                    at: r.key.at,
+                    text: r.hit.0,
+                    thumbnail: m,
+                    boxes: r.hit.1,
+                    line: r.line,
+                    count: r.count,
+                    oldest: r.oldest,
+                    app: self.app_name(r.app).into(),
+                });
             }
-            return Ok(json!({"rows":rows,"next":more.map(|v|v.0)}));
+            return Ok(Page {
+                rows,
+                next: more.map(|v| v.0),
+            });
         }
         // For date, application and bookmark expansions the continuation is a
         // lexicographic (timestamp, screen) cursor, including dual bookmarks.
@@ -319,17 +427,17 @@ impl Archive {
                     if !star {
                         last[m as usize] = t;
                     }
-                    rows.push(json!([
-                        m,
-                        t,
+                    rows.push(SearchHit {
+                        lane: m,
+                        at: t,
                         text,
-                        which,
-                        marks,
+                        thumbnail: which,
+                        boxes: marks,
                         line,
-                        1,
-                        t,
-                        self.app_name(app)
-                    ]));
+                        count: 1,
+                        oldest: t,
+                        app: self.app_name(app).into(),
+                    });
                 }
                 Ok(())
             })?;
@@ -340,6 +448,6 @@ impl Archive {
                 break;
             }
         }
-        Ok(json!({"rows":rows,"next":next}))
+        Ok(Page { rows, next })
     }
 }

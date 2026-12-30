@@ -556,8 +556,7 @@ fn desktop(g: &mut Canvas, phase: i32, step: i32) {
 
 /// # Safety
 /// The destination must hold at least `w * h * 4` writable bytes.
-#[no_mangle]
-pub unsafe extern "C" fn render(bgra: *mut u8, w: i32, h: i32, phase: i32, step: i32) -> i32 {
+pub unsafe fn render(bgra: *mut u8, w: i32, h: i32, phase: i32, step: i32) -> i32 {
     if bgra.is_null()
         || !(1280..=8192).contains(&w)
         || !(720..=8192).contains(&h)

@@ -2,10 +2,9 @@
 //! Free-threaded callbacks only signal the consumer, never handing off frames.
 use crate::duplication::{duplicate_output, DdaSession, Metrics};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::c_void,
     mem::{size_of, size_of_val},
-    ptr::{copy_nonoverlapping, null_mut},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -109,30 +108,25 @@ pub(super) fn metadata_missing(error: &Error) -> bool {
         )
 }
 
-// All exported operations which report failures share one bounded error format.
-unsafe fn call<T>(err: *mut u8, cap: i32, failure: T, run: impl FnOnce() -> Result<T>) -> T {
+// Keep stage and lane context when propagating a native failure.
+type CaptureResult<T> = std::result::Result<T, String>;
+fn call<T>(run: impl FnOnce() -> Result<T>) -> CaptureResult<T> {
     SCREEN.set(0);
     let error = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
-        Ok(Ok(output)) => return output,
+        Ok(Ok(output)) => return Ok(output),
         Ok(Err(error)) => error,
         Err(_) => CaptureError::from("Unexpected native error"),
     };
-    if !err.is_null() && cap > 0 {
-        let prefix = match SCREEN.get() {
-            1 => "Primary / ",
-            2 => "Secondary / ",
-            _ => "",
-        };
-        let detail = match error {
-            CaptureError::Windows(code) => format!("Windows error 0x{:08X}", code.0 as u32),
-            CaptureError::Detail(text) => text,
-        };
-        let text = format!("{prefix}{} / {detail}", STEP.get());
-        let len = text.len().min(cap as usize - 1);
-        copy_nonoverlapping(text.as_ptr(), err, len);
-        *err.add(len) = 0;
-    }
-    failure
+    let prefix = match SCREEN.get() {
+        1 => "Primary / ",
+        2 => "Secondary / ",
+        _ => "",
+    };
+    let detail = match error {
+        CaptureError::Windows(code) => format!("Windows error 0x{:08X}", code.0 as u32),
+        CaptureError::Detail(text) => text,
+    };
+    Err(format!("{prefix}{} / {detail}", STEP.get()))
 }
 
 fn wide_string(name: &[u16]) -> String {
@@ -433,12 +427,18 @@ impl Damage {
         stats.frames += 1;
     }
 
-    fn consume(&mut self, tiles: &mut [u8], counts: &mut [i32; 5]) {
+    // Only the benchmark consumes individual tiles. Production needs just
+    // their count, so no second mask is allocated or copied on a sample.
+    fn consume(&mut self, tiles: Option<&mut [u8]>, counts: &mut [i32; 5]) {
         let marked = if self.whole {
-            tiles.fill(1);
-            tiles.len()
+            if let Some(out) = tiles {
+                out.fill(1)
+            }
+            self.mask.len()
         } else {
-            tiles.copy_from_slice(&self.mask);
+            if let Some(out) = tiles {
+                out.copy_from_slice(&self.mask)
+            }
             self.mask.iter().filter(|&&bit| bit == 1).count()
         };
         *counts = [
@@ -658,26 +658,27 @@ impl Stream {
         &mut self,
         ctx: &ID3D11DeviceContext,
         target: Raw,
-        tiles: *mut u8,
-        len: i32,
-        counts: *mut i32,
+        tiles: Option<&mut [u8]>,
+        counts: &mut [i32; 5],
         stats: &mut Metrics,
     ) -> Result<i32> {
         step("Snapshot arguments");
         const BAD: &str = "Missing texture or short tile array";
         let target = ID3D11Texture2D::from_raw_borrowed(&target).ok_or(BAD)?;
         require(
-            !tiles.is_null() && !counts.is_null() && len >= self.damage.mask.len() as i32,
+            tiles
+                .as_ref()
+                .is_none_or(|out| out.len() == self.damage.mask.len()),
             BAD,
         )?;
         let Some(latest) = &self.latest else {
             return Ok(0);
         };
-        let tiles = std::slice::from_raw_parts_mut(tiles, self.damage.mask.len());
-        let counts = &mut *counts.cast::<[i32; 5]>();
         stats.age = 0;
         if self.paced && self.damage.frames == 0 {
-            tiles.fill(0);
+            if let Some(out) = tiles {
+                out.fill(0)
+            }
             counts.fill(0);
             return Ok(1);
         }
@@ -736,15 +737,14 @@ impl Desktop {
     unsafe fn open(
         raw: Raw,
         second: Raw,
-        single: i32,
+        single: bool,
         path: i32,
-        dims: *mut i32,
+        dims: &mut [[i32; 2]; 2],
         permitted: bool,
-        states: *mut i32,
+        states: Option<&mut [i32; 2]>,
     ) -> Result<Self> {
         step("Desktop initialization");
         const INVALID: &str = "Invalid device, output or wake event";
-        require(!dims.is_null() && matches!(single, 0 | 1), INVALID)?;
         let device = ID3D11Device::from_raw_borrowed(&raw)
             .ok_or(INVALID)?
             .clone();
@@ -762,7 +762,7 @@ impl Desktop {
             queue: None,
         };
         active_desktop()?;
-        let topology = Topology::scan(if single == 1 { 1 } else { 2 })?;
+        let topology = Topology::scan(if single { 1 } else { 2 })?;
         let mut metrics = [Metrics::default(), Metrics::default()];
         let mut streams = Vec::new();
         let mut duplicate = Vec::new();
@@ -781,7 +781,7 @@ impl Desktop {
                     owner,
                     monitor.width(),
                     monitor.height(),
-                    &mut *dims.add(2 * i).cast::<[i32; 2]>(),
+                    &mut dims[i],
                     &mut metrics[i],
                 )?);
             }
@@ -810,15 +810,10 @@ impl Desktop {
             for (i, monitor) in topology.monitors().iter().enumerate() {
                 SCREEN.set(i + 1);
                 let stream = Stream::open(monitor, projected, &wake, path == 2, &mut metrics[i])?;
-                dims.add(2 * i).write(stream.damage.size.Width);
-                dims.add(2 * i + 1).write(stream.damage.size.Height);
+                dims[i] = [stream.damage.size.Width, stream.damage.size.Height];
                 streams.push(stream);
             }
-            let states = if states.is_null() {
-                None
-            } else {
-                Some(std::slice::from_raw_parts_mut(states, topology.count))
-            };
+            let states = states.map(|v| &mut v[..topology.count]);
             start_sessions(&streams, permitted, states, |_, stream| {
                 Ok(stream.session()?.StartCapture()?)
             })?;
@@ -885,182 +880,116 @@ impl Desktop {
     }
 }
 
-/// # Safety
-/// Use the owning COM thread. Device pointers must refer to live D3D11 devices.
-/// Provide two writable dimensions and one optional initialized state per screen.
-/// The optional error buffer must hold `cap` bytes. Close the handle on this thread.
-#[no_mangle]
-pub unsafe extern "C" fn capture_open(
-    dev: Raw,
-    second: Raw,
-    single: i32,
-    path: i32,
-    dims: *mut i32,
-    granted: i32,
-    states: *mut i32,
-    err: *mut u8,
-    cap: i32,
-) -> Raw {
-    call(err, cap, null_mut(), || {
-        let desktop = Desktop::open(dev, second, single, path, dims, granted == 1, states)?;
-        Ok(Box::into_raw(Box::new(desktop)).cast())
-    })
+/// Thread-local capture session, including WinRT subscriptions and the DDA
+/// frame lease. Closing the session drops all resources in owner order.
+pub struct Capture(RefCell<Box<Desktop>>);
+
+pub enum DdaFrame {
+    Waiting,
+    Reused,
+    Copied { damage: u32 },
+}
+pub struct WgcFrame {
+    pub counts: [i32; 5],
+    pub tiles: usize,
 }
 
-/// # Safety
-/// The device, output buffers and capture thread must satisfy [`capture_open`].
-#[no_mangle]
-pub unsafe extern "C" fn desk_open_with_access(
-    dev: Raw,
-    single: i32,
-    dims: *mut i32,
-    granted: i32,
-    states: *mut i32,
-    err: *mut u8,
-    cap: i32,
-) -> Raw {
-    capture_open(dev, null_mut(), single, 1, dims, granted, states, err, cap)
-}
-
-// The lab never requests borderless capture.
-/// # Safety
-/// The device, output buffers and capture thread must satisfy [`capture_open`].
-#[no_mangle]
-pub unsafe extern "C" fn desk_open(
-    dev: Raw,
-    single: i32,
-    dims: *mut i32,
-    err: *mut u8,
-    cap: i32,
-) -> Raw {
-    desk_open_with_access(dev, single, dims, 0, null_mut(), err, cap)
-}
-
-/// # Safety
-/// Use a live capture handle on its owner thread and space for two u64 values.
-#[no_mangle]
-pub unsafe extern "C" fn capture_waits(h: Raw, out: *mut u64) {
-    if let Some(p) = h.cast::<Desktop>().as_ref() {
-        if !out.is_null() {
-            out.cast::<[u64; 2]>().write([p.signals, p.timers]);
-        }
+impl Capture {
+    /// # Safety
+    /// Use the owning COM thread. Device pointers must refer to live
+    /// ID3D11Device interfaces (or a null secondary device).
+    pub unsafe fn open(
+        dev: Raw,
+        second: Raw,
+        single: bool,
+        path: i32,
+        granted: bool,
+        states: Option<&mut [i32; 2]>,
+    ) -> CaptureResult<(Self, Vec<(i32, i32)>)> {
+        call(|| {
+            let mut dims = [[0; 2]; 2];
+            let desktop = Desktop::open(dev, second, single, path, &mut dims, granted, states)?;
+            let sizes = dims[..desktop.topology.count]
+                .iter()
+                .map(|&[w, h]| (w, h))
+                .collect();
+            Ok((Self(RefCell::new(Box::new(desktop))), sizes))
+        })
     }
-}
-
-/// # Safety
-/// Use a live capture handle on its owner thread and space for thirteen u64 values.
-#[no_mangle]
-pub unsafe extern "C" fn capture_metrics(h: Raw, i: i32, out: *mut u64) {
-    if let Some(p) = h.cast::<Desktop>().as_ref() {
-        if !out.is_null() && (i as usize) < p.topology.count {
-            copy_nonoverlapping(&p.metrics[i as usize], out.cast::<Metrics>(), 1);
-        }
+    pub fn waits(&self) -> [u64; 2] {
+        let d = self.0.borrow();
+        [d.signals, d.timers]
     }
-}
-
-/// # Safety
-/// A non-null handle must remain live and on its owner thread.
-#[no_mangle]
-pub unsafe extern "C" fn duplicate_damage(h: Raw, i: i32) -> u32 {
-    h.cast::<Desktop>()
-        .as_ref()
-        .and_then(|p| p.duplicate.get(i as usize))
-        .map_or(0, DdaSession::damage)
-}
-
-/// # Safety
-/// Exclusively borrow a live capture handle on its owner thread and a D3D11
-/// texture on the selected output's device. Reserve `cap` bytes for errors.
-#[no_mangle]
-pub unsafe extern "C" fn duplicate_take(h: Raw, i: i32, tex: Raw, err: *mut u8, cap: i32) -> i32 {
-    call(err, cap, -1, || {
-        step("Desktop snapshot");
-        let i = i as usize;
-        let p = h
-            .cast::<Desktop>()
-            .as_mut()
-            .ok_or("Missing capture context")?;
-        require(i < p.duplicate.len(), "Invalid DDA lane")?;
-        p.check(true)?;
-        SCREEN.set(i + 1);
-        p.duplicate[i].take(ID3D11Texture2D::from_raw_borrowed(&tex), &mut p.metrics[i])
-    })
-}
-
-/// # Safety
-/// Exclusively borrow the live handle on its owner thread. A non-null error
-/// buffer must hold `cap` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn desk_pump(h: Raw, wait_ms: i32, err: *mut u8, cap: i32) -> i32 {
-    call(err, cap, -1, || {
-        step("Desktop pump");
-        let p = h
-            .cast::<Desktop>()
-            .as_mut()
-            .ok_or("Missing capture context")?;
-        p.pump(wait_ms)?;
-        Ok(1)
-    })
-}
-
-/// # Safety
-/// A non-null handle must remain live and on its owner thread.
-#[no_mangle]
-pub unsafe extern "C" fn desk_ready(h: Raw) -> i32 {
-    let Some(p) = h.cast::<Desktop>().as_ref() else {
-        return 0;
-    };
-    (!p.wake.closed.load(Ordering::Acquire)
-        && !p.streams.is_empty()
-        && p.streams.iter().all(|s| s.latest.is_some())) as i32
-}
-
-/// # Safety
-/// Use a live owner-thread handle and a valid destination texture on that device.
-/// Provide disjoint writable outputs for `len` mask bytes, five i32 counters
-/// and `cap` error bytes.
-#[no_mangle]
-pub unsafe extern "C" fn desk_take(
-    h: Raw,
-    screen: i32,
-    dest: Raw,
-    mask: *mut u8,
-    len: i32,
-    counts: *mut i32,
-    err: *mut u8,
-    cap: i32,
-) -> i32 {
-    call(err, cap, -1, || {
-        step("Desktop snapshot");
-        let p = h
-            .cast::<Desktop>()
-            .as_mut()
-            .ok_or("Missing capture context")?;
-        let i = screen as usize;
-        require(i < p.topology.count, "Invalid monitor index")?;
-        p.check(true)?;
-        SCREEN.set(i + 1);
-        let Some(ctx) = p.context.as_ref() else {
-            return Ok(0);
-        };
-        p.streams[i].snapshot(ctx, dest, mask, len, counts, &mut p.metrics[i])
-    })
-}
-
-/// # Safety
-/// Close a non-null handle once on its owner thread before COM teardown.
-#[no_mangle]
-pub unsafe extern "C" fn desk_close(h: Raw) {
-    if !h.is_null() {
-        drop(Box::from_raw(h.cast::<Desktop>()));
+    pub fn metrics(&self, i: usize) -> [u64; 13] {
+        self.0
+            .borrow()
+            .metrics
+            .get(i)
+            .map_or([0; 13], Metrics::values)
+    }
+    pub fn ready(&self) -> bool {
+        let d = self.0.borrow();
+        !d.wake.closed.load(Ordering::Acquire)
+            && !d.streams.is_empty()
+            && d.streams.iter().all(|s| s.latest.is_some())
+    }
+    pub fn pump(&self, wait_ms: i32) -> CaptureResult<()> {
+        call(|| {
+            step("Desktop pump");
+            self.0.borrow_mut().pump(wait_ms)
+        })
+    }
+    /// # Safety
+    /// The destination must borrow a live texture on the lane's D3D11 device.
+    pub unsafe fn duplicate(&self, i: usize, tex: Raw) -> CaptureResult<DdaFrame> {
+        call(|| {
+            step("Desktop snapshot");
+            let d = &mut **self.0.borrow_mut();
+            require(i < d.duplicate.len(), "Invalid DDA lane")?;
+            d.check(true)?;
+            SCREEN.set(i + 1);
+            match d.duplicate[i]
+                .take(ID3D11Texture2D::from_raw_borrowed(&tex), &mut d.metrics[i])?
+            {
+                0 => Ok(DdaFrame::Reused),
+                1 => Ok(DdaFrame::Copied {
+                    damage: d.duplicate[i].damage(),
+                }),
+                2 => Ok(DdaFrame::Waiting),
+                _ => Err("Invalid DDA status".into()),
+            }
+        })
+    }
+    /// # Safety
+    /// The destination must borrow a live texture on the lane's D3D11 device.
+    pub unsafe fn snapshot(
+        &self,
+        i: usize,
+        dest: Raw,
+        mask: Option<&mut [u8]>,
+    ) -> CaptureResult<WgcFrame> {
+        call(|| {
+            step("Desktop snapshot");
+            let d = &mut **self.0.borrow_mut();
+            require(i < d.streams.len(), "Invalid monitor index")?;
+            d.check(true)?;
+            SCREEN.set(i + 1);
+            let ctx = d.context.as_ref().ok_or("Missing WGC context")?;
+            let mut counts = [0; 5];
+            let ok = d.streams[i].snapshot(ctx, dest, mask, &mut counts, &mut d.metrics[i])?;
+            require(ok == 1, "Missing WGC frame")?;
+            Ok(WgcFrame {
+                counts,
+                tiles: d.streams[i].damage.mask.len(),
+            })
+        })
     }
 }
 
 #[cfg(any(test, feature = "qa"))]
 /// # Safety
 /// Standalone QA entry point. No external resources are required.
-#[no_mangle]
-pub unsafe extern "C" fn check_session_policy() -> i32 {
+pub unsafe fn check_session_policy() -> i32 {
     use windows::Win32::Foundation::E_FAIL;
 
     #[derive(Default)]
@@ -1198,7 +1127,7 @@ mod tests {
                 })
                 .unwrap();
             damage.finish_frame(false, !complete, &mut stats);
-            damage.consume(&mut tiles, &mut counts);
+            damage.consume(Some(&mut tiles), &mut counts);
             assert_eq!(counts[0], 1);
             assert_eq!(complete, matches!(count, 1 | 4096));
             if complete {
@@ -1217,6 +1146,37 @@ mod tests {
                     _ => 0,
                 }
             );
+        }
+    }
+
+    #[test]
+    fn production_counts_match_benchmark_masks_without_allocating_an_output_mask() {
+        let mut damage = Damage::new(SizeInt32 {
+            Width: 65,
+            Height: 32,
+        });
+        let mut metrics = Metrics::default();
+        let mut measure = |tiles: Option<&mut [u8]>, first, uncertain| {
+            let mut counts = [0; 5];
+            let rect = RectInt32 {
+                X: 31,
+                Y: 0,
+                Width: 2,
+                Height: 1,
+            };
+            assert!(damage.mark(rect, &mut metrics));
+            damage.finish_frame(first, uncertain, &mut metrics);
+            damage.consume(tiles, &mut counts);
+            counts
+        };
+        for (first, uncertain) in [(true, false), (false, false), (false, true)] {
+            let mut tiles = [0u8; 3];
+            let expected = measure(Some(&mut tiles), first, uncertain);
+            assert_eq!(
+                expected[4] as usize,
+                tiles.iter().filter(|&&b| b != 0).count()
+            );
+            assert_eq!(measure(None, first, uncertain), expected);
         }
     }
 
@@ -1247,12 +1207,12 @@ mod tests {
             assert!(damage.mark(rect, &mut stats));
             damage.finish_frame(false, false, &mut stats);
         }
-        damage.consume(&mut tiles, &mut counts);
+        damage.consume(Some(&mut tiles), &mut counts);
         assert_eq!(counts, [3, 3, 1, 0, 2]);
         assert_eq!(tiles, [1, 1]);
         assert!(damage.mark(pixel, &mut stats));
         damage.finish_frame(false, false, &mut stats);
-        damage.consume(&mut tiles, &mut counts);
+        damage.consume(Some(&mut tiles), &mut counts);
         assert_eq!(counts, [1, 1, 0, 0, 1]);
         assert_eq!(tiles, [1, 0]);
     }
@@ -1279,7 +1239,7 @@ mod tests {
         };
         assert!(damage.mark(crossing, &mut metrics));
         damage.finish_frame(true, false, &mut metrics);
-        damage.consume(&mut tiles, &mut counts);
+        damage.consume(Some(&mut tiles), &mut counts);
         assert_eq!(counts, [1, 1, 0, 0, 6]);
         assert_eq!(tiles, [1; 6]);
         assert!(damage.mark(crossing, &mut metrics));
@@ -1294,7 +1254,7 @@ mod tests {
             &mut metrics
         ));
         damage.finish_frame(false, false, &mut metrics);
-        damage.consume(&mut tiles, &mut counts);
+        damage.consume(Some(&mut tiles), &mut counts);
         assert_eq!(tiles, [1, 1, 0, 1, 1, 1]);
         assert_eq!(counts, [2, 2, 0, 0, 5]);
         assert!(!damage.mark(
@@ -1305,10 +1265,10 @@ mod tests {
             &mut metrics
         ));
         damage.finish_frame(false, true, &mut metrics);
-        damage.consume(&mut tiles, &mut counts);
+        damage.consume(Some(&mut tiles), &mut counts);
         assert_eq!(counts, [1, 0, 0, 1, 6]);
         assert_eq!((metrics.frames, metrics.rects), (4, 3));
-        damage.consume(&mut tiles, &mut counts);
+        damage.consume(Some(&mut tiles), &mut counts);
         assert_eq!(counts, [0; 5]);
         assert_eq!(tiles, [0; 6]);
     }

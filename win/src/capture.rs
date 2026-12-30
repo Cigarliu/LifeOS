@@ -200,8 +200,7 @@ impl Diff {
 
 /// # Safety
 /// Pass a live D3D11 device and a writable error buffer of `n` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn diff_new(dev: Raw, w: i32, h: i32, err: *mut u8, n: i32) -> Raw {
+pub unsafe fn diff_new(dev: Raw, w: i32, h: i32, err: *mut u8, n: i32) -> Raw {
     call(false, err, n, null_mut(), || {
         Ok(Box::into_raw(Box::new(Diff::new(dev, w, h)?)).cast())
     })
@@ -210,8 +209,7 @@ pub unsafe extern "C" fn diff_new(dev: Raw, w: i32, h: i32, err: *mut u8, n: i32
 /// # Safety
 /// Pass an exclusive live comparison handle, a matching D3D11 texture
 /// and a writable error buffer of `n` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn diff_test(ctx: Raw, frame: Raw, err: *mut u8, n: i32) -> i32 {
+pub unsafe fn diff_test(ctx: Raw, frame: Raw, err: *mut u8, n: i32) -> i32 {
     call(false, err, n, -1, || {
         ctx.cast::<Diff>()
             .as_mut()
@@ -222,8 +220,7 @@ pub unsafe extern "C" fn diff_test(ctx: Raw, frame: Raw, err: *mut u8, n: i32) -
 
 /// # Safety
 /// Release a non-null result of [`diff_new`] exactly once.
-#[no_mangle]
-pub unsafe extern "C" fn diff_free(ctx: Raw) {
+pub unsafe fn diff_free(ctx: Raw) {
     if !ctx.is_null() {
         drop(Box::from_raw(ctx.cast::<Diff>()));
     }
@@ -792,15 +789,7 @@ impl Capture {
 /// # Safety
 /// Pass a live D3D11 device and a writable error buffer of `n` bytes.
 /// Keep all handle operations on this thread.
-#[no_mangle]
-pub unsafe extern "C" fn wgc_new(
-    dev: Raw,
-    w: i32,
-    h: i32,
-    variant: i32,
-    err: *mut u8,
-    n: i32,
-) -> Raw {
+pub unsafe fn wgc_new(dev: Raw, w: i32, h: i32, variant: i32, err: *mut u8, n: i32) -> Raw {
     call(true, err, n, null_mut(), || {
         step("Capture allocation");
         Ok(Box::into_raw(Box::new(Capture::open(dev, w, h, variant)?)).cast())
@@ -810,8 +799,7 @@ pub unsafe extern "C" fn wgc_new(
 /// # Safety
 /// Use an exclusive owner-thread capture handle. The source must cover all
 /// authored rows at `stride` bytes per row. Reserve `n` bytes for errors.
-#[no_mangle]
-pub unsafe extern "C" fn wgc_next(
+pub unsafe fn wgc_next(
     ctx: Raw,
     data: *const u8,
     stride: i32,
@@ -829,8 +817,7 @@ pub unsafe extern "C" fn wgc_next(
 
 /// # Safety
 /// Release a non-null result of [`wgc_new`] once on its owner thread.
-#[no_mangle]
-pub unsafe extern "C" fn wgc_free(ctx: Raw) {
+pub unsafe fn wgc_free(ctx: Raw) {
     if !ctx.is_null() {
         drop(Box::from_raw(ctx.cast::<Capture>()));
     }
@@ -922,8 +909,7 @@ fn probe_json(status: std::result::Result<[Counters; 3], String>) -> String {
 
 /// # Safety
 /// Pass a live D3D11 device and `n` writable bytes for JSON output.
-#[no_mangle]
-pub unsafe extern "C" fn wgc_probe(dev: Raw, variant: i32, json: *mut u8, n: i32) -> i32 {
+pub unsafe fn wgc_probe(dev: Raw, variant: i32, json: *mut u8, n: i32) -> i32 {
     let status = run(true, || probe(dev, variant));
     let ok = status.is_ok();
     let text = probe_json(status);

@@ -637,7 +637,7 @@ pub unsafe fn show(
 }
 
 #[cfg(any(test, feature = "qa"))]
-mod qa {
+pub mod qa {
     use super::*;
     use windows::Win32::{Graphics::Imaging::*, System::Com::*};
 
@@ -765,8 +765,7 @@ mod qa {
         0
     }
 
-    #[no_mangle]
-    pub unsafe extern "C" fn test_tray_render() -> i32 {
+    pub unsafe fn test_tray_render() -> i32 {
         let surface = match Bitmap::new(800, 512) {
             Ok(surface) => surface,
             Err(code) => return code,

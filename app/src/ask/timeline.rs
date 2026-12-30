@@ -19,27 +19,13 @@ impl Frame {
     }
 }
 
-pub(super) fn clip(db: &Archive, t: i64, mut stop: i64, hi: i64) -> Res<i64> {
-    // Don't carry a held picture through an interruption,
-    // even if a legacy frame has an untrimmed end time.
-    const BREAKS: &str = "SELECT a,COALESCE(b,?3) FROM breaks
-                        WHERE a=(SELECT max(a) FROM breaks WHERE a<=?1)
-                        OR a=(SELECT min(a) FROM breaks WHERE a>?1 AND a<?2 AND (b IS NULL OR b>a))";
-    db.db.query(BREAKS, &[t, stop, hi], |b| {
-        if b.n(1) > b.n(0) && b.n(1) > t {
-            stop = stop.min(b.n(0));
-        }
-        Ok(())
-    })?;
-    Ok(stop)
-}
-
 struct Probe<'a> {
     db: &'a Archive,
     lo: i64,
     hi: i64,
     lane: i64,
     apps: HashSet<i64>,
+    unfiltered: bool,
     cancel: &'a dyn Fn() -> bool,
     rows: Vec<Frame>,
     partial: bool,
@@ -51,22 +37,13 @@ impl Probe<'_> {
     // histories. There's no app-leading index in legacy databases. Bound
     // sparse app probes and explicitly report any unsearched remainder.
     fn seek(&mut self, at: i64, backward: bool, count: usize, edge: bool) -> Res<()> {
-        let sql = if backward {
-            "SELECT t,stop,app FROM frames INDEXED BY moments WHERE m=? AND t>=? AND t<? ORDER BY t DESC LIMIT ?"
-        } else {
-            "SELECT t,stop,app FROM frames INDEXED BY moments WHERE m=? AND t>=? AND t<? ORDER BY t LIMIT ?"
-        };
         for lane in 0..2 {
             if self.lane >= 0 && self.lane != lane {
                 continue;
             }
             // The last interval starting *before* lo can still be visible.
             let mut min = if backward || at == self.lo {
-                self.db.db.one(
-                    "SELECT COALESCE((SELECT t FROM frames INDEXED BY moments
-                        WHERE m=?1 AND t<=?2 ORDER BY t DESC LIMIT 1),?2)",
-                    &[lane, self.lo],
-                )?
+                self.db.ask_lower(lane, self.lo)?
             } else {
                 at
             };
@@ -78,49 +55,43 @@ impl Probe<'_> {
                 if (self.cancel)() {
                     return Err("已停止浏览".into());
                 }
-                let batch = if self.apps.len() == self.db.apps.len() {
-                    count + 1
-                } else {
-                    128
-                };
+                let batch = if self.unfiltered { count + 1 } else { 128 };
                 let mut read = 0;
-                self.db
-                    .db
-                    .query(sql, &[lane, min, max, batch as i64], |r| {
-                        if matched >= count {
-                            return Ok(());
-                        }
-                        let (t, app) = (r.n(0), r.n(2));
-                        read += 1;
-                        if backward {
-                            max = t
-                        } else {
-                            min = t + 1
-                        }
-                        if !self.apps.contains(&app) || t < 0 {
-                            return Ok(());
-                        }
-                        let start = t.max(self.lo);
-                        let mut stop = r.n(1).min(self.hi);
-                        if start >= stop {
-                            return Ok(());
-                        }
-                        stop = clip(self.db, t, stop, self.hi)?;
-                        if start >= stop {
-                            return Ok(());
-                        }
-                        if !self.rows.iter().any(|row| row.lane == lane && row.t == t) {
-                            self.rows.push(Frame {
-                                lane,
-                                t,
-                                start,
-                                stop,
-                                app,
-                            });
-                        }
-                        matched += 1;
-                        Ok(())
-                    })?;
+                self.db.ask_frames(lane, min..max, backward, batch, |r| {
+                    if matched >= count {
+                        return Ok(());
+                    }
+                    let (t, app) = (r.start, r.app);
+                    read += 1;
+                    if backward {
+                        max = t
+                    } else {
+                        min = t + 1
+                    }
+                    if !self.apps.contains(&app) || t < 0 {
+                        return Ok(());
+                    }
+                    let start = t.max(self.lo);
+                    let mut stop = r.stop.min(self.hi);
+                    if start >= stop {
+                        return Ok(());
+                    }
+                    stop = self.db.ask_stop(t, stop)?;
+                    if start >= stop {
+                        return Ok(());
+                    }
+                    if !self.rows.iter().any(|row| row.lane == lane && row.t == t) {
+                        self.rows.push(Frame {
+                            lane,
+                            t,
+                            start,
+                            stop,
+                            app,
+                        });
+                    }
+                    matched += 1;
+                    Ok(())
+                })?;
                 scanned += read;
                 if read < batch || matched >= count {
                     break;
@@ -142,9 +113,8 @@ impl Probe<'_> {
     }
 
     fn choose(&mut self, strategy: &str, at: i64, count: usize) -> Res<Vec<Frame>> {
-        if self.apps.is_empty() {
-            return Ok(vec![]);
-        }
+        // Identical scan limits for unknown apps and names that exist
+        // only on an unauthorized screen or date.
         if strategy == "around" {
             self.seek(at, true, count, true)?;
             self.seek(at + 1, false, count, true)?;
@@ -263,27 +233,22 @@ impl SampleTimeline {
         };
         let count = args["count"].as_u64().unwrap_or(3) as usize;
         let app = string(args, "app").to_lowercase();
-        let db = Archive::reader(&search.path).map_err(|_| "无法读取时间轴")?;
-        db.db.exec("BEGIN", &[])?;
-        let apps = db
-            .apps
-            .iter()
-            .filter(|(_, pair)| pair.0.to_lowercase().contains(&app))
-            .map(|(&id, _)| id)
-            .collect();
+        let db = Archive::read_snapshot(&search.path).map_err(|_| "无法读取时间轴")?;
+        let apps = db.ask_matching_apps(&app);
         let mut probe = Probe {
             db: &db,
             lo,
             hi,
             lane,
             apps,
+            unfiltered: app.is_empty(),
             cancel: &stopped,
             rows: vec![],
             partial: false,
             resume: vec![],
         };
         let rows = probe.choose(strategy, center.unwrap_or(lo), count)?;
-        db.db.exec("COMMIT", &[])?;
+        db.end_snapshot()?;
         let mut refs = search.ids.lock().map_err(|_| "无法保存来源")?;
         if stopped() {
             return Err("已停止浏览".into());
@@ -293,7 +258,7 @@ impl SampleTimeline {
             let at = center
                 .filter(|t| (row.start..row.stop).contains(t))
                 .unwrap_or(row.start);
-            let title = cut(db.apps[&row.app].0.trim(), 80);
+            let title = foreground::label(db.ask_app(row.app).unwrap_or_default());
             let id = if let Some(i) = refs.iter().position(|r| {
                 r["pending"] != true
                     && r["at"] == at
@@ -311,7 +276,7 @@ impl SampleTimeline {
                 continue;
             };
             let mut item = json!({"id":id,"screen":row.lane+1,"at":at,"time":Local::label(at),
-                "from":row.start,"until":row.stop,"app":title});
+                "from":row.start,"until":row.stop,"app":title,"product":db.product_title(row.app).map(foreground::label)});
             if let Some(target) = center {
                 item["coversAt"] = json!(at == target);
             }
@@ -323,6 +288,8 @@ impl SampleTimeline {
         search.completed.fetch_add(1, Ordering::Relaxed);
         Ok(
             json!({"strategy":strategy,"from":lo,"until":hi,"items":items,
+            "evidence":"foreground_sample","coverage":search.scope.coverage(lo,hi,args),
+            "note":"仅抽样，不是完整前台记录。没抽到不能判定未打开，请用 list_apps 核对时段。",
             "remaining":limit-refs.len(),"partial":probe.partial,"resume":probe.resume}),
         )
     }
@@ -572,8 +539,7 @@ mod tests {
         tool.0.scope.now = 100_000;
         let mut db = Archive::open(&tool.0.path).unwrap();
         let other = db.label("Other".into(), String::new).unwrap();
-        db.db.exec("WITH RECURSIVE ticks(t) AS (VALUES(2000) UNION ALL SELECT t+2 FROM ticks WHERE t<30000)
-            INSERT INTO frames SELECT 0,t,t+2,t,?1,128,96,0,1,X'00' FROM ticks",&[other]).unwrap();
+        db.test_dense_frames(2000, 30000, other).unwrap();
         let mut args = json!({"strategy":"latest","count":1,"app":"Editor"});
         let first = tool.sample(&args, || false).unwrap();
         assert_eq!(first["partial"], true);

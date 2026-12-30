@@ -80,15 +80,7 @@ fn wait_for_budget(q: &Queue, generation: u64, delay: Duration) -> bool {
     !pending.closed && pending.generation == generation
 }
 fn worker(q: Queue, done: mpsc::Sender<Done>, notify: fn()) {
-    #[cfg(windows)]
-    unsafe {
-        extern "system" {
-            fn SetThreadPriority(h: *mut std::ffi::c_void, priority: i32) -> i32;
-            fn GetCurrentThread() -> *mut std::ffi::c_void;
-        }
-        // Only lower the indexer. Never change priority of the host/UI.
-        SetThreadPriority(GetCurrentThread(), -1);
-    }
+    crate::platform::resources::prepare_indexer();
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
     let mut scanner = Scanner::default();
     let mut generation = 0;
@@ -259,6 +251,7 @@ impl Lane {
     }
 }
 pub struct Indexer {
+    reply: fn(i64, &str),
     pub enabled: bool,
     pub status: String,
     queue: Queue,
@@ -272,13 +265,12 @@ pub struct Indexer {
 }
 impl Indexer {
     pub fn new(enabled: bool) -> Self {
+        Self::with_events(enabled, || {}, |_, _| {})
+    }
+    pub fn with_events(enabled: bool, notify: fn(), reply: fn(i64, &str)) -> Self {
         let q = Queue::default();
         let (done, rx) = mpsc::channel();
         let clone = q.clone();
-        #[cfg(windows)]
-        let notify = crate::resident::ocr_ready;
-        #[cfg(not(windows))]
-        let notify = || {};
         let spawned = std::thread::Builder::new()
             .name("lifeos-ocr".into())
             .spawn(move || worker(clone, done, notify))
@@ -288,6 +280,7 @@ impl Indexer {
         }
         Self {
             enabled,
+            reply,
             status: if spawned {
                 "离线混合模型 · 等待采样"
             } else {
@@ -419,8 +412,7 @@ impl Indexer {
                     continue;
                 }
                 self.last_manual = None;
-                #[cfg(windows)]
-                crate::resident::ocr_reply(
+                (self.reply)(
                     id,
                     result
                         .out

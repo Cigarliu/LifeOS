@@ -6,14 +6,12 @@ use crate::{
     native::{Decoded, Decoder, Device},
 };
 use lifeos::Res;
+use lifeos_win::vision::vision_jpeg;
 use std::path::Path;
 
 const MANUAL_EDGE: usize = 1440;
 const MAX_EDGE: usize = 2160;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
-extern "C" {
-    fn vision_jpeg(bgr: *mut u8, len: u32, w: u32, h: u32, out: *mut u8, capacity: u32) -> u32;
-}
 
 pub fn jpeg(path: &Path, lane: i64, at: i64) -> Res<Vec<u8>> {
     inspect(path, lane, at, MANUAL_EDGE, None)
@@ -56,11 +54,11 @@ fn extract(
     let db = Archive::media_reader(path)?;
     // Keep clip and packet selection in the same read-only snapshot. No
     // fallback to a nearby time, a different screen or the live desktop.
-    db.db.exec("BEGIN", &[])?;
+    db.begin_snapshot()?;
     // Only Rust test binaries run on WARP. Both the user and hardware QA
     // binaries request a real Windows video adapter.
     let bytes = selected(&db, lane, at, expected_start, edge, region, cfg!(test))?;
-    db.db.exec("COMMIT", &[])?;
+    db.end_snapshot()?;
     Ok(bytes)
 }
 
@@ -119,13 +117,7 @@ fn selected(
     }
     // Check inside the same read transaction. A pause may have started
     // since the UI chose the frame or the agent obtained its source ID.
-    if db.db.one(
-        "SELECT EXISTS(SELECT 1 FROM breaks
-         WHERE a=(SELECT max(a) FROM breaks WHERE a<=?1 AND (b IS NULL OR b>a))
-           AND (b IS NULL OR b>?2))",
-        &[at, clip.t],
-    )? != 0
-    {
+    if db.interrupted(clip.t, at)? {
         return Err("所选时刻有录制中断".into());
     }
     let rect = geometry(clip.size, edge, region)?;
@@ -200,28 +192,17 @@ pub(crate) fn encode(bgr: &mut [u8], w: usize, h: usize) -> Res<Vec<u8>> {
     if w == 0 || w > MAX_EDGE || h == 0 || h > MAX_EDGE || bgr.len() != w * h * 3 {
         return Err("画面缩放失败".into());
     }
-    let mut bytes = vec![0u8; MAX_BYTES];
-    // SAFETY: both slices remain valid through the synchronous WIC call.
-    // WIC receives only BGR pixels; no paths, titles or EXIF are provided.
-    let n = unsafe {
-        vision_jpeg(
-            bgr.as_mut_ptr(),
-            bgr.len() as _,
-            w as _,
-            h as _,
-            bytes.as_mut_ptr(),
-            MAX_BYTES as _,
-        )
-    } as usize;
+    // WIC receives only BGR pixels. No paths, titles or EXIF are provided.
+    const FAILED: &str = "系统无法生成画面附件，或附件超过 4 MiB";
+    let mut bytes = vision_jpeg(bgr, w as _, h as _, MAX_BYTES).ok_or(FAILED)?;
+    let n = bytes.len();
     if !(4..=MAX_BYTES).contains(&n)
         || !bytes.starts_with(&[0xff, 0xd8])
         || bytes[n - 2..n] != [0xff, 0xd9]
     {
         clear(&mut bytes);
-        return Err("系统无法生成画面附件，或附件超过 4 MiB".into());
+        return Err(FAILED.into());
     }
-    bytes.truncate(n);
-    bytes.shrink_to_fit();
     Ok(bytes)
 }
 

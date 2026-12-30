@@ -154,8 +154,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn qa_close() {
+pub unsafe fn qa_close() {
     for slot in &LIVE {
         slot.store(ptr::null_mut(), Ordering::Release);
     }
@@ -166,8 +165,7 @@ pub unsafe extern "C" fn qa_close() {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn qa_open() -> i32 {
+pub unsafe fn qa_open() -> i32 {
     open_rounds(50)
 }
 pub unsafe fn open_rounds(rounds: i32) -> i32 {
@@ -254,8 +252,7 @@ pub unsafe fn open_rounds(rounds: i32) -> i32 {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn qa_draw(a: i32, b: i32, round: i32) -> i32 {
+pub unsafe fn qa_draw(a: i32, b: i32, round: i32) -> i32 {
     let mut boards = BOARDS.get();
     for (board, code) in boards.iter_mut().zip([a, b]) {
         board.code = code;
@@ -278,8 +275,7 @@ pub unsafe extern "C" fn qa_draw(a: i32, b: i32, round: i32) -> i32 {
     (DwmFlush().is_ok() && !STOPPED.get()).into()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn qa_foreground() -> i32 {
+pub unsafe fn qa_foreground() -> i32 {
     let front = GetForegroundWindow();
     let mut ours = false;
     for slot in &LIVE {
@@ -292,8 +288,7 @@ pub unsafe extern "C" fn qa_foreground() -> i32 {
     (ours && GetAsyncKeyState(VK_ESCAPE.0 as i32) >= 0).into()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn qa_active() -> i32 {
+pub unsafe fn qa_active() -> i32 {
     let mut message = MSG::default();
     while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
         let _ = TranslateMessage(&message);
@@ -303,8 +298,7 @@ pub unsafe extern "C" fn qa_active() -> i32 {
 }
 
 // Check glyph overlap before computing PSNR. Blank pages must never pass.
-#[no_mangle]
-pub unsafe extern "C" fn qa_match(data: *const u8, w: i32, h: i32, code: i32) -> f64 {
+pub unsafe fn qa_match(data: *const u8, w: i32, h: i32, code: i32) -> f64 {
     if data.is_null() || w < WIDTH || h < HEIGHT {
         return 0.;
     }
@@ -328,8 +322,7 @@ pub unsafe extern "C" fn qa_match(data: *const u8, w: i32, h: i32, code: i32) ->
     10. * (255. * 255. * (WIDTH * HEIGHT) as f64 / squared.max(1.)).log10()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn qa_reference_test() -> i32 {
+pub unsafe fn qa_reference_test() -> i32 {
     let Some(bitmap) = card(37462982) else {
         return 0;
     };
@@ -342,8 +335,7 @@ pub unsafe extern "C" fn qa_reference_test() -> i32 {
     (qa_match(bitmap.pixels, WIDTH, HEIGHT, 37462982) == 0.).into()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn qa_fixture(frame: *mut u8, code: i32) -> i32 {
+pub unsafe fn qa_fixture(frame: *mut u8, code: i32) -> i32 {
     if frame.is_null() {
         return 0;
     }

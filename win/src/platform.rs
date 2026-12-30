@@ -301,8 +301,7 @@ impl Counters {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn platform_open(
+pub unsafe fn platform_open(
     mode: i32,
     device: *mut Handle,
     mf: *mut i32,
@@ -325,15 +324,13 @@ pub unsafe extern "C" fn platform_open(
     Box::into_raw(Box::new(platform)).cast()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn platform_close(handle: Handle) {
+pub unsafe fn platform_close(handle: Handle) {
     if !handle.is_null() {
         drop(Box::from_raw(handle.cast::<Platform>()));
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn texture_new(handle: Handle, w: i32, h: i32) -> Handle {
+pub unsafe fn texture_new(handle: Handle, w: i32, h: i32) -> Handle {
     let Some(platform) = handle.cast::<Platform>().as_ref() else {
         return null_mut();
     };
@@ -364,8 +361,7 @@ pub unsafe extern "C" fn texture_new(handle: Handle, w: i32, h: i32) -> Handle {
     texture.map_or(null_mut(), |texture| texture.into_raw())
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn texture_upload(handle: Handle, t: Handle, pixels: *const u8, w: i32) {
+pub unsafe fn texture_upload(handle: Handle, t: Handle, pixels: *const u8, w: i32) {
     let Some(platform) = handle.cast::<Platform>().as_ref() else {
         return;
     };
@@ -379,15 +375,13 @@ pub unsafe extern "C" fn texture_upload(handle: Handle, t: Handle, pixels: *cons
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn texture_free(t: Handle) {
+pub unsafe fn texture_free(t: Handle) {
     if !t.is_null() {
         drop(ID3D11Texture2D::from_raw(t));
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn process_ms() -> f64 {
+pub unsafe fn process_ms() -> f64 {
     let (mut kernel, mut user) = (FILETIME::default(), FILETIME::default());
     if GetProcessTimes(
         GetCurrentProcess(),
@@ -433,18 +427,15 @@ unsafe fn sample_memory(handle: Handle, values: *mut f64, live: bool) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn sample(handle: Handle, values: *mut f64) {
+pub unsafe fn sample(handle: Handle, values: *mut f64) {
     sample_memory(handle, values, false);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn live_sample(handle: Handle, values: *mut f64) {
+pub unsafe fn live_sample(handle: Handle, values: *mut f64) {
     sample_memory(handle, values, true);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn win_build() -> i32 {
+pub unsafe fn win_build() -> i32 {
     let Ok(module) = GetModuleHandleW(w!("ntdll.dll")) else {
         return 0;
     };
@@ -464,8 +455,7 @@ pub unsafe extern "C" fn win_build() -> i32 {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn gpu_headroom(handle: Handle) -> f64 {
+pub unsafe fn gpu_headroom(handle: Handle) -> f64 {
     handle
         .cast::<Platform>()
         .as_ref()
@@ -475,15 +465,13 @@ pub unsafe extern "C" fn gpu_headroom(handle: Handle) -> f64 {
         })
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn live_reset(handle: Handle) {
+pub unsafe fn live_reset(handle: Handle) {
     if let Some(platform) = handle.cast::<Platform>().as_mut() {
         platform.counters = Counters::default();
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn shares_display(handle: Handle, lane: i32) -> i32 {
+pub unsafe fn shares_display(handle: Handle, lane: i32) -> i32 {
     handle
         .cast::<Platform>()
         .as_ref()
@@ -492,8 +480,7 @@ pub unsafe extern "C" fn shares_display(handle: Handle, lane: i32) -> i32 {
         .into()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn gpu_copy(handle: Handle) -> f64 {
+pub unsafe fn gpu_copy(handle: Handle) -> f64 {
     handle.cast::<Platform>().as_ref().map_or(-1., |p| p.copy)
 }
 

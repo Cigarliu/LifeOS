@@ -201,29 +201,23 @@ async fn agent_run(
     progress: impl Fn(Value),
 ) -> Res<runtime::Answer> {
     let runtime::Request {
-        scope: s,
+        control,
+        instructions,
+        prompt,
         endpoint: ep,
         input: v,
         prior,
         tools,
         eyes,
-        attachment: at,
+        attachment,
         boundary,
     } = request;
     let mut view = StreamView::default();
-    // The profile is optional user-provided data, not privileged instructions.
-    // JSON quoting keeps line breaks or role-like text inside the same value.
-    let q = string(v, "q");
-    let mut message = if ep.profile.soul.is_empty() {
-        Message::user(q)
-    } else {
-        Message::user(json!({"soul":ep.profile.soul,"question":q}).to_string())
-    };
-    if let (Some(t), Message::User { content, .. }) = (at, &mut message) {
-        view.status = "读取选中的画面".into();
-        view.publish(&progress);
+    let mut message = Message::user(prompt);
+    let attached = attachment.is_some();
+    if let (Some(data), Message::User { content, .. }) = (attachment, &mut message) {
         content.push(Content::Image {
-            data: selected_image(s, t, v["attachmentStart"].as_i64())?,
+            data,
             mime_type: "image/jpeg".into(),
         });
     }
@@ -265,7 +259,6 @@ async fn agent_run(
         metrics.attach(&mut msg, ep.context);
         progress(msg)
     };
-    let instruction = instruction(s, &ep, &eyes, at);
     let keep = v["cid"].as_i64().is_some_and(|n| n > 0) && v["grant"].is_string();
     let key = json!([
         v["cid"],
@@ -304,7 +297,7 @@ async fn agent_run(
         })
         .with_max_tokens(ep.output.min(ep.context.saturating_sub(2048)))
         .with_thinking(effort)
-        .with_retry_config(if eyes.enabled() || at.is_some() || ep.confirm_text {
+        .with_retry_config(if eyes.enabled() || attached || ep.confirm_text {
             RetryConfig::none()
         } else {
             RetryConfig {
@@ -315,7 +308,7 @@ async fn agent_run(
         })
         .with_execution_limits(
             ExecutionLimits::default()
-                .with_max_turns(s.discovery.calls() as usize + if eyes.enabled() { 8 } else { 3 })
+                .with_max_turns(control.max_turns(eyes.enabled()))
                 .with_max_total_tokens((ep.context as usize).saturating_mul(3))
                 .with_max_duration(if eyes.enabled() {
                     VISUAL_TIMEOUT
@@ -324,11 +317,11 @@ async fn agent_run(
                 })
                 .with_max_consecutive_identical_tool_calls(Some(2)),
         )
-        .with_system_prompt(instruction);
+        .with_system_prompt(instructions);
     if !tools.is_empty() {
         agent = agent.with_tools(yo_tools::adapt(tools));
     }
-    if s.expired() {
+    if control.expired() {
         return Err("已取消".into());
     }
     view.status = "准备回答".into();
@@ -339,7 +332,7 @@ async fn agent_run(
     let mut timer = tokio::time::interval(STREAM_PERIOD);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        if s.expired() {
+        if control.expired() {
             agent.abort();
             return Err("已停止或超过本轮时限。可以继续使用本地搜索。".into());
         }
@@ -397,14 +390,14 @@ async fn agent_run(
                 _=>{}
             },
             _=timer.tick()=>{
-                for next in session::drain(v,s.ticket){
+                for next in control.drain(v){
                     let id=next["inputId"].as_u64().unwrap();
                     let text=string(&next,"q");
                     injected.push((id,text.clone()));
                     let msg=AgentMessage::Llm(Message::user(text).with_timestamp(id));
                     if next["mode"]=="follow"{agent.follow_up(msg)}else{agent.steer(msg)}
                 }
-                if let Some(question) = eyes.question() {progress(question);}
+                if eyes.needs_confirmation() {progress(json!({"state":"confirm"}));}
                 if view.dirty { view.publish(&progress); }
             }
         }
@@ -413,7 +406,7 @@ async fn agent_run(
     if slot.focus.lost_input() {
         return Err(NO_ROOM.into());
     }
-    let answer = result.ok_or(if eyes.attempted() || at.is_some() {
+    let answer = result.ok_or(if eyes.attempted() || attached {
         "模型没有完成回答。已尝试发送图片，请核对模型的视觉能力、上下文长度和服务状态。"
     } else {
         "模型没有完成回答，请检查地址、模型名称及工具调用支持。本地搜索仍可用。"
@@ -421,7 +414,7 @@ async fn agent_run(
     if truncated && answer.trim().is_empty() {
         return Err("模型达到输出上限，尚未返回正文。请检查最大输出长度。".into());
     }
-    if keep && !s.expired() {
+    if keep && !control.expired() {
         slot.agent = agent;
         yo_pool::park(slot);
         cleanup.0 = false;
@@ -441,6 +434,17 @@ async fn agent_run(
 
 pub(super) struct YoAgent;
 impl runtime::Runtime for YoAgent {
+    fn capabilities(&self) -> runtime::Capabilities {
+        runtime::Capabilities {
+            vision: true,
+            attachments: true,
+            live_input: true,
+            memory: true,
+            profile: true,
+            summary: true,
+            reasoning: true,
+        }
+    }
     fn run(&self, request: runtime::Request<'_>, events: &dyn Fn(Value)) -> Res<runtime::Answer> {
         if request.input["cid"].as_i64().unwrap_or(0) > 0 {
             return yo_context::runtime()?.block_on(agent_run(request, events));

@@ -442,8 +442,7 @@ unsafe fn call<T>(err: *mut u8, cap: i32, failure: T, run: impl FnOnce() -> Resu
 
 /// # Safety
 /// Supply a live D3D11 device and a writable error buffer of `cap` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn roi_open(dev: Raw, w: i32, h: i32, err: *mut u8, cap: i32) -> Raw {
+pub unsafe fn roi_open(dev: Raw, w: i32, h: i32, err: *mut u8, cap: i32) -> Raw {
     call(err, cap, null_mut(), || {
         Ok(Box::into_raw(Box::new(Comparison::new(dev, w, h)?)).cast())
     })
@@ -452,8 +451,7 @@ pub unsafe extern "C" fn roi_open(dev: Raw, w: i32, h: i32, err: *mut u8, cap: i
 /// # Safety
 /// Use an exclusive live comparison and textures from its device. The optional
 /// mask must hold `len` readable bytes. Reserve `cap` bytes for errors.
-#[no_mangle]
-pub unsafe extern "C" fn roi_submit(
+pub unsafe fn roi_submit(
     r: Raw,
     a: Raw,
     b: Raw,
@@ -477,8 +475,7 @@ pub unsafe extern "C" fn roi_submit(
 
 /// # Safety
 /// Use an exclusive live comparison and a writable error buffer of `cap` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn roi_poll(r: Raw, wait: i32, err: *mut u8, cap: i32) -> i32 {
+pub unsafe fn roi_poll(r: Raw, wait: i32, err: *mut u8, cap: i32) -> i32 {
     call(err, cap, -1, || {
         r.cast::<Comparison>()
             .as_mut()
@@ -489,8 +486,7 @@ pub unsafe extern "C" fn roi_poll(r: Raw, wait: i32, err: *mut u8, cap: i32) -> 
 
 /// # Safety
 /// Release a non-null result of [`roi_open`] exactly once.
-#[no_mangle]
-pub unsafe extern "C" fn roi_close(r: Raw) {
+pub unsafe fn roi_close(r: Raw) {
     if !r.is_null() {
         drop(Box::from_raw(r.cast::<Comparison>()));
     }
@@ -498,8 +494,7 @@ pub unsafe extern "C" fn roi_close(r: Raw) {
 
 /// # Safety
 /// Supply a live D3D11 device and a writable error buffer of `cap` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn roi_test(dev: Raw, err: *mut u8, cap: i32) -> i32 {
+pub unsafe fn roi_test(dev: Raw, err: *mut u8, cap: i32) -> i32 {
     call(err, cap, -1, || {
         // Odd dimensions exercise both partial edge tiles, including a
         // one-level change in a single channel at the final pixel.

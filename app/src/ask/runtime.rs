@@ -26,20 +26,74 @@ pub(super) struct Answer {
     pub compacted: bool,
 }
 
+// Text, scoped tool calls, cancellation and local compaction are required.
+// Optional features must be positively declared by each runtime. Do not
+// route an incompatible request elsewhere or silently drop a user setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Capabilities {
+    pub vision: bool,
+    pub attachments: bool,
+    pub live_input: bool,
+    pub memory: bool,
+    pub profile: bool,
+    pub summary: bool,
+    pub reasoning: bool,
+}
+
+impl Capabilities {
+    pub fn validate(self, ep: &crate::model_config::Config, input: &Value) -> Res<()> {
+        for (requested, supported, feature) in [
+            (input["image"] == true, self.attachments, "附图"),
+            (ep.vision, self.vision, "看图"),
+            (ep.memories, self.memory, "个人记忆"),
+            (!ep.soul.is_empty(), self.profile, "灵魂设定"),
+            (ep.summarize, self.summary, "模型摘要"),
+            (ep.thinking, self.reasoning, "推理选项"),
+        ] {
+            if requested && !supported {
+                return Err(format!("当前对话引擎不支持{feature}，本次问题未发送"));
+            }
+        }
+        Ok(())
+    }
+}
+
+// Adapters have no reason to open an archive, inspect its path, allocate
+// source IDs or mutate the host's cancellation epoch.
+pub(super) struct Control<'a>(&'a Search);
+impl<'a> Control<'a> {
+    pub fn new(s: &'a Search) -> Self {
+        Self(s)
+    }
+    pub fn expired(&self) -> bool {
+        self.0.expired()
+    }
+    pub fn max_turns(&self, visual: bool) -> usize {
+        self.0.discovery.calls() as usize + if visual { 8 } else { 3 }
+    }
+    pub fn drain(&self, input: &Value) -> Vec<Value> {
+        super::session::drain(input, self.0.ticket)
+    }
+}
+
 pub(super) struct Request<'a> {
-    pub scope: &'a Search,
+    pub control: Control<'a>,
+    pub instructions: String,
+    pub prompt: String,
     pub endpoint: Endpoint,
     pub input: &'a Value,
     pub prior: Vec<Exchange>,
     pub tools: Vec<Box<dyn HostTool>>,
     pub eyes: Eyes,
-    pub attachment: Option<i64>,
+    // Encoded only after host validation of the exact approved frame.
+    pub attachment: Option<String>,
     // Called at a native user-message boundary, after the previous public
     // answer has finished. The host validates input identity and sources.
     pub boundary: &'a dyn Fn(u64, &str, Option<Answer>) -> Res<()>,
 }
 
 pub(super) trait Runtime: Send + Sync {
+    fn capabilities(&self) -> Capabilities;
     fn run(&self, request: Request<'_>, events: &dyn Fn(Value)) -> Res<Answer>;
     fn intervene(&self, request: &Value, generation: u64) -> bool;
     fn revoke(&self);

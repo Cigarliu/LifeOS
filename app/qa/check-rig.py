@@ -26,6 +26,25 @@ CHECKS = [
     "ask::tests::follow_up_must_refresh_a_scoped_hint_before_requesting_a_local_seek",
     "ask::tests::yoagent_accepts_plain_answers_with_or_without_tools_and_without_an_archive",
     "ask::tests::yoagent_may_choose_different_actions_for_identical_input",
+    "ask::tests::runtime_capability_gates_precede_consent_and_provider_dispatch",
+    "ask::tests::replacing_runtime_keeps_grants_context_and_citations_in_host",
+    "ask::tests::host_contract_runs_without_an_agent_and_denies_ungranted_operations",
+    "ask::tests::cursor_foreground_survives_ocr_miss_and_a_sample_ending_too_early",
+    "ask::tests::foreground_summary_clips_runs_without_filling_pauses_or_gaps",
+    "ask::tests::cursor_context_requires_tools_a_live_point_and_an_unchanged_frame",
+    "ask::tests::foreground_metadata_is_untrusted_and_does_not_cross_a_tool_revocation",
+    "ask::tests::citations_recheck_recording_interruptions_after_a_text_hit",
+    "ask::tests::app_scan_has_a_bounded_cursor_and_never_mints_a_source",
+    "ask::tests::visual_record_checks_interruptions_and_scope_clock",
+]
+YOAGENT_CHECKS = [
+    "ask::tests::visual_tools_follow_profile_and_attachment_without_keyword_routing",
+    "ask::tests::ask_visual_rejection_is_scoped_and_continues_text_without_reasking",
+    "ask::tests::visual_permission_cancel_does_not_start_next_request",
+    "ask::tests::live_interventions_use_native_queues_and_survive_hide",
+    "ask::tests::queued_question_requires_its_own_image_decision",
+    "ask::tests::memory_is_opt_in_filtered_and_only_proposed",
+    "ask::tests::soul_stays_user_data_and_cannot_change_the_grant_or_request_shape",
 ]
 ENV_KEYS = ("LIFEOS_BASE_URL", "LIFEOS_MODEL", "LIFEOS_API_KEY")
 
@@ -38,7 +57,7 @@ def replace_once(path, old, new):
 
 
 def overlay(temp, runtime):
-    for folder in ("src", "vendor", "model", "qa/samples"):
+    for folder in ("src", "core", "vendor", "model", "qa/samples"):
         shutil.copytree(ROOT / folder, temp / folder)
     for file in ("build.rs", "Cargo.toml", "Cargo.lock"):
         shutil.copy2(ROOT / file, temp / file)
@@ -91,11 +110,13 @@ def run(args, tmp):
                                "SSL_CERT_FILE", "SSL_CERT_DIR") if k in env}
     env["HOME"] = str(tmp)
     tests = subprocess.check_output([binary, "--list"], cwd=tmp, env=env, text=True)
-    for name in CHECKS:
+    env["LIFEOS_CONTRACT_RUNTIME"] = args.runtime
+    checks = CHECKS + (YOAGENT_CHECKS if args.runtime == "yoagent" else [])
+    for name in checks:
         if name + ": test" not in tests:
             raise SystemExit(f"Missing contract case: {name}")
     print(f"Runtime under test: {args.runtime}. Loopback only.", flush=True)
-    subprocess.run([binary, "--exact", *CHECKS], cwd=tmp, env=env, check=True)
+    subprocess.run([binary, "--exact", *checks], cwd=tmp, env=env, check=True)
     if args.external:
         name = "ask::field::external_synthetic_comparison"
         if name + ": test" not in tests:

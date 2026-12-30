@@ -1,4 +1,4 @@
-"""Compare the actual 0.6.7 reference render and a migration build.
+"""Compare the actual 0.7.1 reference render and a migration build.
 
 Usage: python qa/compare-migration.py reference.zip candidate.zip report.json
 The two files are Native-UI-evidence ZIPs directly downloaded from Actions.
@@ -16,8 +16,9 @@ from zipfile import ZipFile
 import numpy as np
 from PIL import Image
 
-REFERENCE = "dd337433d4b12ef5358f2b27910d8c16fe7b6593006e9b8938bfe2bcccf96f60"
-RUN = 52566541709
+PIN = json.loads(Path(__file__).with_name("frozen-071.json").read_text(encoding="utf8"))
+REFERENCE = PIN["visual_archive"]
+RUN = PIN["run"]
 
 # Before, after, (left, top, right, bottom), minimum reference contrast.
 # The controls are on 1440 x 900 canvases. Hover is a subtle translucent wash.
@@ -79,7 +80,7 @@ def check_control(crops, before, after, box, contrast):
 
 def compare(reference, candidate, output):
     if sha256(reference.read_bytes()).hexdigest() != REFERENCE:
-        raise ValueError("Unexpected 0.6.7 reference archive SHA-256")
+        raise ValueError("Unexpected 0.7.1 reference archive SHA-256")
     output.parent.mkdir(parents=True, exist_ok=True)
     failures = set()
     rows = []

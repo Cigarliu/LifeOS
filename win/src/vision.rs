@@ -1,6 +1,6 @@
 //! One-shot WIC encoding on the Ask worker. Its COM apartment is already
 //! initialized. No paths, metadata, disk cache or static renderer state.
-use std::{ptr, slice};
+use std::ptr;
 use windows::{
     core::PWSTR,
     Win32::{
@@ -16,7 +16,20 @@ use windows::{
     },
 };
 
-unsafe fn jpeg(bgr: &[u8], width: u32, height: u32, out: *mut u8, capacity: u32) -> Option<u32> {
+pub fn vision_jpeg(bgr: &[u8], width: u32, height: u32, capacity: usize) -> Option<Vec<u8>> {
+    if !(1..=2160).contains(&width)
+        || !(1..=2160).contains(&height)
+        || bgr.len() != (width * height * 3) as usize
+        || capacity == 0
+    {
+        return None;
+    }
+    // SAFETY: WIC receives a complete, bounded slice for the synchronous
+    // pixel write. All COM objects and the stream stay on this worker.
+    unsafe { jpeg(bgr, width, height, capacity) }
+}
+
+unsafe fn jpeg(bgr: &[u8], width: u32, height: u32, capacity: usize) -> Option<Vec<u8>> {
     let factory: IWICImagingFactory =
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
     let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).ok()?;
@@ -56,40 +69,20 @@ unsafe fn jpeg(bgr: &[u8], width: u32, height: u32, out: *mut u8, capacity: u32)
         return None;
     }
     stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
-    let mut bytes = 0;
-    stream
-        .Read(out.cast(), stat.cbSize as u32, Some(&mut bytes))
-        .ok()
-        .ok()?;
-    (bytes == stat.cbSize as u32).then_some(bytes)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn vision_jpeg(
-    bgr: *mut u8,
-    len: u32,
-    width: u32,
-    height: u32,
-    out: *mut u8,
-    capacity: u32,
-) -> u32 {
-    if bgr.is_null()
-        || out.is_null()
-        || !(1..=2160).contains(&width)
-        || !(1..=2160).contains(&height)
-        || len != width * height * 3
-        || capacity == 0
-    {
-        return 0;
+    // A small crop should not allocate the attachment cap. Measure the
+    // committed stream first, then allocate only the exact encoded length.
+    let len = u32::try_from(stat.cbSize).ok()?;
+    let mut out = Vec::<u8>::new();
+    out.try_reserve_exact(len as usize).ok()?;
+    out.resize(len as usize, 0);
+    let mut read = 0;
+    let result = stream.Read(out.as_mut_ptr().cast(), len, Some(&mut read));
+    if result.is_err() || read != len {
+        out.fill(0);
+        std::hint::black_box(&out);
+        return None;
     }
-    jpeg(
-        slice::from_raw_parts(bgr, len as usize),
-        width,
-        height,
-        out,
-        capacity,
-    )
-    .unwrap_or(0)
+    Some(out)
 }
 
 #[cfg(test)]
@@ -99,17 +92,19 @@ mod tests {
     fn jpeg_checks_length_before_writing_and_returns_exact_size() {
         unsafe {
             assert_eq!(crate::bridge::mta(), 1);
-            let mut bgr = [128; 16 * 16 * 3];
-            let mut output = [0; 4096];
-            let mut encode =
-                |len, cap| vision_jpeg(bgr.as_mut_ptr(), len, 16, 16, output.as_mut_ptr(), cap);
-            assert_eq!(encode(767, 4096), 0);
-            assert_eq!(encode(768, 1), 0);
-            let n = encode(768, 4096) as usize;
-            crate::bridge::uninit();
+            let bgr = [128; 16 * 16 * 3];
+            let encode = |len, cap| vision_jpeg(&bgr[..len], 16, 16, cap);
+            assert!(encode(767, 4096).is_none());
+            assert!(encode(768, 1).is_none());
+            let output = encode(768, 4 * 1024 * 1024).unwrap();
+            let n = output.len();
             assert!(n > 4);
+            assert!(output.capacity() < 4096);
+            assert!(encode(768, n - 1).is_none());
+            assert_eq!(encode(768, n).unwrap(), output);
+            crate::bridge::uninit();
             assert_eq!(&output[..2], &[0xff, 0xd8]);
-            assert_eq!(&output[n - 2..n], &[0xff, 0xd9]);
+            assert_eq!(&output[n - 2..], &[0xff, 0xd9]);
         }
     }
 }

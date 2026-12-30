@@ -227,8 +227,7 @@ fn launch() -> std::result::Result<Probe, u32> {
         _stop: stop,
     })
 }
-#[no_mangle]
-pub extern "C" fn telemetry_start() {
+pub fn telemetry_start() {
     ACTIVE.with_borrow_mut(|p| {
         if p.is_err() {
             *p = launch();
@@ -244,14 +243,12 @@ pub fn poll() -> Sample {
         },
     })
 }
-#[no_mangle]
-pub unsafe extern "C" fn telemetry_poll(out: *mut Sample) {
+pub unsafe fn telemetry_poll(out: *mut Sample) {
     if !out.is_null() {
         *out = poll();
     }
 }
-#[no_mangle]
-pub extern "C" fn telemetry_stop() {
+pub fn telemetry_stop() {
     ACTIVE.set(Err(ERROR_NOT_READY.0));
 }
 

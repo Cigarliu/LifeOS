@@ -1,6 +1,4 @@
 //! Stateless boundaries shared by capture, playback and the Windows smoke tests.
-#[cfg(windows)]
-extern crate lifeos_win;
 
 pub type Res<T> = Result<T, String>;
 pub fn is_idr(data: &[u8], hevc: bool) -> bool {
@@ -31,9 +29,7 @@ impl std::ops::Deref for LocalBlob {
 #[cfg(windows)]
 impl Drop for LocalBlob {
     fn drop(&mut self) {
-        extern "C" {
-            fn release_blob(dst: *mut u8);
-        }
+        use lifeos_win::bridge::release_blob;
         if !self.data.is_null() {
             unsafe { release_blob(self.data) };
             #[cfg(test)]
@@ -47,9 +43,7 @@ thread_local! {
 }
 #[cfg(windows)]
 fn local_blob(src: &[u8], seal: bool) -> Res<LocalBlob> {
-    extern "C" {
-        fn protect_blob(seal: i32, src: *const u8, n: u32, dst: *mut *mut u8) -> i32;
-    }
+    use lifeos_win::bridge::protect_blob;
     let mut blob = LocalBlob {
         data: std::ptr::null_mut(),
         len: 0,
@@ -142,17 +136,13 @@ mod tests {
 #[cfg(all(test, windows))]
 #[test]
 fn native_tray_uses_dpi_and_restores_gdi_state() {
-    extern "C" {
-        fn test_tray_render() -> i32;
-    }
+    use lifeos_win::tray_menu::qa::test_tray_render;
     assert_eq!(unsafe { test_tray_render() }, 0);
 }
 
 #[cfg(all(test, windows))]
 #[test]
 fn hotkey_burst_stale_messages_conflict_rollback_and_restart() {
-    extern "C" {
-        fn test_shortcuts() -> i32;
-    }
+    use lifeos_win::shortcuts::qa::test_shortcuts;
     assert_eq!(unsafe { test_shortcuts() }, 0);
 }

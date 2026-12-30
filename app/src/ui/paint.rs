@@ -546,7 +546,7 @@ impl Ui {
     pub fn waitForPlay(&mut self) -> bool {
         let s = &mut self.surface;
         s.clocked = false;
-        if !self.model.playing || self.model.rate != 60 || s.pace.is_invalid() {
+        if !self.model.player.playing || self.model.player.rate != 60 || s.pace.is_invalid() {
             s.nextPlay = 0.;
             return false;
         }
@@ -873,7 +873,7 @@ impl Ui {
         } else {
             10.
         };
-        let pressed = self.model.pressed == id;
+        let pressed = self.model.pointer.pressed == id;
         if top_button || self.model.sheet == "-" {
             self.round(r, corner, if pressed { 0xffffff90 } else { 0xffffffc4 }, 0.);
         } else if id.starts_with("filter")
@@ -900,7 +900,7 @@ impl Ui {
     }
     pub fn button(&mut self, r: Rect, id: &str, title: &str, primary: bool) {
         let hot = self.surface.hover == id;
-        let pressed = hot && self.model.pressed == id;
+        let pressed = hot && self.model.pointer.pressed == id;
         let c = match (primary, pressed, hot) {
             (true, true, _) => 0x174fc7ff,
             (true, false, true) => 0x195feaff,
@@ -995,7 +995,7 @@ impl Ui {
             self.surface.badges.clear();
         }
         if !self.surface.badges.contains_key(app) {
-            let value = self.model.icons.get(app).cloned();
+            let value = self.model.timeline.icons.get(app).cloned();
             let bitmap = value.and_then(|v| self.decodeIcon(&v));
             self.surface.badges.insert(app.to_owned(), bitmap);
         }
@@ -1046,7 +1046,11 @@ impl Ui {
     // Archived image highlights always use the recorded OCR coordinates.
     pub fn snippet(&self, r: Rect, prefix: &str, value: &str) {
         let label = format!("{prefix}{value}");
-        let query = self.model.query.trim_matches([' ', '\r', '\n', '\t']);
+        let query = self
+            .model
+            .resultsView
+            .query
+            .trim_matches([' ', '\r', '\n', '\t']);
         if query.is_empty() {
             self.text(r, &label, 12., 400, 0x42516eff, 0);
             return;
@@ -1134,7 +1138,7 @@ impl Ui {
             let dc = self.dc();
             // A clamped bitmap brush avoids a full-size intermediate mask
             // for every monitor on every frame. Highlights retain clipping.
-            if radius > 0. && !thumb && self.model.pinned.is_empty() {
+            if radius > 0. && !thumb && self.model.player.pinned.is_empty() {
                 let sz = pic.GetSize();
                 let transform = Mat::scale(
                     (r.right - r.left) / sz.width,
@@ -1189,9 +1193,9 @@ impl Ui {
                 self.highlight(r, lane, at, &item.marks, true);
             } else if !thumb
                 && self.presenter.displays[lane as usize].frontAt == at
-                && !self.model.pinned.is_empty()
+                && !self.model.player.pinned.is_empty()
             {
-                self.highlight(r, lane, at, &self.model.pinned, false);
+                self.highlight(r, lane, at, &self.model.player.pinned, false);
             }
             if radius > 0. {
                 dc.PopLayer();
@@ -1202,8 +1206,8 @@ impl Ui {
     fn missingVideo(&mut self, r: Rect, lane: i32, moment: i64, at: i64, radius: f32, thumb: bool) {
         self.round(r, radius, 0xf5f8ffdd, 0.);
         let (x, y) = ((r.left + r.right) / 2., (r.top + r.bottom) / 2.);
-        let error = &self.model.frameError[lane as usize];
-        let title = if !self.model.timelineReady {
+        let error = &self.model.player.frameError[lane as usize];
+        let title = if !self.model.timeline.timelineReady {
             "正在打开回溯…".to_string()
         } else if at < 0 {
             self.model.gap(lane, moment)
@@ -1222,8 +1226,8 @@ impl Ui {
                 1,
             );
         }
-        if !thumb && at < 0 && self.model.timelineReady && !self.model.outside(moment) {
-            let line = &self.model.runs[lane as usize];
+        if !thumb && at < 0 && self.model.timeline.timelineReady && !self.model.outside(moment) {
+            let line = &self.model.timeline.runs[lane as usize];
             let next = line.partition_point(|s| s.a <= moment);
             let stamp = |time| format!("{} {}", dayLabel(time), clockLabel(time, true));
             let mut range = String::new();
@@ -1371,10 +1375,10 @@ impl Ui {
     }
 
     pub fn monitors(&mut self) {
-        let (lane, pos) = (self.model.lane, self.model.pos);
+        let (lane, pos) = (self.model.player.lane, self.model.player.pos);
         let (left, top) = (self.surface.left, self.surface.top);
         let stacked = self.surface.height > self.surface.width;
-        if self.model.large {
+        if self.model.player.large {
             let r = self.viewport();
             if lane < 2 {
                 self.video(r, lane, pos, 0., false, None);
@@ -1458,14 +1462,14 @@ impl Ui {
 impl Ui {
     fn searchField(&self, r: Rect, a: &Shape) {
         let m = &self.model;
-        let mut value = m.query.clone();
+        let mut value = m.resultsView.query.clone();
         let i = byte_at(&value, m.caret);
-        if !m.appsOpen {
+        if !m.resultsView.appsOpen {
             value.insert_str(i, &m.composition);
         }
         let offset = self.measure(&value[..i], 14., 400);
         let after = offset
-            + if m.appsOpen {
+            + if m.resultsView.appsOpen {
                 0.
             } else {
                 self.measure(&m.composition, 14., 400)
@@ -1493,22 +1497,22 @@ impl Ui {
                 );
             }
         }
-        if !m.appsOpen {
+        if !m.resultsView.appsOpen {
             self.round(rect(x + after, r.top + 11., 1.4, 19.), 0.5, 0x2176f7ff, 0.);
         }
         self.unclip();
     }
 
     pub fn registeredChord(&self, k: usize) -> String {
-        if self.model.failed[k] {
+        if self.model.player.failed[k] {
             "未注册".into()
         } else {
-            shortcuts::label(self.model.keys[k] as u32)
+            shortcuts::label(self.model.prefs.keys[k] as u32)
         }
     }
     pub fn customWelcomeKeys(&self) -> bool {
-        self.model.failed.iter().any(|&v| v)
-            || self.model.keys.map(|v| v as u32) != shortcuts::DEFAULTS
+        self.model.player.failed.iter().any(|&v| v)
+            || self.model.prefs.keys.map(|v| v as u32) != shortcuts::DEFAULTS
     }
     fn welcomeKeys(&self) {
         let label = format!(
@@ -1547,13 +1551,13 @@ impl Ui {
         let id = a.id.as_str();
         let (mut fill, mut align, mut sz) = (a.fill, 0, a.font);
         match id {
-            "time" => t = clockLabel(m.pos, true),
+            "time" => t = clockLabel(m.player.pos, true),
             "day" => {
-                t = dayLabel(m.pos);
+                t = dayLabel(m.player.pos);
                 align = 1;
             }
             "speed" => {
-                t = format!("{}×", m.rate);
+                t = format!("{}×", m.player.rate);
                 r.right = r.left + 29.;
             }
             "query" if m.onSearch() => {
@@ -1571,7 +1575,8 @@ impl Ui {
                     "5 分钟",
                     "10 分钟",
                 ];
-                t = labels[m.zoom as usize + if m.shortHistory() { 4 } else { 0 }].to_string();
+                t = labels[m.player.zoom as usize + if m.shortHistory() { 4 } else { 0 }]
+                    .to_string();
                 align = 1;
             }
             _ => {}
@@ -1579,15 +1584,15 @@ impl Ui {
         if name == "calendar" {
             match id {
                 "month" => {
-                    t = format!("{} 年 {} 月", m.year, m.month);
+                    t = format!("{} 年 {} 月", m.calendarView.year, m.calendarView.month);
                     align = 1;
                 }
                 "t0" | "t1" | "t2" => {
                     let i = (id.as_bytes()[1] - b'0') as usize;
-                    if i as i32 == m.field {
+                    if i as i32 == m.calendarView.field {
                         self.round(r, 7., 0x176affff, 1.5);
                     }
-                    t = format!("{:02}", m.entered[i]);
+                    t = format!("{:02}", m.calendarView.entered[i]);
                     align = 1;
                 }
                 _ => {}
@@ -1596,17 +1601,17 @@ impl Ui {
                 r.left -= 24.;
                 align = 2;
                 t = if r.top > 700. {
-                    clockLabel(m.last, true)
+                    clockLabel(m.timeline.last, true)
                 } else {
-                    dayLabel(m.first)
+                    dayLabel(m.timeline.first)
                 };
             }
         }
         if matches!(name, "settings" | "expanded" | "warning") || name.starts_with("hotkey") {
             if id == "pathNote" {
-                t = if m.backend == 3 {
+                t = if m.prefs.backend == 3 {
                     "所有屏幕，无黄边"
-                } else if m.border == "allowed" {
+                } else if m.prefs.border == "allowed" {
                     "已申请无黄边"
                 } else {
                     "默认显示系统黄边"
@@ -1615,7 +1620,7 @@ impl Ui {
                 r.right = 658.;
             }
             if id == "folder" {
-                t = m.folder.clone();
+                t = m.prefs.folder.clone();
                 r.right = 868.;
                 let length = utf16_len(&t);
                 if self.measure(&t, 12., 400) > 365. && length > 32 {
@@ -1629,18 +1634,18 @@ impl Ui {
             if t.contains("MiB") || id == "history" {
                 r.left = 620.;
                 align = 2;
-                t = m.history.clone();
+                t = m.prefs.history.clone();
             }
             if id == "days" || t.ends_with(" 天") {
-                t = format!("{} 天", m.days);
+                t = format!("{} 天", m.prefs.days);
                 r.right = r.left + 53.;
             }
             if id == "gib" || t.ends_with(" GiB") {
-                t = format!("{} GiB", m.gib);
+                t = format!("{} GiB", m.prefs.gib);
                 r.right = r.left + 60.;
             }
             if id == "backend" || t.starts_with("DDA") {
-                t = match m.backend {
+                t = match m.prefs.backend {
                     3 => "DDA · 桌面复制",
                     2 => "WGC · 限频",
                     _ => "WGC · 原速",
@@ -1650,10 +1655,10 @@ impl Ui {
             }
             if matches!(id, "hot0" | "hot1") {
                 let k = usize::from(id == "hot1");
-                if !m.watch || k as i32 != m.hot {
-                    t = shortcuts::label(m.keys[k] as u32);
+                if !m.prefs.watch || k as i32 != m.prefs.hot {
+                    t = shortcuts::label(m.prefs.keys[k] as u32);
                 }
-                if m.failed[k] {
+                if m.player.failed[k] {
                     fill = 0xb34e2fff;
                 }
                 r.left = 782.;
@@ -1661,7 +1666,8 @@ impl Ui {
                 align = 1;
                 self.fitChord(&mut t, &mut sz, a.weight, r.right - r.left - 2.);
             }
-            if (t == "呼出或收回回溯" && m.failed[0]) || (t == "暂停或恢复记录" && m.failed[1])
+            if (t == "呼出或收回回溯" && m.player.failed[0])
+                || (t == "暂停或恢复记录" && m.player.failed[1])
             {
                 t.push_str("    注册失败");
                 r.right += 121.;
@@ -1680,14 +1686,14 @@ impl Ui {
                 self.fitChord(&mut t, &mut sz, a.weight, r.right - r.left - 2.);
             }
             if r.left > 1250. && r.top > 236. && r.top < 266. {
-                t = format!("{} 个", m.stars.len());
+                t = format!("{} 个", m.timeline.stars.len());
                 r.left = 1218.;
                 align = 2;
             }
             match t.as_str() {
-                "已开启" if !m.ocr => t = "已关闭".into(),
-                "暂停自动记录" if m.paused => t = "恢复自动记录".into(),
-                "回溯期间暂停" if m.paused => t = "记录已暂停".into(),
+                "已开启" if !m.prefs.ocr => t = "已关闭".into(),
+                "暂停自动记录" if m.prefs.paused => t = "恢复自动记录".into(),
+                "回溯期间暂停" if m.prefs.paused => t = "记录已暂停".into(),
                 _ => {}
             }
         }
@@ -1727,7 +1733,7 @@ impl Ui {
             .unwrap_or_else(|| panic!("unknown widget {name}"))
             .clone();
         let picker = matches!(name, "picker" | "days" | "gib");
-        let primary = name == "screens0" && self.model.runs[1].is_empty();
+        let primary = name == "screens0" && self.model.timeline.runs[1].is_empty();
         let custom = matches!(name, "welcome" | "compatible") && self.customWelcomeKeys();
         let mut disabled = false;
         let mut option = -1;
@@ -1777,9 +1783,9 @@ impl Ui {
                 'R' => {
                     let mut fill = a.fill;
                     if fill == 0x12a777ff {
-                        if !self.model.error.is_empty() {
+                        if !self.model.prefs.error.is_empty() {
                             fill = 0xe67355ff;
-                        } else if self.model.paused {
+                        } else if self.model.prefs.paused {
                             fill = 0x8392aeff;
                         }
                     }
@@ -1841,7 +1847,7 @@ impl Ui {
 
     fn calendar(&mut self) {
         self.widget("calendar");
-        let (year, month) = (self.model.year, self.model.month);
+        let (year, month) = (self.model.calendarView.year, self.model.calendarView.month);
         let start = (clockParts(asLocal(year, month, 1, 12, 0, 0)).weekday + 6) % 7;
         let total = monthLength(year, month);
         let h = if start + total > 35 { 28. } else { 34. };
@@ -1867,7 +1873,7 @@ impl Ui {
                 asLocal(year, month, i + 2, 0, 0, 0)
             };
             let state = self.model.calendarDay(a, b);
-            if self.model.day == i + 1 {
+            if self.model.calendarView.day == i + 1 {
                 self.round(r, 10., 0x166bf3ff, 0.);
             }
             if state != DayState::Empty {
@@ -1883,7 +1889,7 @@ impl Ui {
                 &(i + 1).to_string(),
                 13.,
                 400,
-                if self.model.day == i + 1 {
+                if self.model.calendarView.day == i + 1 {
                     0xffffffff
                 } else {
                     fill
@@ -1894,8 +1900,8 @@ impl Ui {
     }
 
     fn exclusionTitle(&self) -> String {
-        if self.model.excludedCount != 0 {
-            format!("排除应用 · {}", self.model.excludedCount)
+        if self.model.prefs.excludedCount != 0 {
+            format!("排除应用 · {}", self.model.prefs.excludedCount)
         } else {
             "排除应用  ›".into()
         }
@@ -1903,10 +1909,10 @@ impl Ui {
 
     fn settings(&mut self) {
         let m = &self.model;
-        let changed = m.days != m.originalDays || m.gib != m.originalGib;
-        let reduced = m.days < m.originalDays || m.gib < m.originalGib;
-        let name = if m.watch {
-            if m.hot != 0 {
+        let changed = m.prefs.days != m.prefs.originalDays || m.prefs.gib != m.prefs.originalGib;
+        let reduced = m.prefs.days < m.prefs.originalDays || m.prefs.gib < m.prefs.originalGib;
+        let name = if m.prefs.watch {
+            if m.prefs.hot != 0 {
                 "hotkey1"
             } else {
                 "hotkey"
@@ -1923,9 +1929,9 @@ impl Ui {
         for h in &self.surface.hits {
             if matches!(h.id.as_str(), "login" | "indexing") {
                 let v = if h.id == "login" {
-                    self.model.login
+                    self.model.prefs.login
                 } else {
-                    self.model.ocr
+                    self.model.prefs.ocr
                 };
                 let hot = self.surface.hover == h.id;
                 let fill = match (v, hot) {
@@ -1972,7 +1978,7 @@ impl Ui {
         self.round(rect(799., header, 106., 30.), 15., 0xffffffb0, 0.);
         self.text(
             rect(826., header, 52., 30.),
-            &format!("{}%", self.model.transparency),
+            &format!("{}%", self.model.prefs.transparency),
             13.,
             500,
             0x243752ff,
@@ -1981,9 +1987,9 @@ impl Ui {
         for k in 0..2 {
             let r = rect(799. + 76. * k as f32, header, 30., 30.);
             let enabled = if k == 1 {
-                self.model.transparency < 35
+                self.model.prefs.transparency < 35
             } else {
-                self.model.transparency > 0
+                self.model.prefs.transparency > 0
             };
             if enabled {
                 self.hit(r, if k == 1 { "glassMore" } else { "glassLess" }, true);
@@ -1997,15 +2003,15 @@ impl Ui {
                 1,
             );
         }
-        if self.model.backend != 3 {
-            let label = match self.model.border.as_str() {
+        if self.model.prefs.backend != 3 {
+            let label = match self.model.prefs.border.as_str() {
                 "allowed" => "恢复黄边",
                 "pending" => "正在申请",
                 _ => "申请无黄边",
             };
             self.button(rect(678., y, 116., 31.), "access", label, false);
         }
-        if self.model.busy {
+        if self.model.prefs.busy {
             let banner = rect(533., header + 37., 374., 34.);
             self.round(banner, 12., 0xe9f1ffff, 0.);
             self.text(banner, "正在迁移本地历史…", 13., 500, 0x1767e7ff, 1);
@@ -2071,27 +2077,27 @@ impl Ui {
 
 impl Ui {
     fn rail(&mut self) {
-        let dual = self.model.lane == 2;
+        let dual = self.model.player.lane == 2;
         let left = self.surface.left;
         let y = 826. - self.surface.top;
         let span = self.model.span().max(1);
         let unit = (W - 2. * left) / span as f32;
         let delta = ((W / 2. - left + 50.) / unit) as i64;
-        let pos = self.model.pos;
+        let pos = self.model.player.pos;
         let (low, high) = (pos - delta, pos + delta);
         let at = |t: i64| W * 0.5 + (t - pos) as f32 * unit;
         for m in 0..2 {
-            if !dual && m as i32 != self.model.lane {
+            if !dual && m as i32 != self.model.player.lane {
                 continue;
             }
             let yy = y + if dual { 6. + 19. * m as f32 } else { 14. };
             let h = if dual { 7. } else { 10. };
             self.round(rect(left, yy, W - 2. * left, h), 4., 0x6b759d21, 0.);
-            let runs = &self.model.runs[m];
+            let runs = &self.model.timeline.runs[m];
             let begin = runs.partition_point(|s| s.b <= low);
             let mut end = left - 40.;
             for index in begin..runs.len() {
-                let segment = &self.model.runs[m][index];
+                let segment = &self.model.timeline.runs[m][index];
                 if segment.a >= high {
                     break;
                 }
@@ -2129,7 +2135,7 @@ impl Ui {
                 }
             }
         }
-        let major = match (self.model.shortHistory(), self.model.zoom) {
+        let major = match (self.model.shortHistory(), self.model.player.zoom) {
             (true, 0) => 5000,
             (true, 1) => 15000,
             (true, 2) => 30000,
@@ -2140,9 +2146,9 @@ impl Ui {
             (false, _) => ((span + 599999) / 600000) * 60000,
         };
         let part = major / 10;
-        let begin = low.max(self.model.first) / part * part;
-        for t in (begin..=high.min(self.model.last)).step_by(part as usize) {
-            if t < self.model.first {
+        let begin = low.max(self.model.timeline.first) / part * part;
+        for t in (begin..=high.min(self.model.timeline.last)).step_by(part as usize) {
+            if t < self.model.timeline.first {
                 continue;
             }
             let x = at(t);
@@ -2170,15 +2176,22 @@ impl Ui {
         self.round(rect(W / 2. - 2., y - 7., 4., 39.), 2., 0x27426026, 0.);
         self.round(rect(W / 2. - 1., y - 7., 2., 39.), 1., 0xffffffff, 0.);
         self.round(rect(W / 2. - 4., y - 10., 8., 8.), 4., 0xffffffff, 0.);
-        if self.model.hoverTime >= 0 && self.model.sheet == "-" && !self.model.playing {
-            let x = self.model.hoverX.clamp(left + 130., W - left - 130.);
+        if self.model.pointer.hoverTime >= 0
+            && self.model.sheet == "-"
+            && !self.model.player.playing
+        {
+            let x = self
+                .model
+                .pointer
+                .hoverX
+                .clamp(left + 130., W - left - 130.);
             let r = rect(x - 124., y - 198., 248., 177.);
             self.shadow(r, 15.);
             self.round(r, 15., 0xf6f9fffa, 0.);
-            let time = self.model.hoverTime;
+            let time = self.model.pointer.hoverTime;
             self.video(
                 rect(x - 116., y - 190., 232., 130.5),
-                self.model.hoverLane,
+                self.model.pointer.hoverLane,
                 time,
                 11.,
                 true,
@@ -2230,7 +2243,7 @@ impl Ui {
     fn appChip(&mut self, x: f32, label: &str, name: &str, index: i32) -> f32 {
         let w = (self.measure(label, 13., 500) + if index < 0 { 53. } else { 54. }).min(182.);
         let r = rect(x, 147.14, w, 38.);
-        let on = self.model.app == name;
+        let on = self.model.resultsView.app == name;
         self.round(r, 13., if on { 0xffffffff } else { 0xffffff7d }, 0.);
         self.round(
             rect(x + 0.5, 147.5, w - 1., 37.),
@@ -2262,9 +2275,9 @@ impl Ui {
 
     fn search(&mut self) {
         self.widget("search");
-        let active = if self.model.filter.ends_with('0') {
+        let active = if self.model.resultsView.filter.ends_with('0') {
             1
-        } else if self.model.filter.ends_with('1') {
+        } else if self.model.resultsView.filter.ends_with('1') {
             2
         } else {
             0
@@ -2283,14 +2296,20 @@ impl Ui {
             54.,
             "favoriteFilter",
             "收藏",
-            self.model.filter.starts_with("star"),
+            self.model.resultsView.filter.starts_with("star"),
         );
-        self.searchToggle(418., 83., "textOnly", "仅查文字", self.model.textOnly);
-        let range = !self.model.rangeLabel.is_empty();
+        self.searchToggle(
+            418.,
+            83.,
+            "textOnly",
+            "仅查文字",
+            self.model.resultsView.textOnly,
+        );
+        let range = !self.model.resultsView.rangeLabel.is_empty();
         let scope = if range {
-            self.model.rangeLabel.clone()
+            self.model.resultsView.rangeLabel.clone()
         } else {
-            Model::periods[self.model.period as usize].to_owned()
+            Model::periods[self.model.resultsView.period as usize].to_owned()
         };
         let w = (self.measure(&scope, 13., 400) + 47.).min(200.);
         self.searchToggle(
@@ -2298,28 +2317,28 @@ impl Ui {
             w,
             "timeSearch",
             &scope,
-            self.model.period != 0 || range,
+            self.model.resultsView.period != 0 || range,
         );
-        if self.model.literal || range {
+        if self.model.resultsView.literal || range {
             self.searchToggle(
                 517. + w,
                 95.,
                 "literal",
-                if self.model.literal {
+                if self.model.resultsView.literal {
                     "按时间解析"
                 } else {
                     "整串搜索"
                 },
-                self.model.literal,
+                self.model.resultsView.literal,
             );
         }
-        let count = self.model.results.len() as i32;
-        let summary = if self.model.searching {
+        let count = self.model.resultsView.results.len() as i32;
+        let summary = if self.model.resultsView.searching {
             "正在搜索…".to_owned()
         } else {
             format!(
                 "{count}{}",
-                if self.model.nextPage.is_empty() {
+                if self.model.resultsView.nextPage.is_empty() {
                     " 个时刻"
                 } else {
                     "+ 个时刻"
@@ -2336,13 +2355,19 @@ impl Ui {
         );
         let mut x = self.appChip(170., "全部应用", "", -1);
         // Keep a selected app visible even if chosen from the overflow menu.
-        if let Some(i) = self.model.apps.iter().position(|a| a == &self.model.app) {
-            let app = self.model.apps[i].clone();
+        if let Some(i) = self
+            .model
+            .timeline
+            .apps
+            .iter()
+            .position(|a| a == &self.model.resultsView.app)
+        {
+            let app = self.model.timeline.apps[i].clone();
             x = self.appChip(x, &Model::title(&app), &app, i as i32);
         }
-        for i in 0..self.model.apps.len().min(5) {
-            let name = self.model.apps[i].clone();
-            if name == self.model.app {
+        for i in 0..self.model.timeline.apps.len().min(5) {
+            let name = self.model.timeline.apps[i].clone();
+            if name == self.model.resultsView.app {
                 continue;
             }
             let label = Model::title(&name);
@@ -2356,7 +2381,7 @@ impl Ui {
         self.round(more, 13., 0xffffff90, 1.);
         self.text(
             rect(more.left, more.top, 103., 38.),
-            &format!("更多应用 · {}", self.model.apps.len()),
+            &format!("更多应用 · {}", self.model.timeline.apps.len()),
             13.,
             500,
             0x263958ff,
@@ -2365,21 +2390,21 @@ impl Ui {
         self.chevron(
             more.right - 16.,
             more.top + 19.,
-            self.model.appsOpen,
+            self.model.resultsView.appsOpen,
             0x627799ff,
         );
         self.hit(more, "appSelect", true);
-        self.model.cols = 3;
-        self.model.visibleApps = 8;
-        let (top, bottom) = (Model::clipTop, self.model.clipBottom);
+        self.model.resultsView.cols = 3;
+        self.model.resultsView.visibleApps = 8;
+        let (top, bottom) = (Model::clipTop, self.model.resultsView.clipBottom);
         self.clip(Rect {
             left: 127.,
             top,
             right: 1313.,
             bottom,
         });
-        if count == 0 && !self.model.searching {
-            let error = &self.model.searchError;
+        if count == 0 && !self.model.resultsView.searching {
+            let error = &self.model.resultsView.searchError;
             self.text(
                 rect(250., 390., 940., 40.),
                 if error.is_empty() {
@@ -2393,7 +2418,7 @@ impl Ui {
                 1,
             );
             if error.is_empty() {
-                let hint = if self.model.ocr {
+                let hint = if self.model.prefs.ocr {
                     "尚未完成文字识别的画面可能未显示。可回到原画面右键识别。"
                 } else {
                     "文字索引已暂停，仍可搜索已有文字。"
@@ -2403,12 +2428,14 @@ impl Ui {
         }
         for j in 0..self
             .model
+            .resultsView
             .visibleResults
-            .min(count - self.model.resultOffset)
+            .min(count - self.model.resultsView.resultOffset)
         {
-            let i = self.model.resultOffset + j;
+            let i = self.model.resultsView.resultOffset + j;
             let x = 170. + 373. * (j % 3) as f32;
-            let y = Model::firstRow + Model::rowPitch * (i / 3) as f32 - self.model.scrollY;
+            let y =
+                Model::firstRow + Model::rowPitch * (i / 3) as f32 - self.model.resultsView.scrollY;
             let mut r = rect(x, y, 354., 249.);
             r.top = r.top.max(top);
             r.bottom = r.bottom.min(bottom);
@@ -2416,7 +2443,7 @@ impl Ui {
                 continue;
             }
             // Borrow only the visible item across a presenter request.
-            let item = self.model.results[i as usize].clone();
+            let item = self.model.resultsView.results[i as usize].clone();
             let lane = item.thumbLane;
             let app = self
                 .model
@@ -2435,7 +2462,7 @@ impl Ui {
             );
             if self.surface.hover == id {
                 self.round(view, 12., 0xffffffef, 3.);
-            } else if self.model.selected == i && self.model.focus == "results" {
+            } else if self.model.resultsView.selected == i && self.model.focus == "results" {
                 self.round(view, 12., 0x2779f6cf, 2.5);
             }
             if item.count > 1 {
@@ -2500,7 +2527,7 @@ impl Ui {
         }
         self.unclip();
         if self.model.maxScroll() > 0. {
-            let active = self.surface.hover == "resultBar" || self.model.slidingBar;
+            let active = self.surface.hover == "resultBar" || self.model.resultsView.slidingBar;
             self.round(
                 rect(
                     if active { 1284. } else { 1286. },
@@ -2523,15 +2550,15 @@ impl Ui {
                 false,
             );
         }
-        if self.model.appsOpen {
+        if self.model.resultsView.appsOpen {
             self.appPicker();
         }
     }
 
     fn appPicker(&mut self) {
         self.surface.hits.clear();
-        let matches = self.model.appMatches.len() as i32;
-        let visible = self.model.visibleApps;
+        let matches = self.model.resultsView.appMatches.len() as i32;
+        let visible = self.model.resultsView.visibleApps;
         let r = rect(
             990.,
             195.,
@@ -2543,11 +2570,14 @@ impl Ui {
         self.round(r, 18., 0xffffffff, 1.);
         let field = rect(1007., 203., 220., 31.);
         self.hit(field, "appFilter", false);
-        let term = format!("{}{}", self.model.appTerm, self.model.composition);
+        let term = format!(
+            "{}{}",
+            self.model.resultsView.appTerm, self.model.composition
+        );
         let len = self.measure(&term, 13., 400);
         let tx = field.left - (len - 208.).max(0.);
         self.clip(field);
-        if self.model.appSelected {
+        if self.model.resultsView.appSelected {
             self.round(rect(tx, 208., len, 21.), 2., 0x2176f729, 0.);
         }
         if term.is_empty() {
@@ -2565,7 +2595,7 @@ impl Ui {
         if !self.model.composition.is_empty() {
             self.round(
                 rect(
-                    tx + self.measure(&self.model.appTerm, 13., 400),
+                    tx + self.measure(&self.model.resultsView.appTerm, 13., 400),
                     228.,
                     self.measure(&self.model.composition, 13., 400),
                     1.,
@@ -2589,13 +2619,14 @@ impl Ui {
             );
         }
         self.closeButton(rect(1230., 203., 30., 30.), "appSelect");
-        for n in 0..visible.min(matches - self.model.appOffset) {
-            let i = self.model.appMatches[(self.model.appOffset + n) as usize];
-            let Some(key) = self.model.apps.get(i as usize).cloned() else {
+        for n in 0..visible.min(matches - self.model.resultsView.appOffset) {
+            let i =
+                self.model.resultsView.appMatches[(self.model.resultsView.appOffset + n) as usize];
+            let Some(key) = self.model.timeline.apps.get(i as usize).cloned() else {
                 continue;
             };
             let row = rect(999., 243. + n as f32 * 36., 260., 36.);
-            if key == self.model.app {
+            if key == self.model.resultsView.app {
                 self.round(row, 10., 0xd9e7ffff, 0.);
             }
             self.hit(row, &format!("app/{i}"), true);
@@ -2614,7 +2645,7 @@ impl Ui {
             self.round(
                 rect(
                     1260.,
-                    243. + self.model.appOffset as f32 * k,
+                    243. + self.model.resultsView.appOffset as f32 * k,
                     3.,
                     (visible as f32 * k).max(4.),
                 ),
@@ -2642,10 +2673,14 @@ impl Ui {
                 Model::periods[i as usize],
                 13.,
                 500,
-                if i == self.model.period { INDIGO } else { INK },
+                if i == self.model.resultsView.period {
+                    INDIGO
+                } else {
+                    INK
+                },
                 0,
             );
-            if self.model.period == i {
+            if self.model.resultsView.period == i {
                 self.askIcon(row.right - 15., row.top + 18., "check", INDIGO);
             }
             self.hit(row, &id, false);
@@ -2653,19 +2688,22 @@ impl Ui {
     }
 
     fn searchReturn(&mut self) {
-        if !self.model.saved.valid {
+        if !self.model.resultsView.saved.valid {
             return;
         }
         let Some(item) = self
             .model
+            .resultsView
             .saved
             .results
-            .get(self.model.saved.selected as usize)
+            .get(self.model.resultsView.saved.selected as usize)
         else {
             return;
         };
-        let group = item.count > 1 && self.model.pos >= item.oldest && self.model.pos <= item.t;
-        let line = !item.line.is_empty() && self.model.pos == item.t;
+        let group = item.count > 1
+            && self.model.player.pos >= item.oldest
+            && self.model.player.pos <= item.t;
+        let line = !item.line.is_empty() && self.model.player.pos == item.t;
         self.button(rect(198., 24., 112., 36.), "esc", "‹  返回结果", false);
         if group {
             self.button(rect(316., 24., 72., 36.), "groupBack", "‹  上一帧", false);
@@ -2746,7 +2784,7 @@ impl Ui {
             self.card(rect(425., 247., 590., 406.), "命中行", true);
             self.paragraph(
                 rect(453., 328., 532., 204.),
-                &self.model.fullLine.clone(),
+                &self.model.resultsView.fullLine.clone(),
                 15.,
                 true,
             );
@@ -2895,8 +2933,8 @@ impl Ui {
         let label = Self::tipLabel(lookup.as_deref().unwrap_or(hover));
         let m = &self.model;
         if m.sheet != "-"
-            || m.large
-            || !m.pressed.is_empty()
+            || m.player.large
+            || !m.pointer.pressed.is_empty()
             || label.is_none()
             || (!m.ask.chatPop.is_empty() && hover.starts_with("ask/"))
         {
@@ -2935,10 +2973,10 @@ impl Ui {
             {
                 "请先输入问题"
             }
-            "status" if !m.error.is_empty() => m.error.as_str(),
-            "status" if m.paused => "已暂停记录",
+            "status" if !m.prefs.error.is_empty() => m.prefs.error.as_str(),
+            "status" if m.prefs.paused => "已暂停记录",
             "star" if m.starred() => "取消收藏 · F",
-            "play" if m.playing => "暂停回溯 · 空格",
+            "play" if m.player.playing => "暂停回溯 · 空格",
             _ => label.unwrap(),
         };
         let w = (self.measure(label, 12., 500) + 24.).min(540.);
@@ -2996,12 +3034,12 @@ impl Ui {
         let m = &self.model;
         if !self.surface.alpha
             || m.sheet != "-"
-            || m.large
+            || m.player.large
             || self.welcoming
             || self.locked
             || self.dialogOpen
-            || !m.timelineReady
-            || !m.error.is_empty()
+            || !m.timeline.timelineReady
+            || !m.prefs.error.is_empty()
         {
             return 1.;
         }
@@ -3010,11 +3048,11 @@ impl Ui {
             return 1.;
         }
         for (i, d) in self.presenter.displays.iter().enumerate() {
-            if (m.lane == 2 || m.lane == i as i32) && d.front.is_none() {
+            if (m.player.lane == 2 || m.player.lane == i as i32) && d.front.is_none() {
                 return 1.;
             }
         }
-        1. - m.transparency.clamp(0, 35) as f32 * 0.01
+        1. - m.prefs.transparency.clamp(0, 35) as f32 * 0.01
     }
 
     fn sheet(&mut self, name: &str, show: f32) {
@@ -3048,7 +3086,7 @@ impl Ui {
         }
         match name {
             "main" => self.widget("menu"),
-            "screens" => self.widget(&format!("screens{}", self.model.lane)),
+            "screens" => self.widget(&format!("screens{}", self.model.player.lane)),
             "help" => self.widget("keys"),
             "time" => self.calendar(),
             "settings" => self.settings(),
@@ -3079,7 +3117,7 @@ impl Ui {
         unsafe {
             self.dc().SetTransform(&(Mat::translation(0., top) * base));
         }
-        self.widget(&format!("head{}", self.model.lane));
+        self.widget(&format!("head{}", self.model.player.lane));
         self.askLaunch();
         self.searchReturn();
         self.surface.offsetY = -top;
@@ -3092,7 +3130,11 @@ impl Ui {
         } else {
             "star"
         });
-        self.widget(if self.model.playing { "pause" } else { "play" });
+        self.widget(if self.model.player.playing {
+            "pause"
+        } else {
+            "play"
+        });
         self.surface.offsetY = 0.;
         unsafe {
             self.dc().SetTransform(&base);
@@ -3112,7 +3154,7 @@ impl Ui {
             self.dc().SetTransform(&self.surface.base);
             self.dc()
                 .Clear(Some(&color(if opacity < 1. { 0 } else { 0x101421ff })));
-            if !self.model.large || sheet != "-" {
+            if !self.model.player.large || sheet != "-" {
                 let dest = self.viewport();
                 if sheet == "welcome" && self.surface.warm.is_none() {
                     self.surface.warm = Some(self.surface.gradient(true).unwrap());
@@ -3133,7 +3175,7 @@ impl Ui {
             }
         }
         if sheet == "welcome" {
-            self.widget(if self.model.wgc {
+            self.widget(if self.model.prefs.wgc {
                 "compatible"
             } else {
                 "welcome"
@@ -3152,7 +3194,7 @@ impl Ui {
             } else {
                 self.monitors();
             }
-            if !self.model.onSearch() && !self.model.large {
+            if !self.model.onSearch() && !self.model.player.large {
                 self.controls();
             }
             if self.model.picker == "range" && self.model.editingSearch() {
@@ -3180,7 +3222,7 @@ impl Ui {
                 .as_ref()
                 .unwrap()
                 .CopyResource(&dst, s.frame.as_ref().unwrap());
-            let sync = if s.clocked && self.model.playing && self.model.rate == 60 {
+            let sync = if s.clocked && self.model.player.playing && self.model.player.rate == 60 {
                 0
             } else {
                 1

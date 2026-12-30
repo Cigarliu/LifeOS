@@ -3,7 +3,7 @@
 use std::{
     cell::Cell,
     collections::VecDeque,
-    ffi::{c_void, CStr},
+    ffi::c_void,
     mem::ManuallyDrop,
     ptr, slice,
     time::{Duration, Instant},
@@ -246,7 +246,7 @@ pub(crate) unsafe fn process_output(
 #[derive(Default, Clone, Copy)]
 #[cfg(feature = "acceptance")]
 struct QualityFailure {
-    stage: Option<&'static CStr>,
+    stage: Option<&'static str>,
     fields: [u32; 4],
 }
 thread_local! {
@@ -268,7 +268,7 @@ fn probing() -> bool {
         false
     }
 }
-fn remember(stage: Option<&'static CStr>, hr: HRESULT, expected: u32, vt: u32, actual: u32) {
+fn remember(stage: Option<&'static str>, hr: HRESULT, expected: u32, vt: u32, actual: u32) {
     #[cfg(feature = "acceptance")]
     if stage.is_some() && FAILURE.get().stage.is_none() {
         FAILURE.set(QualityFailure {
@@ -282,7 +282,7 @@ fn remember(stage: Option<&'static CStr>, hr: HRESULT, expected: u32, vt: u32, a
 
 // Preserve S_FALSE on the codec interface. windows-rs Result<()> discards
 // successful nonzero HRESULTs, which must not count as accepted settings.
-unsafe fn control(c: Option<&ICodecAPI>, key: &GUID, v: u32, stage: Option<&'static CStr>) -> bool {
+unsafe fn control(c: Option<&ICodecAPI>, key: &GUID, v: u32, stage: Option<&'static str>) -> bool {
     let Some(c) = c else { return false };
     let value = VARIANT::from(v);
     let hr = (c.vtable().SetValue)(c.as_raw(), key, &value);
@@ -291,7 +291,7 @@ unsafe fn control(c: Option<&ICodecAPI>, key: &GUID, v: u32, stage: Option<&'sta
     }
     hr == S_OK
 }
-unsafe fn confirms(c: &ICodecAPI, key: &GUID, v: u32, stage: Option<&'static CStr>) -> bool {
+unsafe fn read_control(c: &ICodecAPI, key: &GUID) -> (HRESULT, u32, Option<u32>) {
     let mut value = VARIANT::default();
     let hr = (c.vtable().GetValue)(c.as_raw(), key, &mut value);
     let actual = match value.vt() {
@@ -299,12 +299,39 @@ unsafe fn confirms(c: &ICodecAPI, key: &GUID, v: u32, stage: Option<&'static CSt
         VT_I4 => Some(value.Anonymous.Anonymous.Anonymous.lVal as u32),
         _ => None,
     };
+    (hr, value.vt().0 as _, actual)
+}
+
+unsafe fn confirms(c: &ICodecAPI, key: &GUID, v: u32, stage: Option<&'static str>) -> bool {
+    let (hr, vt, actual) = read_control(c, key);
     let ok = hr.is_ok() && (!probing() || hr == S_OK) && actual == Some(v);
     if !ok {
-        remember(stage, hr, v, value.vt().0 as _, actual.unwrap_or(0));
+        remember(stage, hr, v, vt, actual.unwrap_or(0));
     }
     ok
 }
+
+// A successful SetValue is not readback. The driver may change controls
+// when media types are negotiated or leave a previous value in the variant.
+fn confirmed(
+    mode: (HRESULT, u32, Option<u32>),
+    quality: (HRESULT, u32, Option<u32>),
+) -> Option<u32> {
+    if mode.0 == S_OK && mode.2 == Some(QUALITY) && quality.0 == S_OK {
+        quality.2.filter(|v| *v <= 100)
+    } else {
+        None
+    }
+}
+
+unsafe fn quality_readback(codec: Option<&ICodecAPI>) -> Option<u32> {
+    let c = codec?;
+    confirmed(
+        read_control(c, &CODECAPI_AVEncCommonRateControlMode),
+        read_control(c, &CODECAPI_AVEncCommonQuality),
+    )
+}
+
 unsafe fn media(w: u32, h: u32, format: &GUID) -> Result<IMFMediaType> {
     let m = MFCreateMediaType().at("create media type")?;
     m.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
@@ -524,7 +551,7 @@ impl Encoder {
             self.headers.inspect(&b, self.hevc);
         }
     }
-    unsafe fn open(&mut self, quality: u32, pinned: bool, dxgi: bool) -> Result<String> {
+    unsafe fn open(&mut self, quality: u32, pinned: bool, dxgi: bool) -> Result<EncoderInfo> {
         let m = &self.mft;
         let attrs = m.GetAttributes().at("MFT attributes")?;
         if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) == 0 {
@@ -577,13 +604,11 @@ impl Encoder {
         let _ = input.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
         let _ = input.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1);
         let controls = || {
-            if !control(codec, &CODECAPI_AVEncCommonRateControlMode, QUALITY, None) {
-                format!("driver RC, requested {bitrate} bps")
-            } else if control(codec, &CODECAPI_AVEncCommonQuality, quality, None) {
-                format!("Q{quality}")
-            } else {
-                "quality mode (driver level)".into()
-            }
+            let mode = control(codec, &CODECAPI_AVEncCommonRateControlMode, QUALITY, None);
+            (
+                mode,
+                mode && control(codec, &CODECAPI_AVEncCommonQuality, quality, None),
+            )
         };
         let mut rc = controls();
         let mut b0 = control(codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0, None);
@@ -605,7 +630,7 @@ impl Encoder {
         }
         b0 = b0 || control(codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0, None);
         g = g || control(codec, &CODECAPI_AVEncMPVGOPSize, GOP, None);
-        if rc.contains("driver") {
+        if !rc.1 {
             rc = controls();
         }
         m.GetInputStreamInfo(self.in_id, &mut self.input)
@@ -622,22 +647,21 @@ impl Encoder {
             .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
             .at("start stream")?;
         self.wait(true)?;
-        Ok(format!(
-            "HW MFT / {} / {} / {} / {rc} / {} / {}",
-            name::<256>(&self.activation, "unnamed hardware MFT"),
-            if pinned {
-                "adapter LUID"
-            } else {
-                "system hardware list (adapter unverified)"
-            },
-            if dxgi {
-                "D3D11 NV12"
-            } else {
-                "NV12 CPU staging"
-            },
-            if g { "GOP30" } else { "driver GOP" },
-            if b0 { "B0" } else { "driver B" }
-        ))
+        Ok(EncoderInfo {
+            // Both the pinned and fallback enumerators are hardware-only.
+            hardware: true,
+            hevc: self.hevc,
+            name: name::<256>(&self.activation, "unnamed hardware MFT"),
+            adapter_pinned: pinned,
+            dxgi: self.manager.is_some(),
+            requested_bitrate: bitrate,
+            requested_quality: quality,
+            quality_mode_set: rc.0,
+            quality_set: rc.1,
+            confirmed_quality: quality_readback(self.codec.as_ref()),
+            gop_set: g,
+            b0_set: b0,
+        })
     }
 
     // The processor reuses its texture. The input must remain independent
@@ -895,179 +919,218 @@ impl Encoder {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn enc_open(
-    device: Handle,
-    w: i32,
-    h: i32,
-    hevc: i32,
-    cq: i32,
-    info: *mut u8,
-    cap: i32,
-) -> Handle {
-    if device.is_null()
-        || !(2..=8192).contains(&w)
-        || !(2..=8192).contains(&h)
-        || (w | h) & 1 != 0
-        || !(1..=100).contains(&cq)
-    {
-        write(
-            info,
-            cap,
-            "MFT requires a D3D11 device, even dimensions and quality 1..100",
-        );
-        return ptr::null_mut();
-    }
-    let Some(d) = ID3D11Device::from_raw_borrowed(&device) else {
-        return ptr::null_mut();
-    };
-    let hevc = hevc != 0;
-    let mut fault = format!(
-        "No {} hardware MFT registered",
-        if hevc { "HEVC" } else { "H.264" }
-    );
-    for pinned in [true, false] {
-        let mut found = Candidates::default();
-        if let Err(e) = found.find(d, hevc, pinned).at("MFTEnumEx hardware") {
-            if pinned {
-                continue;
+/// Session properties from the selected MFT. *_set reflects S_OK from
+/// SetValue. Only confirmed_quality represents readback after startup.
+#[derive(Debug, Clone)]
+pub struct EncoderInfo {
+    pub hardware: bool,
+    pub hevc: bool,
+    pub name: String,
+    pub adapter_pinned: bool,
+    pub dxgi: bool,
+    pub requested_bitrate: u32,
+    pub requested_quality: u32,
+    pub quality_mode_set: bool,
+    pub quality_set: bool,
+    pub confirmed_quality: Option<u32>,
+    pub gop_set: bool,
+    pub b0_set: bool,
+}
+impl std::fmt::Display for EncoderInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} / {} / {} / {} / ",
+            if self.hardware {
+                "HW MFT"
+            } else {
+                "closed MFT"
+            },
+            self.name,
+            if self.adapter_pinned {
+                "adapter LUID"
+            } else {
+                "system hardware list (adapter unverified)"
+            },
+            if self.dxgi {
+                "D3D11 NV12"
+            } else {
+                "NV12 CPU staging"
             }
-            fault = e;
-            break;
+        )?;
+        match self.confirmed_quality {
+            Some(q) if q == self.requested_quality => write!(f, "Q{q}")?,
+            Some(q) => write!(f, "Q{q} (requested Q{})", self.requested_quality)?,
+            None if self.quality_set => {
+                write!(f, "requested Q{} (unverified)", self.requested_quality)?
+            }
+            None if self.quality_mode_set => write!(f, "quality mode (driver level)")?,
+            None => write!(f, "driver RC, requested {} bps", self.requested_bitrate)?,
         }
-        for dxgi in [true, false] {
-            for a in found.iter() {
-                let attempt = Encoder::activate(a, d, w as _, h as _, hevc).and_then(|mut enc| {
-                    let details = enc.open(cq as _, pinned, dxgi)?;
-                    write(info, cap, &details);
-                    Ok(enc)
-                });
-                match attempt {
-                    Ok(enc) => return Box::into_raw(Box::new(enc)).cast(),
-                    Err(e) => {
-                        fault = format!(
-                            "{} / {}: {e}",
-                            name::<256>(a, "unnamed hardware MFT"),
-                            if dxgi { "DXGI" } else { "CPU staging" }
-                        )
+        write!(
+            f,
+            " / {} / {}",
+            if self.gop_set { "GOP30" } else { "driver GOP" },
+            if self.b0_set { "B0" } else { "driver B" }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QualityChange {
+    Applied,
+    Unsupported,
+    RestartRequired,
+}
+
+/// Keep the exclusive encoder borrow until the consumer finishes with its
+/// packet. No pointer, reallocation or copy is needed across the crate boundary.
+pub struct Packet<'a>(&'a mut Vec<u8>);
+impl AsRef<[u8]> for Packet<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.0
+    }
+}
+impl Packet<'_> {
+    pub fn bytes(&self) -> &[u8] {
+        self.as_ref()
+    }
+    #[cfg(feature = "bench")]
+    pub fn into_vec(self) -> Vec<u8> {
+        std::mem::take(self.0)
+    }
+}
+impl Drop for Packet<'_> {
+    fn drop(&mut self) {
+        *self.0 = Vec::new();
+    }
+}
+
+/// The optional core permits releasing a drained MFT before attempting a
+/// replacement. A failed restart cannot accidentally submit to the old MFT.
+pub struct Session {
+    encoder: Option<Box<Encoder>>,
+    info: EncoderInfo,
+}
+impl Session {
+    /// # Safety
+    /// The caller must own a live ID3D11Device on a thread with COM and
+    /// Media Foundation initialized until all sessions have been dropped.
+    pub unsafe fn open(device: Handle, w: i32, h: i32, hevc: bool, cq: u32) -> Result<Self> {
+        if device.is_null()
+            || !(2..=8192).contains(&w)
+            || !(2..=8192).contains(&h)
+            || (w | h) & 1 != 0
+            || !(1..=100).contains(&cq)
+        {
+            return Err("MFT requires a D3D11 device, even dimensions and quality 1..100".into());
+        }
+        let d = ID3D11Device::from_raw_borrowed(&device).ok_or("D3D11 device missing")?;
+        let mut fault = format!(
+            "No {} hardware MFT registered",
+            if hevc { "HEVC" } else { "H.264" }
+        );
+        for pinned in [true, false] {
+            let mut found = Candidates::default();
+            if let Err(e) = found.find(d, hevc, pinned).at("MFTEnumEx hardware") {
+                if pinned {
+                    continue;
+                }
+                fault = e;
+                break;
+            }
+            for dxgi in [true, false] {
+                for a in found.iter() {
+                    let attempt =
+                        Encoder::activate(a, d, w as _, h as _, hevc).and_then(|mut enc| {
+                            let info = enc.open(cq, pinned, dxgi)?;
+                            Ok(Self {
+                                encoder: Some(Box::new(enc)),
+                                info,
+                            })
+                        });
+                    match attempt {
+                        Ok(session) => return Ok(session),
+                        Err(e) => {
+                            fault = format!(
+                                "{} / {}: {e}",
+                                name::<256>(a, "unnamed hardware MFT"),
+                                if dxgi { "DXGI" } else { "CPU staging" }
+                            )
+                        }
                     }
                 }
             }
         }
+        Err(fault)
     }
-    write(info, cap, &fault);
-    ptr::null_mut()
-}
-/// Bound the entire optional idle drain, including subsequent packets.
-/// # Safety
-/// `h` must be a live, exclusively borrowed encoder on its creating thread.
-pub unsafe fn limit_idle_drain(h: Handle) {
-    if let Some(encoder) = h.cast::<Encoder>().as_mut() {
-        encoder.idle_deadline = Some(GetTickCount64() + 350);
+    pub fn info(&self) -> &EncoderInfo {
+        &self.info
     }
-}
-unsafe fn next(
-    h: Handle,
-    t: Handle,
-    drain: bool,
-    data: *mut *const u8,
-    len: *mut i32,
-    err: *mut u8,
-    cap: i32,
-) -> i32 {
-    if !data.is_null() {
-        *data = ptr::null();
+    pub fn close(&mut self) {
+        self.encoder = None;
+        self.info.hardware = false;
+        self.info.confirmed_quality = None;
     }
-    if !len.is_null() {
-        *len = 0;
+    pub fn limit_idle_drain(&mut self) {
+        if let Some(enc) = &mut self.encoder {
+            enc.idle_deadline = Some(unsafe { GetTickCount64() } + 350);
+        }
     }
-    if h.is_null() || data.is_null() || len.is_null() {
-        write(err, cap, "Invalid MFT arguments");
-        return 0;
+    pub fn force_key(&mut self) {
+        if let Some(enc) = &self.encoder {
+            unsafe { enc.force() }
+        }
     }
-    let enc = &mut *h.cast::<Encoder>();
-    let r = if drain {
-        enc.drain()
-    } else if let Some(t) = ID3D11Texture2D::from_raw_borrowed(&t) {
-        enc.submit(t)
-    } else {
-        enc.poll()
-    };
-    if let Err(e) = r {
-        write(err, cap, &e);
-        return 0;
+    pub fn quality(&mut self, q: u32) -> QualityChange {
+        let Some(enc) = &self.encoder else {
+            return QualityChange::RestartRequired;
+        };
+        self.info.requested_quality = q;
+        self.info.quality_set = false;
+        let outcome = unsafe { apply_quality(enc, q, &mut self.info.quality_set) };
+        self.info.confirmed_quality = unsafe { quality_readback(enc.codec.as_ref()) };
+        outcome
     }
-    let Some(packet) = enc.ready.pop_front() else {
-        return 2;
-    };
-    enc.packet = packet;
-    *data = enc.packet.as_ptr();
-    *len = enc.packet.len() as _;
-    1
-}
-#[no_mangle]
-pub unsafe extern "C" fn enc_frame(
-    h: Handle,
-    t: Handle,
-    data: *mut *const u8,
-    len: *mut i32,
-    err: *mut u8,
-    cap: i32,
-) -> i32 {
-    next(h, t, false, data, len, err, cap)
-}
-#[no_mangle]
-pub unsafe extern "C" fn enc_force(h: Handle) {
-    if let Some(enc) = h.cast::<Encoder>().as_ref() {
-        enc.force();
+    pub fn submit(&mut self, t: &ID3D11Texture2D) -> Result<Option<Packet<'_>>> {
+        let enc = self.encoder.as_mut().ok_or("MFT closed")?;
+        unsafe {
+            enc.submit(t)?;
+        }
+        Ok(enc.packet())
+    }
+    pub fn poll(&mut self, drain: bool) -> Result<Option<Packet<'_>>> {
+        let enc = self.encoder.as_mut().ok_or("MFT closed")?;
+        unsafe {
+            if drain {
+                enc.drain()?
+            } else {
+                enc.poll()?
+            }
+        }
+        Ok(enc.packet())
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn enc_poll(
-    h: Handle,
-    data: *mut *const u8,
-    len: *mut i32,
-    err: *mut u8,
-    cap: i32,
-) -> i32 {
-    next(h, ptr::null_mut(), false, data, len, err, cap)
-}
-#[no_mangle]
-pub unsafe extern "C" fn enc_flush(
-    h: Handle,
-    data: *mut *const u8,
-    len: *mut i32,
-    err: *mut u8,
-    cap: i32,
-) -> i32 {
-    next(h, ptr::null_mut(), true, data, len, err, cap)
-}
-#[no_mangle]
-pub unsafe extern "C" fn enc_close(h: Handle) {
-    if !h.is_null() {
-        drop(Box::from_raw(h.cast::<Encoder>()));
-    }
-}
-#[no_mangle]
-pub unsafe extern "C" fn enc_release_packet(h: Handle) {
-    if let Some(enc) = h.cast::<Encoder>().as_mut() {
-        enc.packet = Vec::new();
+impl Encoder {
+    fn packet(&mut self) -> Option<Packet<'_>> {
+        self.packet = self.ready.pop_front()?;
+        Some(Packet(&mut self.packet))
     }
 }
 
-// Q70 may be rejected without restarting only if Q82 is still verified or can
-// be restored. A negative return makes the recorder drain and restart.
-#[no_mangle]
-pub unsafe extern "C" fn enc_quality(h: Handle, q: u32) -> i32 {
-    let Some(enc) = h.cast::<Encoder>().as_ref() else {
-        return -1;
-    };
+// Preserve the verified Q82 fallback and the terminal drain on failed restore.
+unsafe fn apply_quality(enc: &Encoder, q: u32, accepted: &mut bool) -> QualityChange {
+    use QualityChange::*;
     if !enc.hevc || enc.draining || !matches!(q, 70 | 82) {
-        return -1;
+        return RestartRequired;
     }
-    let reject = if q == 70 { 0 } else { -1 };
+    let reject = if q == 70 {
+        Unsupported
+    } else {
+        RestartRequired
+    };
     let Some(c) = enc.codec.as_ref() else {
-        remember(Some(c"ICodecAPI.unavailable"), S_OK, 0, 0, 0);
+        remember(Some("ICodecAPI.unavailable"), S_OK, 0, 0, 0);
         return reject;
     };
     let key = &CODECAPI_AVEncCommonQuality;
@@ -1077,8 +1140,8 @@ pub unsafe extern "C" fn enc_quality(h: Handle, q: u32) -> i32 {
     };
     if !verified(
         if q == 70 { 82 } else { 70 },
-        Some(c"GetValue.initial.rateControl"),
-        Some(c"GetValue.initial.quality"),
+        Some("GetValue.initial.rateControl"),
+        Some("GetValue.initial.quality"),
     ) {
         return reject;
     }
@@ -1087,56 +1150,99 @@ pub unsafe extern "C" fn enc_quality(h: Handle, q: u32) -> i32 {
         #[cfg(feature = "acceptance")]
         CHANGES.set(CHANGES.get() + 1);
     } else if hr != S_OK {
-        remember(Some(c"IsModifiable.quality"), hr, 0, 0, 0);
+        remember(Some("IsModifiable.quality"), hr, 0, 0, 0);
         return reject;
     }
-    if control(Some(c), key, q, Some(c"SetValue.quality"))
+    *accepted = control(Some(c), key, q, Some("SetValue.quality"));
+    if *accepted
         && verified(
             q,
-            Some(c"GetValue.changed.rateControl"),
-            Some(c"GetValue.changed.quality"),
+            Some("GetValue.changed.rateControl"),
+            Some("GetValue.changed.quality"),
         )
         && control(
             Some(c),
             &CODECAPI_AVEncVideoForceKeyFrame,
             1,
-            Some(c"SetValue.forceKeyFrame"),
+            Some("SetValue.forceKeyFrame"),
         )
     {
-        return 1;
+        return Applied;
     }
     if q == 70
         && (verified(82, None, None) || control(Some(c), key, 82, None) && verified(82, None, None))
     {
-        return 0;
+        return Unsupported;
     }
-    -1
-}
-#[no_mangle]
-pub unsafe extern "C" fn enc_shutdown_stats(out: *mut u32) {
-    ptr::copy_nonoverlapping(SHUTDOWN.get().as_ptr(), out, 3);
+    RestartRequired
 }
 #[cfg(feature = "acceptance")]
-#[no_mangle]
-pub unsafe extern "C" fn enc_probe_unknown_quality() {
+pub fn enc_shutdown_stats() -> [u32; 3] {
+    SHUTDOWN.get()
+}
+#[cfg(feature = "acceptance")]
+pub fn enc_probe_unknown_quality() {
     PROBE.set(true);
 }
 #[cfg(feature = "acceptance")]
-#[no_mangle]
-pub unsafe extern "C" fn enc_probe_count() -> u32 {
+pub fn enc_probe_count() -> u32 {
     CHANGES.get()
 }
 #[cfg(feature = "acceptance")]
-#[no_mangle]
-pub unsafe extern "C" fn enc_take_quality_failure(out: *mut u32) -> *const std::ffi::c_char {
+pub fn enc_take_quality_failure() -> Option<(&'static str, [u32; 4])> {
     let failure = FAILURE.take();
-    ptr::copy_nonoverlapping(failure.fields.as_ptr(), out, 4);
-    failure.stage.map_or(ptr::null(), CStr::as_ptr)
+    Some((failure.stage?, failure.fields))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn readback_requires_active_quality_mode_and_successful_queries() {
+        let mode = (S_OK, 19, Some(QUALITY));
+        let level = (S_OK, 19, Some(70));
+        assert_eq!(confirmed(mode, level), Some(70));
+        assert_eq!(confirmed((S_FALSE, 19, Some(QUALITY)), level), None);
+        assert_eq!(confirmed((S_OK, 19, Some(QUALITY + 1)), level), None);
+        assert_eq!(confirmed(mode, (E_FAIL, 19, Some(82))), None);
+        assert_eq!(confirmed(mode, (S_FALSE, 19, Some(82))), None);
+        assert_eq!(confirmed(mode, (S_OK, 19, Some(101))), None);
+        assert_eq!(confirmed(mode, (S_OK, 0, None)), None);
+    }
+    #[test]
+    fn verified_quality_and_input_path_do_not_depend_on_driver_name() {
+        let mut info = EncoderInfo {
+            hardware: true,
+            hevc: false,
+            name: "DXGI Q82 / driver".to_owned(),
+            adapter_pinned: false,
+            dxgi: false,
+            requested_bitrate: 1000,
+            requested_quality: 82,
+            quality_mode_set: true,
+            quality_set: true,
+            confirmed_quality: None,
+            gop_set: true,
+            b0_set: true,
+        };
+        assert!(info
+            .to_string()
+            .contains("NV12 CPU staging / requested Q82 (unverified)"));
+        info.confirmed_quality = Some(70);
+        assert!(info.to_string().contains("Q70 (requested Q82)"));
+        info.confirmed_quality = Some(82);
+        assert!(info.to_string().contains(" / Q82 / GOP30 / B0"));
+    }
+    #[test]
+    fn packet_borrows_existing_allocation_and_releases_on_drop() {
+        let mut input = vec![0u8, 0, 0, 1, 101];
+        let address = input.as_ptr();
+        let packet = Packet(&mut input);
+        assert_eq!(packet.bytes().as_ptr(), address);
+        assert_eq!(packet.as_ref(), &[0, 0, 0, 1, 101]);
+        drop(packet);
+        assert_eq!(input.capacity(), 0);
+    }
     #[test]
     fn avc_replaces_partial_sets_and_normalizes_prefixes() {
         let mut cache = Headers::default();

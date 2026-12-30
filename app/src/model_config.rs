@@ -269,7 +269,7 @@ fn environment() -> Res<(Config, bool)> {
 // must never be copied into the persistent model profile by an Ask response.
 static PROFILE_WRITE: Mutex<()> = Mutex::new(());
 fn env_scope(c: &Config) -> Value {
-    json!({"v":1,"base":c.base,"model":c.model,"tools":c.tools})
+    json!({"v":if c.tools {2}else{1},"base":c.base,"model":c.model,"tools":c.tools})
 }
 fn env_direct(db: &Db, c: &Config) -> Res<bool> {
     if !c.enabled
@@ -343,7 +343,11 @@ fn load(root: &Path) -> Res<(Config, bool)> {
         if v["v"] != 1 {
             return Err(PROFILE_ERROR.into());
         }
-        config = Some(Config::parse(&v, Config::default(), false, false)?);
+        let mut c = Config::parse(&v, Config::default(), false, false)?;
+        if c.tools && v["cursorConsent"] != 1 {
+            c.confirm_text = true;
+        }
+        config = Some(c);
         Ok(())
     })
     .map_err(|_| PROFILE_ERROR)?;
@@ -375,6 +379,7 @@ pub fn remember_text(root: &Path, expected: &Config, current: impl Fn() -> bool)
 fn save(root: &Path, c: &Config) -> Res<()> {
     let mut data = c.fields();
     data["v"] = json!(1);
+    data["cursorConsent"] = json!(1);
     data["key"] = json!(c.key);
     let mut plain = serde_json::to_vec(&data).map_err(|_| "无法保存模型配置。")?;
     let sealed = crypt(&plain, true);
@@ -708,6 +713,26 @@ mod tests {
         let rotated = t.dispatch(request);
         assert_eq!(rotated["memories"], false);
         assert_eq!(rotated["summarize"], false);
+    }
+    #[test]
+    fn previous_tool_grant_needs_consent_for_cursor_metadata() {
+        let temp = Temp::new();
+        let mut legacy = json!({"cmd":"modelSave","base":"https://example.invalid/v1","model":"demo",
+            "enabled":true,"key":"test-key","tools":true,"confirmText":false,"directTextChosen":true});
+        assert_eq!(temp.dispatch(legacy.clone())["confirmText"], false);
+        legacy["v"] = json!(1);
+        let db = Db::open(&temp.0.join("location.db")).unwrap();
+        db.put(
+            "INSERT OR REPLACE INTO model_profile VALUES(1,?)",
+            &[],
+            &crypt(legacy.to_string().as_bytes(), true).unwrap(),
+        )
+        .unwrap();
+        drop(db);
+        let old = read(&temp.0).unwrap();
+        assert!(old.confirm_text && old.tools);
+        assert!(remember_text(&temp.0, &old, || true).is_ok());
+        assert!(!read(&temp.0).unwrap().confirm_text);
     }
     #[test]
     fn visual_grants_need_explicit_consent_and_follow_the_target() {
