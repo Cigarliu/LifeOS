@@ -23,7 +23,7 @@ impl ProviderPage {
     pub const TABS: [(Self, &'static str, &'static str); 3] = [
         (Self::Connection, "cfg/tabConnection", "连接"),
         (Self::Capabilities, "cfg/tabCapabilities", "能力与上下文"),
-        (Self::Privacy, "cfg/tabPrivacy", "隐私授权"),
+        (Self::Privacy, "cfg/tabPrivacy", "隐私与偏好"),
     ];
 }
 
@@ -916,7 +916,7 @@ impl Model {
                 let grants = !c.confirmText || c.visual == 2 || c.memories || c.summarize;
                 c.resetConfirmation();
                 if grants {
-                    c.note("模型能力已更改，请在「隐私授权」中重新确认权限。", false);
+                    c.note("模型能力已更改，请在「隐私与偏好」中重新确认权限。", false);
                 }
             }
             "thinking" => c.thinking = !c.thinking,

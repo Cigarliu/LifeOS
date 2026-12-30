@@ -390,11 +390,19 @@ impl Ui {
                 assert_eq!(ui.hasHit(id), page == ProviderPage::Privacy, "{id}");
             }
         };
+        self.resizeFixture(1366, 768);
+        self.snap("model-editor-768", false);
+        checkPage(self, ProviderPage::Connection);
+        self.resizeFixture(1440, 900);
         self.snap("model-editor", false);
         checkPage(self, ProviderPage::Connection);
         self.fixtureClick("cfg/field2");
         assert_eq!(self.model.cfg.provider.field, 2);
         self.fixtureClick("cfg/tabCapabilities");
+        self.resizeFixture(1366, 768);
+        self.snap("model-capabilities-768", false);
+        checkPage(self, ProviderPage::Capabilities);
+        self.resizeFixture(1440, 900);
         self.snap("model-capabilities", false);
         checkPage(self, ProviderPage::Capabilities);
         assert!(!self.model.editingProvider());
@@ -413,6 +421,10 @@ impl Ui {
         assert_eq!(self.model.cfg.provider.effort, 3);
         self.native(1.);
         self.fixtureClick("cfg/tabPrivacy");
+        self.resizeFixture(1366, 768);
+        self.snap("model-privacy-768", false);
+        checkPage(self, ProviderPage::Privacy);
+        self.resizeFixture(1440, 900);
         self.snap("model-privacy", false);
         checkPage(self, ProviderPage::Privacy);
         self.fixtureClick("cfg/memory");

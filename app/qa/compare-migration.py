@@ -3,7 +3,7 @@
 Usage: python qa/compare-migration.py [--baseline-090] reference.zip candidate.zip report.json
 The two files are Native-UI-evidence ZIPs directly downloaded from Actions.
 Full-frame metrics and diffs include intentional redesigns. Only the gate
-excludes the documented editor interior and About button. Additional paired
+excludes the documented editor interior, preference copy/actions and About button. Additional paired
 checks cover small controls. Inspect the diffs for nonidentical scenes even
 when the numeric gate passes, especially clocks and animated indicators.
 """
@@ -26,6 +26,7 @@ RUN_090 = 52675757746
 WATCH = {"watch-rules", "watch-hits", "watch-service", "watch-review"}
 ABOUT = {"about", "about-update", "about-download", "about-ready", "about-error"}
 TABS = {"model-capabilities", "model-privacy"}
+COMPACT = {"model-editor-768", "model-capabilities-768", "model-privacy-768"}
 RELAYOUT = {"model-editor", "model-direct", "model-visual", "model-quality", "model-list", "model-effort"}
 SETTINGS = {"settings", "hotkey", "picker", "days", "gib", "warning", "conflict", "ask-settings"}
 
@@ -126,6 +127,8 @@ def compare(reference, candidate, output, baseline_090=False):
         split = baseline_090 or bool(TABS & candidate_names)
         about = baseline_090 or bool(ABOUT & candidate_names)
         additions = (TABS if split else set()) | (ABOUT if about else set())
+        if COMPACT & candidate_names:
+            additions |= COMPACT
         if not baseline_090 and WATCH & candidate_names:
             additions |= WATCH
         if scenes(b, expected, additions) != keys or len(keys) != expected + 27:
@@ -151,6 +154,15 @@ def compare(reference, candidate, output, baseline_090=False):
             elif about and name in SETTINGS:
                 # The expanded retention footer moves down 33 logical pixels.
                 exclude = (834, 696, 951, 763)
+            if name == "model-memory" and COMPACT & candidate_names:
+                # Only these labels and the secondary Back were restyled.
+                # Keep all switches, entries, note controls and separators gated.
+                boxes = [(460, 65, 800, 108), (552, 306, 877, 336),
+                         (423, 704, 1017, 757), (898, 774, 1019, 819)]
+                stable = diff.copy()
+                for x, y, right, bottom in boxes:
+                    stable[y:bottom, x:right] = 0
+                row.update(excludedBoxes=boxes, gated=metrics(stable))
             if exclude:
                 row.update(excludedBox=exclude, gated=metrics(diff, exclude))
             rows.append(row)

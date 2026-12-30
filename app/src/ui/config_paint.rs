@@ -421,7 +421,7 @@ impl Ui {
 impl Ui {
     fn memoryEditor(&mut self) {
         self.sparkle(436., 88., 24.);
-        self.text(rect(460., 65., 340., 43.), "记忆与上下文", 20., 620, INK, 0);
+        self.text(rect(460., 65., 340., 43.), "偏好与摘要", 20., 620, INK, 0);
         self.closeButton(rect(984., 70., 33., 33.), "esc");
         self.round(rect(423., 119., 594., 1.), 0., 0x3e58871a, 0.);
         let c = &self.model.cfg.provider;
@@ -478,11 +478,19 @@ impl Ui {
         let page = c.memoPage;
         let editing = c.memoEdit != 0;
         self.text(
-            rect(423., 306., 350., 30.),
+            rect(423., 306., 125., 30.),
             &format!("个人偏好  ·  {n}"),
             15.,
             580,
             INK,
+            0,
+        );
+        self.text(
+            rect(552., 306., 325., 30.),
+            "添加、编辑和删除立即生效",
+            13.,
+            430,
+            MUTED,
             0,
         );
         if n != 0 {
@@ -570,7 +578,7 @@ impl Ui {
         }
         self.text(
             rect(423., 704., 594., 25.),
-            "对话和偏好由 Windows 加密保存。偏好增删立即生效，清空对话时保留。",
+            "对话和偏好由 Windows 加密保存。清空对话会保留偏好。",
             13.,
             430,
             MUTED,
@@ -578,7 +586,7 @@ impl Ui {
         );
         self.text(
             rect(423., 732., 594., 25.),
-            "访问权限和摘要设置随模型保存。请勿填写密钥等敏感信息。",
+            "上方两个开关需返回后保存才生效。请勿填写密钥等敏感信息。",
             13.,
             430,
             MUTED,
@@ -593,7 +601,27 @@ impl Ui {
             if c.error { 0xbc404bff } else { MUTED },
             0,
         );
-        self.button(rect(900., 776., 117., 41.), "cfg/memoBack", "返回", true);
+        self.button(rect(900., 776., 117., 41.), "cfg/memoBack", "返回", false);
+    }
+
+    // A local menu needs a tighter shadow than the full modal behind it.
+    fn configMenuSurface(&self, drop: Rect) {
+        for i in (1..=6).rev() {
+            let d = i as f32 * 1.5;
+            self.round(
+                rect(
+                    drop.left - d,
+                    drop.top - d * 0.5,
+                    drop.right - drop.left + 2. * d,
+                    drop.bottom - drop.top + 2. * d,
+                ),
+                14. + d,
+                0x23376204,
+                0.,
+            );
+        }
+        self.round(drop, 14., 0xfcfdffff, 0.);
+        self.round(drop, 14., 0x53688a24, 1.);
     }
 
     fn configPopup(&mut self) {
@@ -630,9 +658,7 @@ impl Ui {
                 285.,
                 height,
             );
-            self.shadow(drop, 14.);
-            self.round(drop, 14., 0xfcfdffff, 0.);
-            self.round(drop, 14., 0xffffffff, 1.);
+            self.configMenuSurface(drop);
             for i in 0..n {
                 let row = rect(drop.left + 6., drop.top + 6. + 60. * i as f32, 273., 59.);
                 let id = format!("cfg/choice{i}");
@@ -673,13 +699,11 @@ impl Ui {
         let offset = c.offset;
         let rows = n.min(6);
         let drop = if list {
-            rect(423., MODEL_Y + 47., 470., (rows * 35 + 12) as f32)
+            rect(423., MODEL_Y + 47., 594., (rows * 35 + 12) as f32)
         } else {
             rect(756., EFFORT_Y + 47., 195., 222.)
         };
-        self.shadow(drop, 14.);
-        self.round(drop, 14., 0xfcfdffff, 0.);
-        self.round(drop, 14., 0xffffffff, 1.);
+        self.configMenuSurface(drop);
         for i in 0..rows {
             let c = &self.model.cfg.provider;
             let j = i + offset;
@@ -889,6 +913,11 @@ impl Ui {
             false,
         );
 
+        // Suppress the test row under even a one-item menu. No stray action
+        // remains visible when the modal hit map is owned by the list.
+        if self.model.cfg.provider.popup == "models" {
+            return;
+        }
         self.round(rect(423., 555., 594., 1.), 0., 0x405e8b20, 0.);
         self.configRow(
             580.,
@@ -922,14 +951,18 @@ impl Ui {
                 282.,
                 "cfg/vision",
                 "图片输入",
-                "可在对话中手动附图。历史画面需在「隐私授权」中另行设置。",
+                "可在对话中手动附图。历史画面需在「隐私与偏好」中另行设置。",
                 vision,
             ),
             (
                 366.,
                 "cfg/thinking",
-                "思考模式",
-                "仅适用于支持调节推理强度的模型。",
+                "自定义思考强度",
+                if thinking {
+                    "仅适用于支持调节推理强度的模型。"
+                } else {
+                    "使用服务商默认设置。"
+                },
                 thinking,
             ),
         ] {
@@ -949,7 +982,11 @@ impl Ui {
         self.configSelect(
             rect(756., EFFORT_Y, 195., 41.),
             "cfg/effort",
-            &format!("思考强度    {}", EFFORT_NAMES[effort as usize]),
+            if thinking {
+                EFFORT_NAMES[effort as usize]
+            } else {
+                "服务商默认"
+            },
             thinking,
         );
 
@@ -1103,7 +1140,7 @@ impl Ui {
             "已设置。每次提问都会将这段文字发送给当前模型。"
         };
         for (y, id, title, hint) in [
-            (503., "cfg/memory", "记忆与上下文", memory),
+            (503., "cfg/memory", "偏好与摘要", memory),
             (591., "cfg/soul", "灵魂设定", soul),
         ] {
             let row = rect(423., y - 6., 594., 65.);
@@ -1171,7 +1208,7 @@ impl Ui {
         }
 
         let c = &self.model.cfg.provider;
-        if !c.status.is_empty() {
+        if !c.status.is_empty() && c.popup.is_empty() {
             let message = self.layout(&c.status, 13., 450, 584., 52., true);
             unsafe {
                 let _ = message.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 19., 15.);

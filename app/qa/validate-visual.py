@@ -15,7 +15,7 @@ about about-update about-download about-ready about-error
 conflict typed welcome compatible diag privacy gap wide portrait hover highlight highlight-open scroll diag-bottom
 ask-setup ask-empty ask-greeting ask-permission ask-answer ask-history ask-desktop ask-settings model-editor model-capabilities model-privacy model-direct model-list model-effort ask-image ask-image-permission
 ask-rich ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
-ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory watch-rules watch-review watch-hits watch-service""".split()
+ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-hits watch-service""".split()
 
 # Region in the reference canvas, minimum pixels of high contrast foreground.
 # Labels, keycaps and dividers can shift a few pixels depending on installed fonts.
@@ -112,6 +112,8 @@ def main(root):
         path = root / (name + ".png")
         entry = evidence[name] = {"problems": local}
         wanted = {"wide": (1920, 1080), "portrait": (1080, 1920)}.get(name, (1440, 900))
+        if name.endswith("-768"):
+            wanted = (1366, 768)
         try:
             with Image.open(path) as source:
                 if source.size != wanted or source.format != "PNG":
@@ -165,6 +167,17 @@ def main(root):
                     if not 195 <= length <= 205:
                         local.append(f"unexpected download progress: {length} pixels")
             model_pages = ("model-editor", "model-capabilities", "model-privacy")
+            if name.endswith("-768"):
+                # Design canvas is letterboxed at scale 768/900, x offset 69.
+                if foreground(image, (429, 106, 939, 144)) < 100 or foreground(image, (430, 157, 935, 551)) < 900:
+                    local.append("missing compact model tabs or fields")
+                if foreground(image, (735, 660, 830, 700)) < 25 or foreground(image, (837, 660, 939, 700)) < 2000:
+                    local.append("missing compact model actions")
+            if name == "model-memory":
+                if foreground(image, (552, 306, 877, 336)) < 80:
+                    local.append("missing immediate-effect notice beside preferences")
+                if foreground(image, (910, 352, 1017, 393)) < 3000 or not 30 < foreground(image, (900, 776, 1017, 817)) < 1000:
+                    local.append("expected one primary preference action and a secondary Back")
             if name in model_pages:
                 # The selected segment has an opaque white fill on a blue-gray track.
                 for i in range(3):

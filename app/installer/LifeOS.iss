@@ -46,6 +46,11 @@ Source: "..\release\NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{userprograms}\LifeOS"; Filename: "{app}\LifeOS.exe"; WorkingDir: "{app}"
 
 [Code]
+// Pascal Script supports constants at script scope only.
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  RunName = 'LifeOS.Rewind';
+
 // AppMutex covers setup and uninstall at startup. A portable copy might
 // also have started while the user was reading the installation wizard.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -58,9 +63,6 @@ end;
 // win/src/settings.rs registers exactly one quoted path on explicit opt-in.
 // Preserve portable copies, Windows startup policy and all user archives.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-const
-  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
-  RunName = 'LifeOS.Rewind';
 var
   Command: String;
 begin
