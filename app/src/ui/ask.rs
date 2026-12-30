@@ -34,6 +34,7 @@ pub struct AskTurn {
     pub views: Vec<ViewedFrame>,
     pub textOnly: bool,
     pub awaitingConsent: bool,
+    pub(super) liveInput: bool,
     pub replayOfSaved: bool,
     pub q: String,
     pub answer: String,
@@ -86,6 +87,7 @@ impl Default for AskTurn {
             views: Vec::new(),
             textOnly: false,
             awaitingConsent: false,
+            liveInput: false,
             replayOfSaved: false,
             q: String::new(),
             answer: String::new(),
@@ -591,6 +593,13 @@ impl Model {
     }
     pub fn restoringChat(&self) -> bool {
         self.ask.chatState == "loadError" || (self.ask.chatLoad != 0 && self.turn().is_none())
+    }
+    pub(super) fn canSupplement(&self) -> bool {
+        self.ask.chatState == "working"
+            && self.cfg.directTextEnabled
+            && self
+                .turn()
+                .is_some_and(|t| t.liveInput && !t.image && !t.awaitingConsent)
     }
     pub fn canChangePinMode(&self) -> bool {
         self.chatEditing()
@@ -1427,7 +1436,7 @@ impl Model {
         a.chatGlide = -999.;
         a.chatRetryMid = 0;
         a.restoreScopeAtTail = false;
-        self.setDraft("请从这条引用继续核实，原来的结论有依据吗？");
+        self.setDraft("请从这条引用核实，当时能确认什么，哪些还不能确定？");
         if scope == 1 {
             self.tell("发送前请确认以这条引用为中心的前后 15 分钟");
         }
@@ -1820,6 +1829,11 @@ impl Model {
             }
         }
         t.awaitingConsent = state == "confirm" && j["visualToken"].num(0) == 0;
+        if t.awaitingConsent {
+            t.liveInput = false;
+        } else if let Some(enabled) = j["liveInput"].as_bool() {
+            t.liveInput = enabled;
+        }
         t.remeasure = true;
         if let Some(q) = j["q"].as_str().filter(|s| !s.is_empty()) {
             t.q = q.into();
@@ -2117,12 +2131,8 @@ impl Model {
         if !nonempty(&self.ask.chatDraft) || !self.composition.is_empty() {
             return;
         }
-        if !self.cfg.directTextEnabled
-            || self
-                .turn()
-                .is_none_or(|t| Some(t.mid) != mid || t.image || t.awaitingConsent)
-        {
-            self.tell("本轮需要确认。草稿已保留，请在回答后发送。");
+        if !self.canSupplement() || self.turn().is_none_or(|t| Some(t.mid) != mid) {
+            self.tell("暂不能中途补充。草稿已保留，可在回答后发送。");
             return;
         }
         if self.ask.chatPending.len() >= 4 {

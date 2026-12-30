@@ -435,6 +435,7 @@ fn stopped_queue_continues_after_the_committed_branch_answer() {
     assert_ne!(branch["cid"], 50);
     assert_eq!(branch["parentCid"], 50);
     assert_eq!(branch["parentMid"], 100);
+    m.update(&json!({"type":"ask","id":branch["id"],"state":"working","liveInput":true}));
     m.setDraft("queued");
     m.act("ask/queue", 0);
     let follow = m.ask.chatPending[0].inputId;
@@ -503,6 +504,7 @@ fn failed_pending_draft_save_does_not_uncommit_the_answer() {
     m.act("ask/edit", 0);
     m.setDraft("edited");
     let branch = submit(&mut m);
+    m.update(&json!({"type":"ask","id":branch["id"],"state":"working","liveInput":true}));
     m.setDraft("follow-up");
     m.act("ask/queue", 0);
     let id = m.ask.chatPending[0].inputId;
@@ -624,7 +626,10 @@ fn ask_from_source_pins_the_selected_frame_without_copying_or_sending_private_te
     assert!(m.ask.chatAttached && !m.ask.chatImage && m.ask.chatNearbyText);
     assert_eq!((m.player.pos, m.player.lane), (311, 0));
     assert_eq!((m.ask.imageAt, m.ask.imageLane), (155, 1));
-    assert!(m.ask.chatDraft.starts_with("请从这条引用"));
+    assert_eq!(
+        m.ask.chatDraft,
+        "请从这条引用核实，当时能确认什么，哪些还不能确定？"
+    );
     m.player.pos = 398;
     m.timeline.thumbKeys.clear();
     m.setDraft("后来完成了吗？");
@@ -763,4 +768,36 @@ fn condensed_trace_retains_individual_times_and_never_counts_distinct_frames_fro
     let t = m.turn().unwrap();
     assert!(t.expanded);
     assert_eq!(t.activity, steps);
+}
+
+#[test]
+fn supplements_wait_for_the_host_even_after_approving_a_one_shot_request() {
+    for reference in [true, false] {
+        let mut turns = quoted_turns();
+        turns[1]["scope"] = json!("here");
+        turns[1]["at"] = json!(298);
+        turns[1]["lane"] = json!(1);
+        let mut m = open_chat(turns, false, false);
+        if reference {
+            m.act("ask/at/100/continue/1", 0);
+        } else {
+            m.setDraft("请回顾后台关注命中");
+        }
+        let r = submit(&mut m);
+        assert!(!m.canSupplement());
+        m.update(&json!({"type":"ask","id":r["id"],"state":"confirm","text":"仅本次授权","canRemember":false}));
+        ask_command(&mut m, "ask/allow");
+        assert!(!m.canSupplement());
+        m.update(&json!({"type":"ask","id":r["id"],"state":"working","liveInput":false}));
+        m.update(&json!({"type":"ask","id":r["id"],"state":"working","partial":"正在检查"}));
+        assert!(m.cfg.directTextEnabled && !m.canSupplement());
+        m.setDraft("别漏掉这条");
+        COMMANDS.with_borrow_mut(VecDeque::clear);
+        for action in ["ask/send", "ask/queue", "ask/steer"] {
+            m.act(action, 0);
+        }
+        assert!(COMMANDS.with_borrow(VecDeque::is_empty));
+        assert!(m.ask.chatPending.is_empty());
+        assert_eq!(m.ask.chatDraft, "别漏掉这条");
+    }
 }

@@ -107,6 +107,13 @@ pub(super) trait Runtime: Send + Sync {
     fn run(&self, request: Request<'_>, events: &dyn Fn(Value)) -> Res<Answer>;
     fn intervene(&self, request: &Value, generation: u64) -> bool;
     fn revoke(&self);
+    fn retry_after_ms(&self, _grant: &str) -> Option<u64> {
+        None
+    }
+    #[cfg(all(windows, feature = "acceptance"))]
+    fn qa_moment_trace(&self, _at: i64) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 pub(super) fn active() -> &'static dyn Runtime {

@@ -1149,7 +1149,10 @@ impl Ui {
             );
             askReply!(running, "\"state\":\"confirm\",\"text\":\"同意？\"");
             x.act("ask/allow", 0);
-            askReply!(running, "\"state\":\"working\",\"text\":\"准备回答\"");
+            askReply!(
+                running,
+                "\"state\":\"working\",\"liveInput\":true,\"text\":\"准备回答\""
+            );
             x.act("ask/steer", 0);
             test!(
                 x.ask.chatPending.len() == 1

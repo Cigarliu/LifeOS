@@ -2,15 +2,18 @@
 //! Never serialize Book, Rule, Settings or Hit into a model-facing response.
 use super::*;
 
-impl Watch {
+// The archive snapshot supplies an immutable, filtered projection. The
+// caller never acquires a Watch handle or a background service capability.
+impl Archive {
     pub(crate) fn review_hits(
-        db: &Archive,
+        &self,
         now: i64,
         range: std::ops::Range<i64>,
         lane: i64,
         title: &str,
         stopped: impl Fn() -> bool,
     ) -> Res<Value> {
+        let db = self;
         if range.start < 0
             || range.is_empty()
             || range.end > now.saturating_add(1)

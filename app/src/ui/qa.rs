@@ -1407,9 +1407,10 @@ impl Ui {
                         );
                         assert_eq!(self.model.ask.imageAt, at);
                         assert_eq!(self.model.ask.imageLane, 0);
-                        assert!(self.model.ask.chatDraft.starts_with("请从这条引用"));
-                        self.model
-                            .setDraft("请从这条引用继续核实，后来有修改过这份文档吗？");
+                        assert_eq!(
+                            self.model.ask.chatDraft,
+                            "请从这条引用核实，当时能确认什么，哪些还不能确定？"
+                        );
                         self.snap("ask-reference-question", false);
                         assert!(self.hasHit("ask/detach") && self.hasHit("ask/send"));
                         self.model = prior;
@@ -1523,6 +1524,7 @@ impl Ui {
                         self.model.cfg.directTextEnabled = true;
                         self.model.setDraft("再整理一下这两项决定");
                         self.model.act("ask/send", 0);
+                        self.reply(json!({"state":"working","liveInput":true,"text":"准备回答"}));
                         self.model.setDraft("按时间倒序排列");
                         self.model.act("ask/steer", 0);
                         assert!(

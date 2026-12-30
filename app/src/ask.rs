@@ -1381,10 +1381,12 @@ pub fn launch(
                             runtime::active().capabilities().live_input && (!ep.profile.confirm_text || v["rememberText"] == true)
                                 && v["image"] != true && !special_consent(&v,ep),
                         );
-                    }
-                    if v["rememberText"] == true {
-                        crate::model_config::remember_text(&root, &ep.profile, current)?;
-                        send(json!({"state":"working","directText":true,"text":"准备回答"}));
+                        let remember = v["rememberText"] == true;
+                        if remember {
+                            crate::model_config::remember_text(&root, &ep.profile, current)?;
+                        }
+                        // Report session::begin's decision before waiting for the provider.
+                        send(json!({"state":"working","directText":remember,"text":"准备回答"}));
                     }
                 }
                 run(&s, profile, &v, &send)
@@ -1400,7 +1402,7 @@ pub fn launch(
                 // Even unconsumed corrections must cancel pending side effects.
                 evidence_check::cancel_if_steered(&unsent,&mut out);
                 if out["state"]=="error" && out["text"].as_str().is_some_and(|s|s.starts_with(RATE_NOTICE)){
-                    out["retryAfterMs"]=json!(v["grant"].as_str().and_then(adapter::remaining).unwrap_or(0));
+                    out["retryAfterMs"]=json!(v["grant"].as_str().and_then(|grant|runtime::active().retry_after_ms(grant)).unwrap_or(0));
                 }
                 if out["state"] == "done" && v["cid"].as_i64().unwrap_or(0) > 0 {
                     if crate::chat_store::append(&path, &v, &out).is_err() {
@@ -1536,6 +1538,22 @@ mod tests {
         tool.epoch.fetch_add(1, Ordering::AcqRel);
         assert_eq!(control.stop_reason(), Some("请求已取消"));
         f.close();
+    }
+    #[test]
+    fn supplement_permission_is_identical_on_start_resume_and_submission() {
+        let _guard = CONSENT_TEST.lock().unwrap();
+        for allowed in [false, true] {
+            let v = json!({"id":101,"cid":21,"q":"确认","liveInput":!allowed});
+            session::begin(&v, 7, allowed);
+            let mut msg = json!({"state":"working","liveInput":!allowed});
+            session::snapshot(7, &mut msg);
+            assert_eq!(msg["liveInput"], allowed);
+            let mut req = json!({"op":"load","cid":21});
+            assert_eq!(session::resume(&mut req, 7).unwrap()["liveInput"], allowed);
+            let next = json!({"id":101,"cid":21,"inputId":102,"mode":"steer","q":"再核实"});
+            assert_eq!(session::input(&next, 7), allowed);
+            session::reset();
+        }
     }
     #[test]
     fn draft_before_restore_uses_the_thread_chosen_by_that_load() {
@@ -2458,15 +2476,5 @@ mod tests {
 
 #[cfg(all(windows, feature = "acceptance"))]
 pub(crate) fn qa_moment_trace(at: i64) -> Vec<String> {
-    let mut view = adapter::StreamView::default();
-    for i in 0..12 {
-        let id = i.to_string();
-        view.start(
-            id.clone(),
-            "read_moment",
-            &json!({"at":at+i*1000,"screen":1}),
-        );
-        view.finish_read(&id, false, Some(1), u64::from(i % 4 != 0));
-    }
-    view.lines().into_iter().map(str::to_string).collect()
+    runtime::active().qa_moment_trace(at)
 }

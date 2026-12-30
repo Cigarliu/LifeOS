@@ -749,12 +749,7 @@ impl Ui {
                 0,
             );
         } else if self.model.ask.chatState == "working" && !self.model.ask.chatDraft.is_empty() {
-            if self.model.cfg.directTextEnabled
-                && self
-                    .model
-                    .turn()
-                    .is_some_and(|t| !t.image && !t.awaitingConsent)
-            {
+            if self.model.canSupplement() {
                 self.askTag(rect(x + 29., y - 14., 94., 28.), "steer", "立即补充", true);
                 self.askTag(
                     rect(x + 131., y - 14., 100., 28.),
@@ -765,7 +760,7 @@ impl Ui {
             } else {
                 self.text(
                     rect(x + 31., y - 15., 292., 30.),
-                    "本轮需要确认  ·  回答后可发送草稿",
+                    "暂不能中途补充  ·  回答后可发送草稿",
                     12.,
                     400,
                     MUTED,

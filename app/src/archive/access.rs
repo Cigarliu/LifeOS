@@ -117,3 +117,63 @@ impl Archive {
         self.db.one("SELECT COUNT(*) FROM frames", &[])
     }
 }
+
+// Keep a bounded pointer to the exact original snippet, not another copy
+// of OCR. Only checked, live UI references may be hydrated. Private history
+// used to build a model prompt never receives previews.
+pub(crate) fn ocr_preview(
+    db: &Db,
+    link: &serde_json::Value,
+    source: Option<&str>,
+) -> Option<serde_json::Value> {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let lane = link["lane"].as_i64()?;
+    let start = link["start"].as_i64()?;
+    let mut result = None;
+    db.query(
+        "SELECT body FROM words WHERE m=? AND t=? AND length(body)<=1048576",
+        &[lane, start],
+        |r| {
+            let Ok(raw) = crypt(r.bytes(0), false) else {
+                return Ok(());
+            };
+            let Ok(plain) =
+                std::str::from_utf8(raw.split(|b| *b == 0xff).next().unwrap_or_default())
+            else {
+                return Ok(());
+            };
+            if let Some(excerpt) = source {
+                if let Some(offset) = plain.find(excerpt) {
+                    let text: String = excerpt.chars().take(100).collect();
+                    result = Some(json!([
+                        offset,
+                        text.len(),
+                        Sha256::digest(text.as_bytes())
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>()
+                    ]));
+                }
+            } else if let (Some(offset), Some(len)) =
+                (link["preview"][0].as_u64(), link["preview"][1].as_u64())
+            {
+                if offset <= 1048576 && len <= 400 {
+                    if let Some(text) = plain.get(offset as usize..(offset + len) as usize) {
+                        if link["preview"][2]
+                            == Sha256::digest(text.as_bytes())
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<String>()
+                        {
+                            result = Some(json!(text));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+    .ok()?;
+    result
+}

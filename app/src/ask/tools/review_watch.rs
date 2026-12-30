@@ -1,5 +1,5 @@
 use super::*;
-use crate::{archive::Archive, watch::Watch};
+use crate::archive::Archive;
 use serde_json::json;
 use std::sync::atomic::Ordering;
 
@@ -122,7 +122,8 @@ impl HostTool for ReviewWatch {
         }
         s.take_lookup().map_err(discovery::failure)?;
         let db = Archive::read_snapshot(&s.path).map_err(discovery::failure)?;
-        let mut page = Watch::review_hits(&db, s.scope.now, from..until, lane, &title, stopped)
+        let mut page = db
+            .review_hits(s.scope.now, from..until, lane, &title, stopped)
             .map_err(discovery::failure)?;
         db.end_snapshot().map_err(discovery::failure)?;
         if stopped() {

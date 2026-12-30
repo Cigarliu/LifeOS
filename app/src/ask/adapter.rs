@@ -530,6 +530,23 @@ async fn agent_run(
 
 pub(super) struct YoAgent;
 impl runtime::Runtime for YoAgent {
+    fn retry_after_ms(&self, grant: &str) -> Option<u64> {
+        remaining(grant)
+    }
+    #[cfg(all(windows, feature = "acceptance"))]
+    fn qa_moment_trace(&self, at: i64) -> Vec<String> {
+        let mut view = StreamView::default();
+        for i in 0..12 {
+            let id = i.to_string();
+            view.start(
+                id.clone(),
+                "read_moment",
+                &json!({"at":at+i*1000,"screen":1}),
+            );
+            view.finish_read(&id, false, Some(1), u64::from(i % 4 != 0));
+        }
+        view.lines().into_iter().map(str::to_string).collect()
+    }
     fn capabilities(&self) -> runtime::Capabilities {
         runtime::Capabilities {
             vision: true,

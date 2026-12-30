@@ -83,7 +83,9 @@ pub(super) fn begin(v: &Value, ticket: u64, direct: bool) {
     if v["cid"].as_i64().unwrap_or(0) <= 0 {
         return;
     }
-    let mut state = json!({"state":"working","status":"准备回答"});
+    // Publish the same per-turn decision that input() enforces. A saved
+    // direct-text preference alone cannot authorize a one-shot review.
+    let mut state = json!({"state":"working","status":"准备回答","liveInput":direct});
     for field in [
         "id",
         "mid",
@@ -238,6 +240,7 @@ pub(super) fn project(state: &Value, msg: &mut Value) {
 }
 fn project_live(state: &Value, msg: &mut Value) {
     for k in [
+        "liveInput",
         "q",
         "mid",
         "mode",

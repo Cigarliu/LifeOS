@@ -1,7 +1,7 @@
 pub(crate) const UNIDENTIFIED_APP: &str = "桌面";
 mod identity;
 mod watch;
-pub(crate) use access::visible_source;
+pub(crate) use access::{ocr_preview, visible_source};
 mod access;
 pub(crate) mod activity;
 pub(crate) mod ask_read;

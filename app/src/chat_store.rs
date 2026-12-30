@@ -1,7 +1,7 @@
 //! Ask's durable projection. The agent owns execution and context management.
 //! Never serialize its transcript (images, arguments, reasoning, OCR, etc.).
 //! Share history.db so relocation, WAL recovery and private erasure stay atomic.
-use crate::db::Db;
+use crate::{archive::ocr_preview, db::Db};
 #[cfg(windows)]
 use lifeos::crypt;
 use lifeos::Res;
@@ -460,61 +460,6 @@ fn ensure_thread(db: &Db, v: &Value, cid: i64, issued: i64) -> Res<()> {
         }
     }
     Ok(())
-}
-
-// Keep a bounded pointer to the exact original snippet, not another copy
-// of OCR. Only checked, live UI references may be hydrated. Private history
-// used to build a model prompt never receives previews.
-fn ocr_preview(db: &Db, link: &Value, source: Option<&str>) -> Option<Value> {
-    use sha2::{Digest, Sha256};
-    let lane = link["lane"].as_i64()?;
-    let start = link["start"].as_i64()?;
-    let mut result = None;
-    db.query(
-        "SELECT body FROM words WHERE m=? AND t=? AND length(body)<=1048576",
-        &[lane, start],
-        |r| {
-            let Ok(raw) = crypt(r.bytes(0), false) else {
-                return Ok(());
-            };
-            let Ok(plain) =
-                std::str::from_utf8(raw.split(|b| *b == 0xff).next().unwrap_or_default())
-            else {
-                return Ok(());
-            };
-            if let Some(excerpt) = source {
-                if let Some(offset) = plain.find(excerpt) {
-                    let text: String = excerpt.chars().take(100).collect();
-                    result = Some(json!([
-                        offset,
-                        text.len(),
-                        Sha256::digest(text.as_bytes())
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect::<String>()
-                    ]));
-                }
-            } else if let (Some(offset), Some(len)) =
-                (link["preview"][0].as_u64(), link["preview"][1].as_u64())
-            {
-                if offset <= 1048576 && len <= 400 {
-                    if let Some(text) = plain.get(offset as usize..(offset + len) as usize) {
-                        if link["preview"][2]
-                            == Sha256::digest(text.as_bytes())
-                                .iter()
-                                .map(|b| format!("{b:02x}"))
-                                .collect::<String>()
-                        {
-                            result = Some(json!(text));
-                        }
-                    }
-                }
-            }
-            Ok(())
-        },
-    )
-    .ok()?;
-    result
 }
 
 pub fn append(path: &Path, v: &Value, out: &Value) -> Res<()> {
