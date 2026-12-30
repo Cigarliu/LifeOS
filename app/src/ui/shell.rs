@@ -1094,6 +1094,20 @@ impl Ui {
                     match j {
                         AppEvent::Update(value) => self.message(page, &value),
                         AppEvent::FinishUpgrade => unsafe { PostQuitMessage(0) },
+                        AppEvent::IdleUpgrade(commit) => {
+                            // The worker may have posted this just before a hotkey,
+                            // unlock, or tray action. Commit on the window owner.
+                            if !self.open
+                                && !self.welcoming
+                                && !self.authorizing
+                                && !self.dialogOpen
+                                && !self.suspended
+                                && (self.paused || self.locked)
+                                && commit()
+                            {
+                                PostQuitMessage(0)
+                            }
+                        }
                         AppEvent::Hits(id, page_data)
                             if self.open
                                 && !self.locked

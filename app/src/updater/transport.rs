@@ -24,6 +24,9 @@ fn decode<const N: usize>(s: &str) -> Res<[u8; N]> {
         .map_err(|_| SIGNATURE.into())
 }
 pub(super) fn signed(data: &[u8], key: &str, installed: bool) -> Res<Option<Release>> {
+    release(&authenticated(data, key)?, installed)
+}
+pub(super) fn authenticated(data: &[u8], key: &str) -> Res<Value> {
     if data.len() > LIMIT {
         return Err(INVALID.into());
     }
@@ -42,7 +45,7 @@ pub(super) fn signed(data: &[u8], key: &str, installed: bool) -> Res<Option<Rele
     {
         return Err(INVALID.into());
     }
-    release(&v, installed)
+    Ok(v)
 }
 fn github(host: &str) -> bool {
     matches!(
@@ -73,9 +76,9 @@ fn client(package: bool) -> Res<Client> {
             }
         }))
         .user_agent(concat!("LifeOS/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(5))
-        .read_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(if package { 120 } else { 12 }))
+        .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(if package { 900 } else { 25 }))
         .build()
         .map_err(|_| NETWORK.into())
 }
@@ -86,7 +89,7 @@ pub(super) struct Line {
     prefix: String,
 }
 impl Line {
-    fn url(&self, url: &str) -> String {
+    pub(super) fn url(&self, url: &str) -> String {
         format!("{}{url}", self.prefix)
     }
 }
@@ -122,7 +125,22 @@ pub(super) fn label(name: &str) -> &str {
 }
 
 async fn get(c: &Client, url: String, delay: &mut u64) -> Res<Response> {
-    let resp = c.get(url).send().await.map_err(|_| NETWORK)?;
+    let resp = c.get(url).send().await.map_err(|e| {
+        #[cfg(test)]
+        eprintln!(
+            "Transport failure: timeout={} connect={}",
+            e.is_timeout(),
+            e.is_connect()
+        );
+        let _ = e;
+        NETWORK
+    })?;
+    #[cfg(test)]
+    eprintln!(
+        "{} {}",
+        resp.url().host_str().unwrap_or("local"),
+        resp.status()
+    );
     if let Some(sec) = resp
         .headers()
         .get("retry-after")
@@ -171,9 +189,22 @@ pub(super) async fn check(
     delay: &mut u64,
     mut show: impl FnMut(&str),
 ) -> Res<(Option<Release>, String)> {
-    let c = client(false)?;
+    // Check origin first, even when a mirror won the last package transfer.
+    // A valid but cached old manifest must not permanently pin the client.
+    let mut ordered = routes.to_vec();
+    ordered.sort_by_key(|line| line.name != "direct");
+    lookup(client(false)?, &ordered, setup, delay, &mut show, None).await
+}
+pub(super) async fn lookup(
+    c: Client,
+    routes: &[Line],
+    setup: bool,
+    delay: &mut u64,
+    mut show: impl FnMut(&str),
+    mut key: Option<String>,
+) -> Res<(Option<Release>, String)> {
     let mut fault = None;
-    let mut key = None;
+    let mut current = None;
     for line in routes {
         show(&line.name);
         let data = match small(&c, line.url(MANIFEST), LIMIT, delay).await {
@@ -188,9 +219,15 @@ pub(super) async fn check(
             key = Some(public_key(&c, delay).await?)
         }
         match signed(&data, key.as_deref().unwrap(), setup) {
+            Ok(None) if line.name != "direct" && routes.len() > 1 => {
+                current = Some(line.name.clone());
+            }
             Ok(r) => return Ok((r, line.name.clone())),
             Err(e) => fault = Some(e),
         }
+    }
+    if let Some(name) = current {
+        return Ok((None, name));
     }
     if let Some(e) = fault {
         return Err(e);
@@ -215,7 +252,16 @@ pub(super) async fn download(
     delay: &mut u64,
     mut report: impl FnMut(&str, u8),
 ) -> Res<(Temp, String)> {
-    let c = client(true)?;
+    transfer(client(true)?, dir, routes, r, delay, &mut report).await
+}
+pub(super) async fn transfer(
+    c: Client,
+    dir: &Path,
+    routes: &[Line],
+    r: &Release,
+    delay: &mut u64,
+    mut report: impl FnMut(&str, u8),
+) -> Res<(Temp, String)> {
     let mut fault = None;
     for line in routes {
         report(&line.name, 0);
@@ -230,4 +276,16 @@ pub(super) async fn download(
         }
     }
     Err(fault.unwrap_or_else(|| NETWORK.into()))
+}
+
+#[cfg(test)]
+pub(super) async fn probe_latest(line: &Line, delay: &mut u64) -> Res<String> {
+    let text = small(
+        &client(false)?,
+        line.url(&format!("{PROJECT}/releases/latest/download/SHA256SUMS")),
+        LIMIT,
+        delay,
+    )
+    .await?;
+    String::from_utf8(text).map_err(|_| INVALID.into())
 }

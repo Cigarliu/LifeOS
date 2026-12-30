@@ -3097,7 +3097,10 @@ impl Ui {
             "time" => pt(720., 764.),
             _ => pt(720., 450.),
         };
-        let z = 0.98 + 0.02 * show.clamp(0., 1.);
+        let mut z = 0.98 + 0.02 * show.clamp(0., 1.);
+        if name == "about" {
+            z *= self.aboutZoom();
+        }
         let transform =
             Mat::scale_around(z, z, anchor) * Mat::translation(dx, dy) * self.surface.base;
         unsafe {

@@ -445,9 +445,10 @@ impl Ui {
 
     fn installPrompt(&mut self) {
         let s = &self.model.about.latest;
-        let title = format!("现在安装 LifeOS v{}？", s.version);
-        let detail = if s.installed {
-            "LifeOS 将退出并启动安装程序。请先保存工作，按提示完成安装。"
+        let title = format!("现在更新到 LifeOS v{}？", s.version);
+        let installed = s.installed;
+        let detail = if installed {
+            "请先保存工作。LifeOS 将退出，自动安装新版本并重新启动。"
         } else {
             "LifeOS 将退出，替换绿色版程序并重新启动。请先保存工作。"
         };
@@ -468,7 +469,7 @@ impl Ui {
         );
         self.text(
             rect(500., 456., 440., 24.),
-            "恢复采集前的画面不会记录。选择“稍后”可暂缓自动安装。",
+            "恢复采集前的画面不会记录。选择“稍后”可暂缓本次自动更新。",
             13.,
             400,
             0x85502aff,
@@ -484,9 +485,74 @@ impl Ui {
         self.button(
             rect(814., 515., 142., 38.),
             "about/confirm",
-            "退出并安装",
+            if installed {
+                "退出并安装"
+            } else {
+                "退出并更新"
+            },
             true,
         );
+    }
+
+    // Keep a readable 1:1 type size on small screens when the card fits.
+    // The shared sheet transform also maps the hit rectangles.
+    pub(super) fn aboutZoom(&self) -> f32 {
+        let fit = (self.surface.height as f32 / 782.)
+            .min(self.surface.width as f32 / 658.)
+            .min(1.);
+        (fit / self.surface.scale).max(1.)
+    }
+
+    fn aboutLink(&mut self, r: Rect, key: &str, label: &str) {
+        self.hit(r, key, true);
+        self.text(
+            r,
+            label,
+            13.,
+            450,
+            if self.surface.hover == key {
+                INDIGO
+            } else {
+                0x3c6094ff
+            },
+            1,
+        );
+    }
+
+    // Six complete DirectWrite rows. Use the post-wrap line count and move
+    // the layout by full baselines, including the very last page.
+    fn updateNotes(&mut self, y: f32, notes: &str) {
+        const ROW: f32 = 21.;
+        const ROWS: i32 = 6;
+        let r = rect(449., y, 542., ROW * ROWS as f32);
+        let lines = self.layout(notes, 14.5, 400, 532., 60000., true);
+        unsafe {
+            lines
+                .SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, ROW, 16.)
+                .unwrap();
+        }
+        let count = self.textMetrics(&lines).lineCount as i32;
+        self.model.scrollMax = (count - ROWS).max(0);
+        self.model.scroll = self.model.scroll.clamp(0, self.model.scrollMax);
+        self.clip(r);
+        self.drawAskLayout(
+            r.left,
+            r.top - ROW * self.model.scroll as f32,
+            &lines,
+            0x283954ff,
+        );
+        self.unclip();
+        if self.model.scrollMax > 0 {
+            let h = r.bottom - r.top;
+            let thumb = (h * ROWS as f32 / count as f32).max(12.);
+            let offset = (h - thumb) * self.model.scroll as f32 / self.model.scrollMax as f32;
+            self.round(
+                rect(r.right - 3., r.top + offset, 3., thumb),
+                1.5,
+                0x37477766,
+                0.,
+            );
+        }
     }
 
     pub(super) fn aboutPanel(&mut self) {
@@ -506,14 +572,13 @@ impl Ui {
             _ => "绿色版",
         };
         self.card(rect(403., y, 634., h), "关于 LifeOS", true);
-        self.button(
-            rect(841., y + 20., 124., 32.),
+        self.aboutLink(
+            rect(698., y + 60., 114., 34.),
             "about/project",
             "GitHub 项目  ↗",
-            false,
         );
         self.text(
-            rect(431., y + 60., 350., 34.),
+            rect(431., y + 60., 267., 34.),
             &format!(
                 "v{}    ·    Windows x64    ·    {kind}",
                 env!("CARGO_PKG_VERSION")
@@ -525,7 +590,7 @@ impl Ui {
         );
         let commit = rect(813., y + 60., 196., 34.);
         if let Some(hash) = revision() {
-            self.button(commit, "about/commit", &format!("提交  {hash}  ↗"), false);
+            self.aboutLink(commit, "about/commit", &format!("提交  {hash}  ↗"));
         } else {
             self.text(commit, "本地构建 · 未记录提交号", 13., 450, MUTED, 2);
         }
@@ -561,7 +626,8 @@ impl Ui {
             String::new()
         };
         let detail = match status {
-            Checking => format!("正在通过{source}检查稳定版本…"),
+            Checking if s.source.is_empty() && s.route == "auto" => "正在选择可用线路…".into(),
+            Checking => format!("正在通过 {source} 检查稳定版本…"),
             Downloading => format!("下载来源    {source}{size}    ·    关闭窗口后仍会继续下载"),
             Ready if s.idleBlocked => "本次运行已暂缓自动安装，你仍可手动安装。".into(),
             Ready => format!("大小和 SHA-256 校验通过{size}    ·    安装期间会中断屏幕采集"),
@@ -578,6 +644,8 @@ impl Ui {
             Error => "请检查网络连接和下载来源，或在 GitHub 发布页手动下载。".into(),
             _ => "从 GitHub Releases 检查适用于本机的稳定版本。".into(),
         };
+        let deferred = s.idleBlocked;
+        let idle = s.idle;
         let notes = s.notes.clone();
         let progress = s.progress.min(99);
         let blocked = a.dirty() || a.saving;
@@ -631,25 +699,33 @@ impl Ui {
         }
         if extra > 0. {
             self.text(rect(449., y + 92., 542., 24.), "更新日志", 14., 600, INK, 0);
-            self.paragraph(rect(449., y + 122., 542., 126.), &notes, 14.5, true);
+            self.updateNotes(y + 122., &notes);
         }
         let footer = y + extra + 96.;
-        self.button(
-            rect(449., footer, 137., 31.),
+        self.aboutLink(
+            rect(440., footer, 120., 31.),
             "about/release",
             "GitHub 发布页  ↗",
-            false,
         );
         if status == Ready {
             self.button(
-                rect(596., footer, 121., 31.),
+                rect(574., footer, 121., 31.),
                 "about/folder",
                 "打开下载目录",
                 false,
             );
         }
-        if !blocked && matches!(status, Available | Downloading | Ready) {
-            self.button(rect(897., footer, 94., 31.), "about/later", "稍后", false);
+        if !blocked && !deferred && matches!(status, Available | Downloading | Ready) {
+            self.button(
+                rect(897., footer, 94., 31.),
+                "about/later",
+                match status {
+                    Downloading if idle => "暂缓安装",
+                    Downloading => "后台下载",
+                    _ => "稍后",
+                },
+                false,
+            );
         }
     }
 
@@ -658,7 +734,7 @@ impl Ui {
         let enabled = !a.busy();
         let auto = a.auto;
         let download = if !a.autoDownload && a.idle {
-            "仅在满足空闲安装条件时下载"
+            "平时不下载，空闲安装时会下载"
         } else {
             "发现新版本后在后台下载并校验"
         };
@@ -695,7 +771,7 @@ impl Ui {
                 label,
                 14.5,
                 550,
-                if i > 0 && !auto { MUTED } else { INK },
+                if canEdit { INK } else { MUTED },
                 0,
             );
             self.text(rect(572., top, 382., 38.), hint, 13., 400, MUTED, 0);
@@ -721,17 +797,28 @@ impl Ui {
         let top = y + 141.;
         self.text(rect(431., top, 130., 38.), "下载来源", 14.5, 550, INK, 0);
         let menu = rect(739., top, 270., 38.);
-        let field = self.fieldFrame(menu, "about/routes", false, enabled);
-        let a = &self.model.about;
-        self.text(
-            field,
-            &self.fitLabel(routeName(&a.route), 219., 14., 500),
-            14.,
-            500,
-            INK,
-            0,
-        );
-        self.chevron(988., top + 19., a.choosing, MUTED);
+        if enabled {
+            let field = self.fieldFrame(menu, "about/routes", false, true);
+            let a = &self.model.about;
+            self.text(
+                field,
+                &self.fitLabel(routeName(&a.route), 219., 14., 500),
+                14.,
+                500,
+                INK,
+                0,
+            );
+            self.chevron(988., top + 19., a.choosing, MUTED);
+        } else {
+            self.text(
+                menu,
+                &format!("{}    ·    暂不可更改", routeName(&self.model.about.route)),
+                13.5,
+                450,
+                MUTED,
+                2,
+            );
+        }
         self.text(
             rect(572., top, 161., 38.),
             "检查版本和下载更新包",
@@ -740,7 +827,16 @@ impl Ui {
             MUTED,
             0,
         );
-        if custom > 0. {
+        if custom > 0. && !enabled {
+            self.text(
+                rect(431., top + 49., 578., 41.),
+                &self.fitLabel(&self.model.about.mirror, 578., 13.5, 400),
+                13.5,
+                400,
+                MUTED,
+                0,
+            );
+        } else if custom > 0. {
             let active = self.model.editingMirror();
             let field = self.fieldFrame(
                 rect(431., top + 49., 578., 41.),
@@ -761,18 +857,16 @@ impl Ui {
             a.issue.as_str()
         } else if a.saving {
             "正在保存…"
-        } else if a.dirty() && a.idle {
-            "只在托盘后台且无任务时自动安装。安装会中断采集。"
+        } else if a.choosing || !matches!(a.route.as_str(), "auto" | "direct") {
+            "仅使用可信的 HTTPS 镜像。镜像会收到更新清单和安装包地址。"
         } else if a.dirty() {
             "保存后生效，按 Esc 放弃本次更改。"
-        } else if a.idle {
+        } else if a.idle && !a.latest.idleBlocked {
             "只在托盘后台且无任务时自动安装。安装会中断采集。"
         } else if a.route == "direct" {
             "直接从 GitHub 下载更新包。"
-        } else if a.route == "auto" {
-            "自动选择直连或内置镜像。镜像会收到下载地址。"
         } else {
-            "仅使用可信的 HTTPS 镜像。镜像会收到下载地址。"
+            "自动选择直连或内置镜像。镜像会收到下载地址。"
         };
         let footer = y + 206. + custom;
         self.text(
@@ -791,7 +885,7 @@ impl Ui {
         if a.dirty() && enabled {
             self.button(button, "about/save", "保存设置", true);
         } else {
-            let title = if a.fromSettings {
+            let title = if a.fromSettings && !a.latest.idleBlocked {
                 "返回设置"
             } else {
                 "关闭"

@@ -320,14 +320,13 @@ impl State {
                 && !self.border.awaiting()
                 && self.record.is_none()
                 && self.pending_dir.is_none()
-                && self.report.is_none()
                 && self.idx.inactive()
                 && self.watch.inactive()
                 && crate::ask::inactive()
-                && self.error.is_empty()
-                && !cancelled();
-            self.updates
-                .tick(safe, || post_event(AppEvent::FinishUpgrade, 0));
+                && self.error.is_empty();
+            self.updates.tick(safe, |confirm| {
+                post_event(AppEvent::IdleUpgrade(confirm), 0)
+            });
             let ready = self.life.ready();
             if ready && self.record.is_none() {
                 self.request(false)

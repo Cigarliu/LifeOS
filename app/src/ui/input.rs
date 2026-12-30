@@ -304,8 +304,14 @@ impl Ui {
                 0.
             };
             let inset = if matches!(field, 1 | 2) { 46. } else { 15. };
+            let scale = if m.editingMirror() {
+                (r.right - r.left) / 578.
+            } else {
+                1.
+            };
             (
-                (r.right - inset).min(r.left + pad + self.measure(text, 14., 400)),
+                (r.right - inset * scale)
+                    .min(r.left + (pad + self.measure(text, 14., 400)) * scale),
                 r.bottom,
             )
         };
@@ -1404,14 +1410,18 @@ impl Ui {
                 &mut caret,
             );
         }
-        let width = r.right
-            - r.left
+        let scale = if self.model.editingMirror() {
+            (r.right - r.left) / 578.
+        } else {
+            1.
+        };
+        let width = (r.right - r.left) / scale
             - if field == 2 && !self.model.watchService() {
                 54.
             } else {
                 24.
             };
-        let point = (x - r.left - 12. + (advance - width + 4.).max(0.)).max(0.);
+        let point = ((x - r.left) / scale - 12. + (advance - width + 4.).max(0.)).max(0.);
         if let Some(offset) = hitCaret(&entry, data, point, 20.) {
             self.model.caret = offset;
         }

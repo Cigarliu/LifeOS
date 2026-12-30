@@ -327,7 +327,7 @@ impl Ui {
         self.snap("update-checking", false);
         assert!(!self.hasHit("about/check"));
         info["status"] = json!("error");
-        info["message"] = json!("连接超时。请检查网络后重试。");
+        info["message"] = json!("连接超时。请检查网络后重试，或切换下载来源。");
         reply(self, &info);
         self.snap("about-error", false);
         self.fixtureClick("about/check");
@@ -359,6 +359,7 @@ impl Ui {
         assert!(!self.hasHit("about/download") && !self.hasHit("about/install"));
         self.resizeFixture(1366, 768);
         self.snap("update-progress-768", false);
+        assert!(!self.hasHit("about/routes") && !self.hasHit("about/auto"));
         self.fixtureClick("about/back");
         assert_eq!(self.model.sheet, "settings");
         key(self, VK_ESCAPE);
@@ -399,7 +400,11 @@ impl Ui {
         self.native(1.);
         self.fixtureClick("about/badge");
         key(self, VK_ESCAPE);
+        self.native(1.);
+        key(self, VK_NEXT);
         self.snap("update-later", false);
+        assert_eq!((self.model.scroll, self.model.scrollMax), (2, 2));
+        assert!(self.hasHit("about/back") && !self.hasHit("about/later"));
         // A second session illustrates the installer variant.
         key(self, VK_ESCAPE);
         self.model = saved.clone();
@@ -411,6 +416,8 @@ impl Ui {
         self.snap("about-ready", false);
         self.resizeFixture(1024, 768);
         self.snap("update-ready-narrow", false);
+        let install = self.bounds("about/install");
+        assert!((install.right - install.left) * self.surface.scale > 132.);
         self.fixtureClick("about/install");
         self.resizeFixture(1440, 900);
         self.snap("update-confirm", false);

@@ -54,10 +54,31 @@ const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   RunName = 'LifeOS.Rewind';
 
-// Explicit in-app update only. Ordinary quiet deployment must never start recording.
+var
+  LegacyUpgrade: Boolean;
+
+// The 0.9.1 updater passes exactly these two flags and shows the wizard.
+// Ordinary manual installation and quiet deployment must not start recording.
+procedure InitializeWizard;
+var
+  ExistingVersion: String;
+  I: Integer;
+  NoRestart, SkipPrompt: Boolean;
+begin
+  NoRestart := False;
+  SkipPrompt := False;
+  for I := 1 to ParamCount do begin
+    if CompareText(ParamStr(I), '/NORESTART') = 0 then NoRestart := True;
+    if CompareText(ParamStr(I), '/SP-') = 0 then SkipPrompt := True;
+  end;
+  LegacyUpgrade := (not WizardSilent) and NoRestart and SkipPrompt and
+    RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\LifeOS.Rewind_is1', 'DisplayVersion', ExistingVersion) and
+    (ExistingVersion = '0.9.1');
+end;
+
 function UpdateRequested: Boolean;
 begin
-  Result := ExpandConstant('{param:LIFEOSUPDATE|0}') = '1';
+  Result := LegacyUpgrade or (ExpandConstant('{param:LIFEOSUPDATE|0}') = '1');
 end;
 
 // AppMutex covers setup and uninstall at startup. A portable copy might

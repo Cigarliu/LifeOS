@@ -167,6 +167,7 @@ pub(crate) struct Updates {
     next: Instant,
     poll: Instant,
     quiet: Option<Instant>,
+    was_safe: bool,
     notify: Callback,
     live: bool,
 }
@@ -211,6 +212,7 @@ impl Updates {
             next: now + Duration::from_secs(15),
             poll: now,
             quiet: None,
+            was_safe: false,
             notify,
             live,
         }
@@ -226,7 +228,15 @@ impl Updates {
         self.quiet = None;
         (self.notify)(lock(&self.state).view());
     }
-    pub fn tick(&mut self, safe: bool, quit: fn()) {
+    pub fn tick(&mut self, safe: bool, request: fn(Box<dyn FnOnce() -> bool + Send>)) {
+        self.schedule(safe, request, no_input)
+    }
+    fn schedule(
+        &mut self,
+        safe: bool,
+        request: impl FnOnce(Box<dyn FnOnce() -> bool + Send>),
+        input_idle: fn() -> bool,
+    ) {
         if !self.live {
             return;
         }
@@ -234,6 +244,10 @@ impl Updates {
             self.quiet = None
         }
         let now = Instant::now();
+        if safe != self.was_safe {
+            self.was_safe = safe;
+            self.poll = now;
+        }
         if now < self.poll {
             return;
         }
@@ -252,17 +266,29 @@ impl Updates {
             && self
                 .quiet
                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(300))
-            && no_input();
+            && input_idle();
         if s.busy() {
             self.poll = now + Duration::from_secs(2);
+            return;
+        }
+        // A withdrawn package must not keep an old download in the retry loop.
+        if now >= self.next && s.release.is_some() {
+            s.failures = 0;
+            self.next = now + PERIOD;
+            drop(s);
+            self.start(false, true);
             return;
         }
         if let Some(at) = s.retry {
             if now < at {
                 self.poll = self.poll.min(at);
+                if s.release.is_some() {
+                    self.poll = self.poll.min(self.next)
+                }
                 return;
             }
             if s.release.is_some() && !s.prefs.auto_download && !idle {
+                self.poll = self.poll.min(self.next);
                 return;
             }
             let fetch = s.release.is_some();
@@ -280,9 +306,21 @@ impl Updates {
         if s.phase == "available" && (s.prefs.auto_download || idle) {
             drop(s);
             self.start(true, true)
-        } else if idle && s.phase == "ready" && no_input() && s.install() {
+        } else if idle && s.phase == "ready" {
+            let state = self.state.clone();
+            let target = s.release.as_ref().map(|r| r.sha.clone());
             drop(s);
-            quit()
+            request(Box::new(move || {
+                let Ok(mut s) = state.try_lock() else {
+                    return false;
+                };
+                s.prefs.auto
+                    && s.prefs.idle
+                    && !s.deferred()
+                    && s.release.as_ref().map(|r| &r.sha) == target.as_ref()
+                    && input_idle()
+                    && s.install()
+            }))
         }
     }
     pub fn command(&mut self, v: &Value, quit: fn()) {
@@ -429,7 +467,9 @@ impl Updates {
                             rt.block_on(check(&routes, setup, &mut retry_after, |name| {
                                 report(name, 0)
                             }))?;
-                        cache::remember(&dir, &used);
+                        if cache::last(&dir).is_empty() || used != "direct" {
+                            cache::remember(&dir, &used);
+                        }
                         let file = release.as_ref().and_then(|r| cache::cached(&dir, r));
                         let mut s = lock(&state);
                         if file.is_some() {
@@ -441,6 +481,7 @@ impl Updates {
                             s.phase = "current";
                             let _ = fs::remove_file(dir.join("verified.exe"));
                         }
+                        s.source = used;
                         s.file = file;
                         s.release = release;
                     }
@@ -664,4 +705,50 @@ fn portable_handoff() {
         std::thread::sleep(Duration::from_millis(50));
     }
     panic!("upgrade scratch directory still in use");
+}
+
+#[cfg(test)]
+#[test]
+fn idle_upgrade_requires_uninterrupted_quiet_and_rechecks_on_the_window_thread() {
+    let mut u = Updates::new(Path::new(":memory:"), |_| {});
+    u.live = true;
+    u.next = Instant::now() + PERIOD;
+    let mut s = lock(&u.state);
+    s.prefs.idle = true;
+    s.phase = "ready";
+    s.release = Some(Release {
+        version: "99.1.0".into(),
+        notes: String::new(),
+        url: String::new(),
+        bytes: 3,
+        sha: "a".repeat(64),
+    });
+    drop(s);
+    let unexpected = |_: Box<dyn FnOnce() -> bool + Send>| panic!("premature installation");
+    u.schedule(true, unexpected, || true);
+    assert!(u.quiet.is_some());
+    u.quiet = Some(Instant::now() - Duration::from_secs(305));
+    u.schedule(false, unexpected, || true);
+    assert!(u.quiet.is_none());
+    u.schedule(true, unexpected, || true);
+    u.quiet = Some(Instant::now() - Duration::from_secs(305));
+    u.poll = Instant::now();
+    u.schedule(true, unexpected, || false);
+    lock(&u.state).later = "99.1.0".into();
+    u.poll = Instant::now();
+    u.schedule(true, unexpected, || true);
+    lock(&u.state).later.clear();
+    u.poll = Instant::now();
+    let mut requested = false;
+    u.schedule(
+        true,
+        |commit| {
+            requested = true;
+            // The package was removed between the background decision and commit.
+            assert!(!commit());
+        },
+        || true,
+    );
+    assert!(requested);
+    assert_eq!(lock(&u.state).phase, "ready");
 }

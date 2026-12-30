@@ -918,6 +918,14 @@ impl Ui {
         if self.model.cfg.provider.popup == "models" {
             return;
         }
+        self.text(
+            rect(423., 649., 594., 24.),
+            "Jev 判断服务请在「设置 → 后台关注 → Jev 服务设置」中单独配置。",
+            13.,
+            400,
+            MUTED,
+            0,
+        );
         self.round(rect(423., 555., 594., 1.), 0., 0x405e8b20, 0.);
         self.configRow(
             580.,
@@ -1163,7 +1171,14 @@ impl Ui {
             return self.soulEditor();
         }
         self.sparkle(436., 88., 24.);
-        self.text(rect(460., 65., 220., 43.), "编辑模型", 20., 620, INK, 0);
+        self.text(
+            rect(460., 65., 220., 43.),
+            "编辑 Ask 模型",
+            20.,
+            620,
+            INK,
+            0,
+        );
         self.text(
             rect(742., 66., 168., 41.),
             "启用 Ask LifeOS",

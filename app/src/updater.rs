@@ -189,12 +189,15 @@ struct Release {
     sha: String,
 }
 fn release(data: &Value, installed: bool) -> Res<Option<Release>> {
+    release_after(data, installed, env!("CARGO_PKG_VERSION"))
+}
+fn release_after(data: &Value, installed: bool, current: &str) -> Res<Option<Release>> {
     if data["prerelease"] != false || data["draft"] != false {
         return Err(INVALID.into());
     }
     let tag = data["tag_name"].as_str().ok_or(INVALID)?;
     let v = tag.strip_prefix('v').unwrap_or(tag);
-    if version(v)? <= version(env!("CARGO_PKG_VERSION"))? {
+    if version(v)? <= version(current)? {
         return Ok(None);
     }
     let package = if installed { "Setup" } else { "Portable" };
@@ -223,13 +226,15 @@ fn release(data: &Value, installed: bool) -> Res<Option<Release>> {
     let notes = data["body"]
         .as_str()
         .unwrap_or("")
-        .split_whitespace()
-        .take(120)
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join("\n")
         .chars()
         .filter(|c| {
-            !c.is_control() && !matches!(*c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+            *c == '\n'
+                || (!c.is_control()
+                    && !matches!(*c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
         })
         .take(600)
         .collect();

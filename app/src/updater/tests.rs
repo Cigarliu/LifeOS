@@ -250,3 +250,229 @@ async fn real_http_stream_promotes_only_verified_files_and_cleans_up_on_failure(
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
     }
 }
+
+fn envelope(v: &Value) -> (Vec<u8>, String) {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ed25519_dalek::{Signer, SigningKey};
+    // Test-only seed. Not accepted by any production key path.
+    let sk = SigningKey::from_bytes(&[31; 32]);
+    let body = v.to_string();
+    let data =
+        json!({"payload":body,"signature":STANDARD.encode(sk.sign(body.as_bytes()).to_bytes())});
+    (
+        data.to_string().into_bytes(),
+        STANDARD.encode(sk.verifying_key().to_bytes()),
+    )
+}
+
+#[test]
+fn signature_is_checked_before_parsing_the_release() {
+    let mut v = fixture();
+    v["schema"] = json!(1);
+    v["repository"] = json!("Cigarliu/LifeOS");
+    let (valid, key) = envelope(&v);
+    for setup in [true, false] {
+        assert_eq!(
+            signed(&valid, &key, setup).unwrap().unwrap().notes,
+            "测试更新\n说明"
+        );
+    }
+    let tampered = String::from_utf8(valid.clone())
+        .unwrap()
+        .replace("42.10.1", "42.10.2");
+    assert_eq!(
+        signed(tampered.as_bytes(), &key, false).unwrap_err(),
+        SIGNATURE
+    );
+    assert!(signed(&valid, "bad", false).is_err());
+    v["repository"] = json!("other/repo");
+    assert!(signed(&envelope(&v).0, &key, false).is_err());
+    v["repository"] = json!("Cigarliu/LifeOS");
+    v["schema"] = json!(2);
+    assert!(signed(&envelope(&v).0, &key, false).is_err());
+}
+#[test]
+fn last_route_is_a_hint_not_an_arbitrary_url() {
+    let cfg = Preferences::default();
+    let r = lines(&cfg, "https://unrecognized.example/");
+    assert_eq!(r[0].name, "direct");
+    assert_eq!(r.len(), MIRRORS.len() + 1);
+    let p = lines(&cfg, "gh.gh-proxy.cn");
+    assert_eq!(
+        p[0].url(PROJECT),
+        "https://gh.gh-proxy.cn/github/https://github.com/Cigarliu/LifeOS"
+    );
+    assert_eq!(p[1].name, "direct");
+    let d = Preferences {
+        route: "direct".into(),
+        ..cfg.clone()
+    };
+    assert_eq!(lines(&d, "fastgit.cc").len(), 1);
+    let bad = Preferences {
+        route: "custom".into(),
+        ..cfg.clone()
+    };
+    assert!(bad.validated().is_err());
+    assert_eq!(
+        [0, 1, 2, 3, 4, 99].map(|n| retry_delay(n, 0, true)),
+        [60, 300, 900, 1800, 21600, 21600]
+    );
+    assert_eq!(retry_delay(1, 4000, false), 4000);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failed_route_then_signed_check_download_cache_and_tamper() {
+    let root = Scratch::new();
+    let mut v = fixture();
+    v["schema"] = json!(1);
+    v["repository"] = json!("Cigarliu/LifeOS");
+    let (manifest, key) = envelope(&v);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut routes = vec![];
+    for name in ["a", "b"] {
+        let p = Preferences {
+            mirror: format!("http://{addr}/{name}/"),
+            route: "custom".into(),
+            ..Default::default()
+        };
+        let mut l = lines(&p, "").pop().unwrap();
+        l.name = name.into();
+        routes.push(l);
+    }
+    let handle = std::thread::spawn(move || {
+        for i in 0..4 {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(&socket);
+            let mut request = String::new();
+            r.read_line(&mut request).unwrap();
+            assert!(request.starts_with(if i % 2 == 0 {
+                "GET /a/https://github.com/"
+            } else {
+                "GET /b/https://github.com/"
+            }));
+            assert!(request.contains(if i < 2 {
+                "/releases/latest/download/latest.json"
+            } else {
+                "/releases/download/v42.10.1/LifeOS-42.10.1-Portable-x64.exe"
+            }));
+            loop {
+                let mut line = String::new();
+                assert!(r.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let (status, body): (&str, &[u8]) = match i {
+                0 => ("429 Busy\r\nRetry-After: 75", b""),
+                1 => ("200 OK", &manifest),
+                2 => ("200 OK", b"bad"),
+                _ => ("200 OK", b"abc"),
+            };
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            socket.write_all(body).unwrap()
+        }
+    });
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let mut delay = 0;
+    let (r, name) = lookup(http.clone(), &routes, false, &mut delay, |_| {}, Some(key))
+        .await
+        .unwrap();
+    assert_eq!(name, "b");
+    assert_eq!(delay, 75);
+    let r = r.unwrap();
+    let (tmp, name) = transfer(http, &root.0, &routes, &r, &mut delay, |_, n| {
+        assert!(n < 100)
+    })
+    .await
+    .unwrap();
+    handle.join().unwrap();
+    assert_eq!(name, "b");
+    drop(cache::keep(&root.0, tmp).unwrap());
+    let verified = cache::cached(&root.0, &r).unwrap();
+    fs::write(&verified.0, b"tampered").unwrap();
+    assert!(cache::cached(&root.0, &r).is_none());
+    assert!(!verified.0.exists());
+}
+
+// Optional, no credentials, no execution. Inspect both the fixed latest URL and
+// a pinned historical asset through production HTTPS clients and prefix rules.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "public mirror availability depends on network location"]
+async fn public_mirror_smoke() {
+    let root = Scratch::new();
+    let name = "LifeOS-0.5.3-Windows-x64.zip";
+    let zip = Release {
+        version: "0.5.3".into(),
+        notes: String::new(),
+        bytes: 4179222,
+        url: format!("{PROJECT}/releases/download/v0.5.3/{name}"),
+        sha: "11725787ed02f28ea1b4a3db9da796832ce16a7579db842eb7b03adb790d5ae8".into(),
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    for line in lines(&Preferences::default(), "") {
+        let dir = root.0.join(&line.name);
+        let zip = zip.clone();
+        tasks.spawn(async move {
+            let time = std::time::Instant::now();
+            let outcome = probe(&line, &dir, &zip).await;
+            println!(
+                "{}: {outcome:?}, elapsed {:.1}s",
+                line.name,
+                time.elapsed().as_secs_f32()
+            );
+            (line.name, outcome)
+        });
+    }
+    let mut failed = vec![];
+    while let Some(result) = tasks.join_next().await {
+        let (line, outcome) = result.unwrap();
+        if outcome.is_err() {
+            failed.push(line)
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "Failed routes on this network: {failed:?}"
+    );
+    async fn probe(line: &Line, dir: &Path, zip: &Release) -> Res<()> {
+        let mut delay = 0;
+        let digest = transport::probe_latest(line, &mut delay).await?;
+        if !digest.contains("LifeOS-") {
+            return Err(INVALID.into());
+        }
+        let (file, _) =
+            download(dir, std::slice::from_ref(line), zip, &mut delay, |_, _| {}).await?;
+        verify(fs::File::open(&file.0).unwrap(), zip)
+    }
+}
+
+// Cross-language contract with installer/manifest.py on real candidate assets.
+#[test]
+#[ignore = "requires a release rehearsal directory"]
+fn signed_release_assets() {
+    let dir = PathBuf::from(std::env::var_os("LIFEOS_REHEARSAL").unwrap());
+    let data = fs::read(dir.join("latest.json")).unwrap();
+    let key = fs::read_to_string(dir.join("update-key.txt")).unwrap();
+    let meta = authenticated(&data, key.trim()).unwrap();
+    for setup in [true, false] {
+        let r = release_after(&meta, setup, "0.9.1").unwrap().unwrap();
+        assert_eq!(r.version, env!("CARGO_PKG_VERSION"));
+        let name = r.url.rsplit('/').next().unwrap();
+        verify(fs::File::open(dir.join(name)).unwrap(), &r).unwrap();
+        assert!(signed(&data, key.trim(), setup).unwrap().is_none());
+        println!("Verified {name} {} {}", r.bytes, r.sha);
+    }
+    let mut bad: Value = serde_json::from_slice(&data).unwrap();
+    bad["payload"] = Value::String(format!("{} ", bad["payload"].as_str().unwrap()));
+    assert!(authenticated(&serde_json::to_vec(&bad).unwrap(), key.trim()).is_err());
+}

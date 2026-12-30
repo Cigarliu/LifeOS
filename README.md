@@ -23,9 +23,9 @@
 
 上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-092) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
 
-**选择安装方式。** [分支构建](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-092) 提供 Windows x64 绿色包和当前用户安装包。进入「设置 → 关于 LifeOS」可核对版本和提交、手动检查 GitHub 稳定版，或开启自动检查。模型设置分为连接、能力与上下文、隐私与偏好。
+**选择安装方式。** [分支构建](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-092) 提供 Windows x64 绿色包和当前用户安装包。进入「设置 → 关于 LifeOS」可核对版本和提交、查看更新内容和切换下载线路。默认检查并下载正式版，安装前请确认，也可单独开启空闲安装。模型设置分为连接、能力与上下文、隐私与偏好。
 
-**后台关注，先静默试用。** 告诉 Ask 想持续关注什么，它可以起草规则。在设置里确认后，独立的判断服务才会检查新记录。文字和图片分别授权，命中可人工核对。本版不会主动打扰你。正常聊天始终直接使用完整 Agent。[了解数据发送范围](app/README.md)
+**后台关注，先静默试用。** 告诉 Ask 想持续关注什么，它可以起草规则。在「设置 → 后台关注 → Jev 服务设置」单独授权并启用规则后，后台才会检查新记录。文字和图片分别授权，命中可人工核对。本版不会主动打扰你。正常聊天始终直接使用完整 Agent。[了解数据发送范围](app/README.md)
 
 **从一帧回到一段经历。** 可以问「这半小时切换过哪些应用，哪些时段两块屏幕都有画面？」Ask 可按需查看授权范围内的活动时段、应用和文字索引变化，再从原始时刻取证。只在查询时生成片段。硬件包里的 **ACTIVITY.cmd** 可离线测历史，**DECISIONS.cmd** 则用虚构片段对照 Rust 规则、小模型和 Jev。
 

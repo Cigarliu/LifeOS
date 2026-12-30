@@ -81,6 +81,27 @@ jobs:
             app/target/tray.png
             app/target/parity/*.png
           if-no-files-found: warn
+
+  portable:
+    runs-on: windows-2025
+    timeout-minutes: 38
+    defaults:
+      run:
+        working-directory: app
+        shell: pwsh
+    env:
+      LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY }}
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app"
+          cache-on-failure: true
       - name: Build portable x64 and verify binary budget
         run: |
           cargo build --release --locked
@@ -99,6 +120,32 @@ jobs:
           Copy-Item README.md,GATES.md,model/NOTICE.txt,model/LICENSE.txt release/
           "$env:GITHUB_SHA" | Set-Content -Encoding ascii release/COMMIT
           ./qa/check-package.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LifeOS-0.9.2-Windows-x64
+          path: app/release/*
+          if-no-files-found: error
+
+  windows-tests:
+    runs-on: windows-2025
+    timeout-minutes: 38
+    defaults:
+      run:
+        working-directory: app
+        shell: pwsh
+    env:
+      LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY }}
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app"
+          cache-on-failure: true
       - name: Windows Rust, SQLite, DPAPI, GPU decode and native hotkey tests
         run: |
           cargo test --locked --release -- --nocapture
@@ -117,6 +164,32 @@ jobs:
           if ($LASTEXITCODE) {exit 1}
           python qa/test-gate.py --release --bin lifeos repeated_recognition_parity -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
+
+  hardware:
+    needs: portable
+    runs-on: windows-2025
+    timeout-minutes: 38
+    defaults:
+      run:
+        working-directory: app
+        shell: pwsh
+    env:
+      LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY }}
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app"
+          cache-on-failure: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-0.9.2-Windows-x64
+          path: app/release
       - name: Build acceptance executable with the same locked dependencies
         run: |
           cargo build --release --locked --features acceptance
@@ -146,11 +219,6 @@ jobs:
         with:
           name: Synthetic-playback-smoke
           path: app/target/ci-*.html
-      - uses: actions/upload-artifact@v4
-        with:
-          name: LifeOS-0.9.2-Windows-x64
-          path: app/release/*
-          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: LifeOS-0.9.2-Hardware-QA
@@ -239,7 +307,7 @@ jobs:
           if-no-files-found: error
 
   installer:
-    needs: windows
+    needs: portable
     runs-on: windows-2025
     timeout-minutes: 12
     steps:
@@ -319,7 +387,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [windows, platform, runtime, core, decision, installer, upgrade]
+    needs: [windows, windows-tests, portable, hardware, platform, runtime, core, decision, installer, upgrade]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -156,11 +156,16 @@ def main(root):
                     local.append(f"missing OCR highlight in {box}")
             if name.startswith("about") or name in ("update-retry","update-later","update-checking","update-custom"):
                 top = 154 if name == "update-custom" else (182 if name in ("about", "about-error", "update-checking") else 99)
-                for x, right, label in ((431, 760, "build"), (813, 1009, "commit")):
+                for x, right, label in ((431, 695, "build"), (699, 812, "project"), (813, 1009, "commit")):
                     if foreground(image, (x, top+60, right, top+94)) < 45:
                         local.append(f"missing {label} information")
                 if top == 99 and foreground(image, (449, 331, 991, 457)) < 520:
                     local.append("missing release notes")
+                if top == 99:
+                    if foreground(image, (449, 456, 965, 464)) > 12:
+                        local.append("release notes clipped on a partial line")
+                    if name == "update-later" and foreground(image, (449,436,965,455)) < 90:
+                        local.append("missing final line after scrolling")
                 if name == "about-download":
                     # The 42% fixture fills 228 of the 542 logical pixels.
                     def filled(x):
@@ -196,7 +201,7 @@ def main(root):
                     if not 55 <= blue <= 145:
                         local.append(f"missing or inaccurate title bar progress ({blue})")
             if name in ("update-progress-768","update-ready-narrow"):
-                scale = min(wanted[0]/1440,wanted[1]/900)
+                scale = min(wanted[0]/658,wanted[1]/782,1.)
                 offset = [round((size-s*scale)/2) for size,s in zip(wanted,(1440,900))]
                 for box, minimum in (((448,220,991,297),210),((449,331,991,457),320),
                                      ((890,737,1009,775),20),((431,531,1009,630),140)):

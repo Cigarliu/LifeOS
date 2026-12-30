@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -73,8 +74,14 @@ def build_driver(source, temp):
 
 
 def driver(exe, name, folder, env):
-    subprocess.run([exe, "--ignored", "--exact", f"updater::host::upgrade::{name}",
-                    "--nocapture"], cwd=folder, env=env, check=True, timeout=90)
+    args = [exe, "--ignored", "--exact", f"updater::host::upgrade::{name}", "--nocapture"]
+    with subprocess.Popen(args, cwd=folder, env=env) as child:
+        try:
+            require(child.wait(timeout=90) == 0, f"Failed old updater test: {name}")
+            return child.pid
+        except subprocess.TimeoutExpired:
+            child.kill()
+            raise
 
 
 @contextlib.contextmanager
@@ -191,20 +198,146 @@ def registration():
                 Path(winreg.QueryValueEx(entry, "InstallLocation")[0]))
 
 
-def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes):
-    setup = kind == "Setup"
+def inno_processes(parent, image):
+    # The original loader waits for its extracted Inno Setup child. Query
+    # only that ancestry. Never select an installer by a global window title.
+    query = r"""
+    $ErrorActionPreference = 'Stop'
+    $loader = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $env:UPGRADE_PARENT" |
+                Where-Object { $_.ExecutablePath -eq $env:UPGRADE_IMAGE })
+    if ($loader.Count -ne 1) { throw 'Missing or ambiguous 0.9.1 Setup loader' }
+    $id = $loader[0].ProcessId
+    for ($i = 0; $i -lt 60; $i++) {
+        $wizard = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $id" |
+                    Where-Object { $_.ExecutablePath -like '*.tmp' })
+        if ($wizard.Count -eq 1) { break }
+        Start-Sleep -Milliseconds 200
+    }
+    if ($wizard.Count -ne 1) { throw 'Missing or ambiguous extracted Inno wizard' }
+    @{loader=$id; wizard=$wizard[0].ProcessId; cmd=$loader[0].CommandLine} | ConvertTo-Json -Compress
+    """
+    data = subprocess.check_output(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", query], timeout=40,
+        env=dict(os.environ, UPGRADE_PARENT=str(parent), UPGRADE_IMAGE=str(image)))
+    info = json.loads(data)
+    program, restart, prompt = info["cmd"].rsplit(None, 2)
+    require(Path(program.strip('"')) == image and [restart, prompt] == ["/NORESTART", "/SP-"],
+            "Unexpected legacy setup command line")
+    return info["loader"], info["wizard"]
+
+
+def wizard_action(text):
+    # Only known affirmative navigation buttons in this ISS. In particular,
+    # do not confirm any error, overwrite, security or reboot dialog.
+    key = re.sub(r"\(&?[a-zA-Z]\)|[& >]", "", text).casefold()
+    return {"ok": "language", "确定": "language", "next": "next", "下一步": "next",
+            "install": "install", "安装": "install", "finish": "finish", "完成": "finish"}.get(key)
+
+
+def run_wizard(loader, wizard):
+    import _winapi
+    from ctypes import wintypes as w
+
+    ui = ctypes.WinDLL("user32", use_last_error=True)
+    callback = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    ui.EnumWindows.argtypes = [callback, w.LPARAM]
+    ui.EnumChildWindows.argtypes = [w.HWND, callback, w.LPARAM]
+    ui.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+    ui.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+    ui.IsWindowVisible.argtypes = ui.IsWindowEnabled.argtypes = [w.HWND]
+    ui.SendMessageTimeoutW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM, w.UINT, w.UINT,
+                                       ctypes.POINTER(ctypes.c_size_t)]
+    ui.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+
+    def owned(hwnd):
+        owner = w.DWORD()
+        ui.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        return owner.value == wizard and ui.IsWindowVisible(hwnd) and ui.IsWindowEnabled(hwnd)
+
+    def windows(parent=None):
+        result = []
+
+        @callback
+        def visit(hwnd, _):
+            if owned(hwnd):
+                name = ctypes.create_unicode_buffer(128)
+                ui.GetClassNameW(hwnd, name, len(name))
+                result.append((hwnd, name.value))
+            return True
+
+        if parent:
+            ui.EnumChildWindows(parent, visit, 0)
+        else:
+            ui.EnumWindows(visit, 0)
+        return result
+
+    def button():
+        for form, cls in windows():
+            if cls not in ("TWizardForm", "TSelectLanguageForm"):
+                continue
+            candidates = []
+            for child, control in windows(form):
+                if control not in ("TNewButton", "TButton", "Button"):
+                    continue
+                caption = ctypes.create_unicode_buffer(128)
+                size = ctypes.c_size_t()
+                if not ui.SendMessageTimeoutW(child, 0x000D, len(caption), ctypes.addressof(caption),
+                                              2, 500, ctypes.byref(size)):  # WM_GETTEXT
+                    continue
+                action = wizard_action(caption.value)
+                if action and (action == "language") == (cls == "TSelectLanguageForm"):
+                    candidates.append((child, action))
+            if len(candidates) == 1:
+                return candidates[0]
+        return None
+
+    steps = []
+    with contextlib.ExitStack() as stack:
+        handles = []
+        for pid in (loader, wizard):
+            handle = _winapi.OpenProcess(0x101000, False, pid)
+            stack.callback(_winapi.CloseHandle, handle)
+            handles.append(handle)
+        deadline = time.monotonic() + 90
+        while _winapi.WaitForSingleObject(handles[0], 200) == 258:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Inno timeout after {steps}, forms: {windows()}")
+            choice = button()
+            if not choice or choice[1] in steps:
+                continue
+            hwnd, action = choice
+            # BM_CLICK targets exactly one button, with no keyboard, mouse,
+            # foreground change or interaction with unrelated processes.
+            require(_winapi.WaitForSingleObject(handles[1], 0) == 258 and owned(hwnd),
+                    "Inno wizard owner changed")
+            require(ui.PostMessageW(hwnd, 0x00F5, 0, 0), "Inno button message failed")
+            steps.append(action)
+            print(f"Legacy Setup wizard: {action}", flush=True)
+        require(_winapi.GetExitCodeProcess(handles[0]) == 0 and "install" in steps,
+                f"Interactive Setup failed after {steps}")
+    return steps
+
+
+def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, prior=None):
+    legacy = kind == "LegacySetup"
+    setup = kind != "Portable"
     work = temp / kind
     work.mkdir()
-    # Inno Setup uses the actual per-user profile. Portable gets an isolated
-    # LOCALAPPDATA. Neither path may have any preexisting app data.
+    # Reuse only the fixture left by this run's silent uninstall. Portable
+    # gets a separate LOCALAPPDATA. Never touch a preexisting user profile.
     local = Path(os.environ["LOCALAPPDATA"]) if setup else work
     profile = local / "LifeOS"
     root = profile / "Rewind"
-    profile.mkdir()
-    root.mkdir()
-    (root / "upgrade-fixture").touch()
     env = dict(os.environ, LOCALAPPDATA=str(local))
-    driver(harness, "seed", work, env)
+    marker = root / "upgrade-fixture"
+    if legacy:
+        require(marker.read_text("ascii") == temp.name and snapshot(root) == prior,
+                "Only the previous silent test profile may be reused")
+    else:
+        profile.mkdir()
+        root.mkdir()
+        marker.write_text(temp.name, encoding="ascii")
+        driver(harness, "seed", work, env)
     original = snapshot(root)
     folder = local / "Programs/LifeOS" if setup else work / "portable"
     exe = folder / "LifeOS.exe"
@@ -222,17 +355,32 @@ def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes):
     require(snapshot(root) == original, "Legacy app changed the synthetic records")
     require(not (root / "history.db-wal").exists(), "Legacy database still in use")
 
-    if not setup:
+    if legacy or not setup:
         # The released binary contacts the fixed GitHub endpoint only. Run the
         # old source test host at its exact path for the actual in-use swap.
         shutil.copyfile(harness, exe)
+    expected = hashes["Setup" if setup else "Portable"]
     with local_release(assets) as port:
-        driver(harness if setup else exe, "transfer", work, dict(
-            env, UPGRADE_KIND=kind, UPGRADE_PORT=port, UPGRADE_SHA256=hashes[kind]))
-    if setup:
+        parent = driver(harness if kind == "Setup" else exe, "transfer", work, dict(
+            env, UPGRADE_KIND=kind, UPGRADE_PORT=port, UPGRADE_SHA256=expected))
+    extra = {}
+    if legacy:
+        image = Path((work / "legacy-image.txt").read_text("utf8"))
+        name = rf"LifeOS-{re.escape(VERSION)}-{parent}-[0-9]+\.exe"
+        require(image.parent == root / "Updates" and re.fullmatch(name, image.name),
+                "Unexpected legacy updater image")
+        launcher, wizard = inno_processes(parent, image)
+        require(digest(exe) == digest(harness), "Installed test host changed unexpectedly")
+        shutil.copyfile(old_exe, exe)
+        require(digest(exe) == OLD_EXE, "Failed to restore genuine old payload before Install")
+        steps = run_wizard(launcher, wizard)
+        extra = {"updater_pid": parent, "launcher_pid": launcher, "wizard_pid": wizard, "wizard_steps": steps,
+                 "arguments": ["/NORESTART", "/SP-"]}
+    elif setup:
         verified = work / "verified-setup.exe"
         require(digest(verified) == hashes[kind], "Wrong verified Setup payload")
         subprocess.run([verified, *SILENT, "/SP-", "/LIFEOSUPDATE=1"], timeout=90, check=True)
+    if setup:
         require(registration() == (VERSION, folder), "Setup did not upgrade in place")
     # No manual fallback launch. Only [Run] or Install::launch can pass this step.
     after = observe(exe, root, hashes["Portable"])
@@ -245,9 +393,11 @@ def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes):
     return {
         "legacy_pid": before, "restarted_pid": after, "automatic_restart": True,
         "transport": "loopback release metadata and payloads, bad SHA-256 rejected",
-        "installation": ("verified Setup, unattended /LIFEOSUPDATE=1" if setup
-                         else "0.9.1 source test host Install::launch self-replacement"),
+        "installation": {"Setup": "verified Setup, unattended /LIFEOSUPDATE=1",
+                         "LegacySetup": "0.9.1 source test host Install::launch interactive Setup",
+                         "Portable": "0.9.1 source test host Install::launch self-replacement"}[kind],
         "retained": original, "dpapi_readback": True, "paused": True, "updates_opt_out": True,
+        **extra,
     }
 
 
@@ -272,8 +422,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="upgrade-") as tmp:
         temp = Path(tmp)
         harness = build_driver(args.source.resolve(), temp)
-        for kind in assets:
-            report[kind] = exercise(kind, harness, temp, old_setup, old_exe, assets, hashes)
+        for kind in ("Setup", "Portable", "LegacySetup"):
+            prior = report.get("Setup", {}).get("retained")
+            report[kind] = exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, prior)
             print(f"{kind} passed", report[kind], flush=True)
     (TARGET / "upgrade.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
 

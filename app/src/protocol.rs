@@ -44,6 +44,7 @@ pub enum AppEvent {
     Hits(i64, Result<Page, String>),
     Update(Value),
     FinishUpgrade,
+    IdleUpgrade(Box<dyn FnOnce() -> bool + Send>),
 }
 #[cfg(test)]
 mod tests {

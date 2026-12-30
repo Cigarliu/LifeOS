@@ -20,7 +20,7 @@ impl Ui {
         self.askBackdrop(rect(376., 82., 688., 736.));
         self.sparkle(420., 124., 23.);
         let title = match page {
-            Service => "判断服务",
+            Service => "Jev 判断服务",
             Review(_) => "核对关注规则",
             Delete(_) => "删除关注规则",
             _ => "后台关注",
@@ -78,18 +78,18 @@ impl Ui {
             self.hit(r, id, true);
             self.text(r, label, 14., 570, if active { INDIGO } else { MUTED }, 1);
         }
-        self.button(rect(852., 182., 67., 36.), "watch/refresh", "刷新", false);
+        self.button(rect(821., 182., 67., 36.), "watch/refresh", "刷新", false);
         self.button(
-            rect(927., 182., 105., 36.),
+            rect(896., 182., 136., 36.),
             "watch/service",
-            "服务设置  ›",
+            "Jev 服务设置  ›",
             false,
         );
         let w = &self.model.watch;
         let hint = if hits {
             "点击记录查看原画面，再标记正确或误报。命中记录最多保留 7 天。"
         } else if !w.ready() {
-            "后台判断已关闭。在服务设置中授权，再逐条核对并启用规则。"
+            "后台判断已关闭。请先在「Jev 服务设置」中授权，再逐条启用规则。"
         } else if !self.model.prefs.ocr {
             "屏幕文字索引已关闭。请在设置中开启，后台关注才会检查新记录。"
         } else {
@@ -589,7 +589,7 @@ impl Ui {
         } else if enabled {
             self.button(action, "watch/pause", "暂停关注", false);
         } else if !ready {
-            self.button(action, "watch/service", "服务设置  ›", true);
+            self.button(action, "watch/service", "Jev 服务设置  ›", true);
         } else {
             self.button(action, "watch/enable", "确认启用", true);
         }
