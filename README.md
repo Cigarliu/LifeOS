@@ -19,9 +19,11 @@
   <sub>交互原型 · 拖动时间轴，切换双屏，搜索「山脊」回到 15:42:52</sub>
 </p>
 
-## 0.9.0 · Rust 原生预览
+## 0.9.1 · Rust 原生预览
 
-上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-090) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
+上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-091) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
+
+**选择安装方式。** [分支构建](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-091) 提供 Windows x64 绿色包和当前用户安装包。进入「设置 → 关于 LifeOS」可核对版本和提交、手动检查 GitHub 稳定版，或开启自动检查。模型设置分为连接、能力与上下文、隐私授权。
 
 **后台关注，先静默试用。** 告诉 Ask 想持续关注什么，它可以起草规则。在设置里确认后，独立的判断服务才会检查新记录。文字和图片分别授权，命中可人工核对。本版不会主动打扰你。正常聊天始终直接使用完整 Agent。[了解数据发送范围](app/README.md)
 

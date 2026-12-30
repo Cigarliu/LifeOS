@@ -1,7 +1,8 @@
-name: LifeOS 0.9.0 • Rust native parity
+name: LifeOS 0.9.1 • Rust native parity
 on:
   push:
-    branches: [feature/lifeos-090]
+    branches: [feature/lifeos-091]
+    tags: ["v*.*.*"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -92,7 +93,7 @@ jobs:
           if (!$exe.Contains('DCompositionCreateDevice') -or !$exe.Contains('DWriteCreateFactory')) {throw 'Missing native imports'}
           $n=$bytes.Length
           Write-Host "Native LifeOS binary bytes = $n"
-          "Portable x64 $n bytes. 0.9.0 budget 10485760 bytes" >> $env:GITHUB_STEP_SUMMARY
+          "Portable x64 $n bytes. 0.9.1 budget 10485760 bytes" >> $env:GITHUB_STEP_SUMMARY
           if ($n -gt 10485760) {throw 'Preview exceeds portable size budget'}
           Copy-Item README.md,GATES.md,model/NOTICE.txt,model/LICENSE.txt release/
           "$env:GITHUB_SHA" | Set-Content -Encoding ascii release/COMMIT
@@ -121,7 +122,7 @@ jobs:
           if ($LASTEXITCODE) {exit 1}
       - name: Gate production size and assemble hardware acceptance kit
         run: |
-          if ((Get-Item release/LifeOS.exe).Length -gt 10485760) {throw '0.9.0 size ceiling exceeded'}
+          if ((Get-Item release/LifeOS.exe).Length -gt 10485760) {throw '0.9.1 size ceiling exceeded'}
           New-Item -ItemType Directory -Force target/hardware | Out-Null
           Copy-Item release/LifeOS.exe,release/COMMIT,release/README.md,release/GATES.md,qa/RUN.cmd,qa/STRESS.cmd,qa/BACKGROUND.cmd,qa/COVERAGE.cmd,qa/QUICK.cmd,qa/OFFICE.cmd,qa/HEVC.cmd,qa/AGENT.cmd,qa/EVALUATE.cmd,qa/ACTIVITY.cmd,qa/WATCH.cmd,qa/DECISIONS.cmd,model/NOTICE.txt,model/LICENSE.txt target/hardware/
           Copy-Item target/release/lifeos.exe target/hardware/LifeOS-QA.exe
@@ -129,9 +130,9 @@ jobs:
           $lab = Start-Process -FilePath (Resolve-Path target/hardware/LifeOS-Decisions.exe).Path -ArgumentList '--offline' -WorkingDirectory (Resolve-Path target).Path -NoNewWindow -PassThru
           if (!$lab.WaitForExit(30000)) { $lab.Kill($true); throw 'Decision smoke timeout' }
           if ($lab.ExitCode -ne 0) {throw 'Decision lab failed'}
-          $offline=Get-Content target/LifeOS-090-Decisions.json -Raw | ConvertFrom-Json
+          $offline=Get-Content target/LifeOS-091-Decisions.json -Raw | ConvertFrom-Json
           if (!$offline.synthetic -or $offline.arms.rules.summary.completed -ne 40 -or $offline.arms.local.status -ne 'unavailable' -or $offline.arms.cloud.status -ne 'unavailable') { throw 'Offline isolation failed' }
-          Move-Item target/LifeOS-090-Decisions.html target/ci-offline.html -Force
+          Move-Item target/LifeOS-091-Decisions.html target/ci-offline.html -Force
           python qa/check-icon.py release/LifeOS.exe target/hardware/LifeOS-QA.exe
           if ($LASTEXITCODE) {exit 1}
           Get-ChildItem target/hardware -File | ForEach-Object { "$((Get-FileHash $_).Hash.ToLowerInvariant())  $($_.Name)" } | Set-Content -Encoding ascii target/hardware/SHA256SUMS.txt
@@ -144,12 +145,12 @@ jobs:
           path: app/target/ci-*.html
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.9.0-Windows-x64
+          name: LifeOS-0.9.1-Windows-x64
           path: app/release/*
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: LifeOS-0.9.0-Hardware-QA
+          name: LifeOS-0.9.1-Hardware-QA
           path: app/target/hardware/*
           if-no-files-found: error
 
@@ -233,3 +234,76 @@ jobs:
           name: Small-model-evidence
           path: app/target/ci-decisions-small*
           if-no-files-found: error
+
+  installer:
+    needs: windows
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-0.9.1-Windows-x64
+          path: app/release
+      - name: Build and test a per-user install, busy refusal, upgrade and uninstall
+        working-directory: app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((Get-Content release/COMMIT).Trim() -ne $env:GITHUB_SHA) { throw 'Commit mismatch' }
+          if ((Get-FileHash release/LifeOS.exe).Hash -ne ((Get-Content release/SHA256SUMS) -split ' ')[0]) { throw 'Unexpected portable binary' }
+          if (!(Test-Path "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe")) {
+            choco install innosetup --version=6.4.3 --yes --no-progress --allow-downgrade
+            if ($LASTEXITCODE) { throw 'Missing Inno Setup 6' }
+          }
+          ./installer/build.ps1
+          ./installer/verify.ps1
+          Copy-Item release/COMMIT target/installer
+          $setup=Get-Item target/installer/LifeOS-0.9.1-Setup-x64.exe
+          "$((Get-FileHash $setup).Hash.ToLowerInvariant())  $($setup.Name)" | Set-Content -Encoding ascii target/installer/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LifeOS-0.9.1-Installer-x64
+          path: app/target/installer/*
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [windows, platform, runtime, core, decision, installer]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-0.9.1-Windows-x64
+          path: portable
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-0.9.1-Installer-x64
+          path: installer
+      - name: Publish stable assets only from the exact version tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          v=$(python -c 'import tomllib; print(tomllib.load(open("app/Cargo.toml","rb"))["package"]["version"])')
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "v$v" ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" == "$GITHUB_SHA" ]]
+          for d in portable installer; do
+            [[ "$(tr -d '\r\n' < "$d/COMMIT")" == "$GITHUB_SHA" ]]
+            (cd "$d" && tr -d '\r' < SHA256SUMS | sha256sum -c -)
+          done
+          mkdir out
+          (cd portable && zip -q -9 "../out/LifeOS-$v-Windows-x64.zip" ./*)
+          cp portable/LifeOS.exe "out/LifeOS-$v-Portable-x64.exe"
+          cp "installer/LifeOS-$v-Setup-x64.exe" out/
+          (cd out && sha256sum LifeOS-* > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "LifeOS $v" out/*

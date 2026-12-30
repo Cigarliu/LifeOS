@@ -1,0 +1,427 @@
+//! Windows lifecycle for a single user. Only a local button can arm an
+//! install. The worker has no desktop, archive or agent handle.
+use super::*;
+use serde_json::json;
+use std::{
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
+    process::Command,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Instant,
+};
+use windows::{
+    core::{w, PCWSTR},
+    Win32::{
+        Foundation::ERROR_SUCCESS,
+        System::Registry::*,
+        UI::{
+            Shell::ShellExecuteW,
+            WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, SW_SHOWNORMAL},
+        },
+    },
+};
+
+// An active installer can keep its temp file open past application exit.
+// Only collect our own package names, after at least one day.
+fn remove_stale(dir: &Path) {
+    use std::os::windows::fs::MetadataExt;
+    if !dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0)
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.take(256).flatten() {
+        let path = entry.path();
+        if !matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("part" | "exe")
+        ) {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let mut p = stem.split('-');
+        if p.next() != Some("LifeOS")
+            || version(p.next().unwrap_or("")).is_err()
+            || p.next().and_then(|s| s.parse::<u32>().ok()).is_none()
+            || p.next().and_then(|s| s.parse::<usize>().ok()).is_none()
+            || p.next().is_some()
+        {
+            continue;
+        }
+        if entry.metadata().is_ok_and(|m| {
+            m.is_file()
+                && m.file_attributes() & 0x400 == 0
+                && m.modified()
+                    .ok()
+                    .and_then(|d| d.elapsed().ok())
+                    .is_some_and(|d| d.as_secs() > 86400)
+        }) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+fn installed(exe: &Path) -> bool {
+    let mut dir = [0u16; 1024];
+    let mut len = std::mem::size_of_val(&dir) as u32;
+    let state = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LifeOS.Rewind_is1"),
+            w!("InstallLocation"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(dir.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    if state != ERROR_SUCCESS {
+        return false;
+    }
+    let Ok(folder) = String::from_utf16(&dir[..dir.iter().position(|&c| c == 0).unwrap_or(0)])
+    else {
+        return false;
+    };
+    let path = Path::new(&folder);
+    path.is_absolute()
+        && path
+            .join("LifeOS.exe")
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&exe.to_string_lossy())
+}
+fn open(target: &std::ffi::OsStr) {
+    let wide: Vec<_> = target.encode_wide().chain([0]).collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+    }
+}
+struct Snapshot {
+    prefs: Preferences,
+    installed: bool,
+    phase: &'static str,
+    note: String,
+    release: Option<Release>,
+    file: Option<Temp>,
+    progress: u8,
+}
+impl Snapshot {
+    fn busy(&self) -> bool {
+        matches!(self.phase, "checking" | "downloading" | "installing")
+    }
+    fn view(&self) -> Value {
+        let r = self.release.as_ref();
+        json!({"type":"update","update":{"auto":self.prefs.auto,"installed":self.installed,"mirror":self.prefs.mirror,
+      "status":self.phase,"message":self.note,"progress":self.progress,
+      "version":r.map_or("",|r|r.version.as_str()),"notes":r.map_or("",|r|r.notes.as_str())}})
+    }
+    fn error(&mut self, e: String) {
+        self.phase = "error";
+        self.note = e;
+    }
+}
+type Shared = Arc<Mutex<Snapshot>>;
+fn lock(s: &Shared) -> MutexGuard<'_, Snapshot> {
+    s.lock().unwrap_or_else(|x| x.into_inner())
+}
+type Callback = fn(Value);
+const PERIOD: Duration = Duration::from_secs(6 * 3600);
+pub(crate) struct Updates {
+    state: Shared,
+    root: PathBuf,
+    next: Instant,
+    notify: Callback,
+    live: bool,
+    announced: String,
+}
+impl Updates {
+    pub fn new(root: &Path, notify: Callback) -> Self {
+        let live = !cfg!(any(test, feature = "acceptance")) && root.is_absolute();
+        let prefs = if live {
+            remove_stale(&root.join("Updates"));
+            Preferences::load(root)
+        } else {
+            Preferences::default()
+        };
+        Self {
+            state: Arc::new(Mutex::new(Snapshot {
+                prefs,
+                installed: std::env::current_exe().is_ok_and(|p| installed(&p)),
+                phase: "idle",
+                note: String::new(),
+                release: None,
+                file: None,
+                progress: 0,
+            })),
+            root: root.into(),
+            next: Instant::now() + Duration::from_secs(15),
+            notify,
+            live,
+            announced: String::new(),
+        }
+    }
+    pub fn wait(&self, base: Duration) -> Duration {
+        if self.live {
+            base.min(self.next.saturating_duration_since(Instant::now()))
+        } else {
+            base
+        }
+    }
+    // A notification emitted while the overlay was closed cannot be seen.
+    pub fn on_open(&mut self) {
+        let s = lock(&self.state);
+        if s.prefs.auto && s.phase == "available" {
+            if let Some(r) = &s.release {
+                if r.version != self.announced {
+                    self.announced.clone_from(&r.version);
+                    (self.notify)(s.view());
+                }
+            }
+        }
+    }
+    pub fn tick(&mut self) {
+        if !self.live || Instant::now() < self.next {
+            return;
+        }
+        self.next = Instant::now() + PERIOD;
+        let s = lock(&self.state);
+        if !s.prefs.auto || s.busy() || s.file.is_some() {
+            return;
+        }
+        drop(s);
+        self.start(false);
+    }
+    pub fn command(&mut self, v: &Value, quit: fn()) {
+        let mut s = lock(&self.state);
+        let action = v["action"].as_str().unwrap_or("");
+        if !self.live && action != "list" {
+            s.error("验收模式下不联网更新".into());
+            (self.notify)(s.view());
+            return;
+        }
+        match action {
+            "project" => open(std::ffi::OsStr::new(PROJECT)),
+            "commit" => {
+                if let Some(sha) = option_env!("LIFEOS_COMMIT") {
+                    open(std::ffi::OsStr::new(&format!("{PROJECT}/commit/{sha}")))
+                }
+            }
+            "release" => open(std::ffi::OsStr::new(&format!("{PROJECT}/releases/latest"))),
+            "folder" => {
+                if let Some(p) = s.file.as_ref().and_then(|p| p.0.parent()) {
+                    open(p.as_os_str())
+                }
+            }
+            "check" | "download" if !s.busy() => {
+                drop(s);
+                self.next = Instant::now() + PERIOD;
+                self.start(action == "download");
+                return;
+            }
+            "save" if !s.busy() => {
+                let result = (|| -> Res<Preferences> {
+                    let prefs = Preferences {
+                        auto: v["auto"].as_bool().ok_or(INVALID)?,
+                        mirror: prefix(v["mirror"].as_str().ok_or(MIRROR)?)?,
+                    };
+                    prefs.save(&self.root)?;
+                    Ok(prefs)
+                })();
+                match result {
+                    Ok(p) => {
+                        let enabling = p.auto && !s.prefs.auto;
+                        s.prefs = p;
+                        s.note = "更新设置已保存".into();
+                        if s.phase == "error" {
+                            s.phase = "idle";
+                            s.release = None;
+                            s.file = None
+                        }
+                        if enabling {
+                            self.next = Instant::now() + Duration::from_secs(1)
+                        }
+                    }
+                    Err(e) => s.error(e),
+                }
+            }
+            "install" if s.phase == "ready" => {
+                if let (Some(file), Some(r)) = (s.file.take(), s.release.clone()) {
+                    let install = Install {
+                        file,
+                        r,
+                        setup: s.installed,
+                    };
+                    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(install);
+                    s.phase = "installing";
+                    drop(s);
+                    quit();
+                    return;
+                }
+            }
+            _ => {}
+        }
+        (self.notify)(s.view())
+    }
+    fn start(&self, fetch: bool) {
+        let mut s = lock(&self.state);
+        if s.busy() {
+            return;
+        }
+        let prepared = if fetch {
+            if s.phase != "available" {
+                (self.notify)(s.view());
+                return;
+            }
+            s.release.clone()
+        } else {
+            s.release = None;
+            None
+        };
+        let setup = s.installed;
+        let mirror = s.prefs.mirror.clone();
+        s.file = None;
+        s.note.clear();
+        s.progress = 0;
+        s.phase = if fetch { "downloading" } else { "checking" };
+        (self.notify)(s.view());
+        let state = self.state.clone();
+        let notify = self.notify;
+        let dir = self.root.join("Updates");
+        if std::thread::Builder::new()
+            .name("LifeOS release".into())
+            .spawn(move || {
+                let work = || -> Res<()> {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|_| NETWORK)?;
+                    if let Some(r) = prepared {
+                        let file = rt.block_on(download(&dir, &mirror, &r, |n| {
+                            let mut s = lock(&state);
+                            s.progress = n;
+                            notify(s.view());
+                        }))?;
+                        let mut s = lock(&state);
+                        s.progress = 100;
+                        s.file = Some(file);
+                        s.phase = "ready";
+                    } else {
+                        let release = rt.block_on(check(setup))?;
+                        let mut s = lock(&state);
+                        s.phase = if release.is_some() {
+                            "available"
+                        } else {
+                            "current"
+                        };
+                        s.release = release;
+                    }
+                    Ok(())
+                };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                    .unwrap_or_else(|_| Err(NETWORK.into()));
+                let mut s = lock(&state);
+                if let Err(e) = result {
+                    s.error(e)
+                }
+                notify(s.view());
+            })
+            .is_err()
+        {
+            s.error("无法启动更新任务".into());
+            (self.notify)(s.view())
+        }
+    }
+}
+struct Install {
+    file: Temp,
+    r: Release,
+    setup: bool,
+}
+static PENDING: Mutex<Option<Install>> = Mutex::new(None);
+impl Install {
+    fn launch(&self, release: fn()) -> Res<()> {
+        // Deny write/delete sharing across the final verification and CreateProcess.
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&self.file.0)
+            .map_err(|_| CORRUPT)?;
+        verify(&f, &self.r)?;
+        let current = std::env::current_exe().map_err(|_| IO_ERROR)?;
+        if installed(&current) != self.setup {
+            return Err(IO_ERROR.into());
+        }
+        if self.setup {
+            release();
+            Command::new(&self.file.0)
+                .current_dir(self.file.0.parent().ok_or(IO_ERROR)?)
+                .args(["/NORESTART", "/SP-"])
+                .spawn()
+                .map_err(|_| IO_ERROR)?;
+        } else {
+            use std::io::Seek;
+            f.rewind().map_err(|_| IO_ERROR)?;
+            let dir = current.parent().ok_or(IO_ERROR)?;
+            let (stage, mut writer) = create(dir, "next", "tmp")?;
+            let stage = Temp(stage);
+            std::io::copy(&mut f, &mut writer)
+                .and_then(|_| writer.sync_all())
+                .map_err(|_| IO_ERROR)?;
+            drop(writer);
+            verify(fs::File::open(&stage.0).map_err(|_| IO_ERROR)?, &self.r)?;
+            let backup = current.with_extension(format!(
+                "{}.{}.bak",
+                env!("CARGO_PKG_VERSION"),
+                std::process::id()
+            ));
+            if backup.exists() {
+                return Err(IO_ERROR.into());
+            }
+            fs::rename(&current, &backup).map_err(|_| IO_ERROR)?;
+            let result = (|| -> Res<()> {
+                fs::rename(&stage.0, &current).map_err(|_| IO_ERROR)?;
+                let guard = fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(&current)
+                    .map_err(|_| IO_ERROR)?;
+                verify(&guard, &self.r)?;
+                release();
+                Command::new(&current)
+                    .current_dir(dir)
+                    .spawn()
+                    .map_err(|_| IO_ERROR)?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = fs::rename(&backup, &current);
+                return result;
+            }
+            let _ = fs::remove_file(&backup);
+        }
+        Ok(())
+    }
+}
+// Consume a verified package only after the database and encoders have closed.
+pub(crate) fn finish(release: fn()) -> i32 {
+    let plan = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(p) = plan {
+        if p.launch(release).is_err() {
+            unsafe {
+                let _=MessageBoxW(None,w!("更新未完成。请检查文件是否被占用，或从 GitHub 重新下载对应版本。历史数据未删除。"),w!("LifeOS"),MB_OK|MB_ICONERROR);
+            }
+            return 1;
+        }
+    }
+    0
+}

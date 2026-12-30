@@ -244,20 +244,327 @@ impl Ui {
     fn configuration(&mut self, j: Value) {
         self.model.update(&j)
     }
+    fn fixtureClick(&mut self, id: &str) {
+        let r = self.bounds(id);
+        let s = &self.surface;
+        let x = (((r.left + r.right) / 2. - s.left) * s.scale).round() as isize;
+        let y = (((r.top + r.bottom) / 2. - s.top) * s.scale).round() as isize;
+        let p = LPARAM(x | (y << 16));
+        assert!(self.input(self.host, WM_LBUTTONDOWN, WPARAM(0), p));
+        assert_eq!(self.model.pointer.pressed, id);
+        assert!(self.input(self.host, WM_LBUTTONUP, WPARAM(0), p));
+    }
+
+    // Exercise the production hit map and key dispatch with synthetic host
+    // replies only. Isolated mode drops every external update command.
+    fn aboutScreens(&mut self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        assert!(self.isolated && self.hasHit("about/open"));
+        let saved = self.model.clone();
+        let key = |ui: &mut Self, code: VIRTUAL_KEY| {
+            assert!(ui.input(ui.host, WM_KEYDOWN, WPARAM(code.0 as usize), LPARAM(0)));
+        };
+        self.fixtureClick("about/open");
+        assert_eq!(self.model.sheet, "about");
+        let mut info = json!({"status":"idle","installed":false,"auto":false,"mirror":""});
+        self.configuration(json!({"type":"update","update":info}));
+        self.snap("about", false);
+        for id in [
+            "about/project",
+            "about/check",
+            "about/release",
+            "about/mirror",
+            "about/auto",
+        ] {
+            assert!(self.hasHit(id), "missing {id}");
+        }
+        assert!(!self.hasHit("about/install") && !self.hasHit("about/download"));
+        self.fixtureClick("about/auto");
+        key(self, VK_TAB);
+        assert!(self.model.editingMirror());
+        self.replaceQuery("https://mirror.example.com/");
+        self.native(1.);
+        assert!(self.hasHit("about/save") && !self.hasHit("about/check"));
+        key(self, VK_RETURN);
+        info["auto"] = json!(true);
+        info["mirror"] = json!("https://mirror.example.com/");
+        self.configuration(json!({"type":"update","update":info}));
+        self.native(1.);
+        self.fixtureClick("about/check");
+        self.native(1.);
+        assert!(!self.hasHit("about/check"));
+        info["status"] = json!("error");
+        info["message"] = json!("连接超时。请检查网络后重试。");
+        self.configuration(json!({"type":"update","update":info}));
+        self.snap("about-error", false);
+        self.fixtureClick("about/check");
+        info["status"] = json!("available");
+        info["version"] = json!("0.9.2");
+        info["message"] = json!("");
+        info["notes"] = json!(
+            "改善回溯中的日期定位和键盘操作。
+修复双屏预览切换时偶发的短暂闪烁。
+优化长时间录制时的内存占用。
+保留已有记录、搜索索引与设置。
+
+安装前请先保存工作。
+更多说明请查看发布页。"
+        );
+        self.configuration(json!({"type":"update","update":info}));
+        self.snap("about-update", false);
+        assert!(self.hasHit("about/download") && self.model.scrollMax > 0);
+        key(self, VK_NEXT);
+        assert!(self.model.scroll > 0);
+        key(self, VK_PRIOR);
+        self.fixtureClick("about/download");
+        info["status"] = json!("downloading");
+        info["progress"] = json!(42);
+        self.configuration(json!({"type":"update","update":info}));
+        self.snap("about-download", false);
+        assert!(!self.hasHit("about/download") && !self.hasHit("about/install"));
+        info["status"] = json!("ready");
+        info["progress"] = json!(100);
+        self.configuration(json!({"type":"update","update":info}));
+        self.native(1.);
+        assert!(self.hasHit("about/install") && self.hasHit("about/folder"));
+        // A second session illustrates the installer variant.
+        key(self, VK_ESCAPE);
+        assert_eq!(self.model.sheet, "settings");
+        self.native(1.);
+        self.fixtureClick("about/open");
+        info["installed"] = json!(true);
+        self.configuration(json!({"type":"update","update":info}));
+        self.snap("about-ready", false);
+        assert!(self.hasHit("about/install") && self.hasHit("about/folder"));
+        self.model = saved;
+        self.native(1.);
+    }
+
+    fn modelScreens(&mut self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        assert!(self.isolated && self.model.sheet == "settings");
+        let saved = self.model.clone();
+        self.native(1.);
+        self.fixtureClick("cfg/open");
+        let config = json!({"type":"modelConfig","enabled":true,"base":"https://example.invalid/v1",
+            "model":"example-vision","hasKey":true,"tools":true,"vision":true,"thinking":true,
+            "effort":"high","context":262144,"output":65536});
+        self.configuration(config.clone());
+        assert!(
+            self.model.cfg.provider.input[1].is_empty(),
+            "no saved key in screenshot"
+        );
+        let checkPage = |ui: &Self, page: ProviderPage| {
+            assert_eq!(ui.model.cfg.provider.page, page);
+            for (_, id, _) in ProviderPage::TABS {
+                let tab = ui.bounds(id);
+                assert!(tab.top >= 120. && tab.bottom < 175.);
+            }
+            for (id, left, right) in [("cfg/cancel", 784., 889.), ("cfg/save", 900., 1017.)] {
+                let r = ui.bounds(id);
+                assert_eq!(
+                    (r.left, r.top, r.right, r.bottom),
+                    (left, 776., right, 817.)
+                );
+            }
+            for id in [
+                "cfg/field0",
+                "cfg/field1",
+                "cfg/field2",
+                "cfg/test",
+                "cfg/list",
+            ] {
+                assert_eq!(ui.hasHit(id), page == ProviderPage::Connection, "{id}");
+            }
+            for id in [
+                "cfg/field3",
+                "cfg/field4",
+                "cfg/size7",
+                "cfg/tools",
+                "cfg/vision",
+                "cfg/thinking",
+            ] {
+                assert_eq!(ui.hasHit(id), page == ProviderPage::Capabilities, "{id}");
+            }
+            for id in ["cfg/confirmText", "cfg/memory", "cfg/soul"] {
+                assert_eq!(ui.hasHit(id), page == ProviderPage::Privacy, "{id}");
+            }
+        };
+        self.snap("model-editor", false);
+        checkPage(self, ProviderPage::Connection);
+        self.fixtureClick("cfg/field2");
+        assert_eq!(self.model.cfg.provider.field, 2);
+        self.fixtureClick("cfg/tabCapabilities");
+        self.snap("model-capabilities", false);
+        checkPage(self, ProviderPage::Capabilities);
+        assert!(!self.model.editingProvider());
+        self.fixtureClick("cfg/field3");
+        assert!(self.input(
+            self.host,
+            WM_KEYDOWN,
+            WPARAM(VK_RETURN.0 as usize),
+            LPARAM(0)
+        ));
+        assert_eq!(self.model.focus, "cfg/field4");
+        self.fixtureClick("cfg/effort");
+        self.snap("model-effort", false);
+        assert!(self.hasHit("cfg/choice5") && !self.hasHit("cfg/save"));
+        self.fixtureClick("cfg/choice3");
+        assert_eq!(self.model.cfg.provider.effort, 3);
+        self.native(1.);
+        self.fixtureClick("cfg/tabPrivacy");
+        self.snap("model-privacy", false);
+        checkPage(self, ProviderPage::Privacy);
+        self.fixtureClick("cfg/memory");
+        self.configuration(json!({"type":"chatStore","op":"memories","memories":[{"id":1,"text":"默认使用简体中文，先给结论。"},{"id":2,"text":"时间统一使用 24 小时制。"}]}));
+        self.snap("model-memory", false);
+        assert!(
+            self.hasHit("cfg/field6")
+                && self.hasHit("cfg/memoItem0")
+                && self.hasHit("cfg/memoDrop1")
+                && !self.hasHit("cfg/test"),
+            "preferences editor and independently removable notes"
+        );
+        self.fixtureClick("cfg/memoItem0");
+        assert!(
+            self.model.cfg.provider.field == 6 && self.model.caret > 0,
+            "preference editor focus"
+        );
+        self.fixtureClick("cfg/memoBack");
+        assert!(
+            !self.model.cfg.provider.memoryPage && self.model.cfg.provider.notes.is_empty(),
+            "close releases personal notes"
+        );
+        self.native(1.);
+        self.fixtureClick("cfg/visual");
+        self.snap("model-visual", false);
+        self.fixtureClick("cfg/choice2");
+        self.native(1.);
+        self.fixtureClick("cfg/quality");
+        self.snap("model-quality", false);
+        self.fixtureClick("cfg/choice3");
+        assert!(
+            self.model.cfg.provider.visual == 2
+                && self.model.cfg.provider.alwaysChosen
+                && self.model.cfg.provider.quality == 3,
+            "explicit visual grant"
+        );
+        self.model.act("cfg/visual", 0);
+        self.model.act("cfg/choice1", 0);
+        self.model.act("cfg/quality", 0);
+        self.model.act("cfg/choice0", 0);
+        self.native(1.);
+        assert!(self.hasHit("cfg/soul"), "personal style in model settings");
+        self.fixtureClick("cfg/soul");
+        self.replaceQuery("用中文回答，先给结论和可信时间。\r\n\r\n我提出技术判断时，请直接指出问题。\n信息不足时，说明还缺哪些证据。");
+        assert!(
+            self.model.cfg.provider.soulPage && !self.model.cfg.provider.input[5].contains('\r'),
+            "multiline prompt normalization"
+        );
+        self.snap("model-soul", false);
+        assert!(
+            self.hasHit("cfg/soulReset") && self.hasHit("cfg/field5") && !self.hasHit("cfg/test"),
+            "no covered controls"
+        );
+        self.fixtureClick("cfg/soulDone");
+        self.model.act("cfg/soul", 0);
+        self.model.act("cfg/soulReset", 0);
+        assert!(
+            self.model.cfg.provider.input[5].is_empty(),
+            "reset to empty"
+        );
+        self.model.act("esc", 0);
+        assert!(
+            !self.model.cfg.provider.input[5].is_empty() && !self.model.cfg.provider.soulPage,
+            "cancel keeps prior style"
+        );
+        self.native(1.);
+        assert!(
+            self.hasHit("cfg/enabled") && self.hasHit("cfg/confirmText"),
+            "independent model and confirmation switches"
+        );
+        self.fixtureClick("cfg/confirmText");
+        self.snap("model-direct", false);
+        assert!(
+            self.model.cfg.provider.enabled
+                && !self.model.cfg.provider.confirmText
+                && self.model.cfg.provider.directTextChosen,
+            "text direct mode keeps Ask enabled"
+        );
+        self.fixtureClick("cfg/tabConnection");
+        self.native(1.);
+        self.fixtureClick("cfg/list");
+        self.configuration(
+            json!({"type":"modelResult","id":self.model.cfg.providerId,"ok":true,
+            "models":["example-local","example-vision","example-tools"]}),
+        );
+        self.snap("model-list", false);
+        assert_eq!(self.model.cfg.provider.index, 1);
+        assert!(self.hasHit("cfg/choice0") && !self.hasHit("cfg/save"));
+        self.fixtureClick("cfg/choice0");
+        let c = &self.model.cfg.provider;
+        assert_eq!(c.input[2], "example-local");
+        assert!(c.input[5].is_empty() && c.confirmText && !c.directTextChosen);
+        assert_eq!(self.model.focus, "cfg/field2");
+        self.native(1.);
+        self.fixtureClick("cfg/models");
+        self.native(1.);
+        self.fixtureClick("cfg/choice1");
+        self.native(1.);
+        self.fixtureClick("cfg/tabCapabilities");
+        self.native(1.);
+        self.fixtureClick("cfg/size0");
+        self.fixtureClick("cfg/tabPrivacy");
+        self.native(1.);
+        self.fixtureClick("cfg/save");
+        assert!(self.model.cfg.provider.error && !self.model.cfg.provider.saving);
+        assert_eq!(self.model.focus, "cfg/field4");
+        self.native(1.);
+        checkPage(self, ProviderPage::Capabilities);
+        self.fixtureClick("cfg/size3");
+        self.fixtureClick("cfg/vision");
+        self.fixtureClick("cfg/tabPrivacy");
+        self.native(1.);
+        assert!(!self.hasHit("cfg/visual") && !self.hasHit("cfg/quality"));
+        self.fixtureClick("cfg/save");
+        assert!(self.model.cfg.provider.saving);
+        // Inspect the synthetic command before the isolated host drops it.
+        COMMANDS.with_borrow(|queue| {
+            let Some(Effect::Send(raw)) = queue.back() else {
+                panic!("missing model save");
+            };
+            let request: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(request["cmd"], "modelSave");
+            assert_eq!(request["model"], "example-vision");
+            assert_eq!(request["context"], 262144);
+            assert_eq!(request["output"], 65536);
+            assert_eq!(request["effort"], "medium");
+            assert_eq!(request["vision"], false);
+            assert_eq!(request["confirmText"], true);
+            assert_eq!(request["soul"], "");
+        });
+        self.native(1.);
+        assert!(!self.hasHit("cfg/save") && !self.hasHit("cfg/tabConnection"));
+        self.configuration(
+            json!({"type":"modelSaved","enabled":true,"model":"example-vision",
+            "vision":false,"tools":true,"context":262144,"output":65536,"effort":"medium"}),
+        );
+        assert_eq!(self.model.sheet, "settings");
+        self.native(1.);
+        self.fixtureClick("cfg/open");
+        self.configuration(config);
+        self.native(1.);
+        self.fixtureClick("cfg/tabPrivacy");
+        self.native(1.);
+        self.fixtureClick("cfg/cancel");
+        assert_eq!(self.model.sheet, "settings");
+        self.model = saved;
+    }
+
     fn watchScreens(&mut self) {
         assert!(self.isolated && self.hasHit("watch/open"));
-        let click = |ui: &mut Self, id: &str| {
-            let r = ui.bounds(id);
-            let s = &ui.surface;
-            let x = (((r.left + r.right) / 2. - s.left) * s.scale).round() as isize;
-            let y = (((r.top + r.bottom) / 2. - s.top) * s.scale).round() as isize;
-            let p = LPARAM(x | (y << 16));
-            assert!(ui.input(ui.host, WM_LBUTTONDOWN, WPARAM(0), p));
-            assert_eq!(ui.model.pointer.pressed, id);
-            assert!(ui.input(ui.host, WM_LBUTTONUP, WPARAM(0), p));
-        };
         let saved = self.model.clone();
-        click(self, "watch/open");
+        self.fixtureClick("watch/open");
         self.configuration(json!({"type":"watch","watch":{
             "base":"https://example.invalid/v1/systemone","model":"example","hasKey":true,
             "allowText":true,"allowImages":true,"status":"已启用 1 条","checks":18,"unknown":2,
@@ -278,7 +585,7 @@ impl Ui {
                 && self.hasHit("watch/drop/1")
                 && !self.hasHit("watch/enable")
         );
-        click(self, "watch/review/3");
+        self.fixtureClick("watch/review/3");
         self.snap("watch-review", false);
         assert!(
             self.hasHit("watch/enable")
@@ -300,7 +607,7 @@ impl Ui {
                 if !self.hasHit("watch/next") {
                     break;
                 }
-                click(self, "watch/next");
+                self.fixtureClick("watch/next");
                 self.native(1.);
             }
             let r = self.bounds("watch/enable");
@@ -314,11 +621,11 @@ impl Ui {
         self.model.act("watch/hits", 0);
         self.snap("watch-hits", false);
         assert!(self.hasHit("watch/seek/5") && self.hasHit("watch/incorrect/4"));
-        click(self, "watch/correct/5");
+        self.fixtureClick("watch/correct/5");
         assert!(self.model.watch.pending && self.model.watch.locating.is_none());
         self.configuration(json!({"type":"watch","watch":self.model.watch.data}));
         self.native(1.);
-        click(self, "watch/service");
+        self.fixtureClick("watch/service");
         self.snap("watch-service", false);
         assert!(
             self.hasHit("cfg/field1")
@@ -329,7 +636,7 @@ impl Ui {
         );
         // Equal-length dummy values must produce identical key-field pixels.
         // Neither image is written to disk.
-        click(self, "cfg/field1");
+        self.fixtureClick("cfg/field1");
         let mut prior: Option<Vec<u8>> = None;
         for dummy in ["widthiii", "widthWWW"] {
             self.model.selecting = true;
@@ -842,102 +1149,9 @@ impl Ui {
                     self.model.act("prefs", 0);
                     self.snap("ask-settings", false);
                     assert!(self.hasHit("cfg/open"), "provider accessible in settings");
+                    self.aboutScreens();
                     self.watchScreens();
-                    self.model.act("cfg/open", 0);
-                    self.configuration(json!({"type":"modelConfig","enabled":true,"base":"https://example.invalid/v1","model":"example-vision","hasKey":true,"tools":true,"vision":true,"thinking":true,"effort":"high","context":262144,"output":65536}));
-                    assert!(
-                        self.model.cfg.provider.input[1].is_empty(),
-                        "no saved key in screenshot"
-                    );
-                    self.snap("model-editor", false);
-                    assert!(self.hasHit("cfg/memory"), "memory settings entry");
-                    self.model.act("cfg/memory", 0);
-                    self.configuration(json!({"type":"chatStore","op":"memories","memories":[{"id":1,"text":"默认使用简体中文，先给结论。"},{"id":2,"text":"时间统一使用 24 小时制。"}]}));
-                    self.snap("model-memory", false);
-                    assert!(
-                        self.hasHit("cfg/field6")
-                            && self.hasHit("cfg/memoItem0")
-                            && self.hasHit("cfg/memoDrop1")
-                            && !self.hasHit("cfg/test"),
-                        "preferences editor and independently removable notes"
-                    );
-                    self.model.act("cfg/memoItem0", 0);
-                    assert!(
-                        self.model.cfg.provider.field == 6 && self.model.caret > 0,
-                        "preference editor focus"
-                    );
-                    self.model.act("cfg/memoBack", 0);
-                    assert!(
-                        !self.model.cfg.provider.memoryPage
-                            && self.model.cfg.provider.notes.is_empty(),
-                        "close releases personal notes"
-                    );
-                    self.model.act("cfg/visual", 0);
-                    self.snap("model-visual", false);
-                    self.model.act("cfg/choice2", 0);
-                    self.model.act("cfg/quality", 0);
-                    self.snap("model-quality", false);
-                    self.model.act("cfg/choice3", 0);
-                    assert!(
-                        self.model.cfg.provider.visual == 2
-                            && self.model.cfg.provider.alwaysChosen
-                            && self.model.cfg.provider.quality == 3,
-                        "explicit visual grant"
-                    );
-                    self.model.act("cfg/visual", 0);
-                    self.model.act("cfg/choice1", 0);
-                    self.model.act("cfg/quality", 0);
-                    self.model.act("cfg/choice0", 0);
-                    self.native(1.);
-                    assert!(self.hasHit("cfg/soul"), "personal style in model settings");
-                    self.model.act("cfg/soul", 0);
-                    self.replaceQuery("用中文回答，先给结论和可信时间。\r\n\r\n我提出技术判断时，请直接指出问题。\n信息不足时，说明还缺哪些证据。");
-                    assert!(
-                        self.model.cfg.provider.soulPage
-                            && !self.model.cfg.provider.input[5].contains('\r'),
-                        "multiline prompt normalization"
-                    );
-                    self.snap("model-soul", false);
-                    assert!(
-                        self.hasHit("cfg/soulReset")
-                            && self.hasHit("cfg/field5")
-                            && !self.hasHit("cfg/test"),
-                        "no covered controls"
-                    );
-                    self.model.act("cfg/soulDone", 0);
-                    self.model.act("cfg/soul", 0);
-                    self.model.act("cfg/soulReset", 0);
-                    assert!(
-                        self.model.cfg.provider.input[5].is_empty(),
-                        "reset to empty"
-                    );
-                    self.model.act("esc", 0);
-                    assert!(
-                        !self.model.cfg.provider.input[5].is_empty()
-                            && !self.model.cfg.provider.soulPage,
-                        "cancel keeps prior style"
-                    );
-                    self.native(1.);
-                    assert!(
-                        self.hasHit("cfg/enabled") && self.hasHit("cfg/confirmText"),
-                        "independent model and confirmation switches"
-                    );
-                    self.model.act("cfg/confirmText", 0);
-                    self.snap("model-direct", false);
-                    assert!(
-                        self.model.cfg.provider.enabled
-                            && !self.model.cfg.provider.confirmText
-                            && self.model.cfg.provider.directTextChosen,
-                        "text direct mode keeps Ask enabled"
-                    );
-                    self.model.act("cfg/list", 0);
-                    self.configuration(json!({"type":"modelResult","id":self.model.cfg.providerId,"ok":true,"models":["example-local","example-vision","example-tools"]}));
-                    self.snap("model-list", false);
-                    self.model.act("cfg/choice1", 0);
-                    self.model.act("cfg/effort", 0);
-                    self.snap("model-effort", false);
-                    self.model.act("esc", 0);
-                    self.model.act("esc", 0);
+                    self.modelScreens();
                     self.model.act("esc", 0);
                     self.model.act("ask/attach", 0);
                     self.snap("ask-attachments", false);

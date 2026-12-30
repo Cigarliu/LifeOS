@@ -114,12 +114,22 @@ pub(crate) unsafe fn copy_text(text: &str) -> i32 {
     let _ = GlobalFree(Some(h));
     0
 }
-// This handle deliberately lives for the lifetime of the process.
+// Only a confirmed update explicitly transfers single-instance ownership.
+static INSTANCE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+pub(crate) fn release_for_upgrade() {
+    let id = INSTANCE.swap(0, std::sync::atomic::Ordering::AcqRel);
+    if id != 0 {
+        unsafe {
+            let _ = CloseHandle(windows::Win32::Foundation::HANDLE(id as _));
+        }
+    }
+}
 unsafe fn claim() -> bool {
     let Ok(h) = CreateMutexW(None, false, w!("Local\\LifeOS.Rewind.4")) else {
         return false;
     };
     if GetLastError() != ERROR_ALREADY_EXISTS {
+        INSTANCE.store(h.0 as isize, std::sync::atomic::Ordering::Release);
         return true;
     }
     let _ = CloseHandle(h);
@@ -1083,6 +1093,7 @@ impl Ui {
                 if let Some((page, j)) = entry {
                     match j {
                         AppEvent::Update(value) => self.message(page, &value),
+                        AppEvent::FinishUpgrade => unsafe { PostQuitMessage(0) },
                         AppEvent::Hits(id, page_data)
                             if self.open
                                 && !self.locked

@@ -42,6 +42,74 @@ impl Ui {
         let c = &self.model.cfg.provider;
         let id = format!("cfg/field{i}");
         let active = self.model.editingProvider() && c.field == i as i32;
+        let mut field = self.fieldFrame(bounds, &id, active, c.loaded && !c.saving);
+        if (i == 1 || i == 2) && !self.model.watchService() {
+            field.right -= 30.;
+        }
+        let c = &self.model.cfg.provider;
+        let source = &c.input[i];
+        self.lineContent(
+            field,
+            placeholder,
+            source,
+            active,
+            (i == 1).then_some(c.showKey && !self.model.watchService()),
+        );
+        if self.model.watchService() {
+            return;
+        }
+        if i == 1 {
+            let (x, y) = (bounds.right - 22., bounds.top + 20.5);
+            let enabled = !source.is_empty() && !c.saving;
+            let penColor = if enabled { INDIGO } else { 0x8d9ab3ff };
+            unsafe {
+                self.dc().DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(x, y),
+                        radiusX: 8.,
+                        radiusY: 5.5,
+                    },
+                    self.brush(penColor),
+                    1.2,
+                    None,
+                );
+            }
+            self.round(rect(x - 2.5, y - 2.5, 5., 5.), 2.5, penColor, 1.25);
+            if !c.showKey {
+                self.line(x - 7., y - 7., x + 7., y + 7., penColor, 1.4);
+            }
+            if enabled {
+                self.hit(rect(x - 16., y - 16., 32., 32.), "cfg/eye", false);
+            }
+        } else if i == 2 {
+            let menu = rect(bounds.right - 38., bounds.top, 36., 41.);
+            if self.surface.hover == "cfg/models" {
+                self.round(
+                    rect(menu.left + 3., menu.top + 6., 29., 29.),
+                    9.,
+                    0x4067df12,
+                    0.,
+                );
+            }
+            self.chevron(
+                menu.left + 18.,
+                menu.top + 21.,
+                c.popup == "models",
+                0x627799ff,
+            );
+            if c.loaded && !c.saving {
+                self.hit(menu, "cfg/models", false);
+            }
+        }
+    }
+
+    pub(super) fn fieldFrame(
+        &mut self,
+        bounds: Rect,
+        id: &str,
+        active: bool,
+        enabled: bool,
+    ) -> Rect {
         self.round(bounds, 11., 0xffffffed, 0.);
         self.round(
             bounds,
@@ -58,14 +126,22 @@ impl Ui {
         let mut field = bounds;
         field.left += 12.;
         field.right -= 12.;
-        if (i == 1 || i == 2) && !self.model.watchService() {
-            field.right -= 30.;
+        if enabled {
+            self.hit(bounds, id, false);
         }
-        if c.loaded && !c.saving {
-            self.hit(bounds, &id, false);
-        }
-        let c = &self.model.cfg.provider;
-        let source = &c.input[i];
+        field
+    }
+
+    // `show_key` is None for ordinary fields. A hidden key's composition
+    // remains masked even when the saved portion is temporarily revealed.
+    pub(super) fn lineContent(
+        &self,
+        field: Rect,
+        placeholder: &str,
+        source: &str,
+        active: bool,
+        show_key: Option<bool>,
+    ) {
         let n = utf16_len(source);
         let k = n.min(self.model.caret);
         let composing = if active {
@@ -74,12 +150,12 @@ impl Ui {
             0
         };
         let mut value = Vec::with_capacity(n + composing);
-        if i == 1 && (!c.showKey || self.model.watchService()) {
+        if show_key == Some(false) {
             value.resize(n + composing, '•' as u16);
         } else {
             value.extend(source.encode_utf16().take(k));
             if active {
-                if i == 1 {
+                if show_key.is_some() {
                     value.resize(k + composing, '•' as u16);
                 } else {
                     value.extend(self.model.composition.encode_utf16());
@@ -134,52 +210,6 @@ impl Ui {
                 );
             }
             self.unclip();
-        }
-        if self.model.watchService() {
-            return;
-        }
-        if i == 1 {
-            let (x, y) = (bounds.right - 22., bounds.top + 20.5);
-            let enabled = !source.is_empty() && !c.saving;
-            let penColor = if enabled { INDIGO } else { 0x8d9ab3ff };
-            unsafe {
-                self.dc().DrawEllipse(
-                    &D2D1_ELLIPSE {
-                        point: pt(x, y),
-                        radiusX: 8.,
-                        radiusY: 5.5,
-                    },
-                    self.brush(penColor),
-                    1.2,
-                    None,
-                );
-            }
-            self.round(rect(x - 2.5, y - 2.5, 5., 5.), 2.5, penColor, 1.25);
-            if !c.showKey {
-                self.line(x - 7., y - 7., x + 7., y + 7., penColor, 1.4);
-            }
-            if enabled {
-                self.hit(rect(x - 16., y - 16., 32., 32.), "cfg/eye", false);
-            }
-        } else if i == 2 {
-            let menu = rect(bounds.right - 38., bounds.top, 36., 41.);
-            if self.surface.hover == "cfg/models" {
-                self.round(
-                    rect(menu.left + 3., menu.top + 6., 29., 29.),
-                    9.,
-                    0x4067df12,
-                    0.,
-                );
-            }
-            self.chevron(
-                menu.left + 18.,
-                menu.top + 21.,
-                c.popup == "models",
-                0x627799ff,
-            );
-            if c.loaded && !c.saving {
-                self.hit(menu, "cfg/models", false);
-            }
         }
     }
 
@@ -595,8 +625,8 @@ impl Ui {
             let selected = if access { c.visual } else { c.quality };
             let height = 12. + 60. * n as f32;
             let drop = rect(
-                if access { 423. } else { 732. },
-                700. - height,
+                732.,
+                if access { ACCESS_Y } else { QUALITY_Y } + 47.,
                 285.,
                 height,
             );
@@ -643,9 +673,9 @@ impl Ui {
         let offset = c.offset;
         let rows = n.min(6);
         let drop = if list {
-            rect(423., 438., 470., (rows * 35 + 12) as f32)
+            rect(423., MODEL_Y + 47., 470., (rows * 35 + 12) as f32)
         } else {
-            rect(834., 567., 183., 222.)
+            rect(756., EFFORT_Y + 47., 195., 222.)
         };
         self.shadow(drop, 14.);
         self.round(drop, 14., 0xfcfdffff, 0.);
@@ -703,106 +733,110 @@ impl Ui {
     }
 }
 
+// Vertical anchors are shared by the controls and their popup menus.
+const MODEL_Y: f32 = 476.;
+const EFFORT_Y: f32 = 374.;
+const ACCESS_Y: f32 = 307.;
+const QUALITY_Y: f32 = 401.;
+
 impl Ui {
-    pub fn modelEditor(&mut self) {
-        let bounds = rect(392., 44., 656., 812.);
-        self.round(self.viewport(), 0., 0x26365627, 0.);
-        self.askBackdrop(bounds);
-        let c = &self.model.cfg.provider;
-        if c.memoryPage {
-            return self.memoryEditor();
+    fn configSwitch(&mut self, row: Rect, id: &str, on: bool) {
+        let x = row.right - 42.;
+        let y = (row.top + row.bottom - 25.) / 2.;
+        let fill = match (on, self.surface.hover == id) {
+            (true, true) => 0x1269ebff,
+            (true, false) => 0x2477f7ff,
+            (false, true) => 0x94a8c6ff,
+            (false, false) => 0xaab9cfff,
+        };
+        self.round(rect(x, y, 42., 25.), 13., fill, 0.);
+        self.round(
+            rect(x + if on { 20. } else { 3. }, y + 3., 19., 19.),
+            10.,
+            0xffffffff,
+            0.,
+        );
+        if self.model.cfg.provider.loaded {
+            self.hit(row, id, false);
         }
-        if c.soulPage {
-            return self.soulEditor();
-        }
-        let soul = rect(837., 69., 128., 36.);
-        let editable = c.loaded && !c.saving;
-        if editable && c.pending.is_empty() {
-            self.round(
-                soul,
-                12.,
-                if self.surface.hover == "cfg/soul" {
-                    0xe1eaffff
-                } else {
-                    0xeef3ffff
-                },
-                0.,
-            );
-            self.text(
-                soul,
-                if c.input[5].is_empty() {
-                    "灵魂设定   ›"
-                } else {
-                    "灵魂设定  ·  已设"
-                },
-                13.,
-                500,
-                INDIGO,
-                1,
-            );
-            self.hit(soul, "cfg/soul", false);
-        }
-        self.sparkle(436., 88., 24.);
-        self.text(rect(460., 65., 160., 43.), "编辑模型", 20., 620, INK, 0);
+    }
+
+    fn configSelect(&mut self, field: Rect, id: &str, value: &str, enabled: bool) {
+        let active = self.model.cfg.provider.popup == id[4..];
+        let edge = if active {
+            0x7597ffff
+        } else if self.surface.hover == id && enabled {
+            0xaac3f7ff
+        } else {
+            0x49619226
+        };
+        self.round(
+            field,
+            11.,
+            if enabled { 0xffffffec } else { 0xffffff65 },
+            0.,
+        );
+        self.round(field, 11., edge, 1.);
         self.text(
-            rect(614., 68., 240., 38.),
-            "自定义  ·  OpenAI 兼容",
+            rect(
+                field.left + 14.,
+                field.top,
+                field.right - field.left - 46.,
+                41.,
+            ),
+            value,
+            13.5,
+            500,
+            if enabled { INK } else { MUTED },
+            0,
+        );
+        self.chevron(
+            field.right - 18.,
+            field.top + 20.,
+            active,
+            if enabled { 0x627799ff } else { 0x96a4bdff },
+        );
+        if enabled {
+            self.hit(field, id, false);
+        }
+    }
+
+    fn configRow(&self, y: f32, title: &str, hint: &str) {
+        self.text(rect(423., y, 315., 25.), title, 15., 590, INK, 0);
+        self.text(rect(423., y + 28., 524., 24.), hint, 13., 400, MUTED, 0);
+    }
+
+    fn configConnection(&mut self) {
+        for (y, title) in [(198., "接口地址"), (321., "API 密钥"), (444., "模型名称")] {
+            self.text(rect(423., y, 300., 26.), title, 14.5, 570, INK, 0);
+        }
+        self.text(
+            rect(775., 198., 242., 26.),
+            "OpenAI 兼容接口",
             13.,
             450,
             MUTED,
+            2,
+        );
+        self.configField(rect(423., 230., 594., 41.), 0, "https://api.example.com/v1");
+        let http = self.model.cfg.provider.plainHttp();
+        self.text(
+            rect(423., 277., 594., 24.),
+            if http {
+                "当前地址使用 HTTP，传输内容未经加密。"
+            } else {
+                "填写服务商提供的 API 根地址，无需附加 /chat/completions。"
+            },
+            13.,
+            400,
+            if http { 0x985423ff } else { MUTED },
             0,
         );
-        self.closeButton(rect(984., 70., 33., 33.), "esc");
-        self.round(rect(423., 119., 594., 1.), 0., 0x3e58871a, 0.);
-        let c = &self.model.cfg.provider;
-        for (x, id, label, on) in [
-            (423., "cfg/enabled", "启用 Ask LifeOS", c.enabled),
-            (732., "cfg/confirmText", "发送文字前确认", c.confirmText),
-        ] {
-            let row = rect(x, 129., 285., 34.);
-            let track = rect(row.right - 42., 134., 42., 25.);
-            self.text(rect(x, 129., 229., 34.), label, 14., 560, INK, 0);
-            let fill = match (on, self.surface.hover == id) {
-                (true, true) => 0x1269ebff,
-                (true, false) => 0x2477f7ff,
-                (false, true) => 0x94a8c6ff,
-                (false, false) => 0xaab9cfff,
-            };
-            self.round(track, 13., fill, 0.);
-            self.round(
-                rect(
-                    track.left + if on { 20. } else { 3. },
-                    track.top + 3.,
-                    19.,
-                    19.,
-                ),
-                10.,
-                0xffffffff,
-                0.,
-            );
-            if editable {
-                self.hit(row, id, false);
-            }
-        }
-        let c = &self.model.cfg.provider;
-        let policy = if c.confirmText {
-            "发送文字前可核对模型和内容。手动添加的截图每次都需确认。"
-        } else if c.tools {
-            "直接发送问题、近期问答、回溯时间、应用、活动片段与检索文字。手动附图另确认。"
-        } else {
-            "问题与最近问答将直接发给此模型。手动附图仍需确认。"
-        };
-        self.text(rect(423., 164., 594., 22.), policy, 12.5, 400, MUTED, 0);
-        let caption = |ui: &Self, y: f32, label: &str| {
-            ui.text(rect(423., y, 410., 24.), label, 13.5, 520, INK, 0)
-        };
-        caption(self, 195., "接口地址");
-        self.configField(rect(423., 224., 594., 41.), 0, "https://api.example.com/v1");
-        caption(self, 278., "API Key");
+
         let c = &self.model.cfg.provider;
         let hasKey = c.hasKey;
         if hasKey || !c.input[1].is_empty() {
-            let clear = rect(724., 277., 169., 25.);
+            let clear = rect(916., 320., 101., 27.);
             self.text(
                 clear,
                 if hasKey && c.input[1].is_empty() {
@@ -810,7 +844,7 @@ impl Ui {
                 } else {
                     "清空密钥"
                 },
-                12.,
+                13.,
                 450,
                 if self.surface.hover == "cfg/remove" {
                     INDIGO
@@ -822,28 +856,30 @@ impl Ui {
             self.hit(clear, "cfg/remove", false);
         }
         self.configField(
-            rect(423., 307., 470., 41.),
+            rect(423., 353., 594., 41.),
             1,
             if hasKey {
                 "••••••••••••   已保存，输入以替换"
             } else {
-                "粘贴密钥，无需认证时可留空"
+                "粘贴 API Key，无需认证时可留空"
             },
         );
-        self.button(
-            rect(903., 307., 114., 41.),
-            "cfg/test",
-            if self.model.cfg.provider.pending == "test" {
-                "测试中…"
-            } else {
-                "测试连接"
-            },
-            false,
+        self.text(
+            rect(423., 400., 594., 24.),
+            "密钥仅在本机加密保存。更改接口地址后需要重新输入。",
+            13.,
+            400,
+            MUTED,
+            0,
         );
-        caption(self, 361., "模型名称");
-        self.configField(rect(423., 390., 470., 41.), 2, "输入模型 ID 或从列表中选择");
+
+        self.configField(
+            rect(423., MODEL_Y, 470., 41.),
+            2,
+            "输入模型 ID 或从列表中选择",
+        );
         self.button(
-            rect(903., 390., 114., 41.),
+            rect(903., MODEL_Y, 114., 41.),
             "cfg/list",
             if self.model.cfg.provider.pending == "list" {
                 "获取中…"
@@ -852,92 +888,105 @@ impl Ui {
             },
             false,
         );
-        let c = &self.model.cfg.provider;
-        let message = self.layout(&c.status, 12.5, 450, 586., 39., true);
-        unsafe {
-            let _ = message.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 18., 14.);
-            self.dc().DrawTextLayout(
-                pt(424., 436.),
-                &message,
-                self.brush(if c.error { 0xb14134ff } else { 0x4866a4ff }),
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            );
-        }
-        self.round(rect(423., 478., 594., 1.), 0., 0x3d598b1d, 0.);
-        if editable {
-            self.button(
-                rect(859., 487., 158., 34.),
-                "cfg/memory",
-                "记忆与上下文   ›",
-                false,
-            );
-        }
-        self.text(rect(423., 490., 250., 32.), "高级配置", 15., 600, INK, 0);
-        let c = &self.model.cfg.provider;
-        for (x, id, label, checked) in [
-            (423., "cfg/tools", "工具调用", c.tools),
-            (558., "cfg/vision", "图片输入", c.vision),
-            (696., "cfg/thinking", "思考模式", c.thinking),
-        ] {
-            if self.surface.hover == id {
-                self.round(rect(x - 7., 526., 108., 33.), 9., 0x4168df10, 0.);
-            }
-            let r = rect(x, 534., 17., 17.);
-            self.round(r, 5., if checked { 0x3774faff } else { 0xffffffff }, 0.);
-            if checked {
-                self.line(x + 4., 542., x + 7., 545., 0xffffffff, 1.65);
-                self.line(x + 7., 545., x + 13., 539., 0xffffffff, 1.65);
+
+        self.round(rect(423., 555., 594., 1.), 0., 0x405e8b20, 0.);
+        self.configRow(
+            580.,
+            "连接测试",
+            "向当前模型发送一条测试消息，不含个人记录，可能计费。",
+        );
+        self.button(
+            rect(903., 586., 114., 41.),
+            "cfg/test",
+            if self.model.cfg.provider.pending == "test" {
+                "测试中…"
             } else {
-                self.round(r, 5., 0x8295b57f, 1.1);
-            }
-            self.text(rect(x + 25., 526., 81., 33.), label, 13.5, 450, INK, 0);
-            self.hit(rect(x - 4., 526., 108., 33.), id, false);
-        }
+                "测试连接"
+            },
+            false,
+        );
+    }
+
+    fn configCapabilities(&mut self) {
         let c = &self.model.cfg.provider;
-        let effort = rect(834., 524., 183., 37.);
-        self.round(effort, 11., 0xffffffdc, 0.);
-        self.round(effort, 11., 0x49619226, 1.);
+        let (tools, vision, thinking, effort) = (c.tools, c.vision, c.thinking, c.effort);
+        for (y, id, title, hint, on) in [
+            (
+                198.,
+                "cfg/tools",
+                "工具调用",
+                "允许模型按需检索历史文字、应用与活动片段。",
+                tools,
+            ),
+            (
+                282.,
+                "cfg/vision",
+                "图片输入",
+                "可在对话中手动附图。历史画面需在「隐私授权」中另行设置。",
+                vision,
+            ),
+            (
+                366.,
+                "cfg/thinking",
+                "思考模式",
+                "仅适用于支持调节推理强度的模型。",
+                thinking,
+            ),
+        ] {
+            self.configRow(y, title, hint);
+            self.configSwitch(
+                rect(
+                    if id == "cfg/thinking" { 965. } else { 423. },
+                    y - 1.,
+                    if id == "cfg/thinking" { 52. } else { 594. },
+                    55.,
+                ),
+                id,
+                on,
+            );
+            self.round(rect(423., y + 68., 594., 1.), 0., 0x405e8b20, 0.);
+        }
+        self.configSelect(
+            rect(756., EFFORT_Y, 195., 41.),
+            "cfg/effort",
+            &format!("思考强度    {}", EFFORT_NAMES[effort as usize]),
+            thinking,
+        );
+
         self.text(
-            rect(839., 524., 148., 37.),
-            &format!("思考强度    {}", EFFORT_NAMES[c.effort as usize]),
-            13.,
-            450,
-            if c.thinking { INK } else { MUTED },
-            1,
+            rect(423., 457., 310., 28.),
+            "上下文与输出",
+            15.,
+            600,
+            INK,
+            0,
         );
-        self.chevron(
-            effort.right - 17.,
-            effort.top + 19.,
-            c.popup == "effort",
-            0x627799ff,
+        self.text(
+            rect(807., 457., 210., 28.),
+            "1K = 1,024 tokens",
+            12.5,
+            400,
+            MUTED,
+            2,
         );
-        self.hit(effort, "cfg/effort", true);
         for col in 0..2 {
             let x = 423. + 309. * col as f32;
             self.text(
-                rect(x, 580., 280., 24.),
-                if col != 0 {
-                    "最大输出长度"
-                } else {
+                rect(x, 498., 285., 24.),
+                if col == 0 {
                     "上下文长度"
+                } else {
+                    "最大输出长度"
                 },
                 13.5,
-                520,
+                500,
                 INK,
                 0,
             );
-            self.text(
-                rect(x + 157., 580., 126., 24.),
-                "Tokens",
-                12.,
-                400,
-                MUTED,
-                2,
-            );
-            self.configField(rect(x, 612., 285., 41.), col + 3, "输入 token 数量");
+            self.configField(rect(x, 528., 285., 41.), col + 3, "输入 token 数量");
             for n in 0..4 {
                 let k = (if col != 0 { 8 } else { 32 }) << n;
-                let choice = rect(x + 73. * n as f32, 662., 65., 30.);
+                let choice = rect(x + 73. * n as f32, 579., 65., 32.);
                 let id = format!("cfg/size{}", 4 * col + n);
                 let active = self.model.cfg.provider.limit(3 + col) == k * 1024;
                 self.round(choice, 9., if active { 0xe2ebffff } else { 0xffffffb9 }, 0.);
@@ -953,111 +1002,202 @@ impl Ui {
                 self.hit(choice, &id, true);
             }
         }
+        self.text(
+            rect(423., 627., 594., 24.),
+            "请按模型支持的范围填写，最大输出长度不能超过上下文长度。",
+            13.,
+            400,
+            MUTED,
+            0,
+        );
+    }
+
+    fn configPrivacy(&mut self) {
         let c = &self.model.cfg.provider;
-        if c.tools && c.vision {
-            for (x, label, id, value, enabled) in [
-                (
-                    423.,
-                    "查看历史画面",
-                    "cfg/visual",
-                    VISUAL_NAMES[c.visual as usize],
-                    true,
-                ),
-                (
-                    732.,
-                    "清晰度",
-                    "cfg/quality",
-                    QUALITY_NAMES[c.quality as usize],
-                    c.visual != 0,
-                ),
-            ] {
-                let field = rect(x + 99., 707., 186., 36.);
-                self.text(
-                    rect(x, 707., 98., 36.),
-                    label,
-                    13.5,
-                    520,
-                    if enabled { INK } else { MUTED },
-                    0,
-                );
-                let active = self.model.cfg.provider.popup == id[4..];
-                self.round(
-                    field,
-                    11.,
-                    if enabled { 0xffffffdc } else { 0xffffff65 },
-                    0.,
-                );
-                self.round(
-                    field,
-                    11.,
-                    if active {
-                        0x7597ffff
-                    } else if self.surface.hover == id && enabled {
-                        0xaac3f7ff
-                    } else {
-                        0x49619226
-                    },
-                    1.,
-                );
-                self.text(
-                    rect(field.left + 13., 707., 143., 36.),
-                    value,
-                    13.,
-                    450,
-                    if enabled { INK } else { MUTED },
-                    0,
-                );
-                self.chevron(
-                    field.right - 17.,
-                    725.,
-                    active,
-                    if enabled { 0x627799ff } else { 0x96a4bdff },
-                );
-                if enabled {
-                    self.hit(field, id, false);
-                }
-            }
+        let policy = if c.confirmText {
+            "每轮发送前可核对模型和文字内容。"
+        } else if c.tools {
+            "直接发送问题、近期问答、回溯时间、应用、活动片段与检索文字。"
         } else {
-            let note = if c.vision {
-                "可在对话中手动附图。启用「工具调用」后可设置历史画面权限。"
-            } else {
-                "启用「图片输入」和「工具调用」后，可允许模型按需查看历史画面。"
-            };
-            self.text(rect(424., 708., 592., 25.), note, 12.5, 400, MUTED, 0);
-        }
-        self.round(rect(423., 752., 594., 1.), 0., 0x4961921e, 0.);
+            "直接发送问题与近期问答。"
+        };
+        self.configRow(198., "发送文字前确认", policy);
+        self.text(
+            rect(423., 250., 580., 23.),
+            "手动添加的截图每次都需确认。",
+            13.,
+            400,
+            MUTED,
+            0,
+        );
+        self.configSwitch(
+            rect(423., 197., 594., 55.),
+            "cfg/confirmText",
+            c.confirmText,
+        );
+        self.round(rect(423., 286., 594., 1.), 0., 0x405e8b20, 0.);
+
         let c = &self.model.cfg.provider;
-        let foot = if !c.tools {
-            "已关闭工具调用，模型无法检索历史。"
-        } else if !c.vision {
-            "密钥仅在此电脑上加密保存。"
-        } else if c.visual == 2 && c.plainHttp() {
-            "范围内的画面可直接发送，HTTP 传输未加密。"
-        } else if c.visual == 2 {
-            "每轮可直接发送所选时段和屏幕内最多 6 张图。"
-        } else if c.visual == 1 {
-            "每轮提问先征得同意，再按需发送历史画面。"
+        let access = c.vision && c.tools;
+        let (visual, quality) = (c.visual, c.quality);
+        let hint = if !access {
+            "请先在「能力与上下文」中开启工具调用和图片输入。"
+        } else if visual == 2 && c.plainHttp() {
+            "画面可直接发送，HTTP 传输未加密。"
+        } else if visual == 2 {
+            "每轮可直接发送所选范围内最多 6 张画面。"
+        } else if visual == 1 {
+            "每轮提问先征得同意，再按需发送画面。"
         } else {
-            "模型只能查看你手动附加的图片。"
+            "仅允许手动添加并确认的图片。"
         };
         self.text(
-            rect(423., 778., 344., 36.),
-            foot,
-            12.5,
-            450,
-            if c.vision && c.tools && c.visual == 2 {
-                0x8a531cff
+            rect(423., 304., 302., 25.),
+            "查看历史画面",
+            15.,
+            590,
+            INK,
+            0,
+        );
+        self.text(
+            rect(423., 336., 367., 24.),
+            hint,
+            13.,
+            400,
+            if access && visual == 2 {
+                0x985423ff
             } else {
                 MUTED
             },
+            0,
+        );
+        self.configSelect(
+            rect(806., ACCESS_Y, 211., 41.),
+            "cfg/visual",
+            if access {
+                VISUAL_NAMES[visual as usize]
+            } else {
+                "未启用"
+            },
+            access,
+        );
+        self.configRow(397., "画面清晰度", "清晰度越高，传输量和费用可能越高。");
+        self.configSelect(
+            rect(806., QUALITY_Y, 211., 41.),
+            "cfg/quality",
+            QUALITY_NAMES[quality as usize],
+            access && visual != 0,
+        );
+        self.round(rect(423., 476., 594., 1.), 0., 0x405e8b20, 0.);
+
+        let c = &self.model.cfg.provider;
+        let memory = match (c.memories && c.tools, c.summarize) {
+            (true, true) => "可读取偏好，允许发送较早问答生成摘要。",
+            (true, false) => "可读取偏好，较早问答仅在本地精简。",
+            (false, true) => "不共享偏好，允许发送较早问答生成摘要。",
+            (false, false) => "不共享偏好，较早问答仅在本地精简。",
+        };
+        let soul = if c.input[5].is_empty() {
+            "为当前模型设置回复风格与回答偏好。"
+        } else {
+            "已设置。每次提问都会将这段文字发送给当前模型。"
+        };
+        for (y, id, title, hint) in [
+            (503., "cfg/memory", "记忆与上下文", memory),
+            (591., "cfg/soul", "灵魂设定", soul),
+        ] {
+            let row = rect(423., y - 6., 594., 65.);
+            self.hit(row, id, true);
+            self.configRow(y, title, hint);
+            self.text(rect(889., y + 6., 115., 40.), "编辑", 13.5, 550, INDIGO, 2);
+            self.line(1011., y + 22., 1015., y + 26., INDIGO, 1.35);
+            self.line(1015., y + 26., 1011., y + 30., INDIGO, 1.35);
+        }
+    }
+
+    pub fn modelEditor(&mut self) {
+        self.round(self.viewport(), 0., 0x26365627, 0.);
+        self.askBackdrop(rect(392., 44., 656., 812.));
+        let c = &self.model.cfg.provider;
+        if c.memoryPage {
+            return self.memoryEditor();
+        }
+        if c.soulPage {
+            return self.soulEditor();
+        }
+        self.sparkle(436., 88., 24.);
+        self.text(rect(460., 65., 220., 43.), "编辑模型", 20., 620, INK, 0);
+        self.text(
+            rect(742., 66., 168., 41.),
+            "启用 Ask LifeOS",
+            14.,
+            540,
+            INK,
+            2,
+        );
+        self.configSwitch(rect(800., 66., 167., 41.), "cfg/enabled", c.enabled);
+        self.closeButton(rect(984., 70., 33., 33.), "esc");
+
+        let c = &self.model.cfg.provider;
+        let (page, loaded) = (c.page, c.loaded);
+        self.round(rect(423., 123., 594., 46.), 13., 0xe5ebf8ff, 0.);
+        for (i, (section, id, title)) in ProviderPage::TABS.into_iter().enumerate() {
+            let r = rect(427. + 196. * i as f32, 127., 194., 38.);
+            let selected = section == page;
+            if selected {
+                self.round(rect(r.left, r.top + 1., 194., 38.), 10., 0x425c9c1e, 0.);
+                self.round(r, 10., 0xffffffff, 0.);
+            } else if self.surface.hover == id {
+                self.round(r, 10., 0xffffff69, 0.);
+            }
+            self.text(
+                r,
+                title,
+                14.,
+                if selected { 600 } else { 500 },
+                if selected { INDIGO } else { MUTED },
+                1,
+            );
+            if loaded {
+                self.hit(r, id, false);
+            }
+        }
+        if loaded {
+            match page {
+                ProviderPage::Connection => self.configConnection(),
+                ProviderPage::Capabilities => self.configCapabilities(),
+                ProviderPage::Privacy => self.configPrivacy(),
+            }
+        }
+
+        let c = &self.model.cfg.provider;
+        if !c.status.is_empty() {
+            let message = self.layout(&c.status, 13., 450, 584., 52., true);
+            unsafe {
+                let _ = message.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 19., 15.);
+                self.dc().DrawTextLayout(
+                    pt(424., 682.),
+                    &message,
+                    self.brush(if c.error { 0xb14134ff } else { 0x4866a4ff }),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+        }
+        self.round(rect(423., 752., 594., 1.), 0., 0x4961921e, 0.);
+        self.text(
+            rect(423., 776., 340., 41.),
+            "Ctrl + Enter    保存全部设置",
+            13.,
+            450,
+            MUTED,
             0,
         );
         self.button(rect(784., 776., 105., 41.), "cfg/cancel", "取消", false);
         let c = &self.model.cfg.provider;
         self.button(
             rect(900., 776., 117., 41.),
-            if !c.loaded { "cfg/retry" } else { "cfg/save" },
-            if !c.loaded {
+            if !loaded { "cfg/retry" } else { "cfg/save" },
+            if !loaded {
                 "重新读取"
             } else if c.saving {
                 "保存中…"

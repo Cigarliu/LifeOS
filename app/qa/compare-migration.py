@@ -1,11 +1,13 @@
-"""Compare the actual 0.7.1 reference render and a migration build.
+"""Compare the actual 0.7.1 or 0.9.0 reference render and a migration build.
 
-Usage: python qa/compare-migration.py reference.zip candidate.zip report.json
+Usage: python qa/compare-migration.py [--baseline-090] reference.zip candidate.zip report.json
 The two files are Native-UI-evidence ZIPs directly downloaded from Actions.
-Every pixel participates in the full-frame comparison. Additional paired
+Full-frame metrics and diffs include intentional redesigns. Only the gate
+excludes the documented editor interior and About button. Additional paired
 checks cover small controls. Inspect the diffs for nonidentical scenes even
 when the numeric gate passes, especially clocks and animated indicators.
 """
+import argparse
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -19,6 +21,13 @@ from PIL import Image
 PIN = json.loads(Path(__file__).with_name("frozen-071.json").read_text(encoding="utf8"))
 REFERENCE = PIN["visual_archive"]
 RUN = PIN["run"]
+REFERENCE_090 = "bf4092974a000131fa83282ecbec49206b3debc5eab0518feb226e44eb0a0f7f"
+RUN_090 = 52675757746
+WATCH = {"watch-rules", "watch-hits", "watch-service", "watch-review"}
+ABOUT = {"about", "about-update", "about-download", "about-ready", "about-error"}
+TABS = {"model-capabilities", "model-privacy"}
+RELAYOUT = {"model-editor", "model-direct", "model-visual", "model-quality", "model-list", "model-effort"}
+SETTINGS = {"settings", "hotkey", "picker", "days", "gib", "warning", "conflict", "ask-settings"}
 
 # Before, after, (left, top, right, bottom), minimum reference contrast.
 # The controls are on 1440 x 900 canvases. Hover is a subtle translucent wash.
@@ -44,18 +53,36 @@ PAIRS = [
 MIN_MATCH = 0.60
 
 
-def scenes(z, candidate=False):
+def scenes(z, expected, additions=()):
     meta = json.loads(z.read("evidence/visual-checks.json"))
-    if candidate:
-        for added in ("watch-rules","watch-hits","watch-service","watch-review"):
-            if added not in meta["screens"] or "evidence/"+added+".png" not in z.namelist():
-                raise ValueError("Missing watch scene " + added)
-            del meta["screens"][added]
-    if meta["failures"] or len(meta["screens"]) != 70:
-        raise ValueError("Expected 70 successful visual checks")
-    return {"evidence/" + s + ".png" for s in meta["screens"]} | {
+    names = set(meta["screens"])
+    if meta["failures"] or len(names) != expected + len(additions):
+        raise ValueError(f"Expected {expected + len(additions)} successful visual checks")
+    for added in additions:
+        if added not in names or "evidence/"+added+".png" not in z.namelist():
+            raise ValueError("Missing added scene " + added)
+        names.remove(added)
+    return {"evidence/" + s + ".png" for s in names} | {
         p for p in z.namelist() if p.startswith("parity/") and p.endswith(".png")
     }
+
+
+def metrics(diff, exclude=None):
+    mask = diff.max(axis=2) > 20
+    if exclude:
+        x, y, right, bottom = exclude
+        include = np.ones(mask.shape, dtype=bool)
+        include[y:bottom, x:right] = False
+        changed = mask[include].mean()
+        mae = diff[include].mean()
+        mask = np.ma.array(mask, mask=~include)
+    else:
+        changed, mae = mask.mean(), diff.mean()
+    # Omit only excluded pixels from each local tile's denominator.
+    local = max(float(tile.mean()) for strip in np.array_split(mask, 9)
+                for tile in np.array_split(strip, 12, axis=1)
+                if not exclude or tile.count())
+    return dict(changed=float(changed), mae=float(mae), local=local)
 
 
 def rgba(z, p):
@@ -83,39 +110,52 @@ def check_control(crops, before, after, box, contrast):
                 passed=matched / count >= MIN_MATCH)
 
 
-def compare(reference, candidate, output):
-    if sha256(reference.read_bytes()).hexdigest() != REFERENCE:
-        raise ValueError("Unexpected 0.7.1 reference archive SHA-256")
+def compare(reference, candidate, output, baseline_090=False):
+    expected, digest, run = (74, REFERENCE_090, RUN_090) if baseline_090 else (70, REFERENCE, RUN)
+    if sha256(reference.read_bytes()).hexdigest() != digest:
+        raise ValueError(f"Unexpected reference archive SHA-256 for run {run}")
     output.parent.mkdir(parents=True, exist_ok=True)
     failures = set()
     rows = []
     controls = []
     crops = {}
     with ZipFile(reference) as a, ZipFile(candidate) as b:
-        keys = scenes(a)
-        if scenes(b, candidate=True) != keys or len(keys) != 97:
-            raise ValueError("Expected the same 97 scenes as the reference")
+        keys = scenes(a, expected)
+        candidate_names = set(json.loads(b.read("evidence/visual-checks.json"))["screens"])
+        # Archived migration builds can still be checked against the 0.7.1 pin.
+        split = baseline_090 or bool(TABS & candidate_names)
+        about = baseline_090 or bool(ABOUT & candidate_names)
+        additions = (TABS if split else set()) | (ABOUT if about else set())
+        if not baseline_090 and WATCH & candidate_names:
+            additions |= WATCH
+        if scenes(b, expected, additions) != keys or len(keys) != expected + 27:
+            raise ValueError(f"Expected the same {expected + 27} scenes as the reference")
+        pairs = [pair for pair in PAIRS if not (split and pair[1] == "evidence/model-direct.png")]
         for p in sorted(keys):
             if len(PurePosixPath(p).parts) != 2 or ".." in p:
                 raise ValueError(f"Invalid scene path: {p}")
             old, new = rgba(a, p), rgba(b, p)
             if old.shape != new.shape:
                 raise ValueError(f"{p}: expected {old.shape}, got {new.shape}")
-            for before, after, box, _ in PAIRS:
+            for before, after, box, _ in pairs:
                 if p in (before, after):
                     x, y, right, bottom = box
                     crops[p, box] = np.stack([im[y:bottom, x:right, :3] for im in (old, new)])
             opaque = bool((new[:, :, 3] == 255).all())
             diff = np.abs(new[:, :, :3] - old[:, :, :3])
-            mask = diff.max(axis=2) > 20
-            changed = float(mask.mean())
-            mae = float(diff.mean())
-            # Keep a second check for concentrated changes in a control.
-            local = max(float(tile.mean()) for strip in np.array_split(mask, 9) for tile in np.array_split(strip, 12, axis=1))
-            row = dict(scene=p, exact=opaque and not diff.any(), opaque=opaque,
-                       changed=changed, mae=mae, local=local)
+            row = dict(scene=p, exact=opaque and not diff.any(), opaque=opaque, **metrics(diff))
+            name = PurePosixPath(p).stem
+            exclude = None
+            if split and name in RELAYOUT:
+                exclude = (392, 44, 1048, 856)
+            elif about and name in SETTINGS:
+                # The expanded retention footer moves down 33 logical pixels.
+                exclude = (834, 696, 951, 763)
+            if exclude:
+                row.update(excludedBox=exclude, gated=metrics(diff, exclude))
             rows.append(row)
-            if not opaque or changed > 0.007 or mae > 0.6 or local > 0.32:
+            gate = row.get("gated", row)
+            if not opaque or gate["changed"] > 0.007 or gate["mae"] > 0.6 or gate["local"] > 0.32:
                 failures.add(p)
             if not row["exact"]:
                 dest = output.parent / "diff" / p
@@ -124,13 +164,29 @@ def compare(reference, candidate, output):
                 if not opaque:
                     heat[new[:, :, 3] != 255] = (255, 0, 255)
                 Image.fromarray(heat).save(dest)
-    for before, after, box, contrast in PAIRS:
+        if split:
+            # Reuse the original signed on/off pixel delta at the relocated
+            # switch. A missing, disabled or reversed switch must still fail.
+            before, after = "evidence/model-privacy.png", "evidence/model-direct.png"
+            box = (975, 212, 1017, 237)
+            pair = {}
+            for old_path, new_path in (("evidence/model-editor.png", before), (after, after)):
+                old, new = rgba(a, old_path), rgba(b, new_path)
+                if new.shape != old.shape:
+                    raise ValueError(f"{new_path}: unexpected canvas size")
+                pair[new_path] = np.stack((old[134:159, 975:1017, :3], new[212:237, 975:1017, :3]))
+            control = check_control(pair, before, after, box, 20)
+            control.update(referenceBefore="evidence/model-editor.png", referenceBox=(975, 134, 1017, 159))
+            controls.append(control)
+            if not control["passed"]:
+                failures.update((before, after))
+    for before, after, box, contrast in pairs:
         pair = {p: crops[p, box] for p in (before, after)}
         control = check_control(pair, before, after, box, contrast)
         controls.append(control)
         if not control["passed"]:
             failures.update(p for p, (old, new) in pair.items() if not np.array_equal(old, new))
-    report = dict(referenceRun=RUN, candidate=sha256(candidate.read_bytes()).hexdigest(),
+    report = dict(referenceRun=run, candidate=sha256(candidate.read_bytes()).hexdigest(),
                   exact=sum(r["exact"] for r in rows), checked=len(rows), failures=sorted(failures),
                   rows=rows, controls=controls)
     output.write_text(json.dumps(report, indent=2), encoding="utf8")
@@ -141,4 +197,8 @@ def compare(reference, candidate, output):
 
 
 if __name__ == "__main__":
-    sys.exit(compare(*map(Path, sys.argv[1:])))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline-090", action="store_true")
+    for name in ("reference", "candidate", "output"):
+        parser.add_argument(name, type=Path)
+    sys.exit(compare(**vars(parser.parse_args())))

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 const MAX_BODY: usize = 64 * 1024;
 const JEV: &str = "https://api.typesafe.ai/v1/systemone";
-const JEV_MODEL: &str = "jev-latest";
+const JEV_MODEL: &str = "jev-1.16.0";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Protocol {

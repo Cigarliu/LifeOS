@@ -141,7 +141,9 @@ impl Ui {
             .unwrap_or_default()
     }
     pub fn changedText(&mut self) {
-        if self.model.editingProvider() {
+        if self.model.editingMirror() {
+            self.model.about.issue.clear();
+        } else if self.model.editingProvider() {
             self.model.providerChanged();
         } else if self.model.chatFinding() {
             // Invalidate old tickets at the keystroke. DPAPI and SQLite stay
@@ -178,6 +180,15 @@ impl Ui {
             m.composition.clear();
             m.matchApps();
             return;
+        }
+        if m.editingMirror() {
+            // Reject the whole paste rather than silently changing the host.
+            text = text.trim_end_matches(['\r', '\n']);
+            let retained = if m.selecting { 0 } else { m.about.mirror.len() };
+            if retained + text.len() > 256 {
+                m.about.issue = "镜像前缀不能超过 256 字节。".into();
+                return;
+            }
         }
         let provider = m.editingProvider();
         let field = m.cfg.provider.field;
@@ -244,6 +255,8 @@ impl Ui {
         };
         let name = if field >= 0 {
             format!("cfg/field{field}")
+        } else if m.editingMirror() {
+            "about/mirror".into()
         } else if m.resultsView.appsOpen {
             "appFilter".into()
         } else if m.chatFinding() {
@@ -285,7 +298,11 @@ impl Ui {
             } else {
                 &buffer[..byte_at(buffer, m.caret)]
             };
-            let pad = if field >= 0 { 12. } else { 0. };
+            let pad = if field >= 0 || m.editingMirror() {
+                12.
+            } else {
+                0.
+            };
             let inset = if matches!(field, 1 | 2) { 46. } else { 15. };
             (
                 (r.right - inset).min(r.left + pad + self.measure(text, 14., 400)),
@@ -401,6 +418,14 @@ impl Ui {
             Some(i) => (i + if reverse { count - 1 } else { 1 }) % count,
         };
         m.focus = options[index].to_owned();
+        if m.sheet == "about" {
+            m.selecting = false;
+            m.composition.clear();
+            m.pendingHigh = 0;
+            if m.editingMirror() {
+                m.caret = utf16_len(&m.about.mirror);
+            }
+        }
         if m.sheet == "time" {
             m.calendarView.field = match m.focus.as_str() {
                 "t0" => 0,
@@ -509,13 +534,38 @@ impl Ui {
                     }
                     let previous = c.popup.clone();
                     self.model.act(&format!("cfg/choice{}", c.index), 0);
-                    if image {
+                    if previous != "models" {
                         self.model.focus = format!("cfg/{previous}");
                     }
                 }
                 VK_TAB => self.model.act("cfg/esc", 0),
                 _ => (),
             }
+            return true;
+        }
+        if self.model.sheet == "model"
+            && c.loaded
+            && !c.soulPage
+            && !c.memoryPage
+            && ((keys.ctrl && key == VK_TAB)
+                || (self.model.focus.starts_with("cfg/tab") && matches!(key, VK_LEFT | VK_RIGHT)))
+        {
+            let tabs = ProviderPage::TABS;
+            let reverse = key == VK_LEFT || (key == VK_TAB && keys.shift);
+            let current = tabs
+                .iter()
+                .position(|(page, id, _)| {
+                    if key == VK_TAB {
+                        *page == c.page
+                    } else {
+                        *id == self.model.focus
+                    }
+                })
+                .unwrap_or_default();
+            let next = (current + if reverse { tabs.len() - 1 } else { 1 }) % tabs.len();
+            let id = tabs[next].1;
+            self.model.act(id, 0);
+            self.model.focus = id.into();
             return true;
         }
         if c.memoryPage && key == VK_RETURN && (keys.ctrl || c.field == 6) {
@@ -550,7 +600,13 @@ impl Ui {
         }
         if !self.model.editingProvider() {
             if matches!(key, VK_RETURN | VK_SPACE) && !keys.repeat && !self.model.focus.is_empty() {
-                self.model.act(&self.model.focus.clone(), 0);
+                let id = self.model.focus.clone();
+                if self.surface.hits.iter().any(|h| h.id == id) {
+                    self.model.act(&id, 0);
+                    if id.starts_with("cfg/tab") {
+                        self.model.focus = id;
+                    }
+                }
             }
             return true;
         }
@@ -585,8 +641,12 @@ impl Ui {
         let c = &self.model.cfg.provider;
         if key == VK_RETURN {
             if !keys.repeat {
-                let count = if self.model.watchService() { 3 } else { 5 };
-                self.model.providerFocus((c.field + 1) % count);
+                let next = match c.field {
+                    0..=2 => (c.field + 1) % 3,
+                    3 => 4,
+                    _ => 3,
+                };
+                self.model.providerFocus(next);
             }
             return true;
         }
@@ -887,7 +947,8 @@ impl Ui {
             );
             return;
         }
-        if matches!(m.sheet.as_str(), "diag" | "text" | "line")
+        if (matches!(m.sheet.as_str(), "diag" | "text" | "line")
+            || (m.sheet == "about" && m.scrollMax > 0))
             && matches!(key, VK_PRIOR | VK_NEXT | VK_UP | VK_DOWN)
         {
             let step = match key {
@@ -1014,6 +1075,15 @@ impl Ui {
             self.appFilterKey(w, key, keys);
             return true;
         }
+        if self.model.editingMirror() {
+            match key {
+                VK_TAB | VK_PRIOR | VK_NEXT | VK_UP | VK_DOWN => self.panelKey(key, keys),
+                VK_RETURN if !keys.repeat => self.model.act("about/save", 0),
+                VK_RETURN => (),
+                _ => self.editorKey(w, key, keys),
+            }
+            return true;
+        }
         if self.model.editingText() {
             self.editorKey(w, key, keys);
             return true;
@@ -1061,8 +1131,10 @@ impl Ui {
         let hover = self.surface.hover.as_str();
         let cursor = if self.model.pointer.dragging {
             IDC_SIZEWE
-        } else if matches!(hover, "query" | "appFilter" | "ask/input" | "ask/find")
-            || hover.starts_with("cfg/field")
+        } else if matches!(
+            hover,
+            "query" | "appFilter" | "ask/input" | "ask/find" | "about/mirror"
+        ) || hover.starts_with("cfg/field")
         {
             IDC_IBEAM
         } else if !matches!(hover, "" | "cfg/dismiss" | "ask/inert") && !hover.starts_with("video")
@@ -1165,7 +1237,10 @@ impl Ui {
                     intro::motion() && units >= 0.5,
                 );
             }
-        } else if matches!(self.model.sheet.as_str(), "text" | "diag" | "line") {
+        } else if matches!(
+            self.model.sheet.as_str(),
+            "text" | "diag" | "line" | "about"
+        ) {
             self.model.scroll =
                 (self.model.scroll + direction * 3).clamp(0, self.model.scrollMax.max(0));
         } else if self.model.sheet == "-" && !self.model.pointer.dragging {
@@ -1240,7 +1315,16 @@ impl Ui {
 
     fn pressPointer(&mut self, w: HWND, x: f32, y: f32, inRail: bool, id: String) {
         let m = &mut self.model;
-        m.focus.clear();
+        // Keep the horizontal offset until fieldCaret maps the click into
+        // a scrolled mirror URL. Leaving the editor cancels its transient IME text.
+        if m.editingMirror() && id != "about/mirror" {
+            m.selecting = false;
+            m.composition.clear();
+            m.pendingHigh = 0;
+        }
+        if id != "about/mirror" {
+            m.focus.clear();
+        }
         m.pointer.pressed = id;
         if m.editingSearch() {
             m.scrollTo(m.resultsView.scrollY, false);
@@ -1284,11 +1368,15 @@ impl Ui {
         repaint();
     }
 
-    fn providerCaret(&mut self, id: &str, x: f32, y: f32, previous: usize) {
+    fn fieldCaret(&mut self, id: &str, x: f32, y: f32, previous: usize) {
         if self.surface.dc.is_none() {
             return;
         }
-        let field = self.model.cfg.provider.field;
+        let field = if self.model.editingMirror() {
+            -1
+        } else {
+            self.model.cfg.provider.field
+        };
         if field == 5 {
             self.placeSoulCaret(
                 x - SoulLayout::px,
@@ -1304,7 +1392,7 @@ impl Ui {
             return;
         };
         let data = self.model.editBuffer();
-        let entry = self.layout(data, 14., 400, 131072., 41., false);
+        let entry = self.privateLayout(data.encode_utf16().collect(), 14., 131072., 41.);
         let (mut advance, mut dy) = (0., 0.);
         let mut caret = DWRITE_HIT_TEST_METRICS::default();
         unsafe {
@@ -1368,8 +1456,9 @@ impl Ui {
             }
             return;
         }
-        let previous = if self.model.editingProvider()
-            && id == format!("cfg/field{}", self.model.cfg.provider.field)
+        let previous = if (self.model.editingProvider()
+            && id == format!("cfg/field{}", self.model.cfg.provider.field))
+            || (self.model.editingMirror() && id == "about/mirror")
         {
             self.model.caret
         } else {
@@ -1383,8 +1472,10 @@ impl Ui {
         if self.model.resultsView.appsOpen {
             self.imePosition(w);
         }
-        if self.model.editingProvider() && id.starts_with("cfg/field") {
-            self.providerCaret(id, x, y, previous);
+        if (self.model.editingProvider() && id.starts_with("cfg/field"))
+            || (self.model.editingMirror() && id == "about/mirror")
+        {
+            self.fieldCaret(id, x, y, previous);
             self.imePosition(w);
         }
         if self.model.chatEditing()
@@ -1616,6 +1707,7 @@ mod tests {
         assert_eq!(utf16_len(&ui.model.ask.chatDraft), 399);
         ui.model.sheet = "model".into();
         ui.model.cfg.provider.loaded = true;
+        ui.model.cfg.provider.page = ProviderPage::Capabilities;
         ui.model.cfg.provider.field = 3;
         ui.model.selecting = true;
         ui.replaceQuery("10000000");
@@ -1624,6 +1716,7 @@ mod tests {
         ui.replaceQuery("1a");
         assert_eq!(ui.model.editBuffer(), "1000000");
         assert!(ui.model.selecting);
+        ui.model.cfg.provider.page = ProviderPage::Connection;
         ui.model.cfg.provider.field = 1;
         let ctrl = Keys {
             ctrl: true,
@@ -1641,6 +1734,62 @@ mod tests {
         assert!(ui.model.composition.is_empty() && ui.model.pointer.pressed.is_empty());
         assert_eq!(ui.model.pendingHigh, 0);
         assert!(ui.model.resultsView.query.is_empty());
+    }
+
+    #[test]
+    fn model_pages_keep_input_focus_and_pending_replies_on_their_own_page() {
+        let mut ui = Ui::default();
+        ui.model.sheet = "model".into();
+        ui.model.cfg.provider.loaded = true;
+        ui.model.providerFocus(1);
+        ui.replaceQuery("synthetic");
+        ui.model.act("cfg/eye", 0);
+        assert!(ui.model.cfg.provider.showKey);
+        let ctrl = Keys {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert!(ui.providerKey(VK_TAB, ctrl));
+        assert_eq!(ui.model.cfg.provider.page, ProviderPage::Capabilities);
+        assert!(!ui.model.cfg.provider.showKey && !ui.model.editingProvider());
+        assert_eq!(ui.model.cfg.provider.input[1], "synthetic");
+        ui.model.providerFocus(1);
+        assert!(!ui.model.editingProvider());
+        ui.model.providerFocus(3);
+        for expected in [4, 3] {
+            assert!(ui.providerKey(VK_RETURN, Keys::default()));
+            assert_eq!(ui.model.cfg.provider.field, expected);
+        }
+        ui.model.cfg.provider.input[3] = "200".into();
+        ui.providerKey(VK_TAB, ctrl);
+        assert_eq!(ui.model.cfg.provider.page, ProviderPage::Privacy);
+        ui.providerKey(VK_RETURN, ctrl);
+        assert_eq!(ui.model.cfg.provider.page, ProviderPage::Capabilities);
+        assert_eq!(ui.model.focus, "cfg/field3");
+        assert!(ui.model.cfg.provider.error);
+        ui.model.cfg.provider.input[3] = "32768".into();
+        ui.model.cfg.provider.enabled = true;
+        ui.providerKey(VK_RETURN, ctrl);
+        assert_eq!(ui.model.cfg.provider.page, ProviderPage::Connection);
+        assert_eq!(ui.model.focus, "cfg/field0");
+        ui.model.providerFocus(2);
+        ui.providerKey(VK_RETURN, Keys::default());
+        assert_eq!(ui.model.cfg.provider.field, 0);
+        ui.model.cfg.provider.pending = "list".into();
+        let id = ui.model.cfg.providerId;
+        ui.providerKey(
+            VK_TAB,
+            Keys {
+                shift: true,
+                ..ctrl
+            },
+        );
+        ui.model
+            .providerMessage(&json!({"type":"modelResult","id":id,"ok":true,"models":["late"]}));
+        assert_eq!(ui.model.cfg.provider.page, ProviderPage::Privacy);
+        assert!(ui.model.cfg.provider.models.is_empty() && ui.model.cfg.provider.popup.is_empty());
+        ui.providerKey(VK_LEFT, Keys::default());
+        assert_eq!(ui.model.cfg.provider.page, ProviderPage::Capabilities);
     }
 
     #[test]

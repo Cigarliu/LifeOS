@@ -1955,6 +1955,18 @@ impl Ui {
                 header = h.r.top;
             }
         }
+        // The retention warning shifts the footer down by half its height.
+        let footer = if matches!(name, "warning" | "expanded") {
+            731.
+        } else {
+            698.
+        };
+        self.button(
+            rect(836., footer, 113., 30.),
+            "about/open",
+            "关于 LifeOS  ›",
+            false,
+        );
         self.button(
             rect(545., header, 81., 30.),
             "cfg/open",
@@ -3096,6 +3108,7 @@ impl Ui {
             "help" => self.widget("keys"),
             "time" => self.calendar(),
             "settings" => self.settings(),
+            "about" => self.aboutPanel(),
             "model" => self.modelEditor(),
             "watch" => self.watchPanel(),
             _ => self.dialog(),
@@ -3211,7 +3224,10 @@ impl Ui {
                 self.sheet(&sheet, show);
             }
         }
-        if !self.model.focus.is_empty() && !self.model.focus.starts_with("cfg/field") {
+        if !self.model.focus.is_empty()
+            && !self.model.focus.starts_with("cfg/field")
+            && !self.model.editingMirror()
+        {
             for hit in &self.surface.hits {
                 if hit.id == self.model.focus {
                     self.round(hit.r, 8., 0x3487fcb0, 1.4);

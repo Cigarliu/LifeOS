@@ -91,6 +91,7 @@ fn folder_selected(p: &[u16]) {
     }
 }
 struct State {
+    updates: crate::updater::Updates,
     watch: crate::watch::Watch,
     border: Border,
     announce_grant: bool,
@@ -147,6 +148,7 @@ impl State {
         }
         Ok(Self {
             watch: crate::watch::Watch::open(&db, now()),
+            updates: crate::updater::Updates::new(&root, post),
             border: Border::new(package, pref),
             announce_grant: false,
             record: None,
@@ -230,6 +232,9 @@ impl State {
                 }
             }
             _ if !self.life.shown || self.life.locked => return Ok(()),
+            Action::Update => self
+                .updates
+                .command(v, || post_event(AppEvent::FinishUpgrade, 0)),
             Action::Watch => post(self.watch.command(&self.db, v, now())),
             Action::ModelConfig
             | Action::ModelSave
@@ -305,6 +310,7 @@ impl State {
     fn serve(&mut self, rx: Receiver<AppCommand>) {
         let mut next_index = Instant::now() + Duration::from_secs(3);
         loop {
+            self.updates.tick();
             let ready = self.life.ready();
             if ready && self.record.is_none() {
                 self.request(false)
@@ -320,7 +326,7 @@ impl State {
             } else {
                 Duration::from_secs(3600)
             };
-            match rx.recv_timeout(delay) {
+            match rx.recv_timeout(self.updates.wait(delay)) {
                 Ok(AppCommand::Control(Action::Exit, _)) => break,
                 Ok(v) => self.dispatch(v),
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -552,7 +558,11 @@ pub fn run() -> i32 {
     if worker.join().is_err() {
         return 1;
     }
-    result
+    if result == 0 {
+        crate::updater::finish(crate::ui::shell::release_for_upgrade)
+    } else {
+        result
+    }
 }
 
 #[cfg(feature = "acceptance")]

@@ -22,6 +22,7 @@ impl State {
                 } else {
                     self.timeline()?
                 }
+                self.updates.on_open();
             }
             Action::Clip => {
                 if unsafe { copy_text(v["text"].as_str().unwrap_or("")) } != 1 {

@@ -24,7 +24,7 @@ actions! {
     LabRun=>"labRun", LabOpen=>"labOpen", Clip=>"clip", Star=>"star", Text=>"text",
     Window=>"window", CancelFind=>"cancelFind", Ask=>"ask", ChatStore=>"chatStore",
     AskInput=>"askInput", VisualDecision=>"visualDecision", CancelAsk=>"cancelAsk",
-    Watch=>"watch", ModelConfig=>"modelConfig", ModelSave=>"modelSave", ModelList=>"modelList", ModelTest=>"modelTest"
+    Update=>"update", Watch=>"watch", ModelConfig=>"modelConfig", ModelSave=>"modelSave", ModelList=>"modelList", ModelTest=>"modelTest"
 }
 #[derive(Debug)]
 pub enum AppCommand {
@@ -43,6 +43,7 @@ impl AppCommand {
 pub enum AppEvent {
     Hits(i64, Result<Page, String>),
     Update(Value),
+    FinishUpgrade,
 }
 #[cfg(test)]
 mod tests {

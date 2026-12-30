@@ -48,6 +48,8 @@ mod rich_text;
 use archive::storage;
 #[cfg(windows)]
 mod ui;
+#[cfg(any(windows, test))]
+mod updater;
 #[cfg(windows)]
 mod vision;
 #[cfg(any(windows, test))]

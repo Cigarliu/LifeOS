@@ -11,14 +11,16 @@ from PIL import Image, ImageChops
 
 SCENES = """single secondary dual star zoom drag enlarged calendar menu keys
 settings picker hotkey days warning search filter result text screens jump code gib
+about about-update about-download about-ready about-error
 conflict typed welcome compatible diag privacy gap wide portrait hover highlight highlight-open scroll diag-bottom
-ask-setup ask-empty ask-greeting ask-permission ask-answer ask-history ask-desktop ask-settings model-editor model-direct model-list model-effort ask-image ask-image-permission
+ask-setup ask-empty ask-greeting ask-permission ask-answer ask-history ask-desktop ask-settings model-editor model-capabilities model-privacy model-direct model-list model-effort ask-image ask-image-permission
 ask-rich ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
 ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory watch-rules watch-review watch-hits watch-service""".split()
 
 # Region in the reference canvas, minimum pixels of high contrast foreground.
 # Labels, keycaps and dividers can shift a few pixels depending on installed fonts.
 INK = {
+    **{name: (464, 202, 976, 661, 850) for name in SCENES if name.startswith("about")},
     **{name: (410, 150, 1030, 760, 800) for name in SCENES if name.startswith("watch-")},
     "model-memory": (420, 130, 1017, 766, 1400),
     "ask-context": (950, 160, 1350, 747, 550),
@@ -26,8 +28,8 @@ INK = {
     "ask-branch": (950, 603, 1350, 747, 340),
     "ask-scrolled": (950, 145, 1350, 599, 620),
     "ask-steer": (950, 624, 1350, 744, 320),
-    "model-visual": (423, 500, 708, 715, 310),
-    "model-quality": (730, 440, 1017, 715, 400),
+    "model-visual": (732, 354, 1017, 546, 310),
+    "model-quality": (732, 448, 1017, 700, 400),
     "ask-visual-permission": (950, 160, 1350, 480, 620),
     "ask-visual-trace": (950, 170, 1350, 584, 1040),
     "model-soul": (420, 130, 1017, 766, 1050),
@@ -39,10 +41,12 @@ INK = {
     "ask-multiline": (950, 500, 1350, 744, 300),
     "ask-long-history": (950, 152, 1350, 678, 720),
     "ask-reveal": (950, 160, 1350, 585, 520),
-    "model-editor": (422, 67, 1016, 816, 1500),
-    "model-direct": (423, 126, 1017, 188, 360),
-    "model-list": (440, 440, 755, 550, 120),
-    "model-effort": (833, 567, 1017, 789, 120),
+    "model-editor": (423, 188, 1017, 662, 1500),
+    "model-capabilities": (423, 188, 1017, 662, 1500),
+    "model-privacy": (423, 188, 1017, 662, 1500),
+    "model-direct": (423, 195, 1017, 275, 360),
+    "model-list": (423, 523, 893, 640, 260),
+    "model-effort": (756, 421, 951, 643, 380),
     "ask-desktop": (952, 146, 1370, 605, 450),
     "ask-setup": (952, 220, 1370, 605, 420),
     "ask-greeting": (952, 146, 1370, 595, 140),
@@ -144,7 +148,37 @@ def main(root):
                         entry["horizontalBounds"]=[min(xs),max(xs)]
                 if count < (130 if name=="highlight-open" else 16):
                     local.append(f"missing OCR highlight in {box}")
+            if name.startswith("about"):
+                top = 205 if name in ("about", "about-error") else 142
+                for x, right, label in ((464, 745, "build"), (780, 976, "commit")):
+                    if foreground(image, (x, top+67, right, top+101)) < 45:
+                        local.append(f"missing {label} information")
+                if top == 142 and foreground(image, (482, 380, 958, 470)) < 240:
+                    local.append("missing release notes")
+                if name == "about-download":
+                    # The 42% fixture should fill 200 of the 476 logical pixels.
+                    def filled(x):
+                        r, g, b = image.getpixel((x, 342))
+                        return b-r > 100 and b-g > 70
+                    length = sum(filled(x) for x in range(482, 958))
+                    entry["progressPixels"] = length
+                    if not 195 <= length <= 205:
+                        local.append(f"unexpected download progress: {length} pixels")
+            model_pages = ("model-editor", "model-capabilities", "model-privacy")
+            if name in model_pages:
+                # The selected segment has an opaque white fill on a blue-gray track.
+                for i in range(3):
+                    left = 427 + 196*i
+                    if (min(image.getpixel((left+20, 146))) >= 249) != (i == model_pages.index(name)):
+                        local.append(f"incorrect model tab selection {i}")
+                    if foreground(image, (left, 127, left+194, 165)) < 40:
+                        local.append(f"missing model tab {i}")
+                if (foreground(image, (784, 776, 889, 817)) < 45 or
+                        foreground(image, (900, 776, 1017, 817)) < 3000):
+                    local.append("model footer actions missing or shifted")
             if name == "settings":
+                if foreground(image, (836, 698, 949, 728)) < 35:
+                    local.append("missing About entry")
                 gray = image.convert("L")
                 for x, y, w, h, low in ((489, 177, 44, 29, 15), (490, 251, 150, 22, 10)):
                     rows = sum(gray.crop((x, i, x+w, i+1)).getextrema()[0] < 130
@@ -187,25 +221,31 @@ def main(root):
         cards.append(f'<a href="{name}.png"><img loading="lazy" src="{name}.png" alt="{name}">{name}</a>')
     changes = {}
     for a, b, rect, minimum in (
+        ("about", "about-error", (482, 333, 958, 399), 440),
+        ("about-error", "about", (464, 559, 976, 600), 100),
+        ("about-update", "about-download", (482, 268, 958, 346), 2400),
+        ("about-download", "about-ready", (818, 268, 958, 309), 2400),
         ("watch-rules", "watch-hits", (410, 180, 1030, 760), 1800),
         ("watch-rules", "watch-review", (410, 180, 1030, 760), 1800),
         ("watch-service", "watch-review", (410, 180, 1030, 760), 1800),
         ("welcome", "compatible", (510, 436, 930, 595), 2000),
         ("diag", "diag-bottom", (908, 222, 1355, 702), 3000),
-        ("model-editor","model-visual",(423,500,708,715),560),
-        ("model-editor","model-quality",(730,440,1017,715),620),
-        ("model-editor", "model-memory", (423, 132, 1017, 640), 5000),
+        ("model-editor", "model-capabilities", (423, 188, 1017, 662), 7000),
+        ("model-capabilities", "model-privacy", (423, 188, 1017, 662), 7000),
+        ("model-privacy", "model-visual", (732, 354, 1017, 546), 1100),
+        ("model-privacy", "model-quality", (732, 448, 1017, 700), 1100),
+        ("model-privacy", "model-memory", (423, 132, 1017, 640), 5000),
         ("ask-thread", "ask-context", (950, 260, 1350, 747), 1600),
         ("ask-thread", "ask-branch", (950, 600, 1350, 746), 970),
         ("ask-thread", "ask-scrolled", (950, 170, 1350, 560), 1800),
         ("ask-scrolled", "ask-steer", (950, 614, 1350, 747), 860),
         ("ask-rich","ask-visual-trace",(950,200,1350,550),1450),
-        ("model-editor", "model-list", (423, 437, 893, 552), 1100),
-        ("model-editor", "model-direct", (974, 134, 1017, 159), 300),
-        ("model-editor", "model-effort", (833, 567, 1017, 789), 1100),
+        ("model-editor", "model-list", (423, 523, 893, 640), 1100),
+        ("model-privacy", "model-direct", (975, 212, 1017, 237), 300),
+        ("model-capabilities", "model-effort", (756, 421, 951, 643), 1100),
         ("ask-wait", "ask-stream", (950, 185, 1350, 495), 630),
         ("ask-rich", "ask-code", (950, 150, 1350, 594), 1900),
-        ("model-editor", "model-soul", (423, 132, 1017, 640), 5000),
+        ("model-privacy", "model-soul", (423, 132, 1017, 640), 5000),
         ("ask-image", "ask-multiline", (950, 460, 1350, 743), 680),
         ("ask-empty", "ask-answer", (952, 145, 1370, 599), 2000),
         ("ask-setup", "ask-empty", (952, 145, 1370, 599), 1800),
@@ -228,12 +268,12 @@ def main(root):
                 problems.append(f"{b}: no meaningful control change from {a}, {changed} pixels")
     data = {"screens": evidence, "changed_pixels": changes, "failures": problems}
     (root/"visual-checks.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
-    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.9.0 · Native QA</title>
+    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.9.1 · Native QA</title>
     <style>body{font:15px 'Segoe UI',sans-serif;margin:4%;color:#182744;background:#f5f8ff}
     main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:24px}
     a{color:inherit;text-decoration:none}img{display:block;width:100%;border-radius:12px;margin-bottom:8px}
     pre{color:#923d25;white-space:pre-wrap}</style>
-    <h1>LifeOS 0.9.0 · 原生回溯</h1>
+    <h1>LifeOS 0.9.1 · 原生回溯</h1>
     <p>使用两路 128 × 96 合成 AVC 录像，检查画面比例、双屏区分、文字对比度及控件状态变化。点击图片查看原图。</p>
     <p>这项检查不计算 SSIM。界面一致性、动态过渡与真实历史性能仍需单独验收。</p>"""
     html += "<pre>" + escape("\n".join(problems)) + "</pre><main>" + "".join(cards) + "</main>"

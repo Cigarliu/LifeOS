@@ -24,6 +24,7 @@ use windows::{
         UI::{Shell::NOTIFYICONDATAW, WindowsAndMessaging::*},
     },
 };
+mod about;
 mod ask;
 mod ask_paint;
 #[cfg(test)]

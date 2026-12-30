@@ -12,9 +12,25 @@ pub const QUALITY_NAMES: [&str; 4] = [
     "精细  ·  ≤ 2160 px",
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderPage {
+    Connection,
+    Capabilities,
+    Privacy,
+}
+
+impl ProviderPage {
+    pub const TABS: [(Self, &'static str, &'static str); 3] = [
+        (Self::Connection, "cfg/tabConnection", "连接"),
+        (Self::Capabilities, "cfg/tabCapabilities", "能力与上下文"),
+        (Self::Privacy, "cfg/tabPrivacy", "隐私授权"),
+    ];
+}
+
 // The host reports whether a credential exists but never returns its contents.
 #[derive(Clone)]
 pub struct ProviderEdit {
+    pub page: ProviderPage,
     pub input: [String; 7],
     pub memories: bool,
     pub summarize: bool,
@@ -60,6 +76,7 @@ pub struct ProviderEdit {
 impl Default for ProviderEdit {
     fn default() -> Self {
         Self {
+            page: ProviderPage::Connection,
             input: ["", "", "", "32768", "2048", "", ""].map(String::from),
             memories: false,
             summarize: false,
@@ -110,6 +127,27 @@ impl Drop for ProviderEdit {
     }
 }
 impl ProviderEdit {
+    fn visibleField(&self, field: i32) -> bool {
+        if self.soulPage {
+            field == 5
+        } else if self.memoryPage {
+            field == 6
+        } else {
+            match self.page {
+                ProviderPage::Connection => (0..=2).contains(&field),
+                ProviderPage::Capabilities => matches!(field, 3 | 4),
+                ProviderPage::Privacy => false,
+            }
+        }
+    }
+
+    fn currentModelIndex(&self) -> i32 {
+        self.models
+            .iter()
+            .position(|id| id == &self.input[2])
+            .unwrap_or(0) as i32
+    }
+
     pub fn resetSoul(&mut self) {
         if !self.input[5].is_empty() {
             self.note("目标已变更，原有灵魂设定不会发送给新模型。", false);
@@ -219,16 +257,22 @@ impl Model {
     pub fn editingProvider(&self) -> bool {
         let c = &self.cfg.provider;
         (self.sheet == "model" || self.watchService())
-            && (0..7).contains(&c.field)
+            && c.visibleField(c.field)
             && c.popup.is_empty()
             && !c.saving
             && c.loaded
     }
     pub fn editingText(&self) -> bool {
-        self.editingProvider() || self.editingSearch() || self.chatEditing() || self.chatFinding()
+        self.editingMirror()
+            || self.editingProvider()
+            || self.editingSearch()
+            || self.chatEditing()
+            || self.chatFinding()
     }
     pub fn editBuffer(&self) -> &str {
-        if self.editingProvider() {
+        if self.editingMirror() {
+            &self.about.mirror
+        } else if self.editingProvider() {
             &self.cfg.provider.input[self.cfg.provider.field as usize]
         } else if self.chatFinding() {
             &self.ask.chatFind
@@ -239,7 +283,9 @@ impl Model {
         }
     }
     pub fn editBufferMut(&mut self) -> &mut String {
-        if self.editingProvider() {
+        if self.editingMirror() {
+            &mut self.about.mirror
+        } else if self.editingProvider() {
             &mut self.cfg.provider.input[self.cfg.provider.field as usize]
         } else if self.chatFinding() {
             &mut self.ask.chatFind
@@ -257,12 +303,7 @@ impl Model {
     }
     pub fn providerFocus(&mut self, field: i32) {
         let c = &mut self.cfg.provider;
-        if !(0..7).contains(&field)
-            || (field == 5) != c.soulPage
-            || (field == 6) != c.memoryPage
-            || !c.loaded
-            || c.saving
-        {
+        if !c.visibleField(field) || !c.loaded || c.saving {
             return;
         }
         c.field = field;
@@ -438,7 +479,13 @@ impl Model {
                     .collect();
                 if !c.models.is_empty() {
                     c.field = -1;
+                    c.showKey = false;
+                    self.composition.clear();
+                    self.pendingHigh = 0;
+                    self.selecting = false;
+                    self.focus.clear();
                     c.popup = "models".into();
+                    c.browse(c.currentModelIndex());
                     msg = format!("已获取 {} 个模型，可选择或手动填写。", c.models.len());
                 } else {
                     msg = "接口未返回模型，可在上方手动填写。".into();
@@ -619,9 +666,12 @@ impl Model {
             return;
         }
         let (context, output) = (c.limit(3), c.limit(4));
-        let invalid = if (c.enabled || action != "save") && c.input[0].is_empty() {
+        let invalid = if (c.enabled || action != "save") && c.input[0].trim().is_empty() {
             Some((0, "请填写 OpenAI 兼容接口地址。"))
-        } else if (c.enabled || action == "test") && action != "list" && c.input[2].is_empty() {
+        } else if (c.enabled || action == "test")
+            && action != "list"
+            && c.input[2].trim().is_empty()
+        {
             Some((2, "请先选择或填写模型名称。"))
         } else if !(4096..=2_000_000).contains(&context) {
             Some((3, "上下文长度须在 4096 至 2000000 之间。"))
@@ -631,6 +681,11 @@ impl Model {
             None
         };
         if let Some((field, message)) = invalid {
+            c.page = if field < 3 {
+                ProviderPage::Connection
+            } else {
+                ProviderPage::Capabilities
+            };
             self.providerFocus(field);
             self.cfg.provider.note(message, true);
             return;
@@ -735,9 +790,7 @@ impl Model {
             return;
         }
         if action == "esc" && !c.popup.is_empty() {
-            if matches!(c.popup.as_str(), "visual" | "quality") {
-                self.focus = format!("cfg/{}", c.popup);
-            }
+            self.focus = format!("cfg/{}", c.popup);
             c.popup.clear();
             return;
         }
@@ -774,6 +827,21 @@ impl Model {
         self.composition.clear();
         self.selecting = false;
         self.pendingHigh = 0;
+        if let Some((page, _, _)) = ProviderPage::TABS
+            .iter()
+            .find(|(_, id, _)| id.strip_prefix("cfg/") == Some(action))
+        {
+            if c.page != *page {
+                c.page = *page;
+                // A late list reply must not open a model picker over another page.
+                if !c.pending.is_empty() {
+                    self.cfg.providerId += 1;
+                    c.pending.clear();
+                    c.note("", false);
+                }
+            }
+            return;
+        }
         match action {
             "dismiss" => return,
             "effort" | "models" | "visual" | "quality" => {
@@ -797,7 +865,7 @@ impl Model {
                     "visual" => c.visual,
                     "quality" => c.quality,
                     "effort" => c.effort,
-                    _ => 0,
+                    _ => c.currentModelIndex(),
                 });
                 return;
             }
@@ -836,13 +904,17 @@ impl Model {
                 c.confirmText = !c.confirmText;
                 c.directTextChosen = !c.confirmText;
             }
-            "tools" => {
-                c.tools = !c.tools;
+            "tools" | "vision" => {
+                if action == "tools" {
+                    c.tools = !c.tools;
+                } else {
+                    c.vision = !c.vision;
+                }
+                let grants = !c.confirmText || c.visual == 2 || c.memories || c.summarize;
                 c.resetConfirmation();
-            }
-            "vision" => {
-                c.vision = !c.vision;
-                c.resetConfirmation();
+                if grants {
+                    c.note("模型能力已更改，请在「隐私授权」中重新确认权限。", false);
+                }
             }
             "thinking" => c.thinking = !c.thinking,
             _ if action.starts_with("size") => {
@@ -852,6 +924,9 @@ impl Model {
                 }
                 c.input[if n < 4 { 3 } else { 4 }] =
                     ((if n < 4 { 32768 } else { 8192 }) << (n % 4)).to_string();
+                if c.error {
+                    c.note("", false);
+                }
             }
             "save" | "list" | "test" => return self.providerRequest(action),
             _ => {}

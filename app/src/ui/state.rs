@@ -7,6 +7,7 @@ pub use crate::calendar_native::DayState;
 pub use lifeos_core::view::*;
 #[derive(Clone)]
 pub struct Model {
+    pub(super) about: about::About,
     pub(super) ask: AskState,
     pub(super) cfg: ConfigState,
     pub(super) watch: WatchState,
@@ -41,6 +42,7 @@ pub struct Model {
 impl Default for Model {
     fn default() -> Self {
         Self {
+            about: Default::default(),
             ask: Default::default(),
             cfg: Default::default(),
             watch: Default::default(),
@@ -324,7 +326,15 @@ impl Model {
     pub fn modal(&self) -> bool {
         matches!(
             self.sheet.as_str(),
-            "line" | "model" | "watch" | "settings" | "help" | "text" | "confirm" | "diag"
+            "line"
+                | "model"
+                | "watch"
+                | "about"
+                | "settings"
+                | "help"
+                | "text"
+                | "confirm"
+                | "diag"
         )
     }
     pub fn moving(&self) -> bool {
@@ -713,6 +723,11 @@ impl Model {
             return;
         }
         match kind {
+            "update" => {
+                self.aboutMessage(&j["update"]);
+                repaint();
+                return;
+            }
             "watch" => {
                 self.watchMessage(j);
                 repaint();
@@ -1546,6 +1561,10 @@ impl Model {
         }
         if self.probe.measuring && !matches!(op, "measure" | "diagCopy" | "copy") {
             self.stopProbe("已停止自测");
+        }
+        if self.sheet == "about" || op.starts_with("about/") {
+            self.aboutAction(op);
+            return;
         }
         if self.sheet == "watch" || op.starts_with("watch/") {
             self.watchAction(op);

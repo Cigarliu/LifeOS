@@ -10,9 +10,9 @@ if not exist ".\LifeOS-QA.exe" goto missing
 ".\LifeOS-QA.exe" --office
 set "result=%ERRORLEVEL%"
 if not "%result%"=="0" goto failed
-if not exist ".\LifeOS-090-office.html" goto noReport
-echo Saved LifeOS-090-office.html
-if /i not "%~1"=="--quiet" start "" ".\LifeOS-090-office.html"
+if not exist ".\LifeOS-091-office.html" goto noReport
+echo Saved LifeOS-091-office.html
+if /i not "%~1"=="--quiet" start "" ".\LifeOS-091-office.html"
 goto done
 
 :missing

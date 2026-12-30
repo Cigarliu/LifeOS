@@ -1,4 +1,8 @@
 fn main() {
+    let sha = std::env::var("GITHUB_SHA").unwrap_or_default();
+    if sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_hexdigit()) {
+        println!("cargo:rustc-env=LIFEOS_COMMIT={sha}");
+    }
     println!(
         "cargo:rustc-env=BUILD_ID={}",
         std::env::var("GITHUB_SHA")
