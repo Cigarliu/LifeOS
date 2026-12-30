@@ -117,6 +117,11 @@ pub fn table_widths(blocks: &[Block], width: f32) -> Vec<Vec<f32>> {
             let excess = (width - sum) / n as f32;
             want.iter().map(|v| v + excess).collect()
         } else {
+            // Reserve a fair minimum for names and other prose too, so
+            // timestamp priority does not orphan the last CJK character.
+            for (min, preferred) in floor.iter_mut().zip(&want) {
+                *min = min.max((preferred * 0.55).min(equal * 0.69));
+            }
             let remaining = (width - floor.iter().sum::<f32>()).max(0.);
             let weights: Vec<_> = want
                 .iter()
@@ -533,4 +538,13 @@ fn chat_tables_share_columns_and_leave_room_for_prose_and_times() {
     assert_eq!(row.iter().sum::<f32>(), 416.);
     assert!(sizes[3].is_empty());
     assert_eq!(sizes[4], vec![208., 208.]);
+}
+
+#[test]
+fn compact_chat_table_balances_short_names_and_clock_labels() {
+    let text="| 序号 | 会话 | 时间 | 屏幕线索 |\n| --- | --- | --- | --- |\n| 3 | **桌面工具交流群** | 11:41:23（屏 1）| 在搜索结果中出现了群名。 |\n| 4 | **跨平台应用开发小组** | 14:32:43（屏 1）| 讨论多屏环境下的窗口位置和滚动体验。 |";
+    let rows = parse(&text.encode_utf16().collect::<Vec<_>>(), &[]);
+    let w = table_widths(&rows, 416.);
+    assert!(w[0][1] >= 112. && w[0][2] >= 110., "{w:?}");
+    assert_eq!(w[0], w[2]);
 }

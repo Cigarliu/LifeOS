@@ -130,6 +130,20 @@ def main(root):
             lo, hi = image.convert("L").getextrema()
             if name != "enlarged" and hi-lo < 80:
                 local.append("flat or blank image")
+            if name in ("watch-service","watch-d1","watch-official"):
+                for area, minimum in [((445,101,665,145),220), ((408,174,692,212),120),
+                                      ((702,174,1032,212),100), ((408,300,493,326),50),
+                                      ((408,605,1032,629),200)]:
+                    if foreground(image,area)<minimum:
+                        local.append(f"missing decision service control or disclosure at {area}")
+                left = min(image.getpixel((430,189)))>246
+                right = min(image.getpixel((585,189)))>246
+                if (left,right)!=(name!="watch-official",name=="watch-official"):
+                    local.append("wrong selected provider")
+                for y in (514,588):
+                    r,g,b=image.getpixel((994,y))
+                    if (b-r>150)!=(name=="watch-service"):
+                        local.append("incorrect background grant after switching services")
             if name.startswith("ask-scroll") or name in ("ask-table","ask-long-scroll"):
                 if foreground(image,(954,149,1370,640))<1800:
                     local.append("empty chat viewport")
@@ -299,6 +313,8 @@ def main(root):
         ("update-retry", "about-download", (449,221,991,300), 2400),
         ("watch-rules", "watch-hits", (410, 180, 1030, 760), 1800),
         ("watch-rules", "watch-review", (410, 180, 1030, 760), 1800),
+        ("watch-d1","watch-official",(408,174,692,212),500),
+        ("watch-service","watch-d1",(408,243,1032,465),650),
         ("watch-service", "watch-review", (410, 180, 1030, 760), 1800),
         ("welcome", "compatible", (510, 436, 930, 595), 2000),
         ("diag", "diag-bottom", (908, 222, 1355, 702), 3000),

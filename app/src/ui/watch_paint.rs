@@ -403,6 +403,8 @@ impl Ui {
                 "API 密钥",
                 if self.model.cfg.provider.hasKey {
                     "••••••••••••   已保存，输入以替换"
+                } else if official {
+                    "请输入 Jev 官方 API 密钥，与 Ask 分开保存"
                 } else {
                     "与 Ask 分开保存，本机回环服务可留空"
                 },

@@ -163,6 +163,20 @@ def compare(reference, candidate, output, baseline_090=False):
             elif about and name in SETTINGS:
                 # The expanded retention footer moves down 33 logical pixels.
                 exclude = (834, 696, 951, 763)
+            if name=="watch-service" and {"watch-d1","watch-official"} <= candidate_names:
+                # Compare the original fields, grants and footer with 0.9.0.
+                # The provider selector replaces static help. Its two actual
+                # selection states and reset grants are gated independently.
+                boxes=[(445,101,665,145),(408,174,1032,212),
+                       (408,300,493,326),(408,605,1032,629)]
+                stable=diff.copy()
+                for x,y,right,bottom in boxes:
+                    if np.count_nonzero(diff[y:bottom,x:right].max(axis=2)>20)<50:
+                        failures.add(p)
+                    stable[y:bottom,x:right]=0
+                row.update(excludedBoxes=boxes,gated=metrics(stable))
+                if np.any(stable>20):
+                    failures.add(p)
             if name == "model-memory" and COMPACT & candidate_names:
                 # Only these labels and the secondary Back were restyled.
                 # Keep all switches, entries, note controls and separators gated.
