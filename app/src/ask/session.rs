@@ -133,11 +133,16 @@ pub(super) fn snapshot(ticket: u64, msg: &mut Value) {
         "focus",
         "focusLead",
         "focusSeq",
+        "previewSeq",
+        "focusPreview",
         "partial",
         "text",
         "activity",
         "visualToken",
         "model",
+        "outputTokens",
+        "outputEstimated",
+        "tokensPerSecond",
         "contextUsed",
         "contextMax",
         "contextTurns",
@@ -146,6 +151,11 @@ pub(super) fn snapshot(ticket: u64, msg: &mut Value) {
         "contextNotice",
         "compacted",
     ] {
+        if matches!(key, "outputTokens" | "outputEstimated" | "tokensPerSecond")
+            && !msg["outputTokens"].is_number()
+        {
+            continue;
+        }
         if (key.starts_with("context") || key == "compacted") && msg[key].is_null() {
             continue;
         }
@@ -340,6 +350,9 @@ pub(super) fn advance(s: &Search, v: &Value, item: Value, mut done: Option<Value
         state["parentMid"] = Value::Null;
         // A new queued prompt does not own the preceding request's receipt.
         for key in [
+            "outputTokens",
+            "outputEstimated",
+            "tokensPerSecond",
             "contextUsed",
             "contextMax",
             "contextTurns",
@@ -358,6 +371,8 @@ pub(super) fn advance(s: &Search, v: &Value, item: Value, mut done: Option<Value
         state["focus"] = Value::Null;
         state["focusLead"] = Value::Null;
         state["focusSeq"] = Value::Null;
+        state["previewSeq"] = Value::Null;
+        state["focusPreview"] = Value::Null;
         state["partial"] = json!("");
         state["activity"] = json!([]);
     } else {

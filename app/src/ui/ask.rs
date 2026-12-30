@@ -34,6 +34,8 @@ pub struct AskTurn {
     pub views: Vec<ViewedFrame>,
     pub(super) trail: Vec<follow::Focus>,
     pub(super) focusSeq: u64,
+    pub(super) previewSeq: u64,
+    pub(super) pendingView: Option<follow::Focus>,
     pub(super) stages: Vec<String>,
     pub(super) memoryUsed: usize,
     pub(super) memoryHints: Vec<String>,
@@ -65,10 +67,14 @@ pub struct AskTurn {
     pub at: i64,
     pub issued: i64,
     pub revision: i64,
+    pub(super) resumedViewRevision: Option<i64>,
     pub used: i64,
     pub budget: i64,
     pub contextTurns: i64,
     pub contextQuestions: i64,
+    pub outputTokens: u64,
+    pub outputEstimated: bool,
+    pub tokensPerSecond: Option<f64>,
     pub contextReported: bool,
     pub contextNotice: String,
     pub refs: Vec<SearchResult>,
@@ -94,6 +100,8 @@ impl Default for AskTurn {
             views: Vec::new(),
             trail: Vec::new(),
             focusSeq: 0,
+            previewSeq: 0,
+            pendingView: None,
             stages: Vec::new(),
             memoryUsed: 0,
             memoryHints: Vec::new(),
@@ -125,10 +133,14 @@ impl Default for AskTurn {
             at: 0,
             issued: 0,
             revision: 0,
+            resumedViewRevision: None,
             used: 0,
             budget: 0,
             contextTurns: -1,
             contextQuestions: 0,
+            outputTokens: 0,
+            outputEstimated: false,
+            tokensPerSecond: None,
             contextReported: false,
             contextNotice: String::new(),
             refs: Vec::new(),
@@ -183,6 +195,15 @@ impl AskTurn {
         q
     }
     pub fn readContext(&mut self, j: &Value) {
+        // Generation counters are scoped to the current question. Retain
+        // them across tool status updates, never borrow the prior turn's.
+        if let Some(tokens) = j["outputTokens"].as_u64() {
+            self.outputTokens = tokens;
+            self.outputEstimated = j["outputEstimated"].as_bool().unwrap_or(true);
+            self.tokensPerSecond = j["tokensPerSecond"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.);
+        }
         let (window, tokens) = (j["contextMax"].num(0), j["contextUsed"].num(0));
         if window > 0 && tokens > 0 {
             self.used = tokens;
@@ -1017,6 +1038,7 @@ impl Model {
             startLane: initial.map_or(0, |r| r.startLane),
             // Never automatically retry a restored answer with new grants.
             revision: initial.map_or(-1, |r| r.revision),
+            resumedViewRevision: initial.and_then(|r| r.resumedViewRevision),
             follow: row["follow"].boolean(),
             image: row["image"].boolean(),
             ..AskTurn::default()
@@ -1341,6 +1363,9 @@ impl Model {
                 && self.chatTurn(active["mid"].num(id)).is_none()
             {
                 let mut t = self.readChatRow(active, false, None);
+                // Only session::resume can attach a live, epoch-checked request.
+                // Restore local navigation, never the grant to resend the turn.
+                t.resumedViewRevision = Some(self.cfg.configRevision);
                 t.started = ms();
                 if active["state"] == "confirm" && active["visualToken"].num(0) == 0 {
                     if self.ask.chatDraft != t.q {
@@ -1932,11 +1957,14 @@ impl Model {
         }
         self.ask.chatState = state.into();
         t.readStages(j);
+        if state != "working" {
+            t.pendingView = None;
+        }
         if state == "working" {
             self.liveSteps(&mut t, j);
         } else if state == "done" {
             let focus = t.readTrail(j);
-            if t.revision == self.cfg.configRevision {
+            if t.canFollow(self.cfg.configRevision) {
                 self.ask.nav.reconcile(&t);
                 // Do not steal control from a verified show_moment destination.
                 if let Some(step) = focus.filter(|_| j["reveal"].is_null()) {
@@ -1950,6 +1978,8 @@ impl Model {
             t.updateTrace(j);
         }
         if state == "error" {
+            t.outputTokens = 0;
+            t.tokensPerSecond = None;
             t.retryUntil = j["retryAfterMs"]
                 .as_u64()
                 .or_else(|| (j["text"] == "模型服务限流或暂时繁忙，请稍后重试。").then_some(0))

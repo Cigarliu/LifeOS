@@ -961,3 +961,120 @@ fn opt_out_and_stale_grants_block_live_and_explicit_final_navigation() {
         assert!(m.followDelay().is_none());
     }
 }
+
+#[test]
+fn reopened_live_worker_can_follow_without_regranting_retry_or_ignoring_config_changes() {
+    for late in [false, true] {
+        let mut m = open_chat(json!([]), false, false);
+        if late {
+            m.cfg.providerLoaded = false;
+            m.cfg.historyTools = false;
+        }
+        m.chatFetch(51, 0, 0);
+        let hit = json!({"kind":"match","lane":1,"at":350,"start":340});
+        m.update(&json!({
+            "type":"chatStore","op":"load","cid":51,"request":m.ask.chatLoad,"turns":[],
+            "active":{"id":200,"mid":200,"cid":51,"state":"working","q":"find","scope":"today","focus":hit}
+        }));
+        if late {
+            assert_eq!(m.player.pos, 140);
+            m.update(&json!({"type":"modelConfig","enabled":true,"tools":true,"model":"fixture"}));
+        }
+        assert!(m.asking());
+        assert_eq!((m.player.lane, m.player.pos), (1, 350));
+        assert_eq!(m.turn().unwrap().revision, -1);
+        m.act("seek", 174);
+        m.act("ask/trackResume", 0);
+        assert_eq!(m.player.pos, 350);
+        m.update(&json!({"type":"modelSaved","enabled":true,"tools":true,"model":"fixture"}));
+        m.update(&json!({"type":"ask","id":200,"cid":51,"state":"working",
+            "focus":{"kind":"text","lane":0,"at":220,"start":220}}));
+        m.act("ask/trackResume", 0);
+        assert_eq!(m.player.pos, 350);
+        assert!(m.followDelay().is_none());
+    }
+}
+
+#[test]
+fn in_flight_view_does_not_count_as_a_receipt_or_restart_the_camera() {
+    for ok in [false, true] {
+        let mut m = open_chat(json!([]), false, false);
+        m.setDraft("放大看标题");
+        let req = submit(&mut m);
+        let hit = json!({"kind":"text","lane":0,"at":200,"start":200});
+        let crop = json!({"kind":"inspect","lane":0,"at":200,"start":200,"crop":true,"bounds":[100,200,4500,6000]});
+        let mut j = json!({"type":"ask","id":req["id"],"state":"working","focus":hit,"focusSeq":1});
+        m.update(&j);
+        j["focusPreview"] = json!([crop]);
+        j["previewSeq"] = json!(1);
+        m.update(&j);
+        m.update(&j);
+        assert_eq!(m.turn().unwrap().trail.len(), 1);
+        assert!(m.turn().unwrap().visibleStep().unwrap().focus.cropped());
+        assert!(m.followStep().unwrap().focus.cropped() && m.followDelay().is_none());
+        m.act("ask/trackPause", 0);
+        m.act("ask/trackResume", 0);
+        assert!(m.followStep().unwrap().focus.cropped());
+        if ok {
+            m.update(
+                &json!({"type":"ask","id":req["id"],"state":"working","focusSeq":2,"focus":crop}),
+            );
+            assert!(m.followDelay().is_none());
+            assert_eq!(m.turn().unwrap().trail.len(), 2);
+            assert_eq!(m.followStep().unwrap().i, 1);
+        } else {
+            m.update(&json!({"type":"ask","id":req["id"],"state":"error","text":"模型连接中断"}));
+            assert_eq!(m.turn().unwrap().trail.len(), 1);
+            assert!(m.followStep().is_none());
+        }
+        assert!(m.turn().unwrap().pendingView.is_none());
+    }
+}
+
+#[test]
+fn live_follow_and_generation_remain_bound_to_the_current_turn_after_history_trimming() {
+    let mut m = open_chat(json!([]), false, false);
+    let mut previous = 0;
+    for round in 0..96 {
+        m.setDraft(format!("核对第 {round} 轮的局部"));
+        let request = submit(&mut m);
+        let id = request["id"].as_i64().unwrap();
+        assert_ne!(id, previous);
+        let lane = round % 2;
+        let at = 200 + round;
+        let crop = json!({"kind":"inspect","lane":lane,"at":at,"start":at,
+            "crop":true,"bounds":[1000,1000,5000,5000]});
+        m.update(
+            &json!({"type":"ask","state":"working","id":previous,"cid":50,
+            "focus":{"kind":"text","lane":1,"at":380,"start":380},"outputTokens":900000}),
+        );
+        assert_eq!(m.turn().unwrap().outputTokens, 0);
+        m.update(&json!({"type":"ask","id":id,"cid":50,"state":"working",
+            "focusPreview":[crop],"previewSeq":1,"outputTokens":118,"outputEstimated":true,
+            "tokensPerSecond":33.5}));
+        let step = m
+            .followStep()
+            .expect("first region of each new turn must be live");
+        assert_eq!(
+            (step.focus.lane, step.focus.at),
+            (lane as i32, i64::from(at))
+        );
+        assert!(m.turn().unwrap().trail.is_empty());
+        assert_eq!(m.turn().unwrap().tokensPerSecond, Some(33.5));
+        assert!(m.turn().unwrap().outputEstimated);
+        m.update(
+            &json!({"type":"ask","id":id,"cid":50,"state":"working","focus":crop,"focusSeq":1}),
+        );
+        assert!(m.followDelay().is_none() && m.turn().unwrap().outputTokens == 118);
+        m.update(
+            &json!({"type":"ask","id":id,"cid":50,"state":"done","text":"已核对",
+            "searched":true,"trail":[crop],"outputTokens":115,"outputEstimated":false}),
+        );
+        let t = m.turn().unwrap();
+        assert_eq!(t.outputTokens, 115);
+        assert!(!t.outputEstimated && t.tokensPerSecond.is_none() && t.pendingView.is_none());
+        assert_eq!(t.trail.len(), 1);
+        assert!(m.conversation().unwrap().len() <= 64);
+        previous = id;
+    }
+}

@@ -4,6 +4,9 @@ pub const INK: u32 = 0x19294aff;
 pub const MUTED: u32 = 0x637698ff;
 pub const INDIGO: u32 = 0x4268deff;
 
+// Leave the supplement/queue actions through x + 231 and send at x + 398.
+const USAGE_LEFT: f32 = 235.;
+
 #[derive(Default)]
 pub struct AskEdit {
     pub lines: Option<IDWriteTextLayout>,
@@ -195,6 +198,66 @@ impl Ui {
         }
         self.askIcon(x, y, action, if hot { INDIGO } else { 0x566e96ff });
         self.hit(r, &id, false);
+    }
+    fn askFollowSwitch(&mut self, x: f32, y: f32) {
+        if !self.model.cfg.historyTools {
+            return;
+        }
+        let nav = &self.model.ask.nav;
+        let on = nav.enabled;
+        let resume = on && nav.paused && !nav.replay;
+        // Use the existing title-bar gap. While paused the label resumes
+        // this view, and the switch can still turn following off entirely.
+        let row = rect(x + 163., y + 13., 104., 30.);
+        let label = rect(row.left, row.top, 61., 30.);
+        let switch = if resume {
+            Rect {
+                left: label.right,
+                ..row
+            }
+        } else {
+            row
+        };
+        let hot = |id: &str| self.surface.hover == id || self.model.focus == id;
+        if hot("ask/track") {
+            self.round(switch, 9., 0x4268de12, 0.);
+        } else if resume && hot("ask/trackResume") {
+            self.round(label, 9., 0x4268de12, 0.);
+        }
+        self.text(
+            label,
+            if resume {
+                "恢复跟随"
+            } else {
+                "跟随画面"
+            },
+            12.5,
+            500,
+            if on { INDIGO } else { MUTED },
+            1,
+        );
+        self.round(
+            rect(x + 230., y + 20., 29., 16.),
+            8.,
+            if !on {
+                0xa0aec8ff
+            } else if resume {
+                0x8397c8ff
+            } else {
+                INDIGO
+            },
+            0.,
+        );
+        self.round(
+            rect(x + if on { 245. } else { 232. }, y + 22., 12., 12.),
+            6.,
+            0xffffffff,
+            0.,
+        );
+        if resume {
+            self.hit(label, "ask/trackResume", false);
+        }
+        self.hit(switch, "ask/track", false);
     }
     pub fn askLaunch(&mut self) {
         let open = self.model.ask.chatOpen;
@@ -425,9 +488,72 @@ impl Ui {
         }
         value
     }
+    fn askOutput(model: &Model) -> Option<&AskTurn> {
+        if model.ask.chatNewer || model.ask.chatEdit != 0 || model.restoringChat() {
+            return None;
+        }
+        model.turn().filter(|t| t.outputTokens > 0)
+    }
+    fn compactOutput(n: f64, estimated: bool) -> String {
+        let prefix = if estimated { "≈" } else { "" };
+        if n < 99_999.5 {
+            format!("{prefix}{n:.0}")
+        } else if n < 999_500. {
+            format!("≈{:.0}k", n / 1_000.)
+        } else if n < 999_500_000. {
+            format!("≈{:.0}M", n / 1_000_000.)
+        } else {
+            ">999M".into()
+        }
+    }
+    fn outputRate(t: &AskTurn, compact: bool) -> String {
+        let Some(rate) = t.tokensPerSecond else {
+            return "—".into();
+        };
+        let prefix = if t.outputEstimated { "≈" } else { "" };
+        if rate < 0.1 {
+            format!("{prefix}<0.1")
+        } else if rate < 999.95 {
+            format!("{prefix}{rate:.1}")
+        } else if compact {
+            Self::compactOutput(rate, t.outputEstimated)
+        } else {
+            format!("{prefix}{rate:.0}")
+        }
+    }
+    fn askOutputMeter(&self, x: f32, y: f32, output: Option<&AskTurn>) {
+        // Fixed columns keep both units stationary across digit changes.
+        // The full count remains available in the context popover.
+        let count = output.map_or_else(
+            || "—".into(),
+            |t| Self::compactOutput(t.outputTokens as f64, t.outputEstimated),
+        );
+        let speed = output.map_or_else(|| "—".into(), |t| Self::outputRate(t, true));
+        for (value, unit, top) in [
+            (speed.as_str(), "tok/s", y - 15.),
+            (count.as_str(), "tokens", y),
+        ] {
+            self.text(
+                rect(x + 236., top, 44., 15.),
+                value,
+                11.5,
+                500,
+                0x52698fff,
+                2,
+            );
+            self.text(rect(x + 284., top, 37., 15.), unit, 11.5, 400, MUTED, 0);
+        }
+        self.round(rect(x + 324., y - 9., 1., 18.), 0., 0x4567a22a, 0.);
+    }
     pub fn askUsage(&mut self, x: f32, y: f32) {
         let meter = self.model.completedMeter();
-        if meter.is_none() && !self.model.asking() && self.model.chatMeter().is_none() {
+        let output = Self::askOutput(&self.model);
+        let showOutput = output.is_some() || self.model.ask.chatState == "working";
+        if !showOutput
+            && meter.is_none()
+            && !self.model.asking()
+            && self.model.chatMeter().is_none()
+        {
             return;
         }
         let previous =
@@ -453,18 +579,33 @@ impl Ui {
         } else {
             String::new()
         };
-        let width = self.measure(&caption, 11.5, 450).min(76.);
-        let ring = rect(x + 319. - width, y - 14., 73. + width, 28.);
+        let ring = if showOutput {
+            rect(x + USAGE_LEFT, y - 16., 392. - USAGE_LEFT, 32.)
+        } else {
+            let width = self.measure(&caption, 11.5, 450).min(76.);
+            rect(x + 319. - width, y - 14., 73. + width, 28.)
+        };
         if self.surface.hover == "ask/context"
             || self.model.ask.chatPop == "context"
             || self.model.focus == "ask/context"
         {
             self.round(ring, 10., 0x4268de12, 0.);
         }
+        if showOutput {
+            self.askOutputMeter(x, y, output);
+        }
+        // The percentage always belongs to the last completed request.
+        // Place its caption over the ring, never above the live counters.
+        let stacked = showOutput && !caption.is_empty();
         if !caption.is_empty() {
+            let (label, align) = if stacked {
+                (rect(x + 326., y - 15., 65., 15.), 1)
+            } else {
+                (rect(ring.left + 4., y - 14., x + 321. - ring.left, 28.), 2)
+            };
             self.text(
-                rect(ring.left + 4., y - 14., width + 2., 28.),
-                &caption,
+                label,
+                &self.fitLabel(&caption, label.right - label.left, 11.5, 450),
                 11.5,
                 450,
                 if limited && !previous {
@@ -472,9 +613,10 @@ impl Ui {
                 } else {
                     MUTED
                 },
-                2,
+                align,
             );
         }
+        let y = if stacked { y + 7. } else { y };
         self.round(rect(x + 333., y - 6., 12., 12.), 6., 0xdce4faff, 2.);
         let point = |percent: f32| {
             let theta = percent * 0.06283185;
@@ -495,7 +637,7 @@ impl Ui {
             i += 4.;
         }
         self.text(
-            rect(x + 349., y - 14., 43., 28.),
+            rect(x + 348., y - 14., 44., 28.),
             &meter.map_or_else(|| "上下文".into(), AskTurn::usageLabel),
             11.5,
             450,
@@ -787,13 +929,18 @@ impl Ui {
             let left = x + if self.model.asking() { 30. } else { 65. };
             if self.model.cfg.historyTools {
                 let adjustable = !self.model.asking() && !pinned;
-                let label = SCOPE_LABELS[if let Some(pin) = self.model.ask.chatReference {
+                let scope_index = if let Some(pin) = self.model.ask.chatReference {
                     pin.scope as usize
                 } else if pinned {
                     1
                 } else {
                     self.model.ask.chatScope as usize
-                }];
+                };
+                let label = if scope_index == 1 && adjustable {
+                    "±15 分钟"
+                } else {
+                    SCOPE_LABELS[scope_index]
+                };
                 let lane = if pinned { self.model.ask.imageLane } else { 2 };
                 let scope_name = format!(
                     "{label} · {}",
@@ -804,7 +951,9 @@ impl Ui {
                     }
                 );
                 let label = scope_name.as_str();
-                let width = self.measure(label, 12.5, 450) + 56.;
+                let padding = if adjustable { 49. } else { 31. };
+                let width =
+                    (self.measure(label, 12.5, 450).ceil() + padding).min(x + USAGE_LEFT - left);
                 let scope = rect(left - 4., y - 15., width, 30.);
                 let hot = adjustable
                     && (self.surface.hover == "ask/scope" || self.model.ask.chatPop == "scope");
@@ -814,8 +963,8 @@ impl Ui {
                 let color = if hot { INDIGO } else { 0x52698fff };
                 self.askIcon(left + 10., y, "clock", color);
                 self.text(
-                    rect(left + 23., y - 15., width - 43., 30.),
-                    label,
+                    rect(left + 23., y - 15., width - padding, 30.),
+                    &self.fitLabel(label, width - padding, 12.5, 450),
                     12.5,
                     450,
                     color,
@@ -891,6 +1040,7 @@ impl Ui {
 
     pub(super) fn askContextDetails(model: &Model) -> Option<(&'static str, String)> {
         let latest = model.chatMeter();
+        let output = Self::askOutput(model);
         let running = model.asking();
         let unfinished = latest.is_some_and(|t| !t.done);
         let title = if model.ask.chatEdit != 0 {
@@ -906,6 +1056,8 @@ impl Ui {
         };
         let mut summary = if running && !unfinished {
             "正在等待本次请求的用量。".to_string()
+        } else if latest.is_none() && output.is_some() {
+            "暂无上下文用量。".to_string()
         } else {
             let t = latest?;
             let source = if t.contextReported {
@@ -933,6 +1085,14 @@ impl Ui {
             }
             summary
         };
+        if let Some(t) = output {
+            summary += &format!(
+                "\n本轮已接收    {}{} tokens  ·  {} tok/s",
+                if t.outputEstimated { "≈" } else { "" },
+                t.outputTokens,
+                Self::outputRate(t, false)
+            );
+        }
         if running || unfinished {
             if let Some(last) = model.completedMeter() {
                 summary += &format!(
@@ -1299,7 +1459,7 @@ impl Ui {
         if help {
             for (title,note) in [
                 ("本机搜索与对话","Ctrl + K 在本机搜索。Ctrl + J 呼出或收起对话。历史与草稿保存在本机，可搜索、跟进或删除。"),
-                ("查找历史","启用工具后可在所选范围内检索。点引用时间回看画面。检索时左侧同步定位。拖动时间轴可接管，也可关闭「跟随 AI」。"),
+                ("查找历史","启用工具后可在所选范围内检索。点引用时间回看画面。检索时左侧同步定位。拖动时间轴可接管，也可关闭标题栏的「跟随画面」。"),
                 ("文字发送","模型可能收到问题、授权范围内的相关上下文、匹配的文字与应用名。可在设置里的模型配置中恢复逐次确认。"),
                 ("画面权限","模型可按设置请求查看历史画面和局部。展开活动可核对来源。加号里的手动截图仍逐次确认，附近文字只查文字。")
             ]{
@@ -2010,7 +2170,7 @@ impl Ui {
             );
         }
         a += 32.;
-        if !t.trail.is_empty() {
+        if !t.trail.is_empty() || (live && t.pendingView.is_some()) {
             if a < end && a + 27. > y {
                 self.followReceipt(t, l, a, live);
             }
@@ -2349,7 +2509,11 @@ impl Ui {
         let live = latest && self.model.ask.chatState == "working";
         if !confirm && (live || t.searched || !t.activity.is_empty() || !t.trail.is_empty()) {
             let collapsed = if t.traceSummary.is_empty() { 32. } else { 57. }
-                + if t.trail.is_empty() { 0. } else { 33. };
+                + if t.trail.is_empty() && t.pendingView.is_none() {
+                    0.
+                } else {
+                    33.
+                };
             if !t.expanded && (a >= end || a + collapsed <= y) {
                 a += collapsed;
             } else {
@@ -2675,6 +2839,7 @@ impl Ui {
             INK,
             0,
         );
+        self.askFollowSwitch(x, y);
         let help = rect(x + 293., y + 13., 28., 30.);
         if self.surface.hover == "ask/help" || self.model.ask.chatPop == "help" {
             self.round(help, 9., 0x4268de12, 0.);

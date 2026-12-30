@@ -145,6 +145,11 @@ def live_follow(root, changes, problems):
                 problems.append(f"live follow: invalid frame {i}")
             image.verify()
     main, zoom, secondary = [frames[i] for i in (17, 29, 41)]
+    if (not zoom["pending"] or secondary["pending"] or
+            any(not f["estimated"] or not f["tokensPerSecond"] or f["tokensPerSecond"] <= 0
+                for f in (main,zoom,secondary)) or
+            not (0 < main["outputTokens"] <= zoom["outputTokens"] <= secondary["outputTokens"])):
+        problems.append("live follow: incorrect in-flight image or generation counters")
     if (frames[5]["at"] == main["at"] or main["lane"] != 0 or main["at"] != zoom["at"]
             or zoom["lane"] != 0 or zoom["bounds"] != [1700, 6200, 3840, 8020]
             or secondary["lane"] != 1 or secondary["at"] != main["at"] + 120000

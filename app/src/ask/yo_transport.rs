@@ -219,7 +219,15 @@ impl StreamProvider for Transport {
             matches!(m, Message::User { content, .. } | Message::ToolResult { content, .. }
                 if content.iter().any(|c| matches!(c, Content::Image { .. })))
         });
-        let reply = match OpenAiCompatProvider.stream(config, tx, cancel).await {
+        // Only the batch actually attached and revalidated by take_images
+        // may move the local view while the provider is still responding.
+        if cancel.is_cancelled() {
+            return Err(fail());
+        }
+        let preview = eyes.preview_images(&sent);
+        let response = OpenAiCompatProvider.stream(config, tx, cancel).await;
+        drop(preview);
+        let reply = match response {
             Ok(message) => message,
             Err(error) => {
                 let failure = Failure::from_provider(&error, attached);

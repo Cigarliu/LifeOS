@@ -748,6 +748,11 @@ fn history(v: &Value, ep: &crate::model_config::Config, scope: &Scope) -> Vec<ru
         if covered && ep.tools {
             // Only pass location hints under the same still-active grant.
             // They cannot create a reference or trigger navigation by themselves.
+            if pairs.is_empty() && new_eyes && old_eyes {
+                if let Some(view) = foreground::last_view(r, &old) {
+                    prior.push_str(&format!("\n[上轮最后一张图的位置，仅作复查线索。若与提问时光标同屏同时，可直接 inspect_region(current=true)；否则按 screen、at 调 read_moment 取得本轮 id 后放大。区域均相对原图] {view}"));
+                }
+            }
             let mut hints = Vec::new();
             for row in ["refs", "views"]
                 .iter()
@@ -1302,6 +1307,9 @@ fn dispatch(
                         };
                         question["model"] = json!(model);
                         for key in [
+                            "outputTokens",
+                            "outputEstimated",
+                            "tokensPerSecond",
                             "contextUsed",
                             "contextMax",
                             "contextTurns",
@@ -1321,6 +1329,9 @@ fn dispatch(
                                     | "text"
                                     | "activity"
                                     | "partial"
+                                    | "outputTokens"
+                                    | "outputEstimated"
+                                    | "tokensPerSecond"
                                     | "contextUsed"
                                     | "contextMax"
                                     | "contextTurns"
@@ -1399,6 +1410,7 @@ fn finish_answer(
     }
     out["image"] = json!(at.is_some());
     foreground::links(&mut out, "views", views)?;
+    answer.generation.attach(&mut out);
     out["contextUsed"] = json!(answer.used);
     out["contextMax"] = json!(context);
     out["contextReported"] = json!(answer.reported);
@@ -2557,6 +2569,45 @@ mod tests {
             f.close()
         }
     }
+    #[test]
+    fn previous_crop_is_only_a_location_hint_under_the_existing_visual_grant() {
+        let mut ep = Endpoint::new(
+            "https://example.invalid".into(),
+            "qwen3.8".into(),
+            String::new(),
+        )
+        .unwrap()
+        .profile;
+        ep.vision = true;
+        ep.visual = "ask".into();
+        let views: Vec<Value> = (0..20)
+            .map(|n| {
+                json!({"at":2500+n,"lane":1,"start":2400,"crop":true,
+            "bounds":[1700,6200,3840,8020],"source_id":1111,"app":"NEVER_FORWARD"})
+            })
+            .collect();
+        let row = json!({"grant":session::grant(&ep),"q":"查找","text":"已看到","scope":"all","lane":2,
+            "issued":3000,"base":ep.base,"model":ep.model,"tools":true,"vision":true,"views":views});
+        let mut v = json!({"q":"再放大这里","scope":"all","lane":2,"context":[row]});
+        let scope = Scope::new(&v, 3999).unwrap();
+        let prior = history(&v, &ep, &scope);
+        let a = &prior[0].answer;
+        assert!(a.contains("上轮最后一张图") && a.contains("2519") && a.contains("0.214"));
+        assert!(!a.contains("source_id") && !a.contains("NEVER_FORWARD"));
+        for key in ["textOnly", "expired", "badBounds"] {
+            match key {
+                "textOnly" => v["textOnly"] = json!(true),
+                "expired" => v["context"][0]["expired"] = json!(true),
+                _ => v["context"][0]["views"][19]["bounds"] = json!([0, 0, 0, 0]),
+            }
+            assert!(!history(&v, &ep, &scope)[0]
+                .answer
+                .contains("上轮最后一张图"));
+            v["context"][0] = row.clone();
+            v["textOnly"] = json!(false);
+        }
+    }
+
     #[test]
     fn prior_pairs_use_native_roles_only_inside_the_same_grant() {
         let mut f = fixture();

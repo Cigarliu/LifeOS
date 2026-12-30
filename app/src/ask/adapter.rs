@@ -55,6 +55,7 @@ pub(super) struct StreamView {
     pub(super) preparing_tool: bool,
     pub(super) status: String,
     actions: Vec<ToolActivity>,
+    generation: yo_context::GenerationMeter,
 }
 impl StreamView {
     pub(super) fn reset_text(&mut self) {
@@ -71,9 +72,10 @@ impl StreamView {
         if partial.is_empty() && self.text.trim_start().starts_with("<think>") {
             self.status = "思考中".into();
         }
-        progress(
-            json!({"state":"working","text":self.status,"partial":partial,"activity":self.lines()}),
-        );
+        let mut event =
+            json!({"state":"working","text":self.status,"partial":partial,"activity":self.lines()});
+        self.generation.snapshot().attach(&mut event);
+        progress(event);
     }
     pub(super) fn delta(&mut self, delta: StreamDelta) {
         match delta {
@@ -416,20 +418,24 @@ async fn agent_run(
             e=rx.recv()=>match e{
                 Some(AgentEvent::MessageStart{message:AgentMessage::Llm(Message::Assistant{..})})=>{
                     metrics.start();
+                    view.generation.discard();
                     view.reset_text();
                     result=None;
                     incomplete=None;
                 }
                 Some(AgentEvent::MessageUpdate{message:AgentMessage::Llm(Message::Assistant{..}),delta})=>{
-                    // Thinking and tool arguments can progress without repainting.
-                    if matches!(&delta, StreamDelta::Text { delta: chunk } | StreamDelta::Thinking { delta: chunk }
-                        | StreamDelta::ToolCallDelta { delta: chunk } if !chunk.is_empty()) {
-                        control.progress();
+                    if let StreamDelta::Text { delta: chunk } | StreamDelta::Thinking { delta: chunk }
+                        | StreamDelta::ToolCallDelta { delta: chunk } = &delta {
+                        if !chunk.is_empty() {
+                            control.progress();
+                            view.dirty |= view.generation.delta(chunk, Instant::now());
+                        }
                     }
                     view.delta(delta);
                 }
                 Some(AgentEvent::ProviderRetry{..})=>{
                     // The previous partial belongs to a discarded attempt.
+                    view.generation.discard();
                     view.reset_text();
                     view.status="连接中断，正在重试".into();
                     view.publish(&progress);
@@ -464,6 +470,7 @@ async fn agent_run(
                         injected.remove(i);
                         let sample=metrics.sample();
                         let previous=result.take().map(|text|runtime::Answer{
+                            generation:view.generation.snapshot(),
                             text,activity:view.lines().into_iter().map(str::to_owned).collect(),truncated,
                             used:sample.used,compacted:sample.compacted,reported:sample.reported,turns:sample.turns,questions:sample.questions
                         });
@@ -485,7 +492,14 @@ async fn agent_run(
                     if !content.is_empty() {
                         control.progress();
                     }
-                    metrics.complete(&usage,estimate);
+                    // Before a retry the SDK closes the interrupted attempt with
+                    // an error and no usage. Keep the last valid context receipt.
+                    if matches!(stop_reason,StopReason::Stop | StopReason::Length | StopReason::ToolUse) {
+                        metrics.complete(&usage,estimate);
+                        view.generation.complete(usage.output, &content);
+                    } else {
+                        view.generation.discard();
+                    }
                     let has_call=content.iter().any(|c|matches!(c,Content::ToolCall{..}));
                     if matches!(stop_reason, StopReason::Refusal) {
                         incomplete=Some("模型拒绝回答或内容被服务拦截。请调整问题后重试。");
@@ -518,7 +532,11 @@ async fn agent_run(
                     let msg=AgentMessage::Llm(Message::user(text).with_timestamp(id));
                     if next["mode"]=="follow"{agent.follow_up(msg)}else{agent.steer(msg)}
                 }
-                if eyes.needs_confirmation() {progress(json!({"state":"confirm"}));}
+                if eyes.needs_confirmation() {
+                    let mut event = json!({"state":"confirm"});
+                    view.generation.snapshot().attach(&mut event);
+                    progress(event);
+                }
                 let current=eyes.revision(); if view.dirty||current!=rendered { rendered=current;view.publish(&progress); }
             }
         }
@@ -563,6 +581,7 @@ async fn agent_run(
     }
     let sample = metrics.sample();
     Ok(runtime::Answer {
+        generation: view.generation.snapshot(),
         text: answer,
         truncated,
         activity: view.lines().into_iter().map(str::to_owned).collect(),

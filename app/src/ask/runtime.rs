@@ -16,6 +16,7 @@ pub(super) struct Exchange {
 // Deliberately no source IDs, seek target or saved-memory commands.
 // Adapters can return prose. Only the host can validate its references.
 pub(super) struct Answer {
+    pub generation: Generation,
     pub text: String,
     pub activity: Vec<String>,
     pub truncated: bool,
@@ -24,6 +25,24 @@ pub(super) struct Answer {
     pub turns: usize,
     pub questions: usize,
     pub compacted: bool,
+}
+
+// One user question, possibly spanning multiple assistant/tool steps.
+// A zero count explicitly clears a discarded draft after a provider retry.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Generation {
+    pub tokens: u64,
+    pub estimated: bool,
+    pub per_second: Option<f64>,
+}
+impl Generation {
+    pub fn attach(&self, out: &mut Value) {
+        out["outputTokens"] = self.tokens.into();
+        out["outputEstimated"] = self.estimated.into();
+        if let Some(rate) = self.per_second {
+            out["tokensPerSecond"] = rate.into();
+        }
+    }
 }
 
 // Text, scoped tool calls, cancellation and local compaction are required.

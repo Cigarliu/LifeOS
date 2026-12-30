@@ -45,6 +45,28 @@ pub(super) fn links(out: &mut Value, kind: &str, mut rows: Vec<Value>) -> Res<()
     Ok(())
 }
 
+// A follow-up can refer to the last actual view even if a full page of
+// text matches displaced it. Never transfer a prior tool ID, pixel or app.
+pub(super) fn last_view(row: &Value, old: &Scope) -> Option<Value> {
+    let last = row["views"].as_array()?.last()?;
+    let lane = last["lane"].as_i64()?;
+    let at = last["at"].as_i64()?;
+    let start = last["start"].as_i64()?;
+    if !matches!(lane, 0 | 1)
+        || (old.lane >= 0 && old.lane != lane)
+        || !(old.from..old.until).contains(&at)
+        || !(1..=at).contains(&start)
+    {
+        return None;
+    }
+    let mut hint = json!({"screen":lane+1,"at":at});
+    if last["crop"] == true {
+        let [x, y, w, h] = trace::selection(last, lane, at, start).ok()??;
+        hint["region"] = json!({"x":x,"y":y,"width":w,"height":h});
+    }
+    Some(hint)
+}
+
 impl Scope {
     // A query can span the cursor and still omit its frame: different
     // screen, sampling, OCR/app filter, page limit or an actual recording gap.

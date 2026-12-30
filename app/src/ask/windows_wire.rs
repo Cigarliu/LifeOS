@@ -83,12 +83,20 @@ fn visual_wire_reads_dual_frames_zoom_and_earlier_moment_without_ocr() {
         }
     };
     let right = image(1, 11000, 8100, None).unwrap();
+    let direct = image(0, 11000, 10100, Some([0.75, 0.75, 0.25, 0.25])).unwrap();
     let zoom = image(0, 11000, 10100, Some([0., 0., 0.5, 0.5])).unwrap();
     let earlier = image(0, 8100, 8100, None).unwrap();
     assert!(left != right && left != earlier && right != earlier);
     let (mut ep, server) = provider(
         true,
         vec![
+            // A follow-up can start with a crop. No preceding full-frame
+            // upload or source number from an earlier conversation is needed.
+            call(
+                "direct",
+                "inspect_region",
+                json!({"current":true,"screen":1,"region":{"x":0.75,"y":0.75,"width":0.25,"height":0.25}}),
+            ),
             call("now", "inspect_frames", json!({"current":true})),
             call(
                 "zoom",
@@ -121,22 +129,26 @@ fn visual_wire_reads_dual_frames_zoom_and_earlier_moment_without_ocr() {
     })
     .unwrap();
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 6);
+    assert_eq!(requests.len(), 7);
     let photos = requests.iter().map(images).collect::<Vec<_>>();
     assert_eq!(
         photos.iter().map(Vec::len).collect::<Vec<_>>(),
-        [0, 2, 1, 0, 1, 0]
+        [0, 1, 2, 1, 0, 1, 0]
     );
-    assert_eq!(dimensions(&photos[1][0]), (128, 96));
-    assert_eq!(dimensions(&photos[1][1]), (128, 96));
-    assert_eq!(dimensions(&photos[2][0]), (64, 48));
-    assert_eq!(dimensions(&photos[4][0]), (128, 96));
+    assert_eq!(dimensions(&photos[1][0]), (32, 24));
+    assert_eq!(dimensions(&photos[2][0]), (128, 96));
+    assert_eq!(dimensions(&photos[2][1]), (128, 96));
+    assert_eq!(dimensions(&photos[3][0]), (64, 48));
+    assert_eq!(dimensions(&photos[5][0]), (128, 96));
     // Compare bytes without ever printing images or the serialized request.
-    assert!(photos[1][0] == left && photos[1][1] == right);
-    assert!(photos[2][0] == zoom && photos[4][0] == earlier);
-    assert_eq!(out["views"].as_array().unwrap().len(), 4);
-    assert_eq!(out["views"][2]["crop"], true);
-    assert_eq!(out["views"][2]["bounds"], json!([0, 0, 5000, 5000]));
+    assert!(photos[1][0] == direct);
+    assert!(photos[2][0] == left && photos[2][1] == right);
+    assert!(photos[3][0] == zoom && photos[5][0] == earlier);
+    assert_eq!(out["views"].as_array().unwrap().len(), 5);
+    assert_eq!(out["views"][0]["bounds"], json!([7500, 7500, 10000, 10000]));
+    assert_eq!(out["trail"][0]["bounds"], out["views"][0]["bounds"]);
+    assert_eq!(out["views"][3]["crop"], true);
+    assert_eq!(out["views"][3]["bounds"], json!([0, 0, 5000, 5000]));
     assert_eq!(out["reveal"], 0);
     assert_eq!(out["refs"][0]["at"], 8100);
     assert_eq!(out["refs"][0]["lane"], 0);

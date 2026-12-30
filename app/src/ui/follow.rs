@@ -149,6 +149,7 @@ pub(super) struct Navigation {
     pub replay: bool,
     preview: bool,
     pub current: Option<Step>,
+    pub(super) retryFrame: Option<(i32, i64)>,
     origin: Option<ReturnPoint>,
     queued: Option<Step>,
     pub merged: usize,
@@ -249,6 +250,9 @@ impl Navigation {
 }
 
 impl AskTurn {
+    pub(super) fn canFollow(&self, revision: i64) -> bool {
+        self.resumedViewRevision.unwrap_or(self.revision) == revision
+    }
     pub(super) fn readStages(&mut self, j: &Value) {
         if let Some(stages) = j["stages"].as_array() {
             if stages.len() == self.stages.len()
@@ -340,7 +344,16 @@ impl AskTurn {
         }
         self.trail.dedup();
     }
-    fn lastStep(&self) -> Option<Step> {
+    pub(super) fn visibleStep(&self) -> Option<Step> {
+        self.pendingView
+            .map(|focus| Step {
+                mid: self.mid,
+                i: self.trail.len(),
+                focus,
+            })
+            .or_else(|| self.lastStep())
+    }
+    pub(super) fn lastStep(&self) -> Option<Step> {
         Some(Step {
             mid: self.mid,
             i: self.trail.len().checked_sub(1)?,
@@ -354,25 +367,41 @@ impl Model {
     // numbers make repeated text deltas free of duplicate camera movements.
     pub(super) fn liveSteps(&mut self, turn: &mut AskTurn, j: &Value) {
         let seq = j["focusSeq"].as_u64().unwrap_or(0);
-        if seq != 0 && seq <= turn.focusSeq {
-            return;
-        }
-        let eligible = turn.revision == self.cfg.configRevision;
-        if seq != 0 {
-            let behind = seq.saturating_sub(turn.focusSeq + 1).min(3) as usize;
-            if let Some(lead) = j["focusLead"].as_array() {
-                for item in &lead[lead.len().saturating_sub(behind)..] {
-                    if let Some(step) = Focus::read(item).and_then(|f| turn.appendFocus(f)) {
-                        if eligible {
-                            self.offerFollow(step);
+        let eligible = turn.canFollow(self.cfg.configRevision);
+        if seq == 0 || seq > turn.focusSeq {
+            if seq != 0 {
+                turn.pendingView = None;
+                let behind = seq.saturating_sub(turn.focusSeq + 1).min(3) as usize;
+                if let Some(lead) = j["focusLead"].as_array() {
+                    for item in &lead[lead.len().saturating_sub(behind)..] {
+                        if let Some(step) = Focus::read(item).and_then(|f| turn.appendFocus(f)) {
+                            if eligible {
+                                self.offerFollow(step);
+                            }
                         }
                     }
                 }
+                turn.focusSeq = seq;
             }
-            turn.focusSeq = seq;
+            if let Some(step) = turn.readTrail(j).filter(|_| eligible) {
+                self.offerFollow(step);
+            }
         }
-        if let Some(step) = turn.readTrail(j).filter(|_| eligible) {
-            self.offerFollow(step);
+        // An approved selection can move the camera while the provider
+        // is answering. It is not a receipt and never enters the replay.
+        let preview = j["previewSeq"].as_u64().unwrap_or(0);
+        if preview > turn.previewSeq {
+            turn.previewSeq = preview;
+            turn.pendingView = j["focusPreview"]
+                .as_array()
+                .and_then(|items| items.iter().rev().find_map(Focus::read));
+            if eligible && turn.pendingView.is_some() {
+                if let Some(step) = turn.visibleStep() {
+                    // An approved picture is what the model is processing now.
+                    // Do not wait for an earlier search animation or cold frame.
+                    self.routeFollow(step, true);
+                }
+            }
         }
     }
     fn followVisible(&self) -> bool {
@@ -397,6 +426,9 @@ impl Model {
                 && self.player.pos == s.focus.at
                 && self.player.lane == s.focus.lane
         })
+    }
+    fn modelFrameFailed(&self, f: Focus) -> bool {
+        !self.player.frameError[f.lane as usize].is_empty() && self.frameAt(f.lane, f.at) == f.start
     }
     pub(super) fn followAnimating(&self) -> bool {
         let n = &self.ask.nav;
@@ -450,6 +482,7 @@ impl Model {
         n.displayed = None;
         n.wide = false;
         n.current = Some(step);
+        n.retryFrame = Some((f.lane, f.start));
         n.queued = None;
         n.deadline = n.replay.then_some(n.since + REPLAY_MS);
         self.player.lane = f.lane;
@@ -484,6 +517,9 @@ impl Model {
         }
     }
     pub(super) fn offerFollow(&mut self, step: Step) {
+        self.routeFollow(step, false);
+    }
+    fn routeFollow(&mut self, step: Step, preview: bool) {
         if !self.ask.nav.enabled
             || self.ask.nav.paused
             || self.ask.nav.replay
@@ -502,7 +538,14 @@ impl Model {
         }
         let visible = self.followVisible();
         let n = &mut self.ask.nav;
-        let next = if n.current.is_some() {
+        // A successful receipt replaces its pending preview in place.
+        if let Some(s) = n.queued.as_mut().or(n.current.as_mut()) {
+            if s.mid == step.mid && s.focus == step.focus {
+                s.i = step.i;
+                return;
+            }
+        }
+        let next = if !preview && n.current.is_some() {
             n.readyForNext()
         } else {
             n.now()
@@ -528,7 +571,7 @@ impl Model {
                 && !self.player.gliding
                 && self
                     .turn()
-                    .is_some_and(|t| t.mid == step.mid && t.revision == self.cfg.configRevision)
+                    .is_some_and(|t| t.mid == step.mid && t.canFollow(self.cfg.configRevision))
             {
                 self.displayStep(step);
             }
@@ -570,8 +613,8 @@ impl Model {
                     if self.ask.chatState == "working" {
                         if let Some(step) = self
                             .turn()
-                            .filter(|t| t.revision == self.cfg.configRevision)
-                            .and_then(AskTurn::lastStep)
+                            .filter(|t| t.canFollow(self.cfg.configRevision))
+                            .and_then(AskTurn::visibleStep)
                         {
                             self.displayStep(step);
                         }
@@ -579,6 +622,14 @@ impl Model {
                 }
             }
             "trackPause" => self.ask.nav.pause(),
+            "trackRetry" => {
+                if let Some(step) = self.followStep() {
+                    if self.modelFrameFailed(step.focus) {
+                        self.ask.nav.retryFrame = Some((step.focus.lane, step.focus.start));
+                        repaint();
+                    }
+                }
+            }
             "trackResume" => {
                 let n = &mut self.ask.nav;
                 n.paused = false;
@@ -589,8 +640,8 @@ impl Model {
                 } else if n.enabled && self.cfg.historyTools {
                     if let Some(step) = self
                         .turn()
-                        .filter(|t| t.revision == self.cfg.configRevision)
-                        .and_then(AskTurn::lastStep)
+                        .filter(|t| t.canFollow(self.cfg.configRevision))
+                        .and_then(AskTurn::visibleStep)
                     {
                         self.displayStep(step);
                     }
@@ -709,7 +760,7 @@ impl Ui {
         let n = &self.model.ask.nav;
         let Some(start) = n.displayed else { return };
         if n.replay
-            || !self.model.asking()
+            || n.preview
             || !self
                 .model
                 .followStep()
@@ -735,7 +786,11 @@ impl Ui {
     }
     pub(super) fn followPlayhead(&self, y: f32) {
         let n = &self.model.ask.nav;
-        if n.replay || self.model.followStep().is_none() || !self.model.asking() {
+        if n.replay
+            || n.preview
+            || self.model.followStep().is_none()
+            || (!self.model.asking() && n.now() - n.since >= 290.)
+        {
             return;
         }
         let x = W * 0.5;
@@ -811,35 +866,7 @@ impl Ui {
             n.current,
         );
         let active = n.active();
-        let mut left = x;
-        if self.model.cfg.historyTools {
-            let r = rect(left, y, 110., 32.);
-            if self.surface.hover == "ask/track" {
-                self.round(r, 9., 0xffffffad, 0.);
-            }
-            self.round(
-                rect(left + 5., y + 7., 32., 18.),
-                9.,
-                if on { INDIGO } else { 0xa0aec8ff },
-                0.,
-            );
-            self.round(
-                rect(left + if on { 21. } else { 7. }, y + 9., 14., 14.),
-                7.,
-                0xffffffff,
-                0.,
-            );
-            self.text(
-                rect(left + 46., y, 63., 32.),
-                "跟随 AI",
-                13.,
-                550,
-                if on { INDIGO } else { INK },
-                0,
-            );
-            self.hit(r, "ask/track", false);
-            left += 117.;
-        }
+        let left = x;
         let mut edge = right;
         let mut action = |ui: &mut Ui, id: &str, title: &str, active: bool| {
             edge -= 86.;
@@ -863,7 +890,13 @@ impl Ui {
         if origin {
             action(self, "trackReturn", "返回原处", false);
         }
-        if paused && (on || replay) {
+        let failed = self.model.followStep().is_some_and(|s| {
+            let d = &self.presenter.displays[s.focus.lane as usize];
+            d.target == s.focus.start && d.pending == 0 && !d.failure.is_empty()
+        });
+        if failed {
+            action(self, "trackRetry", "重新定位", true);
+        } else if paused && (on || replay) {
             action(
                 self,
                 "trackResume",
@@ -924,7 +957,9 @@ impl Ui {
             } else {
                 "副屏"
             };
-            let count = if replay {
+            let count = if failed {
+                "画面读取失败".to_owned()
+            } else if replay {
                 let count = self.model.chatTurn(s.mid).map_or(0, |t| t.trail.len());
                 if count == s.i + 1 {
                     format!("回放结束  ·  {count} 步")
@@ -934,7 +969,15 @@ impl Ui {
             } else if !self.followDisplayReady(s.focus) {
                 "正在定位".to_string()
             } else {
-                s.focus.label().to_owned()
+                if self
+                    .model
+                    .chatTurn(s.mid)
+                    .is_some_and(|t| t.pendingView == Some(s.focus))
+                {
+                    "准备看图".to_owned()
+                } else {
+                    s.focus.label().to_owned()
+                }
             };
             format!(
                 "{count}   ·   {screen}    {}  {}",
@@ -949,9 +992,8 @@ impl Ui {
             String::new()
         };
         if !status.is_empty() {
-            self.round(rect(left - 5., y + 9., 1., 14.), 0., 0x7186ac47, 0.);
             self.text(
-                rect(left + 10., y, edge - left - 15., 32.),
+                rect(left, y, edge - left - 5., 32.),
                 &status,
                 12.5,
                 450,
@@ -964,10 +1006,17 @@ impl Ui {
     pub(super) fn followReceipt(&mut self, t: &AskTurn, l: f32, a: f32, live: bool) {
         let n = &self.model.ask.nav;
         let showing = n.current.filter(|s| s.mid == t.mid && n.active());
-        let (i, f) = showing
-            .map(|s| (s.i, s.focus))
-            .unwrap_or_else(|| (t.trail.len() - 1, *t.trail.last().unwrap()));
-        let mut text = if !live && showing.is_none() {
+        let (i, f) = showing.map(|s| (s.i, s.focus)).unwrap_or_else(|| {
+            let s = t.visibleStep().unwrap();
+            (s.i, s.focus)
+        });
+        let mut text = if live && t.pendingView == Some(f) {
+            format!(
+                "准备看图   ·   {}   {}",
+                if f.lane == 0 { "主屏" } else { "副屏" },
+                clockLabel(f.at, true)
+            )
+        } else if !live && showing.is_none() {
             format!("查找过程   ·   {} 步", t.trail.len())
         } else {
             let prefix = if n.replay && showing.is_some() {
@@ -1004,21 +1053,7 @@ impl Ui {
             if showing.is_some() { INDIGO } else { MUTED },
             0,
         );
-        if live && self.model.cfg.historyTools && !n.replay {
-            let (action, label) = if !n.enabled {
-                ("track", "实时跟随")
-            } else if n.paused {
-                ("trackResume", "恢复跟随")
-            } else {
-                ("trackPause", "暂停跟随")
-            };
-            self.askTag(
-                rect(l + 330., a - 2., 86., 27.),
-                action,
-                label,
-                n.paused || !n.enabled,
-            );
-        } else if t.done && !self.model.asking() {
+        if t.done && !self.model.asking() {
             self.askTag(
                 rect(l + 330., a - 2., 86., 27.),
                 "replay",

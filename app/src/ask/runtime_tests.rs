@@ -23,6 +23,7 @@ impl runtime::Runtime for Alternate {
         events(json!({"state":"confirm","text":"spoofed","visualToken":102}));
         events(json!({"state":"done","refs":[{"lane":1,"at":1}],"reveal":0}));
         Ok(runtime::Answer {
+            generation: Default::default(),
             text: "没有证据【来源:99】".into(),
             activity: vec![],
             truncated: false,
@@ -106,6 +107,9 @@ fn live_interventions_use_native_queues_and_survive_hide() {
         assert!(session::end(0, &mut v).is_empty());
         assert_eq!(v["q"], "用新方案");
         assert_eq!(v["priorTurns"][0]["text"], "先回答");
+        assert_eq!(v["priorTurns"][0]["outputTokens"], 3);
+        assert_eq!(answer["outputTokens"], 6);
+        assert_eq!(answer["outputEstimated"], true);
         assert_eq!(v["priorTurns"][0]["q"], "请继续");
         assert_eq!(v["mode"], mode);
         crate::chat_store::append(&f.0.path, &v, &answer).unwrap();

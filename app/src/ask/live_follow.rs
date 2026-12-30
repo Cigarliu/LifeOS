@@ -40,6 +40,17 @@ pub(crate) fn exercise(center: i64, mut payload: Value, consume: impl FnOnce(Rec
 
     let (tx, rx) = channel();
     let pause = tx.clone();
+    // Use separate SSE writes so the counter measures real arrival intervals.
+    let (call_delta, stop) = call("article", "read_moment", json!({"at":center,"screen":1}));
+    let first = (
+        json!([
+            {"role":"assistant","content":"先核对"},
+            {"content":"主屏文章里的地名，"},
+            {"content":"再查副屏讨论。"},
+            call_delta
+        ]),
+        stop,
+    );
     let (ep, start) = provider_with_grants(
         move |index| {
             if index != 0 {
@@ -52,7 +63,7 @@ pub(crate) fn exercise(center: i64, mut payload: Value, consume: impl FnOnce(Rec
             true
         },
         vec![
-            call("article", "read_moment", json!({"at":center,"screen":1})),
+            first,
             call(
                 "title",
                 "inspect_region",

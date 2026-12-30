@@ -745,7 +745,18 @@ impl Model {
                 return;
             }
             "modelConfig" | "modelSaved" | "modelError" | "modelResult" => {
+                let first = !self.cfg.providerLoaded && j["type"] == "modelConfig";
                 self.providerMessage(j);
+                if first && self.cfg.historyTools && self.ask.chatState == "working" {
+                    // The live snapshot and initial model settings can arrive in either order.
+                    let revision = self.cfg.configRevision;
+                    if let Some(t) = self.turnMut().filter(|t| t.resumedViewRevision.is_some()) {
+                        t.resumedViewRevision = Some(revision);
+                        if let Some(step) = t.visibleStep() {
+                            self.offerFollow(step);
+                        }
+                    }
+                }
                 repaint();
                 return;
             }

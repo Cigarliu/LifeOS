@@ -483,6 +483,9 @@ impl Ui {
         }
         // Play completes the current pair. Scrubs supersede stale GOPs.
         let playing_pair = self.model.player.playing && !self.complete();
+        // A new navigation (including explicit retry) may retry one failed
+        // decode. Timer ticks and ordinary repaints must not retry it again.
+        let retry = self.model.ask.nav.retryFrame.take();
         for i in 0..2 {
             let lane = i as i32;
             let at = if self.selectedLane(lane) {
@@ -501,7 +504,8 @@ impl Ui {
                 self.model.player.frameError[i].clear();
                 continue;
             }
-            if playing_pair || d.target == at {
+            let retry_failed = retry == Some((lane, at)) && d.pending == 0 && !d.failure.is_empty();
+            if playing_pair || (d.target == at && !retry_failed) {
                 continue;
             }
             if d.pending != 0 {

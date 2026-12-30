@@ -154,6 +154,11 @@ impl runtime::Runtime for Rig {
                     MultiTurnStreamItem::ToolExecutionStarted { .. } => {
                         progress(serde_json::json!({"state":"working","text":"正在调用工具"}))
                     }
+                    MultiTurnStreamItem::ToolExecutionCommitted { .. } => {
+                        // Publish after the host has issued the scoped result.
+                        // The final tool may be followed directly by an answer.
+                        progress(serde_json::json!({"state":"working","text":"正在整理工具结果"}))
+                    }
                     MultiTurnStreamItem::FinalResponse(response) => break response,
                     _ => {}
                 }
@@ -177,6 +182,7 @@ impl runtime::Runtime for Rig {
             }
             let last = response.completion_calls.last();
             Ok(runtime::Answer {
+                generation: Default::default(),
                 text: response.output(),
                 activity: activity.lock().map_err(|_| "rig activity")?.clone(),
                 used: last.and_then(|c| c.usage.total_tokens).unwrap_or(0),

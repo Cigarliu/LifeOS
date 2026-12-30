@@ -77,6 +77,14 @@ jobs:
           python -X utf8 qa/validate-visual.py target/evidence
           if ($LASTEXITCODE) {exit 1}
       - uses: actions/upload-artifact@v4
+        with:
+          name: Ask-Live-Follow
+          path: |
+            app/target/evidence/live-follow.mp4
+            app/target/evidence/live-timing.json
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: Native-UI-evidence

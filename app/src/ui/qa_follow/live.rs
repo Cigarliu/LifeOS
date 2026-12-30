@@ -38,12 +38,16 @@ impl Ui {
                     if frame == to - 1 {
                         assert_eq!(
                             step.unwrap().focus,
-                            *ui.model.turn().unwrap().trail.last().unwrap()
+                            ui.model.turn().unwrap().visibleStep().unwrap().focus
                         );
                     }
                 }
                 journal.push(json!({
                     "frame":frame, "state":ui.model.ask.chatState, "waiting":blocked,
+                    "outputTokens":ui.model.turn().map(|t|t.outputTokens),
+                    "estimated":ui.model.turn().map(|t|t.outputEstimated),
+                    "tokensPerSecond":ui.model.turn().and_then(|t|t.tokensPerSecond),
+                    "pending":ui.model.turn().is_some_and(|t|t.pendingView.is_some()),
                     "at":ui.model.player.pos,"lane":ui.model.player.lane,
                     "enabled":nav.enabled, "paused":nav.paused,"replay":nav.replay,
                     "bounds":step.map(|s|s.focus.bounds),"rail":ui.model.followRail()
@@ -68,13 +72,9 @@ impl Ui {
                 // Network and framework events can arrive in either order.
                 // A missed intermediate event must fail, not be filled by done.
                 while release.is_none()
-                    || !self
-                        .model
-                        .turn()
-                        .unwrap()
-                        .trail
-                        .last()
-                        .is_some_and(|f| (f.lane, f.at, f.cropped()) == (lane, at, zoom))
+                    || !self.model.turn().unwrap().visibleStep().is_some_and(|s| {
+                        (s.focus.lane, s.focus.at, s.focus.cropped()) == (lane, at, zoom)
+                    })
                 {
                     match next() {
                         Event::ProviderWaiting(index, ack) => {
@@ -87,6 +87,20 @@ impl Ui {
                             self.model.update(&out);
                         }
                     }
+                }
+                let turn = self.model.turn().unwrap();
+                assert!(turn.outputTokens > 0 && turn.outputEstimated);
+                assert!(turn
+                    .tokensPerSecond
+                    .is_some_and(|n| n.is_finite() && n > 0.));
+                if stage == 2 {
+                    let t = self.model.turn().unwrap();
+                    assert!(t.pendingView.is_some_and(|f| f.cropped()));
+                    assert_eq!(
+                        t.trail.len(),
+                        1,
+                        "an in-flight picture is not yet a receipt"
+                    );
                 }
                 film(self, from, from + 12, stage);
                 release.unwrap().send(()).unwrap();

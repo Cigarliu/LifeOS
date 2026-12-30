@@ -86,6 +86,99 @@ pub(super) fn is_answer(reason: &StopReason, content: &[Content]) -> bool {
             .any(|c| matches!(c, Content::ToolCall { .. }))
 }
 
+// These counters are independent of context size and prompt compaction.
+// Only the open step is provisional. A retry drops that step; a new user
+// question gets a fresh meter. No generated content is retained here.
+#[derive(Clone, Copy, Default)]
+pub(super) struct GenerationMeter {
+    tokens: u64,
+    estimated: bool,
+    timed_tokens: u64,
+    elapsed: Duration,
+    active: GenerationStep,
+}
+#[derive(Clone, Copy, Default)]
+struct GenerationStep {
+    quarters: u64,
+    first: Option<Instant>,
+    last: Option<Instant>,
+    notified: Option<Instant>,
+}
+impl GenerationMeter {
+    // Roughly four ASCII characters or one CJK character per token. Round
+    // once per step, so the estimate does not depend on SSE chunk boundaries.
+    fn quarters(text: &str) -> u64 {
+        text.chars().map(|c| if c.is_ascii() { 1 } else { 4 }).sum()
+    }
+    pub fn delta(&mut self, text: &str, now: Instant) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let step = &mut self.active;
+        step.quarters = step.quarters.saturating_add(Self::quarters(text));
+        step.first.get_or_insert(now);
+        step.last = Some(now);
+        // Reasoning and tool arguments don't otherwise repaint the view.
+        let due = step
+            .notified
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(200));
+        if due {
+            step.notified = Some(now);
+        }
+        due
+    }
+    pub fn discard(&mut self) {
+        self.active = GenerationStep::default();
+    }
+    pub fn complete(&mut self, output: u64, content: &[Content]) {
+        if output == 0 {
+            // The SDK streams arguments but only exposes the function name
+            // in the final message. Some transports can also omit deltas.
+            let no_deltas = self.active.quarters == 0;
+            for part in content {
+                let text = match part {
+                    Content::ToolCall { name, .. } => name,
+                    Content::Text { text } if no_deltas => text,
+                    Content::Thinking { thinking, .. } if no_deltas => thinking,
+                    _ => continue,
+                };
+                self.active.quarters = self.active.quarters.saturating_add(Self::quarters(text));
+            }
+        }
+        self.finish_step(output);
+    }
+    fn finish_step(&mut self, output: u64) {
+        let step = std::mem::take(&mut self.active);
+        // usage.output already includes reasoning under either convention.
+        let n = if output > 0 {
+            output
+        } else {
+            step.quarters.div_ceil(4)
+        };
+        self.tokens = self.tokens.saturating_add(n);
+        self.estimated |= output == 0 && n > 0;
+        if let (Some(first), Some(last)) = (step.first, step.last) {
+            // Never time the prompt, retrieval, approvals or the usage tail.
+            // A short, buffered response gives no meaningful speed sample.
+            let elapsed = last.saturating_duration_since(first);
+            if elapsed >= Duration::from_millis(200) {
+                self.timed_tokens = self.timed_tokens.saturating_add(n);
+                self.elapsed = self.elapsed.saturating_add(elapsed);
+            }
+        }
+    }
+    pub fn snapshot(&self) -> runtime::Generation {
+        let mut total = *self;
+        total.finish_step(0);
+        runtime::Generation {
+            tokens: total.tokens,
+            estimated: total.estimated,
+            per_second: (!total.elapsed.is_zero())
+                .then(|| total.timed_tokens as f64 / total.elapsed.as_secs_f64()),
+        }
+    }
+}
+
 // Count the prior answers actually left in the request after framework
 // compaction. Tool iterations and compacted summaries are not user turns.
 // Only retain a timestamp and local comparison hash for omitted replies.

@@ -9,6 +9,8 @@ pub(super) struct Trace {
     stages: Vec<String>,
     serial: u64,
     observations: u64,
+    preview: Vec<Value>,
+    preview_seq: u64,
 }
 impl Trace {
     pub(super) fn note(&mut self, row: Value) {
@@ -19,10 +21,48 @@ impl Trace {
             self.notes.push(row);
         }
     }
-    pub(super) fn observe(&mut self, r: &Value) {
-        if !matches!(r["lane"].as_i64(), Some(0 | 1)) || !r["start"].is_i64() || !r["at"].is_i64() {
-            return;
+    fn position(r: &Value, kind: &str) -> Option<Value> {
+        if !matches!(r["lane"].as_i64(), Some(0 | 1))
+            || !(1..=r["at"].as_i64()?).contains(&r["start"].as_i64()?)
+        {
+            return None;
         }
+        let mut step = json!({"kind":kind, "lane":r["lane"], "at":r["at"],"start":r["start"],"crop":r["crop"]==true,"bounds":[0,0,10000,10000]});
+        if r["crop"] == true {
+            region(r).ok()?;
+            step["bounds"] = r["bounds"].clone();
+        }
+        Some(step)
+    }
+    // This transient local projection never enters steps, observations,
+    // receipts or the completed answer. Keep the ends of large comparisons.
+    pub(super) fn begin_preview(&mut self, images: &[Value]) -> Option<u64> {
+        let kind = if images.len() > 1 {
+            "compare"
+        } else {
+            "inspect"
+        };
+        let mut positions = Vec::new();
+        for (i, row) in images.iter().enumerate() {
+            if i < 3 || i + 1 == images.len() {
+                positions.push(Self::position(row, kind)?);
+            }
+        }
+        if positions.is_empty() {
+            return None;
+        }
+        self.preview = positions;
+        self.preview_seq += 1;
+        self.serial = self.serial.wrapping_add(1);
+        Some(self.preview_seq)
+    }
+    pub(super) fn end_preview(&mut self, seq: u64) {
+        if seq == self.preview_seq {
+            self.preview.clear();
+            self.serial = self.serial.wrapping_add(1);
+        }
+    }
+    pub(super) fn observe(&mut self, r: &Value) {
         let kind = match r["kind"].as_str() {
             Some("match") => "match",
             Some("sample") => "sample",
@@ -30,13 +70,9 @@ impl Trace {
             Some("compare") => "compare",
             _ => "inspect",
         };
-        let mut step = json!({"kind":kind, "lane":r["lane"], "at":r["at"],"start":r["start"],"crop":r["crop"]==true,"bounds":[0,0,10000,10000]});
-        if r["crop"] == true {
-            if region(r).is_err() {
-                return;
-            }
-            step["bounds"] = r["bounds"].clone();
-        }
+        let Some(step) = Self::position(r, kind) else {
+            return;
+        };
         if self.steps.last() == Some(&step) {
             return;
         }
@@ -50,6 +86,10 @@ impl Trace {
     pub(super) fn render(&self, out: &mut Value, done: bool) {
         if !self.stages.is_empty() {
             out["stages"] = json!(self.stages);
+        }
+        if !done && !self.preview.is_empty() {
+            out["focusPreview"] = json!(self.preview);
+            out["previewSeq"] = json!(self.preview_seq);
         }
         if done {
             if !self.steps.is_empty() {

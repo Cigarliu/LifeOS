@@ -1190,6 +1190,13 @@ impl Ui {
                 dc.PushLayer(&props, None);
                 ManuallyDrop::drop(&mut props.geometricMask);
             }
+            // Keep OCR highlights, bitmap and outline in the same camera
+            // transform. The rounded layer clips them to the viewport.
+            let r = if radius > 0. && !thumb && item.is_none() {
+                self.followImage(r, lane, at)
+            } else {
+                r
+            };
             dc.DrawBitmap(
                 pic,
                 Some(&r),
@@ -2971,6 +2978,7 @@ impl Ui {
             "about/badge" => "关于 LifeOS 与版本更新",
             "ask/toggle" => "Ask LifeOS · Ctrl + J",
             "ask/track" => "查找时自动定位时间与屏幕，拖动时间轴可接管",
+            "ask/trackResume" => "继续跟随当前查找或回放",
             "ask/replay" => "在本机按查找顺序回看，不请求模型",
             "ask/trackReturn" => "返回跟随前的屏幕与时刻",
             "ask/region" => "拖动框选画面中的一处细节",
@@ -2984,7 +2992,7 @@ impl Ui {
             "ask/copy" => "复制回答与时间",
             "ask/retry" => "从这里重新提问，保留原对话",
             "ask/edit" => "编辑问题并创建分支",
-            "ask/context" => "查看前文与上下文用量",
+            "ask/context" => "查看接收速度、输出量和上下文用量",
             "ask/latest" => "返回最新消息",
             "ask/steer" => "补充当前问题 · Enter",
             "ask/queue" => "回答完成后继续 · Ctrl + Enter",
