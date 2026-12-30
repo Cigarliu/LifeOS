@@ -18,9 +18,32 @@ use windows::{
     },
 };
 
-// Portable installs own this one value. Windows' StartupApproved policy
-// remains untouched. State 4 indicates an earlier location of the program.
-unsafe fn login_entry(root: HKEY, key: PCWSTR, file: &[u16], op: i32) -> i32 {
+// Both unpackaged editions register one per-user Run value. Explorer owns
+// StartupApproved. Its binary format is not a contract: only recognize known
+// layouts, never write it, and send unknown states to Windows for inspection.
+unsafe fn approval(root: HKEY, key: PCWSTR) -> i32 {
+    let mut data = [0u32; 3];
+    let mut bytes = std::mem::size_of_val(&data) as u32;
+    match RegGetValueW(
+        root,
+        key,
+        w!("LifeOS.Rewind"),
+        RRF_RT_REG_BINARY,
+        None,
+        Some(data.as_mut_ptr().cast()),
+        Some(&mut bytes),
+    ) {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => 1,
+        ERROR_SUCCESS if bytes == 12 => match data[0] {
+            2 | 6 => 1,
+            3 | 7 => 2,
+            _ => 5,
+        },
+        _ => 5,
+    }
+}
+
+unsafe fn login_entry(root: HKEY, key: PCWSTR, policy: PCWSTR, file: &[u16], op: i32) -> i32 {
     let name = w!("LifeOS.Rewind");
     let mut command = Vec::with_capacity(file.len() + 3);
     command.push(b'"' as u16);
@@ -43,6 +66,12 @@ unsafe fn login_entry(root: HKEY, key: PCWSTR, file: &[u16], op: i32) -> i32 {
             return -1;
         }
     } else if op == 0 {
+        // A portable copy at a different location may have taken ownership
+        // since Settings opened. Never remove its registration on a stale click.
+        let current = login_entry(root, key, policy, file, -1);
+        if current != 1 {
+            return current;
+        }
         match RegDeleteKeyValueW(root, key, name) {
             ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => (),
             _ => return -1,
@@ -65,7 +94,7 @@ unsafe fn login_entry(root: HKEY, key: PCWSTR, file: &[u16], op: i32) -> i32 {
             if CompareStringOrdinal(&saved[..end], &command[..command.len() - 1], true)
                 == CSTR_EQUAL
             {
-                1
+                approval(root, policy)
             } else {
                 4
             }
@@ -118,6 +147,7 @@ pub unsafe fn startup_setting(op: i32) -> i32 {
     login_entry(
         HKEY_CURRENT_USER,
         w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"),
         &file[..n],
         op,
     )
@@ -233,15 +263,69 @@ pub unsafe fn test_startup_entry() -> i32 {
     }
     let exe: Vec<u16> = r"C:\test dir\应用\LifeOS.exe".encode_utf16().collect();
     let other: Vec<u16> = r"D:\LifeOS.exe".encode_utf16().collect();
-    let entry = |op, file: &[u16]| login_entry(HKEY_CURRENT_USER, key, file, op);
+    // The tests use a second *volatile* sibling for the shell-owned flag.
+    // Never set a value under a real StartupApproved or Run subkey.
+    let flags: Vec<u16> = format!("Software\\LifeOS-Approval-QA-{}\0", GetCurrentProcessId())
+        .encode_utf16()
+        .collect();
+    let policy = PCWSTR(flags.as_ptr());
+    if RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        policy,
+        None,
+        None,
+        REG_OPTION_VOLATILE,
+        KEY_ALL_ACCESS,
+        None,
+        &mut handle,
+        Some(&mut disposition),
+    )
+    .is_err()
+    {
+        let _ = RegDeleteKeyW(HKEY_CURRENT_USER, key);
+        return 4;
+    }
+    let _ = RegCloseKey(handle);
+    if disposition != REG_CREATED_NEW_KEY {
+        let _ = RegDeleteKeyW(HKEY_CURRENT_USER, key);
+        return 5;
+    }
+    let simulate = |status: u32| {
+        let data = [status, 0, 0];
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            policy,
+            w!("LifeOS.Rewind"),
+            REG_BINARY.0,
+            Some(data.as_ptr().cast()),
+            12,
+        )
+        .is_ok()
+    };
+    let entry = |op, file: &[u16]| login_entry(HKEY_CURRENT_USER, key, policy, file, op);
     let ok = entry(-1, &exe) == 0
         && entry(1, &exe) == 1
         && entry(-1, &exe) == 1
         && entry(-1, &other) == 4
+        && entry(0, &other) == 4
+        && entry(-1, &exe) == 1
+        && simulate(3)
+        && entry(-1, &exe) == 2
+        && entry(1, &other) == 2
+        && entry(-1, &other) == 2
+        && simulate(7)
+        && entry(-1, &other) == 2
+        && simulate(42)
+        && entry(-1, &other) == 5
+        && simulate(6)
+        && entry(-1, &other) == 1
+        && simulate(2)
+        && entry(1, &exe) == 1
         && entry(1, &[b'x' as u16; 300]) == -2
         && entry(0, &exe) == 0
         && entry(-1, &exe) == 0;
     let _ = RegDeleteKeyW(HKEY_CURRENT_USER, key);
+    let _ = RegDeleteKeyW(HKEY_CURRENT_USER, policy);
     if ok {
         0
     } else {

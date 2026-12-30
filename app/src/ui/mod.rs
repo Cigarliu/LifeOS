@@ -266,6 +266,7 @@ struct Ui {
     suspended: bool,
     disconnected: bool,
     icon: NOTIFYICONDATAW,
+    trayRegistration: shell::TrayRegistration,
     windowIcons: icon::WindowIcons,
     testDir: String,
     receive: Option<Callback>,

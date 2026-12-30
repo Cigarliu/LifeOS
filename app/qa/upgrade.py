@@ -1,4 +1,4 @@
-"""Real Windows 0.9.1 / 0.9.2 / 0.9.7 -> 0.9.9 upgrade gate, only on a clean hosted runner.
+"""Real Windows 0.9.1 / 0.9.2 / 0.9.7 / 0.9.8 -> 0.9.9 upgrade gate on a clean hosted runner.
 
 Run from app/ after installer/verify.ps1. Download the two x64 artifacts of
 one pinned run to target/previous/{installer,portable} and check out
@@ -52,6 +52,9 @@ PREVIOUS = {
 }
 VERSION = "0.9.9"
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\LifeOS.Rewind_is1"
+RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
+APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+RUN_NAME = "LifeOS.Rewind"
 SILENT = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
 
 
@@ -87,7 +90,15 @@ def build_driver(source, temp, previous, public_key):
         f.write(b"\n" + (APP / "qa/upgrade.rs").read_bytes())
     version = previous["version"]
     protocol = APP / ("qa/upgrade-091.rs" if version == "0.9.1" else "qa/upgrade-092.rs")
-    shutil.copyfile(protocol, temp / "app/src/updater/upgrade-protocol.rs")
+    target = temp / "app/src/updater/upgrade-protocol.rs"
+    shutil.copyfile(protocol, target)
+    tests_to_check = ["seed", "transfer", "reopen"]
+    if version == "0.9.8":
+        # Use the pinned release's real settings implementation from the
+        # installed path, in the same test build that exercises its updater.
+        with target.open("ab") as f:
+            f.write(b"\n" + (APP / "qa/upgrade-login.rs").read_bytes())
+        tests_to_check.append("login")
     data = subprocess.check_output(
         ["cargo", "test", "--locked", "--bin", "lifeos", "--no-run",
          "--message-format=json-render-diagnostics"],
@@ -97,7 +108,7 @@ def build_driver(source, temp, previous, public_key):
             if msg.get("executable") and msg["target"]["name"] == "lifeos"
             and msg["profile"]["test"])
     tests = subprocess.check_output([exe, "--ignored", "--list"], cwd=temp, text=True)
-    for name in ("seed", "transfer", "reopen"):
+    for name in tests_to_check:
         expected = f"updater::host::upgrade::{name}: test"
         require(tests.splitlines().count(expected) == 1, f"Missing test: {name}")
     return exe
@@ -257,6 +268,90 @@ def registration():
         return None
 
 
+def login_value(path=RUN):
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            return winreg.QueryValueEx(key, RUN_NAME)
+    except FileNotFoundError:
+        return None
+
+
+def check_login(exe, stage):
+    import winreg
+
+    value = login_value()
+    require(value is not None, f"{stage}: LifeOS login entry missing")
+    command, kind = value
+    require(kind == winreg.REG_SZ and command.casefold() == f'"{exe}"'.casefold(),
+            f"{stage}: expected only the quoted path to this LifeOS build")
+    return command
+
+
+@contextlib.contextmanager
+def clean_login(exe):
+    import winreg
+
+    require(sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+            "Login tests require a disposable hosted Windows runner")
+    require(login_value() is None and login_value(APPROVED) is None,
+            "Refusing to replace any pre-existing login entry or Windows approval")
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN):
+            existed = True
+    except FileNotFoundError:
+        existed = False
+    try:
+        yield
+    finally:
+        # Never write StartupApproved. Clean up only this test's own Run
+        # value, including after a failed assertion or interrupted upgrade.
+        if login_value() is not None:
+            check_login(exe, "Cleanup")
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, RUN_NAME)
+        if not existed:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN) as key:
+                    empty = winreg.QueryInfoKey(key)[:2] == (0, 0)
+                if empty:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, RUN)
+            except FileNotFoundError:
+                pass
+        require(login_value() is None, "Test login entry left behind")
+
+
+def seed_login(exe, work, env, version):
+    import winreg
+
+    require(login_value() is None, "Legacy install enabled startup without opt-in")
+    if version == "0.9.8":
+        driver(exe, "login", work, env)
+        source = "pinned 0.9.8 startup_setting"
+    else:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, f'"{exe}"')
+        source = "legacy quoted REG_SZ fixture"
+    check_login(exe, "Before upgrade")
+    return source
+
+
+def replay_login(exe, root, expected, work, env):
+    command = check_login(exe, "After upgrade")
+    require(digest(exe) == expected, "Refusing to launch unverified login target")
+    require(not (root / "history.db-wal").exists(), "Previous resident still owns the database")
+    cwd = work / "unrelated working directory"
+    cwd.mkdir()
+    # On Windows str (not a sequence) is passed unchanged to CreateProcessW.
+    # Replay this exact command without invoking a shell, logging off or rebooting.
+    launched = subprocess.Popen(command, cwd=cwd, env=env)
+    pid = observe(exe, root, expected, launched)
+    check_login(exe, "After login command")
+    return pid
+
+
 def inno_processes(parent, image):
     # The original loader waits for its extracted Inno Setup child. Query
     # only that ancestry. Never select an installer by a global window title.
@@ -377,7 +472,7 @@ def run_wizard(loader, wizard):
     return steps
 
 
-def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, previous, manifest, prior=None):
+def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, previous, manifest, cleanup, prior=None):
     version = previous["version"]
     old_hash = previous["Portable"]
     manual = kind == "Setup" and version == "0.9.1"
@@ -403,6 +498,7 @@ def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, previous, 
     original = snapshot(root)
     folder = local / "Programs/LifeOS" if setup else work / "portable"
     exe = folder / "LifeOS.exe"
+    cleanup.enter_context(clean_login(exe))
     if setup:
         require(not folder.exists() and registration() is None, "Existing installation")
         subprocess.run([old_setup, *SILENT, "/SP-"], timeout=90, check=True)
@@ -421,6 +517,7 @@ def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, previous, 
         # The original app cannot discover an unpublished target. Exercise
         # Install::launch from its exact path in the pinned source test host.
         shutil.copyfile(harness, exe)
+    source = seed_login(exe, work, env, version)
     expected = hashes["Setup" if setup else "Portable"]
     with local_release(assets, manifest) as port:
         parent = driver(harness if manual else exe, "transfer", work, dict(
@@ -448,13 +545,19 @@ def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, previous, 
     # No manual fallback launch. Only [Run] or Install::launch can pass this step.
     after = observe(exe, root, hashes["Portable"])
     require(snapshot(root) == original, "Upgrade changed the synthetic records")
+    login_pid = replay_login(exe, root, hashes["Portable"], work, env)
+    require(snapshot(root) == original, "Login changed paused history or preferences")
     if setup:
         subprocess.run([folder / "unins000.exe", *SILENT], timeout=90, check=True)
         wait_for(lambda: not folder.exists() and registration() is None, "Uninstall incomplete")
+        require(login_value() is None, "Uninstall left its own login command behind")
         require(snapshot(root) == original, "Uninstall removed history")
     driver(harness, "reopen", work, env)
     return {
         "legacy_pid": before, "restarted_pid": after, "automatic_restart": True,
+        "login": {"source": source, "quoted_run_entry_retained": True,
+                  "verified_resident_pid": login_pid, "unrelated_working_directory": True,
+                  "uninstall_removed_own_entry": True if setup else None, "real_reboot": False},
         "transport": ("loopback mirror, pinned Ed25519, invalid signature and bad SHA-256 rejected, cache reopened"
                       if manifest else "loopback release metadata and payloads, bad SHA-256 rejected"),
         "installation": {
@@ -498,8 +601,9 @@ def main():
         harness = build_driver(args.source.resolve(), temp, previous, public)
         for kind in kinds:
             prior = report.get("Setup", {}).get("retained")
-            report[kind] = exercise(kind, harness, temp, old_setup, old_exe, assets, hashes,
-                                    previous, manifest, prior)
+            with contextlib.ExitStack() as cleanup:
+                report[kind] = exercise(kind, harness, temp, old_setup, old_exe, assets, hashes,
+                                        previous, manifest, cleanup, prior)
             print(f"{kind} passed", report[kind], flush=True)
     (TARGET / "upgrade.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
 

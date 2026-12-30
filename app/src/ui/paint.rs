@@ -1946,10 +1946,12 @@ impl Ui {
             "expanded"
         };
         self.widget(name);
+        let mut login_row = None;
         let (mut y, mut header) = (345., 176.22);
         for h in &self.surface.hits {
             if matches!(h.id.as_str(), "login" | "indexing") {
                 let v = if h.id == "login" {
+                    login_row = Some(h.r);
                     self.model.prefs.login
                 } else {
                     self.model.prefs.ocr
@@ -1974,6 +1976,36 @@ impl Ui {
             }
             if h.id == "esc" {
                 header = h.r.top;
+            }
+        }
+        if let Some(r) = login_row {
+            let (status, action) = match self.model.prefs.startup {
+                2 => ("Windows 已禁用", "系统设置  ›"),
+                3 => ("系统策略已启用", ""),
+                4 => ("指向其他位置", "改用当前程序"),
+                5 => ("需核对系统状态", "系统设置  ›"),
+                -2 => ("程序路径过长", "重新检查"),
+                -1 => ("读取失败", "重新检查"),
+                _ => ("", ""),
+            };
+            if !status.is_empty() {
+                let end = r.left - if action.is_empty() { 18. } else { 133. };
+                self.text(
+                    rect(end - 115., r.top, 115., 24.),
+                    status,
+                    12.,
+                    450,
+                    0x566882ff,
+                    2,
+                );
+                if !action.is_empty() {
+                    self.button(
+                        rect(r.left - 118., r.top - 3., 102., 30.),
+                        "loginAction",
+                        action,
+                        false,
+                    );
+                }
             }
         }
         // The retention warning shifts the footer down by half its height.

@@ -185,6 +185,86 @@ pub(crate) unsafe fn measurement_guard() -> i32 {
 fn ticks() -> u64 {
     unsafe { GetTickCount64() }
 }
+
+// Explorer can start later than Run entries. Borrow the existing message
+// pump's wait deadline, with no permanent polling or extra Windows timer.
+#[derive(Default)]
+pub(super) struct TrayRegistration {
+    present: bool,
+    attempt: u8,
+    retryAt: u64,
+}
+impl TrayRegistration {
+    fn publish(
+        &mut self,
+        now: impl FnOnce() -> u64,
+        mut notify: impl FnMut(NOTIFY_ICON_MESSAGE) -> bool,
+    ) {
+        // A missed TaskbarCreated can leave the entry absent. Conversely, a
+        // timed-out ADD might already have created this exact (HWND, uID).
+        let verbs = if self.present {
+            [NIM_MODIFY, NIM_ADD]
+        } else {
+            [NIM_ADD, NIM_MODIFY]
+        };
+        self.present = verbs.into_iter().any(&mut notify);
+        self.retryAt = 0;
+        if self.present {
+            self.attempt = 0;
+        } else if let Some(delay) =
+            [1000, 2000, 4000, 8000, 15000, 30000].get(self.attempt as usize)
+        {
+            self.retryAt = now().saturating_add(*delay);
+            self.attempt += 1;
+        }
+    }
+}
+
+#[test]
+fn late_explorer_recovers_without_background_polling() {
+    let mut entry = TrayRegistration::default();
+    let mut calls = Vec::new();
+    entry.publish(
+        || 100,
+        |verb| {
+            calls.push(verb);
+            false
+        },
+    );
+    assert_eq!(calls, [NIM_ADD, NIM_MODIFY]);
+    assert_eq!(entry.retryAt, 1100);
+    entry.publish(
+        || 1100,
+        |verb| {
+            assert_eq!(verb, NIM_ADD);
+            true
+        },
+    );
+    assert!(entry.present && entry.retryAt == 0 && entry.attempt == 0);
+    calls.clear();
+    entry.publish(
+        || 1200,
+        |verb| {
+            calls.push(verb);
+            verb == NIM_ADD
+        },
+    );
+    assert_eq!(calls, [NIM_MODIFY, NIM_ADD]);
+    assert!(entry.present && entry.retryAt == 0);
+}
+
+#[test]
+fn missing_explorer_exhausts_retries_and_can_later_recover() {
+    let mut entry = TrayRegistration::default();
+    for deadline in [1000, 3000, 7000, 15000, 30000, 60000, 0] {
+        let now = entry.retryAt;
+        entry.publish(|| now, |_| false);
+        assert_eq!(entry.retryAt, deadline);
+    }
+    entry.publish(|| 90000, |verb| verb == NIM_MODIFY);
+    assert!(entry.present && entry.attempt == 0 && entry.retryAt == 0);
+}
+
 fn label<const N: usize>(dst: &mut [u16; N], s: &str) {
     dst.fill(0);
     for (d, c) in dst.iter_mut().take(N - 1).zip(s.encode_utf16()) {
@@ -220,7 +300,12 @@ impl Ui {
         }
     }
     fn tray(&mut self, add: bool, balloon: Option<&str>) {
-        if !self.testDir.is_empty() {
+        if cfg!(test) || !self.testDir.is_empty() || self.host.is_invalid() {
+            return;
+        }
+        if add {
+            self.trayRegistration = TrayRegistration::default();
+        } else if self.trayRegistration.retryAt != 0 && self.trayRegistration.retryAt > ticks() {
             return;
         }
         let tip = if self.lab != 0 {
@@ -270,7 +355,9 @@ impl Ui {
                 label(&mut i.szInfo, b);
                 i.dwInfoFlags = NIIF_INFO;
             }
-            let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, i);
+            self.trayRegistration.publish(ticks, |verb| {
+                !i.hIcon.is_invalid() && Shell_NotifyIconW(verb, i).as_bool()
+            });
         }
     }
     fn startSession(&mut self) {
@@ -388,6 +475,26 @@ impl Ui {
         match cmd {
             "close" => self.post(CLOSEPAGE, 0),
             "quit" => unsafe { PostQuitMessage(0) },
+            "openStartupSettings" => {
+                if self.testDir.is_empty() && self.entered && self.model.sheet == "settings" {
+                    let ok = unsafe {
+                        ShellExecuteW(
+                            None,
+                            w!("open"),
+                            w!("ms-settings:startupapps"),
+                            None,
+                            None,
+                            SW_SHOWNORMAL,
+                        )
+                        .0 as isize
+                            > 32
+                    };
+                    if !ok {
+                        self.model
+                            .tell("请在 Windows 设置 → 应用 → 启动中检查 LifeOS");
+                    }
+                }
+            }
             "chooseFolder" => {
                 if self.selected.is_some() && self.testDir.is_empty() && self.entered {
                     self.post(PICK, (self.model.sheet == "privacy") as isize)
@@ -937,6 +1044,15 @@ impl Ui {
         self.tray(false, None);
     }
     pub unsafe fn handle(&mut self, w: HWND, msg: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+        if msg == WM_SETFOCUS
+            && self.open
+            && self.entered
+            && !self.locked
+            && self.model.sheet == "settings"
+            && self.testDir.is_empty()
+        {
+            self.command(r#"{"cmd":"startup"}"#);
+        }
         if matches!(
             msg,
             WM_SIZE | WM_DPICHANGED | WM_CANCELMODE | WM_KILLFOCUS | WM_CAPTURECHANGED
@@ -1245,6 +1361,9 @@ impl Ui {
         }
     }
     unsafe fn step(&mut self) {
+        if self.trayRegistration.retryAt != 0 && ticks() >= self.trayRegistration.retryAt {
+            self.tray(false, None);
+        }
         if self.animate() && self.waitForPlay() {
             return;
         }
@@ -1321,6 +1440,9 @@ impl Ui {
         if self.graphics.standby.expiry != 0 {
             delay = delay.min(self.graphics.standby.expiry.saturating_sub(ticks()) as u32)
         }
+        if self.trayRegistration.retryAt != 0 {
+            delay = delay.min(self.trayRegistration.retryAt.saturating_sub(ticks()) as u32);
+        }
         if !self.testDir.is_empty() {
             delay = delay.min(12)
         }
@@ -1342,7 +1464,7 @@ impl Ui {
     unsafe fn stop(&mut self) {
         self.dismiss(0, false);
         self.finishDevice(true);
-        if self.testDir.is_empty() {
+        if self.testDir.is_empty() && !self.icon.hWnd.is_invalid() {
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.icon);
             if !self.icon.hIcon.is_invalid() {
                 let _ = DestroyIcon(self.icon.hIcon);

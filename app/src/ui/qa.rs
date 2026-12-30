@@ -1159,6 +1159,13 @@ impl Ui {
                 let folder =
                     std::mem::replace(&mut self.model.prefs.folder, r"D:\LifeOS\History".into());
                 self.snap("settings", false);
+                let saved = (self.model.prefs.startup, self.model.prefs.login);
+                for (code, scene) in [(4, "startup-moved"), (2, "startup-blocked")] {
+                    self.model.update(&json!({"type":"startup","code":code}));
+                    self.snap(scene, false);
+                    assert!(!self.model.prefs.login && self.hasHit("loginAction"));
+                }
+                (self.model.prefs.startup, self.model.prefs.login) = saved;
                 self.model.prefs.folder = folder;
                 self.fixtureAct("backend", 0);
                 self.snap("picker", false);

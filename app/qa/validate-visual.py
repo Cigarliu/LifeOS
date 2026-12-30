@@ -10,7 +10,7 @@ import sys
 from PIL import Image, ImageChops
 
 SCENES = """single secondary dual star zoom drag enlarged calendar menu keys
-settings picker hotkey days warning search filter result text screens jump code gib
+settings startup-moved startup-blocked picker hotkey days warning search filter result text screens jump code gib
 about about-update about-download about-ready about-error
 update-routes update-custom update-checking update-progress-768 update-badge update-badge-ready
 update-retry update-confirm-portable update-confirm update-later update-ready-narrow
@@ -374,6 +374,9 @@ def main(root):
     except (OSError, KeyError, IndexError, ValueError, SyntaxError) as exc:
         problems.append(f"follow: {exc}")
     for a, b, rect, minimum in (
+        ("settings","startup-moved",(650,238,904,287),520),
+        ("settings","startup-blocked",(650,238,904,287),520),
+        ("startup-moved","startup-blocked",(650,238,904,287),210),
         ("about", "about-error", (449, 305, 991, 370), 440),
         ("about-error", "about", (965, 494, 1010, 566), 200),
         ("about-update", "about-download", (449, 221, 991, 300), 2400),

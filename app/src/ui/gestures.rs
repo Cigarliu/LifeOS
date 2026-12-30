@@ -333,6 +333,22 @@ impl Ui {
         test!(x.prefs.login, "startup enabled");
         receiveTest!("{\"type\":\"startup\",\"code\":0}");
         test!(!x.prefs.login, "startup disabled");
+        x.update(&json!({"type":"startup","code":4}));
+        test!(!x.prefs.login, "wrong path must not look enabled");
+        x.act("loginAction", 0);
+        test!(COMMANDS.with_borrow(|q| matches!(q.back(),Some(Effect::Send(v)) if parse(v)==json!({"cmd":"startup","enable":true}))),"repair targets this executable, not delete");
+        for code in [2, 5] {
+            x.update(&json!({"type":"startup","code":code}));
+            test!(!x.prefs.login, "shell disabled or unknown");
+            x.act("login", 0);
+            test!(
+                COMMANDS.with_borrow(
+                    |q| matches!(q.back(),Some(Effect::Send(v)) if v=="openStartupSettings")
+                ),
+                "open Windows settings instead of bypassing approval"
+            );
+        }
+        x.update(&json!({"type":"startup","code":0}));
         x.act("hot0", 0);
         test!(x.prefs.watch && x.prefs.hot == 0, "listen rewind");
         x.act("esc", 0);
@@ -2169,7 +2185,7 @@ impl Ui {
         test!(!x.prefs.wgc, "choose DDA");
         test!(checks >= 81, "interaction coverage");
 
-        assert_eq!(checks, 333, "the full interaction baseline must run");
+        assert_eq!(checks, 339, "the full interaction baseline must run");
         eprintln!("Native controls: {checks} state checks passed");
         COMMANDS.with_borrow_mut(|q| *q = saved);
         DIRTY.set(previously_dirty);

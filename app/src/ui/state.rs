@@ -813,12 +813,10 @@ impl Model {
             }
             "startup" => {
                 self.prefs.startup = j["code"].num(-1) as i32;
-                self.prefs.login = matches!(self.prefs.startup, 1 | 3 | 4);
+                self.prefs.login = matches!(self.prefs.startup, 1 | 3);
                 match self.prefs.startup {
-                    ..0 => self.tell("无法访问启动项，请检查路径或系统策略"),
-                    2 => self.tell("已被 Windows 禁用，请在系统启动应用中检查"),
-                    3 => self.tell("系统策略要求启动"),
-                    4 => self.tell("启动项指向其他位置，可关闭后重新开启"),
+                    -2 => self.tell("程序路径过长，请移到较短的本机路径再开启"),
+                    -1 => self.tell("无法访问启动项，请检查路径或系统策略"),
                     _ => (),
                 }
             }
@@ -1845,6 +1843,8 @@ impl Model {
                 if op == "prefs" {
                     self.prefs.days = self.prefs.originalDays;
                     self.prefs.gib = self.prefs.originalGib;
+                    self.prefs.startup = -3;
+                    self.prefs.login = false;
                     send(modelCommand("startup", ""));
                 }
             }
@@ -1864,13 +1864,17 @@ impl Model {
                     send(json!({"cmd":"transparency","value":value}).to_string());
                 }
             }
-            "login" => {
-                if !matches!(self.prefs.startup, 0 | 1 | 4) {
-                    self.tell("请在 Windows 启动应用中检查");
-                    return;
+            "login" | "loginAction" if self.sheet == "settings" => match self.prefs.startup {
+                0 | 1 | 4 => {
+                    let on = self.prefs.startup != 1;
+                    self.prefs.startup = -3;
+                    send(json!({"cmd":"startup","enable":on}).to_string());
                 }
-                send(json!({"cmd":"startup","enable":!self.prefs.login}).to_string());
-            }
+                2 | 5 => send("openStartupSettings"),
+                3 => self.tell("已由系统策略启用"),
+                -3 => (),
+                _ => send(modelCommand("startup", "")),
+            },
             "backup" if self.sheet == "privacy" && !self.prefs.busy => send("chooseFolder"),
             "choose" | "folder" if !self.prefs.busy => send("chooseFolder"),
             "access" | "requestBorder" | "keepBorder" => {
