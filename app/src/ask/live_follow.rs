@@ -7,10 +7,15 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 
 pub(crate) enum Event {
     Worker(Value),
+    Signal(crate::events::Subscription),
     ProviderWaiting(usize, Sender<()>),
 }
 
-pub(crate) fn exercise(center: i64, mut payload: Value, consume: impl FnOnce(Receiver<Event>)) {
+pub(crate) fn issued(center: i64, turn: u64) -> i64 {
+    center + 122_000 + (turn as i64 - 1) * 4000
+}
+
+pub(crate) fn exercise(center: i64, consume: impl FnOnce(Receiver<Event>, &mut dyn FnMut(Value))) {
     let dir = std::env::temp_dir().join(format!("lifeos-live-{}-{}", std::process::id(), now_ms()));
     fs::create_dir(&dir).unwrap();
     let scratch = Scratch(dir);
@@ -51,9 +56,26 @@ pub(crate) fn exercise(center: i64, mut payload: Value, consume: impl FnOnce(Rec
         ]),
         stop,
     );
+    // The next user turn starts on the last frame located by the first.
+    // Target its green reply without a lookup or a source ID from turn one.
+    let (current, stop) = call(
+        "green",
+        "inspect_region",
+        json!({"current":true,"screen":2,
+            "region":{"x":0.59,"y":0.405,"width":0.27,"height":0.1}}),
+    );
+    let follow_up = (
+        json!([
+            {"role":"assistant","content":"我再看一眼"},
+            {"content":"副屏绿色"},
+            {"content":"气泡里的字。"},
+            current
+        ]),
+        stop,
+    );
     let (ep, start) = provider_with_grants(
         move |index| {
-            if index != 0 {
+            if matches!(index, 1..=3 | 5) {
                 let (ack, ready) = channel();
                 pause.send(Event::ProviderWaiting(index, ack)).unwrap();
                 ready
@@ -71,6 +93,8 @@ pub(crate) fn exercise(center: i64, mut payload: Value, consume: impl FnOnce(Rec
             ),
             call("chat", "read_moment", json!({"at":second,"screen":2})),
             reply("主屏文章标注的地点是意大利多洛米蒂山脉。副屏在讨论拖动和回放。"),
+            follow_up,
+            reply("绿色气泡里写着「再看一下拖动和回放的效果。」"),
         ],
         || {},
     );
@@ -86,26 +110,54 @@ pub(crate) fn exercise(center: i64, mut payload: Value, consume: impl FnOnce(Rec
     );
     let actual = crate::model_config::read(&scratch.0).unwrap();
     assert!(actual.base == ep.profile.base && actual.key.is_empty() && !actual.confirm_text);
-    payload["askRevision"] = json!(1);
+    let recorder = Arc::new(crate::events::diagnostics::Recorder::new(256));
+    let epoch = Arc::new(AtomicU64::new(0));
     let server = start();
-    launch(
-        scratch.0.clone(),
-        path,
-        payload,
-        second + 2000,
-        Arc::new(AtomicU64::new(1)),
-        move |out| {
-            assert!(!out.to_string().contains("data:image/"));
-            let _ = tx.send(Event::Worker(out));
-        },
-    )
-    .unwrap();
-    consume(rx);
+    consume(rx, &mut |mut payload: Value| {
+        let ticket = epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        payload["askRevision"] = json!(ticket);
+        let post = tx.clone();
+        let wake = tx.clone();
+        launch_events(
+            scratch.0.clone(),
+            path.clone(),
+            payload,
+            issued(center, ticket),
+            epoch.clone(),
+            move |out| {
+                assert!(!out.to_string().contains("data:image/"));
+                let _ = post.send(Event::Worker(out));
+            },
+            move |signal| {
+                let _ = wake.send(Event::Signal(signal));
+            },
+            Some(recorder.clone()),
+        )
+        .unwrap();
+    });
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 6);
     assert!(requests[1]["messages"].to_string().contains("Dolomites"));
     assert!(requests[2]["messages"]
         .to_string()
         .contains("data:image/jpeg;base64,"));
     assert!(requests[3]["messages"].to_string().contains("项目讨论"));
+    let history = requests[4]["messages"].to_string();
+    assert!(history.contains("意大利多洛米蒂山脉"));
+    assert!(!history.contains("data:image/"));
+    assert_eq!(
+        requests[5]["messages"]
+            .to_string()
+            .matches("data:image/jpeg;base64,")
+            .count(),
+        1
+    );
+    let report = recorder.snapshot();
+    let replayed = crate::events::diagnostics::replay(&report, |_, _, _| {});
+    assert_eq!(replayed.as_ref(), Some(&report["stats"]));
+    fs::write(
+        "target/evidence/live-diagnostics.json",
+        serde_json::to_vec_pretty(&report).unwrap(),
+    )
+    .unwrap();
 }

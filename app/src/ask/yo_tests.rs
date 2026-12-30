@@ -1266,6 +1266,65 @@ async fn image_preview_is_visible_on_the_wire_before_the_first_response_byte() {
     f.close();
 }
 
+#[tokio::test]
+async fn revocation_between_local_preview_and_transport_sends_no_bytes() {
+    use yoagent::{
+        provider::{StreamConfig, StreamProvider},
+        Content, Message, StopReason,
+    };
+    let f = fixture();
+
+    let epoch=f.0.epoch.clone();
+    let hub=crate::events::Hub::new(Default::default(),epoch.clone(),move |wake|{
+        let state=wake.read().unwrap().camera.unwrap();
+        assert_eq!(state.value.candidate.unwrap().start,2000);
+        assert!(state.value.committed.is_none());
+        epoch.fetch_add(1,Ordering::AcqRel);
+    },None);
+    f.0.discovery.trace.lock().unwrap().bind(hub);
+    let (mut ep,_start)=deferred_provider(false,vec![],||{});
+    let peer=TcpListener::bind("127.0.0.1:0").unwrap();
+    peer.set_nonblocking(true).unwrap();
+    ep.profile.base=format!("http://{}/v1",peer.local_addr().unwrap());
+    ep.profile.tools = true;
+    ep.profile.vision = true;
+    ep.profile.visual = "always".into();
+    let eyes = sight::Eyes::new(&f.0, &ep, &json!({}));
+    let row = json!({"id":1,"lane":0,"at":2500,"start":2000,"app":"Editor",
+        "appKey":sight::record(&f.1, 0, 2500).unwrap()["appKey"],"pending":true});
+    f.0.ids.lock().unwrap().push(row.clone());
+    eyes.queue_for_test(row, 150);
+    let transport = yo_transport::Transport::default();
+    transport.bind(Some(eyes.clone()));
+    let mut config = StreamConfig::new("protocol", "");
+    config.model_config = Some(configure_ep(&ep.profile).0);
+    config.messages = vec![
+        Message::user("Inspect the selected frame"),
+        Message::assistant(
+            vec![Content::tool_call("view", "inspect_frames", json!({}))],
+            StopReason::ToolUse,
+            "protocol",
+            "openai",
+            Default::default(),
+        ),
+        Message::ToolResult {
+            tool_call_id: "view".into(),
+            tool_name: "inspect_frames".into(),
+            content: vec![],
+            is_error: false,
+            timestamp: 1,
+        },
+    ];
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let result=tokio::time::timeout(Duration::from_secs(2),transport.stream(config,tx,Default::default())).await.unwrap();
+    assert!(result.is_err());
+    assert_eq!(f.0.epoch.load(Ordering::Acquire),1);
+    assert!(eyes.receipts().unwrap().is_empty());
+    assert_eq!(peer.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    f.close();
+}
+
 #[test]
 fn qwen38_one_time_grant_reports_an_interrupted_stream_after_lookup() {
     let f = fixture();

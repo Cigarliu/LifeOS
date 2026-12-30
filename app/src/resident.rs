@@ -67,6 +67,14 @@ fn post(v: Value) {
 fn post_to(v: Value, page: u32) {
     post_json(v, page)
 }
+fn update_event(value: Value) {
+    use crate::events::background::UpdateFeed;
+    static FEED: UpdateFeed = UpdateFeed::new();
+    let page = PAGE.load(Ordering::Acquire) as u32;
+    if let Some(reply) = FEED.publish(page, value) {
+        post_event(AppEvent::Background(reply), page);
+    }
+}
 pub fn ocr_ready() {
     if let Some(tx) = TX.get() {
         let _ = tx.send(AppCommand::Control(Action::OcrReady, Value::Null));
@@ -154,7 +162,7 @@ impl State {
         Ok(Self {
             memory: memory::Idle::default(),
             watch: crate::watch::Watch::open(&db, now()),
-            updates: crate::updater::Updates::new(&root, post),
+            updates: crate::updater::Updates::new(&root, update_event),
             border: Border::new(package, pref),
             announce_grant: false,
             record: None,
@@ -227,16 +235,6 @@ impl State {
             | Action::Pause
             | Action::Privacy
             | Action::ChatStore => return self.session_action(cmd, v),
-            Action::Proposed
-                if !self.life.locked
-                    && v["ticket"].as_u64() == Some(ask_epoch().load(Ordering::Acquire)) =>
-            {
-                if let Err(e) = self.watch.propose(&self.db, v["draft"].clone()) {
-                    if self.life.shown {
-                        post(json!({"message":e}));
-                    }
-                }
-            }
             _ if !self.life.shown || self.life.locked => return Ok(()),
             Action::Update => self
                 .updates
@@ -271,6 +269,30 @@ impl State {
     }
     fn dispatch(&mut self, command: AppCommand) {
         match command {
+            // Hide and Lock are ordered on this queue. An open overlay owns
+            // its pending text. Never resurrect it after a visible lock.
+            AppCommand::LockDraft(draft)
+                if self.life.locked
+                    && !self.life.shown
+                    && self.path.to_str() != Some(":memory:") =>
+            {
+                let result = crate::ask::with_archive(|| {
+                    crate::chat_store::return_pending(&self.path, &draft.thread, &draft.pending)
+                });
+                if result.is_err() {
+                    self.diag["追问草稿"] = json!("锁屏时未能保存未完成的追问");
+                }
+            }
+            AppCommand::Propose(proposal) => {
+                let ticket = ask_epoch().load(Ordering::Acquire);
+                if let Some(draft) = proposal.resolve(ticket, self.life.locked) {
+                    if let Err(e) = self.watch.propose(&self.db, draft) {
+                        if self.life.shown {
+                            post(json!({"message":e}));
+                        }
+                    }
+                }
+            }
             AppCommand::Find(query, revision) if self.life.shown && !self.life.locked => {
                 let cancelled = || revision != SEARCH.load(Ordering::Acquire);
                 if cancelled() {

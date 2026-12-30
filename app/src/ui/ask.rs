@@ -35,6 +35,7 @@ pub struct AskTurn {
     pub(super) trail: Vec<follow::Focus>,
     pub(super) focusSeq: u64,
     pub(super) previewSeq: u64,
+    pub(super) events: crate::events::Cursor,
     pub(super) pendingView: Option<follow::Focus>,
     pub(super) stages: Vec<String>,
     pub(super) memoryUsed: usize,
@@ -101,6 +102,7 @@ impl Default for AskTurn {
             trail: Vec::new(),
             focusSeq: 0,
             previewSeq: 0,
+            events: Default::default(),
             pendingView: None,
             stages: Vec::new(),
             memoryUsed: 0,
@@ -2304,9 +2306,10 @@ impl Model {
         let payload = modelCommand(
             "askInput",
             &format!(
-                r#""id":{},"cid":{},"inputId":{inputId},"q":{},"mode":{}"#,
+                r#""id":{},"cid":{},"expectedMid":{},"inputId":{inputId},"q":{},"mode":{}"#,
                 self.ask.chatId,
                 self.ask.chatCid,
+                mid.unwrap_or_default(),
                 quote(&q),
                 quote(mode)
             ),

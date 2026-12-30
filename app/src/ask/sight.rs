@@ -301,6 +301,9 @@ impl Eyes {
         }
         self.s.check()?;
         if self.access.load(Ordering::Acquire) != ALLOWED {
+            if let Some(hub) = self.events() {
+                hub.note(crate::events::diagnostics::Phase::Denied);
+            }
             return Err("本轮未授权图片，请仅使用已有文字，不再请求图片。".into());
         }
         if asking {

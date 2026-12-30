@@ -596,3 +596,82 @@ fn runtime_capability_gates_precede_consent_and_provider_dispatch() {
     assert!(f.0.ids.lock().unwrap().is_empty());
     f.close();
 }
+
+#[test]
+fn stale_correction_does_not_steer_the_successor_and_is_recoverable() {
+    let _guard = CONSENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let f = fixture();
+    let mut v = json!({"id":4,"cid":1,"mid":4,"issued":1550,"lane":0,"scope":"all","q":"原问题"});
+    session::begin(&v, 0, true);
+    let follow =
+        json!({"id":4,"cid":1,"expectedMid":4,"inputId":5,"mode":"follow","q":"下一个问题"});
+    assert!(session::input(&follow, 0));
+    let pending = session::drain(&v, 0);
+    let steer = json!({"id":4,"cid":1,"expectedMid":4,"inputId":6,"mode":"steer","q":"改一下"});
+    assert!(session::input(&steer, 0));
+    let more = json!({"id":4,"cid":1,"expectedMid":4,"inputId":7,"mode":"follow","q":"后续"});
+    assert!(session::input(&more, 0));
+    session::advance(
+        &f.0,
+        &v,
+        pending[0].clone(),
+        Some(json!({"text":"完成","state":"done"})),
+    )
+    .unwrap();
+    let late = json!({"id":4,"cid":1,"expectedMid":4,"inputId":8,"mode":"steer","q":"迟到"});
+    assert!(!session::current_input(&late, 0));
+    assert!(!session::input(&late, 0));
+    let inputs = session::drain(&v, 0);
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0]["inputId"], 7);
+    let recover = session::end(0, &mut v);
+    assert_eq!(recover.len(), 2);
+    assert_eq!(recover[0]["q"], "改一下");
+    f.close();
+}
+
+#[test]
+fn hidden_lock_returns_pending_once_without_reviving_deleted_threads() {
+    let _guard = CONSENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let f = fixture();
+    let path = &f.0.path;
+    let v = json!({"id":4,"mid":4,"cid":1,"q":"原问题"});
+    session::begin(&v, 0, true);
+    assert!(session::input(
+        &json!({"id":4,"inputId":5,"q":"未消费","mode":"follow"}),
+        0
+    ));
+    let draft = session::detach_on_lock(&f.0.epoch).1.unwrap();
+    let save = || crate::chat_store::return_pending(path, &draft.thread, &draft.pending);
+    crate::chat_store::handle(
+        path,
+        &json!({"op":"draft","cid":1,"draft":"新输入","issued":7}),
+    )
+    .unwrap();
+    save().unwrap();
+    save().unwrap();
+    let loaded = crate::chat_store::handle(path, &json!({"op":"load","cid":1})).unwrap();
+    assert_eq!(loaded["draft"], "新输入\n未消费");
+    assert!(loaded["turns"].as_array().unwrap().is_empty());
+    crate::chat_store::handle(path, &json!({"op":"delete","cid":1})).unwrap();
+    assert!(save().is_err());
+    f.close()
+}
+
+#[test]
+fn restore_reads_confirmation_that_arrives_during_history_io() {
+    let _guard = CONSENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut request = json!({"op":"load"});
+    let v = json!({"id":40,"mid":40,"cid":39,"q":"请继续"});
+    session::begin(&v, 9, true);
+    assert!(session::resume_target(&mut request, 9));
+    assert_eq!(request["cid"], 39);
+    let mut prompt = json!({"state":"confirm","visualToken":123});
+    session::snapshot(9, &mut prompt);
+    session::snapshot(9, &mut json!({"state":"working","partial":"old"}));
+    let restored = session::resume(&mut request, 9).unwrap();
+    assert_eq!(restored["visualToken"], 123);
+    assert_eq!(restored["state"], "confirm");
+    session::reset();
+    assert!(session::resume(&mut request, 9).is_none());
+}

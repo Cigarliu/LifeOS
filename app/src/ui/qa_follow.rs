@@ -16,6 +16,8 @@ impl Ui {
         v.ask.chatOpen = true;
         v.ask.chatStart = -999.;
         v.ask.chatLoaded = true;
+        // The dated archive must never be labelled as the runner's "today".
+        v.ask.chatScope = 3;
         v.cfg.providerLoaded = true;
         v.cfg.configuredModel = "验收示例".into();
         v.cfg.historyTools = true;

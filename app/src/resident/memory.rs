@@ -2,20 +2,18 @@
 //! the serial archive barrier, database or Ask lock while judging a quote.
 use super::*;
 use crate::chat_store::learning;
-use std::{sync::Mutex, thread::JoinHandle};
-use tokio_util::sync::CancellationToken;
+use crate::events::background::{MemoryGate, MemoryReply};
+use std::thread::JoinHandle;
 
-static CANCEL: Mutex<Option<CancellationToken>> = Mutex::new(None);
+static GATE: MemoryGate = MemoryGate::new();
 
 pub(super) fn revoke() {
-    if let Some(token) = CANCEL.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        token.cancel();
-    }
+    GATE.revoke();
 }
 
 #[derive(Default)]
 pub(super) struct Idle {
-    task: Option<JoinHandle<Res<Option<u64>>>>,
+    task: Option<JoinHandle<Res<MemoryReply>>>,
     next: Option<Instant>,
 }
 
@@ -33,23 +31,21 @@ impl Idle {
             return;
         }
         if let Some(done) = self.task.take() {
-            let delay = match done.join() {
-                Ok(Ok(Some(delay))) => {
-                    learning::wake();
-                    delay
-                }
-                Ok(Ok(None)) => 0,
-                _ => {
-                    learning::wake();
-                    60
-                }
-            };
-            self.next = Some(Instant::now() + Duration::from_secs(delay));
+            let reply = done
+                .join()
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(MemoryReply::Failed);
+            self.next = reply.retry().map(|delay| {
+                learning::wake();
+                Instant::now() + delay
+            });
             return;
         }
         if !learning::take_wake() {
             return;
         }
+        let revision = GATE.revision();
         if !crate::ask::inactive() || !watch.inactive() || cancelled() {
             learning::wake();
             self.next = Some(Instant::now() + Duration::from_secs(2));
@@ -58,19 +54,21 @@ impl Idle {
         let path = path.to_path_buf();
         let root = root.to_path_buf();
         let service = watch.memory_id().zip(watch.memory_service());
-        let cancel = CancellationToken::new();
-        *CANCEL.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+        let Some(cancel) = GATE.register(revision) else {
+            learning::wake();
+            return;
+        };
         self.next = Some(Instant::now() + Duration::from_secs(2));
         self.task = std::thread::Builder::new()
             .name("lifeos-memory".into())
             .spawn(move || {
                 let current = || !cancel.is_cancelled() && !cancelled() && crate::ask::inactive();
                 if !current() {
-                    return Ok(Some(3));
+                    return Ok(MemoryReply::Pending);
                 }
                 let mut jobs = learning::pending(&path)?;
                 if jobs.is_empty() {
-                    return Ok(None);
+                    return Ok(MemoryReply::Drained);
                 }
                 let config = crate::model_config::read(&root)?;
                 let enabled = config.enabled && config.tools && config.memories;
@@ -114,7 +112,11 @@ impl Idle {
                         )
                     })?;
                 }
-                Ok(Some(if available { 3 } else { 30 }))
+                Ok(if available {
+                    MemoryReply::Pending
+                } else {
+                    MemoryReply::Offline
+                })
             })
             .ok();
         if self.task.is_none() {

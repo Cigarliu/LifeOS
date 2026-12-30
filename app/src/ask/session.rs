@@ -65,6 +65,7 @@ pub(super) fn window(ep: &Config) -> u32 {
 }
 
 struct Live {
+    events: Option<crate::events::Hub>,
     ticket: u64,
     direct: bool,
     state: Value,
@@ -73,12 +74,60 @@ struct Live {
     count: usize,
 }
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+// Only serializes final snapshot + enqueue. Never held across a DB read.
+pub(super) static DELIVERY: Mutex<()> = Mutex::new(());
 pub(super) static BARRIER: Mutex<()> = Mutex::new(());
 pub(super) fn reset() {
     if let Ok(mut live) = LIVE.lock() {
-        *live = None;
+        if let Some(bus) = live.take().and_then(|s| s.events) {
+            bus.boundary(0, Some(crate::events::diagnostics::Phase::Cancelled));
+        }
     }
 }
+// Mark the old generation stale while holding the same lock that owns
+// accepted input. The caller enqueues the result after the lock command.
+// No archive or crypto work runs on the native input thread.
+pub(crate) fn detach_on_lock(
+    epoch: &AtomicU64,
+) -> (u64, Option<Box<crate::events::background::LockDraft>>) {
+    let mut guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let ticket = epoch.fetch_add(1, Ordering::AcqRel);
+    let old = guard.take();
+    drop(guard);
+    let pending = old.and_then(|mut live| {
+        if let Some(bus) = live.events.take() {
+            bus.boundary(0, Some(crate::events::diagnostics::Phase::Cancelled));
+        }
+        if live.ticket != ticket
+            || !live.direct
+            || crate::chat_store::learning::opt_out(&string(&live.state, "q"))
+        {
+            return None;
+        }
+        live.sent.append(&mut live.queued);
+        live.sent.retain_mut(|item| {
+            let text = string(item, "q");
+            if text.is_empty() || crate::chat_store::learning::opt_out(&text) {
+                return false;
+            }
+            *item = json!({"inputId":item["inputId"],"q":text});
+            true
+        });
+        if live.sent.is_empty() {
+            return None;
+        }
+        let mut thread = json!({});
+        for k in ["cid", "mid", "parentCid", "parentMid"] {
+            thread[k] = live.state[k].take();
+        }
+        Some(Box::new(crate::events::background::LockDraft {
+            thread,
+            pending: live.sent,
+        }))
+    });
+    (ticket + 1, pending)
+}
+
 pub(super) fn begin(v: &Value, ticket: u64, direct: bool) {
     if v["cid"].as_i64().unwrap_or(0) <= 0 {
         return;
@@ -104,6 +153,7 @@ pub(super) fn begin(v: &Value, ticket: u64, direct: bool) {
     }
     if let Ok(mut live) = LIVE.lock() {
         *live = Some(Live {
+            events: None,
             ticket,
             state,
             direct,
@@ -111,6 +161,13 @@ pub(super) fn begin(v: &Value, ticket: u64, direct: bool) {
             sent: vec![],
             count: 0,
         })
+    }
+}
+pub(super) fn connect(ticket: u64, bus: crate::events::Hub) {
+    if let Ok(mut current) = LIVE.lock() {
+        if let Some(live) = current.as_mut().filter(|s| s.ticket == ticket) {
+            live.events = Some(bus);
+        }
     }
 }
 pub(super) fn snapshot(ticket: u64, msg: &mut Value) {
@@ -177,9 +234,15 @@ pub(super) fn resolved(ticket: u64, token: u64) {
 pub(super) fn current_input(v: &Value, epoch: u64) -> bool {
     LIVE.lock().is_ok_and(|guard| {
         guard.as_ref().is_some_and(|a| {
-            a.ticket == epoch && a.state["id"] == v["id"] && a.state["cid"] == v["cid"]
+            a.ticket == epoch
+                && a.state["id"] == v["id"]
+                && a.state["cid"] == v["cid"]
+                && targets_turn(&a.state, v)
         })
     })
+}
+fn targets_turn(state: &Value, v: &Value) -> bool {
+    v["mode"] != "steer" || v.get("expectedMid").is_none() || v["expectedMid"] == state["mid"]
 }
 pub(super) fn input(v: &Value, epoch: u64) -> bool {
     let Ok(mut guard) = LIVE.lock() else {
@@ -191,7 +254,8 @@ pub(super) fn input(v: &Value, epoch: u64) -> bool {
         return false;
     };
     let q = string(v, "q");
-    if crate::chat_store::learning::opt_out(&q)
+    if !targets_turn(&live.state, v)
+        || crate::chat_store::learning::opt_out(&q)
         || q.is_empty()
         || q.chars().count() > 1500
         || live.count >= 4
@@ -219,8 +283,11 @@ pub(super) fn input(v: &Value, epoch: u64) -> bool {
         return false;
     }
     live.count += 1;
-    live.queued
-        .push(json!({"mode":v["mode"],"q":q,"inputId":input_id}));
+    let mut item = json!({"mode":v["mode"],"q":q,"inputId":input_id});
+    if v.get("expectedMid").is_some() {
+        item["expectedMid"] = v["expectedMid"].clone();
+    }
+    live.queued.push(item);
     live.pending();
     true
 }
@@ -241,8 +308,13 @@ pub(super) fn drain(v: &Value, ticket: u64) -> Vec<Value> {
         return vec![];
     };
     let pending = std::mem::take(&mut live.queued);
+    // A correction accepted just before advance() must never steer the
+    // successor. Keep rejected inputs in sent for normal draft recovery.
     live.sent.extend(pending.iter().cloned());
     pending
+        .into_iter()
+        .filter(|v| targets_turn(&live.state, v))
+        .collect()
 }
 pub(super) fn matching(v: &Value, ticket: u64, id: u64, text: &str) -> Option<Value> {
     let guard = LIVE.lock().ok()?;
@@ -380,7 +452,7 @@ pub(super) fn advance(s: &Search, v: &Value, item: Value, mut done: Option<Value
         // correction as a separate user message, never invent an answer.
         push(state, "supplements", item);
     }
-    let mut event = json!({"state":"working","text":"正在继续回答","partial":"","activity":[]});
+    let mut event = json!({"state":"working","text":"正在继续回答","partial":"","activity":[],"inputBoundary":true});
     project(state, &mut event);
     if let Some(draft) = draft {
         if let Some(last) = event["priorTurns"]
@@ -392,9 +464,17 @@ pub(super) fn advance(s: &Search, v: &Value, item: Value, mut done: Option<Value
     }
     Ok(event)
 }
+#[cfg(test)]
 pub(super) fn end(ticket: u64, v: &mut Value) -> Vec<Value> {
+    finish(ticket, v, || true).0
+}
+pub(super) fn finish(
+    ticket: u64,
+    v: &mut Value,
+    current: impl FnOnce() -> bool,
+) -> (Vec<Value>, bool) {
     let Ok(mut guard) = LIVE.lock() else {
-        return vec![];
+        return (vec![], false);
     };
     if guard
         .as_ref()
@@ -404,14 +484,20 @@ pub(super) fn end(ticket: u64, v: &mut Value) -> Vec<Value> {
             live.state["pending"] = json!([]);
             project(&live.state, v);
             live.sent.append(&mut live.queued);
-            return live.sent;
+            return (live.sent, current());
         }
     }
-    vec![]
+    (vec![], current())
 }
-pub(super) fn resume(request: &mut Value, ticket: u64) -> Option<Value> {
-    let guard = LIVE.lock().ok()?;
-    let live = guard.as_ref().filter(|a| a.ticket == ticket)?;
+pub(super) fn resume_target(request: &mut Value, ticket: u64) -> bool {
+    LIVE.lock().is_ok_and(|guard| {
+        guard
+            .as_ref()
+            .filter(|a| a.ticket == ticket)
+            .is_some_and(|live| target(live, request).is_some())
+    })
+}
+fn target(live: &Live, request: &mut Value) -> Option<()> {
     if request["op"] != "load"
         || ["before", "after", "findMid"]
             .iter()
@@ -426,7 +512,37 @@ pub(super) fn resume(request: &mut Value, ticket: u64) -> Option<Value> {
     for key in ["parentCid", "parentMid"] {
         request[key] = live.state[key].clone();
     }
-    Some(live.state.clone())
+    Some(())
+}
+pub(super) fn resume(request: &mut Value, ticket: u64) -> Option<Value> {
+    let guard = LIVE.lock().ok()?;
+    let live = guard.as_ref().filter(|a| a.ticket == ticket)?;
+    target(live, request)?;
+    let mut state = live.state.clone();
+    let bus = live.events.clone();
+    drop(guard);
+    // Rehydrate only the latest live positions and counts. The completed
+    // history is still authoritative for replay and has no live grants.
+    if let Some(bus) = bus.filter(|_| state["state"] == "working") {
+        let snapshot = bus.latest();
+        let mid = state["mid"].as_i64().unwrap_or(0);
+        if let Some(update) = snapshot.camera.filter(|u| u.stamp.key.mid == mid) {
+            let c = update.value;
+            state["focus"] = c.committed.map_or(Value::Null, |f| f.location());
+            state["focusSeq"] = json!(c.confirmed_seq);
+            if let Some(f) = c.candidate {
+                state["focusPreview"] = json!([f.location()]);
+                state["previewSeq"] = json!(c.preview_seq);
+            }
+        }
+        if let Some(update) = snapshot.meter.filter(|u| u.stamp.key.mid == mid) {
+            let m = update.value;
+            state["outputTokens"] = json!(m.tokens);
+            state["outputEstimated"] = json!(m.estimated);
+            state["tokensPerSecond"] = json!(m.per_second);
+        }
+    }
+    Some(state)
 }
 
 pub(super) fn recover(v: &Value, out: &Value, unsent: &[Value]) -> Vec<Value> {
@@ -453,4 +569,52 @@ fn privacy_steer_cannot_queue_or_switch_another_session() {
     assert!(!input(&v, 94));
     assert!(drain(&v, 94).is_empty());
     reset();
+}
+
+#[test]
+fn locking_takes_only_current_unconsumed_inputs_and_never_private_text() {
+    let _guard = super::tests::CONSENT_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let epoch = AtomicU64::new(17);
+    let mut v =
+        json!({"id":5,"mid":5,"cid":3,"q":"原始问题","image":false,"parentMid":4,"parentCid":2});
+    let item = json!({"id":5,"inputId":6,"cid":3,"q":"追问","mode":"follow"});
+    begin(&v, 17, true);
+    assert!(input(&item, 17));
+    assert_eq!(drain(&v, 17).len(), 1);
+    assert!(input(
+        &json!({"id":5,"inputId":7,"cid":3,"q":"补充","mode":"follow"}),
+        17
+    ));
+    let (next, draft) = detach_on_lock(&epoch);
+    let draft = draft.unwrap();
+    assert_eq!(next, 18);
+    assert_eq!(
+        draft.thread,
+        json!({"cid":3,"mid":5,"parentMid":4,"parentCid":2})
+    );
+    assert_eq!(
+        draft.pending,
+        vec![
+            json!({"inputId":6,"q":"追问"}),
+            json!({"inputId":7,"q":"补充"})
+        ]
+    );
+    assert!(!format!("{draft:?}").contains("追问"));
+    assert_eq!(
+        finish(17, &mut v, || epoch.load(Ordering::Acquire) == 17),
+        (vec![], false)
+    );
+    assert!(detach_on_lock(&epoch).1.is_none());
+    begin(&v, 19, false);
+    assert!(!input(&item, 19));
+    assert!(detach_on_lock(&epoch).1.is_none());
+    begin(&v, 19, true);
+    assert!(input(&item, 19));
+    assert!(detach_on_lock(&epoch).1.is_none());
+    v["q"] = json!("这次请不要使用记忆");
+    begin(&v, 21, true);
+    assert!(input(&item, 21));
+    assert!(detach_on_lock(&epoch).1.is_none());
 }

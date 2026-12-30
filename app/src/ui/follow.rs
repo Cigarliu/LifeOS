@@ -1,6 +1,10 @@
 //! Optional local navigation. Only host-issued frame keys can drive the
 //! playhead. UI animation never requests intermediate video frames.
 use super::*;
+use crate::events::{
+    diagnostics::{Phase, Recorder},
+    Stamp,
+};
 
 const HOLD_MS: f64 = 640.;
 // Allow a cold frame to arrive without letting a failed decode pin the rail.
@@ -8,24 +12,7 @@ const COLD_MS: f64 = 1600.;
 const REPLAY_MS: f64 = 1700.;
 const ZOOM_MS: f64 = 460.;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Visit {
-    Match,
-    Sample,
-    Text,
-    Inspect,
-    Compare,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Focus {
-    pub lane: i32,
-    pub at: i64,
-    pub start: i64,
-    pub bounds: [i64; 4],
-    pub kind: Visit,
-}
-
+pub(super) use crate::events::{Focus, Visit};
 impl Focus {
     pub fn label(self) -> &'static str {
         match self.kind {
@@ -43,48 +30,6 @@ impl Focus {
     pub fn selection(self) -> Value {
         json!({"lane":self.lane, "at":self.at, "start":self.start, "bounds":self.bounds})
     }
-    fn read(j: &Value) -> Option<Self> {
-        let lane = j["lane"].as_i64()?;
-        let at = j["at"].as_i64()?;
-        let start = j["start"].as_i64()?;
-        if !(0..=1).contains(&lane) || !(1..=at).contains(&start) {
-            return None;
-        }
-        let mut bounds = [0, 0, 10000, 10000];
-        if !j["bounds"].is_null() {
-            let values = j["bounds"].as_array()?;
-            if values.len() != 4 {
-                return None;
-            }
-            for (out, value) in bounds.iter_mut().zip(values) {
-                *out = value.as_i64()?;
-                if !(0..=10000).contains(out) {
-                    return None;
-                }
-            }
-            if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
-                return None;
-            }
-        } else if j["crop"].boolean() {
-            return None;
-        }
-        let kind = match j["kind"].as_str() {
-            Some("match") => Visit::Match,
-            Some("sample") => Visit::Sample,
-            Some("text") => Visit::Text,
-            Some("compare") => Visit::Compare,
-            Some("inspect") | None => Visit::Inspect,
-            _ => return None,
-        };
-        Some(Self {
-            lane: lane as i32,
-            at,
-            start,
-            bounds,
-            kind,
-        })
-    }
-
     fn camera(self) -> Camera {
         let [x, y, u, v] = self.bounds.map(|f| f as f32 / 10000.);
         let scale = (0.70 / (u - x).max(v - y)).clamp(1., 2.6);
@@ -158,6 +103,7 @@ pub(super) struct Navigation {
     since: f64,
     displayed: Option<f64>,
     previous: Option<Camera>,
+    observation: Option<(Stamp, std::sync::Arc<Recorder>, Focus)>,
     fromLane: i32,
     fromTime: i64,
     #[cfg(feature = "acceptance")]
@@ -239,7 +185,28 @@ impl Navigation {
             .unwrap_or(Camera::WIDE)
             .approach(end, self.progress(t, ZOOM_MS))
     }
+    fn mark(&self, phase: Phase) {
+        if let Some((stamp, recorder, _)) = &self.observation {
+            recorder.record(*stamp, phase);
+        }
+    }
+    pub(super) fn markFrame(&self, lane: i32, start: i64, phase: Phase) {
+        if let Some((stamp, _, f)) = &self.observation {
+            if f.lane == lane
+                && f.start == start
+                && self.active()
+                && self
+                    .current
+                    .is_some_and(|s| s.mid == stamp.key.mid && s.focus == *f)
+            {
+                self.mark(phase);
+            }
+        }
+    }
     pub fn pause(&mut self) {
+        if self.active() {
+            self.mark(Phase::Paused);
+        }
         if self.enabled || self.replay {
             self.paused = true;
         }
@@ -363,6 +330,83 @@ impl AskTurn {
 }
 
 impl Model {
+    // This handler owns no producer lock. A late frame cannot overtake a
+    // confirmed receipt, resurrect a failed request, or undo a manual pause.
+    pub(super) fn consumeSignals(&mut self, subscription: crate::events::Subscription) {
+        let key = subscription.key();
+        let a = &self.ask;
+        if a.chatId != key.request || a.chatCid != key.cid || a.chatState != "working" {
+            return;
+        }
+        let recorder = subscription.recorder.clone();
+        let Some(snapshot) = subscription.read() else {
+            return;
+        };
+        let Some(t) = self.turnMut().filter(|t| t.mid == key.mid) else {
+            return;
+        };
+        let data = t.events.accept(key, snapshot);
+        if let Some(chat) = data.chat {
+            self.readAsk(&chat.value);
+        }
+        let revision = self.cfg.configRevision;
+        let Some(t) = self.turnMut().filter(|t| t.mid == key.mid) else {
+            return;
+        };
+        if let Some(update) = data.meter {
+            let m = update.value;
+            t.outputTokens = m.tokens;
+            t.outputEstimated = m.estimated;
+            t.tokensPerSecond = m.per_second.filter(|s| s.is_finite() && *s > 0.);
+            repaint();
+        }
+        let Some(update) = data.camera else { return };
+        if !t.canFollow(revision) {
+            return;
+        }
+        let camera = update.value;
+        let old = t.pendingView;
+        if camera.confirmed_seq > t.focusSeq {
+            t.focusSeq = camera.confirmed_seq;
+            if let Some(f) = camera.committed {
+                t.appendFocus(f);
+            }
+        }
+        if camera.preview_seq >= t.previewSeq {
+            t.previewSeq = camera.preview_seq;
+            t.pendingView = camera.candidate;
+        }
+        let target = t.visibleStep();
+        if let Some(r) = &recorder {
+            r.record(update.stamp, Phase::UiReceived);
+        }
+        if let Some(step) = target {
+            let n = &mut self.ask.nav;
+            if !n
+                .observation
+                .as_ref()
+                .is_some_and(|(s, _, f)| s.key == key && *f == step.focus)
+            {
+                n.observation = recorder.map(|r| (update.stamp, r, step.focus));
+            }
+            self.routeFollow(step, true);
+        } else if old.is_some() {
+            let n = &mut self.ask.nav;
+            if n.current
+                .is_some_and(|s| s.mid == key.mid && Some(s.focus) == old)
+            {
+                n.current = None;
+            }
+            if n.queued
+                .is_some_and(|s| s.mid == key.mid && Some(s.focus) == old)
+            {
+                n.queued = None;
+                n.deadline = None;
+            }
+            n.observation = None;
+        }
+        repaint();
+    }
     // A single UI snapshot can cover multiple completed tools. Sequence
     // numbers make repeated text deltas free of duplicate camera movements.
     pub(super) fn liveSteps(&mut self, turn: &mut AskTurn, j: &Value) {
@@ -632,6 +676,9 @@ impl Model {
             }
             "trackResume" => {
                 let n = &mut self.ask.nav;
+                if n.paused {
+                    n.mark(Phase::Resumed);
+                }
                 n.paused = false;
                 if n.replay {
                     if let Some(step) = n.current {
@@ -726,6 +773,9 @@ impl Ui {
         let n = &mut self.model.ask.nav;
         let now = n.now();
         if n.displayed.is_none() {
+            if !n.replay {
+                n.markFrame(lane, s.focus.start, Phase::Presented);
+            }
             if n.replay {
                 n.deadline = Some(now + REPLAY_MS);
             } else if n.queued.is_some() {

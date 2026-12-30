@@ -1,9 +1,11 @@
 //! Public events from successful, scoped reads. No model-generated coordinates,
 //! task arguments, OCR text or pixels enter the follow stream.
 use super::*;
+use crate::events::{diagnostics::Phase, Camera, Focus, Hub};
 
 #[derive(Default)]
 pub(super) struct Trace {
+    events: Option<Hub>,
     steps: Vec<Value>,
     notes: Vec<Value>,
     stages: Vec<String>,
@@ -13,6 +15,31 @@ pub(super) struct Trace {
     preview_seq: u64,
 }
 impl Trace {
+    pub(super) fn bind(&mut self, hub: Hub) {
+        self.events = Some(hub);
+    }
+    pub(super) fn new_turn(&mut self) {
+        let events = self.events.take();
+        *self = Self {
+            events,
+            ..Self::default()
+        };
+    }
+    fn publish(&mut self, phase: Phase) {
+        if let Some(hub) = &self.events {
+            hub.camera(
+                Camera {
+                    committed: self.steps.last().and_then(Focus::read),
+                    candidate: self.preview.last().and_then(Focus::read),
+                    confirmed_seq: self.observations,
+                    preview_seq: self.preview_seq,
+                },
+                phase,
+            );
+        } else {
+            self.serial = self.serial.wrapping_add(1);
+        }
+    }
     pub(super) fn note(&mut self, row: Value) {
         if self.notes.len() < 24
             && row["text"].is_string()
@@ -53,13 +80,13 @@ impl Trace {
         }
         self.preview = positions;
         self.preview_seq += 1;
-        self.serial = self.serial.wrapping_add(1);
+        self.publish(Phase::Preview);
         Some(self.preview_seq)
     }
     pub(super) fn end_preview(&mut self, seq: u64) {
-        if seq == self.preview_seq {
+        if seq == self.preview_seq && !self.preview.is_empty() {
             self.preview.clear();
-            self.serial = self.serial.wrapping_add(1);
+            self.publish(Phase::Withdrawn);
         }
     }
     pub(super) fn observe(&mut self, r: &Value) {
@@ -73,7 +100,14 @@ impl Trace {
         let Some(step) = Self::position(r, kind) else {
             return;
         };
+        let delivered = matches!(kind, "inspect" | "compare");
+        if delivered {
+            self.preview.clear();
+        }
         if self.steps.last() == Some(&step) {
+            if delivered {
+                self.publish(Phase::Delivered);
+            }
             return;
         }
         if self.steps.len() == 32 {
@@ -81,11 +115,18 @@ impl Trace {
         }
         self.steps.push(step);
         self.observations += 1;
-        self.serial = self.serial.wrapping_add(1);
+        self.publish(if delivered {
+            Phase::Delivered
+        } else {
+            Phase::Selected
+        });
     }
     pub(super) fn render(&self, out: &mut Value, done: bool) {
         if !self.stages.is_empty() {
             out["stages"] = json!(self.stages);
+        }
+        if !done && self.events.is_some() {
+            return;
         }
         if !done && !self.preview.is_empty() {
             out["focusPreview"] = json!(self.preview);
@@ -130,6 +171,9 @@ impl sight::Eyes {
             t.stages.push(line);
             t.serial = t.serial.wrapping_add(1);
         }
+    }
+    pub(super) fn events(&self) -> Option<Hub> {
+        self.s.discovery.trace.lock().ok()?.events.clone()
     }
     pub(super) fn revision(&self) -> u64 {
         self.s

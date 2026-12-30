@@ -311,6 +311,13 @@ impl Ui {
         display.pending = 0;
         if lane == m as i64 && at == display.target {
             display.next = playback::picture(m as i32, display.target, false);
+            if display.next.is_some() {
+                self.model.ask.nav.markFrame(
+                    m as i32,
+                    display.target,
+                    crate::events::diagnostics::Phase::Decoded,
+                );
+            }
             p.decoder = j["decoder"].str();
         }
         if display.next.is_none() {
@@ -526,6 +533,11 @@ impl Ui {
                     self.opening.requested = intro::elapsed();
                 }
                 d.pending = request(lane, at, false);
+                self.model.ask.nav.markFrame(
+                    lane,
+                    at,
+                    crate::events::diagnostics::Phase::DecodeRequested,
+                );
             }
         }
         if !self.complete() {

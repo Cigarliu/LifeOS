@@ -56,6 +56,7 @@ pub(super) struct StreamView {
     pub(super) status: String,
     actions: Vec<ToolActivity>,
     generation: yo_context::GenerationMeter,
+    events: Option<crate::events::Hub>,
 }
 impl StreamView {
     pub(super) fn reset_text(&mut self) {
@@ -74,7 +75,16 @@ impl StreamView {
         }
         let mut event =
             json!({"state":"working","text":self.status,"partial":partial,"activity":self.lines()});
-        self.generation.snapshot().attach(&mut event);
+        if let Some(bus) = &self.events {
+            let g = self.generation.snapshot();
+            bus.meter(crate::events::Meter {
+                tokens: g.tokens,
+                estimated: g.estimated,
+                per_second: g.per_second,
+            });
+        } else {
+            self.generation.snapshot().attach(&mut event);
+        }
         progress(event);
     }
     pub(super) fn delta(&mut self, delta: StreamDelta) {
@@ -277,7 +287,11 @@ async fn agent_run(
     if let Some(ms) = remaining(&grant) {
         return Err(limited(ms));
     }
-    let mut view = StreamView::default();
+    let events = eyes.events();
+    let mut view = StreamView {
+        events: events.clone(),
+        ..Default::default()
+    };
     let mut message = Message::user(prompt);
     let attached = attachment.is_some();
     if let (Some(data), Message::User { content, .. }) = (attachment, &mut message) {
@@ -454,6 +468,7 @@ async fn agent_run(
                 Some(AgentEvent::LoopDetected { aborted: true, .. }) => loop_aborted = true,
                 Some(AgentEvent::ToolExecutionStart{tool_call_id,tool_name,args})=>{
                     control.progress();
+                    if let Some(bus)=&events {bus.note(crate::events::diagnostics::Phase::ToolStarted);}
                     view.start(tool_call_id,&tool_name,&args);
                     view.publish(&progress);
                 }
@@ -461,6 +476,7 @@ async fn agent_run(
                     if !is_error {
                         control.progress();
                     }
+                    if let Some(bus)=&events {bus.note(crate::events::diagnostics::Phase::ToolFinished);}
                     view.finish_read(&tool_call_id,is_error,result.details["hits"].as_u64(),result.details["reused"].as_u64().unwrap_or(0));
                     view.publish(&progress);
                 }
@@ -475,7 +491,7 @@ async fn agent_run(
                             used:sample.used,compacted:sample.compacted,reported:sample.reported,turns:sample.turns,questions:sample.questions
                         });
                         let answered=previous.is_some();
-                        if answered{view=StreamView::default();truncated=false;}
+                        if answered{view=StreamView{events:events.clone(),..Default::default()};truncated=false;}
                         if let Err(e)=boundary(timestamp,text,previous){
                             slot.provider.bind(None); agent.abort(); return Err(e)
                         }

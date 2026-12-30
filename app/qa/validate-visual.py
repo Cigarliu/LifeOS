@@ -127,18 +127,61 @@ def inspect_video(im, lane, landscape=False, portrait=False, enlarged=False):
     return {"lane": lane, "rgb": c, "size": [sw, sh], "aspect": round(sw/max(sh, 1), 4)}
 
 
+def live_diagnostics(root, problems):
+    """Require redacted, replayable event records. Latencies are descriptive only."""
+    report = json.loads((root / "live-diagnostics.json").read_text(encoding="utf-8"))
+    rows = report["events"]
+    fields = {"us", "phase", "seq", "tool", "request", "cid", "mid", "revision"}
+    if (report["version"] != 1 or not 0 < len(rows) <= report["capacity"] == 256
+            or any(set(r) != fields for r in rows)
+            or any(a["us"] > b["us"] for a, b in zip(rows, rows[1:]))):
+        problems.append("live follow: invalid event trace")
+        return
+    if any(report["stats"][k] for k in ("late_after_cancel", "view_after_denial",
+                                         "presented_while_paused")):
+        problems.append("live follow: illegal presentation")
+    # Diagnostics are best effort. Assert the complete trace only if the ring
+    # reports no losses. The rendered state is always checked independently.
+    if not report["dropped"] and not report["overwritten"]:
+        if ({r["cid"] for r in rows} != {1}
+                or {r["request"] for r in rows} != {1, 2}):
+            problems.append("live follow: expected two requests on the same conversation")
+        for turn in (1, 2):
+            phases = [r["phase"] for r in rows if r["request"] == turn]
+            steps = ["Started", "Preview"]
+            if turn == 2:
+                steps.extend(["Paused", "Resumed"])
+            steps.extend(["Delivered", "Completed"])
+            if ("Usage" not in phases or not set(steps).issubset(phases)
+                    or any(phases.index(a) >= phases.index(b) for a, b in zip(steps, steps[1:]))):
+                problems.append(f"live follow: incomplete event path for turn {turn}")
+                continue
+            # Match the UI to the preview's own stamp, not a presentation of
+            # the earlier text lookup or the final answer.
+            preview = next(r for r in rows if r["request"] == turn and r["phase"] == "Preview")
+            path = [r["phase"] for r in rows if r["request"] == turn and r["seq"] == preview["seq"]]
+            if [p for p in path if p in ("Preview", "UiReceived", "Presented")][:3] != [
+                    "Preview", "UiReceived", "Presented"]:
+                problems.append(f"live follow: missing native preview for turn {turn}")
+
+
 def live_follow(root, changes, problems):
-    """The server withholds every next reply until its previous action is visible."""
+    """The server withholds each tool follow-up until its action is visible."""
+    live_diagnostics(root, problems)
     timing = json.loads((root / "live-timing.json").read_text(encoding="utf-8"))
     frames = timing["frames"]
-    if timing["fps"] != 12 or len(frames) != 48:
+    if timing["fps"] != 12 or len(frames) != 96:
         problems.append("live follow: missing samples")
         return
     for i, frame in enumerate(frames):
-        waiting = 0 if i < 6 or i >= 42 else (i - 6) // 12 + 1
-        state = "working" if i < 42 else "done"
+        waiting = (i - 6) // 12 + 1 if 6 <= i < 42 else 5 if 54 <= i < 88 else 0
+        state = "working" if i < 42 or 48 <= i < 88 else "done"
+        turn = 1 if i < 48 else 2
         if (frame["frame"] != i or frame["state"] != state or frame["waiting"] != waiting
-                or frame["replay"] or (waiting and (not frame["enabled"] or frame["paused"]))):
+                or frame["turn"] != turn or frame["issued"] != frames[0]["issued"] + (turn-1)*4000
+                or frame["replay"] or (waiting and not frame["enabled"])
+                or frame["paused"] != (66 <= i < 74)
+                or frame["pending"] != (waiting in (2, 5))):
             problems.append(f"live follow: invalid worker/renderer synchronization at {i}")
         with Image.open(root / f"live-{i:03}.png") as image:
             if image.size != (1440, 900) or image.format != "PNG":
@@ -155,11 +198,30 @@ def live_follow(root, changes, problems):
             or secondary["lane"] != 1 or secondary["at"] != main["at"] + 120000
             or len({f["rail"] for f in frames[6:18]}) < 3):
         problems.append("live follow: missing animated seek, region or screen switch")
+    # A stale first-turn wake and completion were injected at frame 48.
+    if any(f["at"] != secondary["at"] or f["lane"] != 1 or f["bounds"] is not None
+           or f["outputTokens"] or f["tokensPerSecond"] is not None or f["receipts"]
+           for f in frames[48:54]):
+        problems.append("live follow: stale preview, receipt or meter crossed the turn boundary")
+    if (frames[0]["issued"] != secondary["at"] + 2000 or frames[47]["receipts"] != 3
+            or frames[95]["receipts"] != 1 or frames[95]["at"] != secondary["at"]
+            or any(f["receipts"] or not f["estimated"] or not f["tokensPerSecond"]
+                   or f["tokensPerSecond"] <= 0 or f["outputTokens"] <= 0
+                   for f in frames[54:88])):
+        problems.append("live follow: invalid selected time, receipt or meter on follow-up")
+    if (any(f["lane"] != 1 or f["at"] != secondary["at"]
+            or f["bounds"] != [5900, 4050, 8600, 5050] for f in (frames[65], frames[87]))
+            or any(f["at"] != secondary["at"] + 1000 or f["bounds"] is not None
+                   for f in frames[66:74])):
+        problems.append("live follow: direct current-frame crop, pause or resume failed")
     region = (58, 183, 893, 658)
     for a, b, rect, minimum in (
         (5, 17, (8, 824, 1432, 900), 750),
         (17, 29, region, 72000),
         (29, 41, region, 90000),
+        (53, 65, region, 35000),
+        (65, 73, region, 35000),
+        (73, 87, region, 35000),
     ):
         with Image.open(root / f"live-{a:03}.png") as first, Image.open(root / f"live-{b:03}.png") as second:
             delta = ImageChops.difference(first.crop(rect).convert("RGB"), second.crop(rect).convert("RGB"))
@@ -174,7 +236,7 @@ def live_follow(root, changes, problems):
         ffmpeg = "ffmpeg"
     subprocess.run([
         ffmpeg, "-v", "error", "-y", "-framerate", "12", "-i", root / "live-%03d.png",
-        "-frames:v", "48", "-c:v", "libx264", "-threads", "2", "-crf", "18",
+        "-frames:v", str(len(frames)), "-c:v", "libx264", "-threads", "2", "-crf", "18",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart", root / "live-follow.mp4",
     ], check=True, timeout=60)
 
@@ -513,7 +575,7 @@ def main(root):
     <p>使用两路 128 × 96 合成 AVC 录像，检查画面比例、双屏区分、文字对比度及控件状态变化。点击图片查看原图。</p>
     <p>跟随序列使用两路 1920 × 1080 合成素材，按每秒 12 帧采样原生画面，覆盖同帧放大、换屏、手动接管、回放和返回。此项只验证交互与绘制，真实历史性能需单独验收。</p>"""
     if (root / "live-follow.mp4").is_file():
-        html += ('<p>实时跟随使用回环模型、独立合成历史和真实工具调用。每次模型请求等待上一段画面采样结束后再答复，全程未触发回放。时钟采样不代表推理耗时。</p>'
+        html += ('<p>实时跟随用本地模拟服务连续回答两轮，真实工具读取合成历史。首轮定位主屏文章并切换到副屏，追问直接放大副屏消息，随后手动接管并恢复跟随。工具执行后，服务等待原生画面采样结束再答复。全程未触发回放。录屏使用预解码画面和采样时钟，时长不代表真实推理和解码耗时。</p>'
                  '<video controls muted preload="metadata" style="max-width:100%" src="live-follow.mp4"></video>')
     html += "<pre>" + escape("\n".join(problems)) + "</pre><main>" + "".join(cards) + "</main>"
     (root/"visual-summary.html").write_text(html, encoding="utf-8")

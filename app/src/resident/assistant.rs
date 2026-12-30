@@ -1,5 +1,6 @@
 //! Handle assistant actions on the serial owner.
 use super::*;
+use crate::events::background::{ModelRequest, Proposals, Reply};
 impl State {
     // No model traffic on the recorder or native window threads.
     pub(super) fn test_decision(&self, v: &Value) {
@@ -10,12 +11,7 @@ impl State {
             return;
         };
         let report = move |res: Res<String>| {
-            let error = res.is_err();
-            let message = res.unwrap_or_else(|e| e);
-            post_to(
-                json!({"type":"watch","probeId":id,"error":error,"message":message}),
-                page,
-            );
+            post_event(AppEvent::Background(Reply::DecisionProbe(id, res)), page);
         };
         if self.path.to_str() == Some(":memory:") {
             return report(Err("体验数据不连接外部服务".into()));
@@ -66,7 +62,16 @@ impl State {
                         json!({"type":"modelConfig","enabled":false,"model":"","base":"","tools":true,"vision":false,"thinking":false,"effort":"auto","context":32768,"output":2048,"hasKey":false}),
                     );
                 } else {
-                    crate::model_config::handle(&self.root, v, move |r| post_to(r, page));
+                    let route = match cmd {
+                        Action::ModelConfig => ModelRequest::Read,
+                        Action::ModelSave => ModelRequest::Save,
+                        _ => ModelRequest::Probe(v["id"].as_u64().unwrap_or_default()),
+                    };
+                    crate::model_config::handle(&self.root, v, move |value| {
+                        if let Some(reply) = route.answer(value) {
+                            post_event(AppEvent::Background(reply), page);
+                        }
+                    });
                 }
             }
             Action::Ask => {
@@ -74,49 +79,32 @@ impl State {
                     return Ok(());
                 }
                 let ticket = v["askRevision"].as_u64().unwrap_or_default();
-                let seen = std::sync::Mutex::new(Vec::<Value>::new());
+                let proposals = Proposals::default();
                 let mut request = v.clone();
                 request["decisionAllowed"] = json!(self.watch.ask_allowed());
                 request["decisionAccess"] = self.watch.ask_access(v);
                 request["memoryService"] = json!(self.watch.memory_id());
-                if let Err(e) = crate::ask::launch(
+                if let Err(e) = crate::ask::launch_events(
                     self.root.clone(),
                     self.path.clone(),
                     request,
                     now(),
                     ask_epoch().clone(),
                     move |mut out| {
-                        // Only the runtime can emit a proposed draft. Duplicate
-                        // progress snapshots of a completed turn are not new work.
-                        let forward = |turn: &mut Value| {
-                            if turn["state"] != "done" {
-                                return;
+                        proposals.extract(ticket, &mut out, |draft| {
+                            if let Some(tx) = TX.get() {
+                                let _ = tx.send(AppCommand::Propose(draft));
                             }
-                            if let Some(draft) =
-                                turn.as_object_mut().and_then(|o| o.remove("watchDraft"))
-                            {
-                                let mut sent = seen.lock().unwrap_or_else(|e| e.into_inner());
-                                if sent.len() >= 32 || sent.contains(&draft) {
-                                    return;
-                                }
-                                sent.push(draft.clone());
-                                if let Some(tx) = TX.get() {
-                                    let _ = tx.send(AppCommand::Control(
-                                        Action::Proposed,
-                                        json!({"ticket":ticket,"draft":draft}),
-                                    ));
-                                }
-                            }
-                        };
-                        if let Some(turns) = out.get_mut("priorTurns").and_then(Value::as_array_mut)
-                        {
-                            for turn in turns {
-                                forward(turn)
-                            }
-                        }
-                        forward(&mut out);
+                        });
                         post(out)
                     },
+                    |subscription| {
+                        post_event(
+                            AppEvent::AskSignals(subscription),
+                            PAGE.load(Ordering::Acquire) as u32,
+                        )
+                    },
+                    None,
                 ) {
                     post(json!({"type":"ask","state":"error","id":id,"text":e}));
                 }

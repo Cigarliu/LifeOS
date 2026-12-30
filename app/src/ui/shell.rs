@@ -1271,8 +1271,33 @@ impl Ui {
                 let entry = delivery().pending.remove(&(b.0 as usize));
                 if let Some((page, j)) = entry {
                     match j {
+                        AppEvent::AskSignals(subscription)
+                            if self.open
+                                && !self.locked
+                                && !self.welcoming
+                                && (page == 0 || page == self.generation as u32) =>
+                        {
+                            self.model.consumeSignals(subscription)
+                        }
+                        AppEvent::Restore {
+                            epoch,
+                            ticket,
+                            mut value,
+                        } => {
+                            if epoch.load(std::sync::atomic::Ordering::Acquire) != ticket {
+                                if let Some(fields) = value.as_object_mut() {
+                                    fields.remove("active");
+                                }
+                            }
+                            self.message(page, &value)
+                        }
                         AppEvent::Update(value) => self.message(page, &value),
                         AppEvent::FinishUpgrade => unsafe { PostQuitMessage(0) },
+                        AppEvent::Background(reply) => {
+                            if let Some(value) = reply.take() {
+                                self.message(page, &value);
+                            }
+                        }
                         AppEvent::IdleUpgrade(commit) => {
                             // The worker may have posted this just before a hotkey,
                             // unlock, or tray action. Commit on the window owner.

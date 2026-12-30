@@ -7,7 +7,7 @@ use serde_json::Value;
 macro_rules! actions {
     ($($name:ident => $label:literal),+ $(,)?)=>{
         #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-        pub enum Action { $($name,)+ OcrReady, Consent, Folder, Proposed }
+        pub enum Action { $($name,)+ OcrReady, Consent, Folder }
         impl Action {
             pub fn from_ui(name:&str)->Option<Self>{
                 match name { $($label=> Some(Self::$name),)+ _=>None }
@@ -28,6 +28,8 @@ actions! {
 }
 #[derive(Debug)]
 pub enum AppCommand {
+    LockDraft(Box<crate::events::background::LockDraft>),
+    Propose(crate::events::background::Proposal),
     Control(Action, Value),
     Frame(Frame, u64),
     Find(Query, u64),
@@ -41,6 +43,13 @@ impl AppCommand {
     }
 }
 pub enum AppEvent {
+    Background(crate::events::background::Reply),
+    AskSignals(crate::events::Subscription),
+    Restore {
+        epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        ticket: u64,
+        value: Value,
+    },
     Hits(i64, Result<Page, String>),
     Update(Value),
     FinishUpgrade,
@@ -51,7 +60,17 @@ mod tests {
     use super::*;
     #[test]
     fn only_native_callbacks_may_signal_privileged_events() {
-        for cmd in ["_wgc", "_ocrReady", "_folder", "frame", "find", "unknown"] {
+        for cmd in [
+            "_wgc",
+            "_ocrReady",
+            "_folder",
+            "frame",
+            "find",
+            "proposed",
+            "watchDraft",
+            "lockDraft",
+            "unknown",
+        ] {
             assert!(AppCommand::ui(serde_json::json!({"cmd":cmd})).is_none())
         }
         assert!(matches!(

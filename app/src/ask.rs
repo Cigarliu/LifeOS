@@ -37,6 +37,8 @@ mod adapter;
 pub mod field;
 mod runtime;
 mod session;
+#[cfg(windows)]
+pub(crate) use session::detach_on_lock;
 mod sight;
 mod timeline;
 #[cfg(windows)]
@@ -1026,14 +1028,19 @@ fn store_record(path: &std::path::Path, request: &mut Value) -> Res<Value> {
 
 pub fn store(path: &std::path::Path, mut request: Value, epoch: u64, post: impl Fn(Value)) {
     with_archive(|| {
-        let active = session::resume(&mut request, epoch);
+        let active = session::resume_target(&mut request, epoch);
         let mut value = store_record(path, &mut request).unwrap_or_else(|_| {
             json!({
             "request":request["request"],"cid":request["cid"],"op":request["op"],
             "error":"对话操作未完成，请检查本机记录和存储空间后重试。"})
         });
-        if let Some(live) = active {
-            value["active"] = live;
+        // A one-shot image question may have arrived while reading history.
+        // Capture it here, or guarantee that it is queued after this restore.
+        let _order = session::DELIVERY.lock().unwrap_or_else(|p| p.into_inner());
+        if active {
+            if let Some(live) = session::resume(&mut request, epoch) {
+                value["active"] = live;
+            }
         }
         value["type"] = json!("chatStore");
         post(value);
@@ -1235,7 +1242,7 @@ fn dispatch(
                     withheld.store(0, Ordering::Release);
                     eyes.next_question()?;
                     if let Ok(mut trace) = s.discovery.trace.lock() {
-                        *trace = Default::default();
+                        trace.new_turn();
                     }
                     s.discovery.next_question(text);
                 } else {
@@ -1430,13 +1437,47 @@ static ONE: Mutex<()> = Mutex::new(());
 pub(crate) fn inactive() -> bool {
     ONE.try_lock().is_ok()
 }
+#[cfg(test)]
 pub fn launch(
+    root: PathBuf,
+    path: PathBuf,
+    v: Value,
+    now: i64,
+    epoch: Arc<AtomicU64>,
+    post: impl Fn(Value) + Send + 'static,
+) -> Res<()> {
+    launch_inner(root, path, v, now, epoch, post, None)
+}
+
+pub(crate) fn launch_events(
+    root: PathBuf,
+    path: PathBuf,
+    v: Value,
+    now: i64,
+    epoch: Arc<AtomicU64>,
+    post: impl Fn(Value) + Send + 'static,
+    wake: impl Fn(crate::events::Subscription) + Send + Sync + 'static,
+    recorder: Option<Arc<crate::events::diagnostics::Recorder>>,
+) -> Res<()> {
+    use crate::events::{Hub, Key};
+    let request = v["id"].as_i64().ok_or("缺少请求编号")?;
+    let key = Key {
+        request,
+        cid: v["cid"].as_i64().unwrap_or(request),
+        mid: v["mid"].as_i64().unwrap_or(request),
+        revision: v["askRevision"].as_u64().ok_or("过期请求")?,
+    };
+    let events = Hub::new(key, epoch.clone(), wake, recorder);
+    launch_inner(root, path, v, now, epoch, post, Some(events))
+}
+fn launch_inner(
     root: PathBuf,
     path: PathBuf,
     mut v: Value,
     now: i64,
     epoch: Arc<AtomicU64>,
     post: impl Fn(Value) + Send + 'static,
+    events: Option<crate::events::Hub>,
 ) -> Res<()> {
     let ticket = v["askRevision"].as_u64().ok_or("过期请求")?;
     // Only session::advance can supply completed turns for this request.
@@ -1460,10 +1501,28 @@ pub fn launch(
                 return;
             }
             let send = |mut msg: Value| {
+                let _order=session::DELIVERY.lock().unwrap_or_else(|p|p.into_inner());
                 if current() {
                     session::snapshot(ticket, &mut msg);
                     msg["id"] = id.clone();
                     msg["type"] = json!("ask");
+                    if let Some(bus)=&events {
+                        use crate::events::diagnostics::Phase;
+                        let state=msg["state"].as_str().unwrap_or("");
+                        // A queued question commits its predecessor. Even if the
+                        // UI is frozen, that boundary must travel exactly once.
+                        if state=="working" && msg["priorTurns"].is_null() && msg["directText"].is_null()
+                            && msg["partial"].is_string() && msg["inputBoundary"]!=true {
+                            bus.chat(msg);
+                            return;
+                        }
+                        let phase=match state {
+                            "done"=>Some(Phase::Completed),
+                            "error"|"setup"=>Some(Phase::Failed),
+                            _=>None,
+                        };
+                        bus.boundary(msg["mid"].as_i64().unwrap_or(0),phase);
+                    }
                     post(msg)
                 }
             };
@@ -1505,6 +1564,10 @@ pub fn launch(
                             runtime::active().capabilities().live_input && v["privateTurn"]!=true && (!ep.profile.confirm_text || v["rememberText"] == true)
                                 && v["image"] != true && !special_consent(&v,ep),
                         );
+                        if let Some(bus)=&events {
+                            s.discovery.trace.lock().map_err(|_|"会话不可用")?.bind(bus.clone());
+                            session::connect(ticket,bus.clone());
+                        }
                         let remember = v["rememberText"] == true;
                         if remember {
                             crate::model_config::remember_text(&root, &ep.profile, current)?;
@@ -1517,8 +1580,8 @@ pub fn launch(
             }))
             .unwrap_or_else(|_| Err("本次对话已中断，请重试".into()));
             with_archive(|| {
-                let unsent = session::end(ticket, &mut v);
-                if !current() {
+                let (unsent, valid) = session::finish(ticket, &mut v, current);
+                if !valid {
                     return;
                 }
                 let mut out = res.unwrap_or_else(|e| json!({"state":"error","text":e}));

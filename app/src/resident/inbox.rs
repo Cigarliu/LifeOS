@@ -1,7 +1,9 @@
 //! Assign revisions before enqueueing. Revoke obsolete reads immediately.
 use super::*;
 pub(super) fn message(command: AppCommand) {
+    let mut lock_draft = None;
     let command = match command {
+        AppCommand::Propose(_) | AppCommand::LockDraft(_) => return,
         AppCommand::Frame(f, _) => {
             if !(0..=1).contains(&f.lane) {
                 return;
@@ -15,7 +17,7 @@ pub(super) fn message(command: AppCommand) {
         AppCommand::Control(action, mut v) => {
             use Action::*;
             match action {
-                Consent | Folder | OcrReady | Proposed => return,
+                Consent | Folder | OcrReady => return,
                 AskInput => {
                     if v["q"]
                         .as_str()
@@ -81,7 +83,13 @@ pub(super) fn message(command: AppCommand) {
                     ))
             {
                 memory::revoke();
-                let generation = ask_epoch().fetch_add(1, Ordering::AcqRel) + 1;
+                let generation = if action == Lock {
+                    let (generation, draft) = crate::ask::detach_on_lock(ask_epoch());
+                    lock_draft = draft;
+                    generation
+                } else {
+                    ask_epoch().fetch_add(1, Ordering::AcqRel) + 1
+                };
                 if action != Ask {
                     crate::ask::reset();
                 } else if v["consent"] != true {
@@ -109,5 +117,8 @@ pub(super) fn message(command: AppCommand) {
     };
     if let Some(tx) = TX.get() {
         let _ = tx.send(command);
+        if let Some(draft) = lock_draft {
+            let _ = tx.send(AppCommand::LockDraft(draft));
+        }
     }
 }

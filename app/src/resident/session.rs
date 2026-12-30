@@ -143,12 +143,21 @@ impl State {
             Action::ChatStore if !self.life.locked && (self.life.shown || v["op"] == "draft") => {
                 if self.path.to_str() != Some(":memory:") {
                     let page = PAGE.load(Ordering::Acquire) as u32;
-                    crate::ask::store(
-                        &self.path,
-                        v.clone(),
-                        ask_epoch().load(Ordering::Acquire),
-                        move |r| post_to(r, page),
-                    );
+                    let ticket = ask_epoch().load(Ordering::Acquire);
+                    crate::ask::store(&self.path, v.clone(), ticket, move |r| {
+                        if r.get("active").is_some() {
+                            post_event(
+                                AppEvent::Restore {
+                                    epoch: ask_epoch().clone(),
+                                    ticket,
+                                    value: r,
+                                },
+                                page,
+                            );
+                        } else {
+                            post_to(r, page)
+                        }
+                    });
                 }
             }
             _ => (),

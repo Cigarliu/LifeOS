@@ -225,8 +225,15 @@ impl StreamProvider for Transport {
             return Err(fail());
         }
         let preview = eyes.preview_images(&sent);
+        // Enqueuing a local preview is not a transport grant. Cancellation
+        // or revocation may have won the race while the UI was being notified.
+        if (!sent.is_empty() && preview.is_none())
+            || cancel.is_cancelled()
+            || eyes.s.check().is_err()
+        {
+            return Err(fail());
+        }
         let response = OpenAiCompatProvider.stream(config, tx, cancel).await;
-        drop(preview);
         let reply = match response {
             Ok(message) => message,
             Err(error) => {
@@ -245,6 +252,7 @@ impl StreamProvider for Transport {
             }
         };
         eyes.delivered(sent).map_err(|_| fail())?;
+        drop(preview);
         Ok(reply)
     }
 }

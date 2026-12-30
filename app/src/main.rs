@@ -22,6 +22,8 @@ mod coverage;
 mod db;
 #[cfg(any(windows, test))]
 use lifeos_core::health;
+#[cfg(any(windows, test))]
+mod events;
 #[cfg(any(test, feature = "acceptance"))]
 mod fixtures;
 #[cfg(any(windows, test))]

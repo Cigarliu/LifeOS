@@ -101,9 +101,8 @@ impl Watch {
         self.book = book;
         Ok(())
     }
-    pub(crate) fn propose(&mut self, db: &Archive, v: Value) -> Res<()> {
+    pub(crate) fn propose(&mut self, db: &Archive, proposal: Draft) -> Res<()> {
         let mut book = self.book.clone();
-        let proposal = serde_json::from_value(v).map_err(|_| "关注建议格式有误")?;
         book.propose(proposal)?;
         self.save(db, book)
     }

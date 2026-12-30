@@ -104,10 +104,13 @@ fn only_approved_frames_reach_worker_and_feedback_survives_reopen() {
     watch
         .propose(
             &db,
-            json!({
-                "title":"本地检查","question":"是否出现指定标记？",
-                "app":"fixture.exe","cooldown_minutes":1
-            }),
+            Draft {
+                title: "本地检查".into(),
+                question: "是否出现指定标记？".into(),
+                app: "fixture.exe".into(),
+                cooldown_minutes: 1,
+                evidence: None,
+            },
         )
         .unwrap();
     let saved = watch.command(
