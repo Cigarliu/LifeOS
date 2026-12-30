@@ -1,5 +1,6 @@
 # 0.9.9 更新与发布
 
+- Windows 发行主程序在原始体积和 OCR 检查后用固定版本 UPX 执行 `--ultra-brute --lzma`。通过压缩自检、解压验证构建标识、图标检查和压缩版 OCR 后生成 `UPX.json`。安装器内嵌、绿色版、更新清单和对比工具都核对这份压缩后主程序的哈希。
 - 在受保护的环境生成 Ed25519 密钥对，备份密钥。将原始 32 字节种子的标准 Base64 作为 Actions secret `LIFEOS_UPDATE_SIGNING_KEY`。将原始 32 字节公钥的标准 Base64 作为 Actions variable `LIFEOS_UPDATE_PUBLIC_KEY`。请保护标签的创建权限。不要把私钥交给构建、分支测试、日志或客户端。
 - 只有对应 Cargo 版本的正式标签、全部门禁通过、公私钥匹配且两个包都来自本提交，才允许创建全新的 Release。签名覆盖 `latest.json` 内 payload 字符串的 UTF-8 字节。清单、发布说明、Setup 和 Portable 的 URL、长度和 SHA-256 由 `manifest.py` 生成。保留两种 EXE 的原名以兼容 0.9.1 的 GitHub API 检查。更新签名和 Windows Authenticode 分开。
 - 正式版内置公钥。缺少构建公钥的预览版必须从 GitHub 直连获取 `update-key.txt`，镜像不能替代该步骤。镜像可能返回已签名的旧清单。自动检查优先直连，拒绝降级，不会按无签名元数据升级。旧的正式版缺少清单时，直连 API 只用于判断无需更新。轮换公钥前，先为在用客户端设计过渡版本。

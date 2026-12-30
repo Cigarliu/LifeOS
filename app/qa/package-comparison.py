@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import re
 import stat
 import zipfile
@@ -46,9 +47,17 @@ def check_build(files, version, commit):
         pe = int.from_bytes(binary[0x3C:0x40], "little")
         if binary[:2] != b"MZ" or binary[pe:pe + 6] != b"PE\x00\x00\x64\x86":
             raise ValueError(f"{name} is not a Windows x64 executable")
-    # Both the portable client and the acceptance binary contain BUILD_ID and LIFEOS_COMMIT.
+    # The packed executable is bound to the post-decompression ID check.
     for name in ("LifeOS.exe", "LifeOS-QA.exe"):
         binary = files[name]
+        if name=="LifeOS.exe" and version=="0.9.9":
+            info=json.loads(files["UPX.json"])
+            if (info["commit"]!=commit or info["version"]!=version or
+                    info["restored_build_id"]!=f"{version} · {commit[:8]}" or
+                    info["packed_sha256"]!=digest(binary) or info["packed_bytes"]!=len(binary) or
+                    info["original_bytes"]<=len(binary) or b"UPX!" not in binary):
+                raise ValueError("Packed production build evidence mismatch")
+            continue
         if commit.encode("ascii") not in binary or f"{version} · {commit[:8]}".encode() not in binary:
             raise ValueError(f"{name} was not built for {version} at {commit}")
     qa = files["LifeOS-QA.exe"]
@@ -57,7 +66,7 @@ def check_build(files, version, commit):
 
 
 def read_build(path, version, commit):
-    expected = COMMON | RECOVERY
+    expected = COMMON | RECOVERY | ({"UPX.json"} if version == "0.9.9" else set())
     if not path.is_file() or path.stat().st_size > MAX_BYTES:
         raise ValueError(f"{version} expected a bounded ZIP file")
     with zipfile.ZipFile(path) as archive:

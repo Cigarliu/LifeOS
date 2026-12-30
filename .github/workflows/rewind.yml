@@ -20,7 +20,7 @@ jobs:
         shell: pwsh
     env:
       LIFEOS_FOLLOW_CAPTURE: '1'
-      LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY }}
+      LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY || 'EBRx0IunWetpec6pyEGEdagk363vzE1z19c/KdHxNxA=' }}
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
       RUSTFLAGS: '-C target-feature=+crt-static'
@@ -88,13 +88,13 @@ jobs:
 
   portable:
     runs-on: windows-2025
-    timeout-minutes: 38
+    timeout-minutes: 75
     defaults:
       run:
         working-directory: app
         shell: pwsh
     env:
-      LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY }}
+      LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY || 'EBRx0IunWetpec6pyEGEdagk363vzE1z19c/KdHxNxA=' }}
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
       RUSTFLAGS: '-C target-feature=+crt-static'
@@ -116,6 +116,7 @@ jobs:
           $exe=[Text.Encoding]::UTF8.GetString($bytes)
           $wide=[Text.Encoding]::Unicode.GetString($bytes)
           if ($exe -match 'WebView2|window.chrome.webview|window.sampleFrames|mock_desktop|LIFEOS_TEST_WELCOME|--synthetic-only|LIFEOS_LAB_URL|--watch-check|--activity-check|--wizard' -or $wide -match 'WebView2') {throw 'Unexpected browser or test components'}
+          if (!$env:LIFEOS_UPDATE_PUBLIC_KEY -or !$exe.Contains($env:LIFEOS_UPDATE_PUBLIC_KEY)) {throw 'Missing update verification key'}
           if (!$exe.Contains('DCompositionCreateDevice') -or !$exe.Contains('DWriteCreateFactory')) {throw 'Missing native imports'}
           $n=$bytes.Length
           Write-Host "Native LifeOS binary bytes = $n"
@@ -123,7 +124,8 @@ jobs:
           if ($n -gt 10485760) {throw 'Preview exceeds portable size budget'}
           Copy-Item README.md,GATES.md,model/NOTICE.txt,model/LICENSE.txt,qa/RESTORE.cmd,qa/CHECK-STARTUP.cmd,qa/Check-Startup.ps1 release/
           "$env:GITHUB_SHA" | Set-Content -Encoding ascii release/COMMIT
-          ./qa/check-package.ps1
+          ./qa/check-package.ps1 -Packed
+          python qa/check-icon.py release/LifeOS.exe
       - uses: actions/upload-artifact@v4
         with:
           name: LifeOS-0.9.9-Windows-x64
@@ -138,7 +140,7 @@ jobs:
         working-directory: app
         shell: pwsh
     env:
-      LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY }}
+      LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY || 'EBRx0IunWetpec6pyEGEdagk363vzE1z19c/KdHxNxA=' }}
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
       RUSTFLAGS: '-C target-feature=+crt-static'
@@ -177,8 +179,7 @@ jobs:
           python qa/test-gate.py --release --bin lifeos repeated_recognition_parity -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
 
-  hardware:
-    needs: portable
+  hardware-tests:
     runs-on: windows-2025
     timeout-minutes: 38
     defaults:
@@ -186,7 +187,7 @@ jobs:
         working-directory: app
         shell: pwsh
     env:
-      LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY }}
+      LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY || 'EBRx0IunWetpec6pyEGEdagk363vzE1z19c/KdHxNxA=' }}
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
       RUSTFLAGS: '-C target-feature=+crt-static'
@@ -201,21 +202,16 @@ jobs:
           prefix-key: lifeos-isolated-qa-v1
           workspaces: "app"
           cache-targets: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: LifeOS-0.9.9-Windows-x64
-          path: app/release
       - name: Build acceptance executable with the same locked dependencies
         run: |
           cargo build --release --locked --features acceptance
           if ($LASTEXITCODE) {exit 1}
           cargo build --release --locked --features decision-lab --bin lifeos-decisions
           if ($LASTEXITCODE) {exit 1}
-      - name: Gate production size and assemble hardware acceptance kit
+      - name: Exercise the offline decision lab
         run: |
-          if ((Get-Item release/LifeOS.exe).Length -gt 10485760) {throw '0.9.9 size ceiling exceeded'}
           New-Item -ItemType Directory -Force target/hardware | Out-Null
-          Copy-Item release/LifeOS.exe,release/COMMIT,release/README.md,release/GATES.md,qa/RUN.cmd,qa/RESTORE.cmd,qa/RESTORE.ps1,qa/STRESS.cmd,qa/BACKGROUND.cmd,qa/COVERAGE.cmd,qa/QUICK.cmd,qa/OFFICE.cmd,qa/HEVC.cmd,qa/AGENT.cmd,qa/EVALUATE.cmd,qa/ACTIVITY.cmd,qa/WATCH.cmd,qa/DECISIONS.cmd,model/NOTICE.txt,model/LICENSE.txt target/hardware/
+          Copy-Item qa/RUN.cmd,qa/RESTORE.cmd,qa/RESTORE.ps1,qa/STRESS.cmd,qa/BACKGROUND.cmd,qa/COVERAGE.cmd,qa/QUICK.cmd,qa/OFFICE.cmd,qa/HEVC.cmd,qa/AGENT.cmd,qa/EVALUATE.cmd,qa/ACTIVITY.cmd,qa/WATCH.cmd,qa/DECISIONS.cmd target/hardware/
           Copy-Item target/release/lifeos.exe target/hardware/LifeOS-QA.exe
           Copy-Item target/release/lifeos-decisions.exe target/hardware/LifeOS-Decisions.exe
           $lab = Start-Process -FilePath (Resolve-Path target/hardware/LifeOS-Decisions.exe).Path -ArgumentList '--offline' -WorkingDirectory (Resolve-Path target).Path -NoNewWindow -PassThru
@@ -224,9 +220,6 @@ jobs:
           $offline=Get-Content target/LifeOS-099-Decisions.json -Raw | ConvertFrom-Json
           if (!$offline.synthetic -or $offline.arms.rules.summary.completed -ne 40 -or $offline.arms.local.status -ne 'unavailable' -or $offline.arms.cloud.status -ne 'unavailable') { throw 'Offline isolation failed' }
           Move-Item target/LifeOS-099-Decisions.html target/ci-offline.html -Force
-          python qa/check-icon.py release/LifeOS.exe target/hardware/LifeOS-QA.exe
-          if ($LASTEXITCODE) {exit 1}
-          Get-ChildItem target/hardware -File | ForEach-Object { "$((Get-FileHash $_).Hash.ToLowerInvariant())  $($_.Name)" } | Set-Content -Encoding ascii target/hardware/SHA256SUMS.txt
       - name: Verify read-only measurement on an isolated dual-track archive
         run: ./qa/check-measure.ps1
       - uses: actions/upload-artifact@v4
@@ -234,6 +227,42 @@ jobs:
         with:
           name: Synthetic-playback-smoke
           path: app/target/ci-*.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Verified-acceptance-engines
+          path: app/target/hardware/*.exe
+          if-no-files-found: error
+
+  hardware:
+    needs: [hardware-tests, portable]
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: app
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-0.9.9-Windows-x64
+          path: app/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: Verified-acceptance-engines
+          path: app/target/hardware
+      - name: Gate production size and assemble hardware acceptance kit
+        run: |
+          if ((Get-Item release/LifeOS.exe).Length -gt 10485760) {throw '0.9.9 size ceiling exceeded'}
+          New-Item -ItemType Directory -Force target/hardware | Out-Null
+          Copy-Item release/LifeOS.exe,release/UPX.json,release/COMMIT,release/README.md,release/GATES.md,qa/RUN.cmd,qa/RESTORE.cmd,qa/RESTORE.ps1,qa/STRESS.cmd,qa/BACKGROUND.cmd,qa/COVERAGE.cmd,qa/QUICK.cmd,qa/OFFICE.cmd,qa/HEVC.cmd,qa/AGENT.cmd,qa/EVALUATE.cmd,qa/ACTIVITY.cmd,qa/WATCH.cmd,qa/DECISIONS.cmd,model/NOTICE.txt,model/LICENSE.txt target/hardware/
+          if ((Get-FileHash release/LifeOS.exe).Hash -ne ((Get-Content release/SHA256SUMS) -split ' ')[0]) {throw 'Unexpected portable binary'}
+          if (!(Test-Path target/hardware/LifeOS-Decisions.exe)) {throw 'Missing decision lab'}
+          python qa/check-icon.py release/LifeOS.exe target/hardware/LifeOS-QA.exe
+          if ($LASTEXITCODE) {exit 1}
+          Get-ChildItem target/hardware -File | ForEach-Object { "$((Get-FileHash $_).Hash.ToLowerInvariant())  $($_.Name)" } | Set-Content -Encoding ascii target/hardware/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: LifeOS-0.9.9-Hardware-QA
@@ -513,7 +542,7 @@ jobs:
       - name: Publish stable assets only from the exact version tag
         env:
           GH_TOKEN: ${{ github.token }}
-          LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY }}
+          LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY || 'EBRx0IunWetpec6pyEGEdagk363vzE1z19c/KdHxNxA=' }}
           LIFEOS_UPDATE_SIGNING_KEY: ${{ secrets.LIFEOS_UPDATE_SIGNING_KEY }}
         shell: bash
         run: |
@@ -533,4 +562,4 @@ jobs:
           python app/installer/manifest.py out "$v" app/installer/notes.md
           unset LIFEOS_UPDATE_SIGNING_KEY
           (cd out && sha256sum LifeOS-* latest.json update-key.txt > SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file app/installer/notes.md --title "LifeOS $v" out/*
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest --notes-file app/installer/notes.md --title "LifeOS $v" out/*

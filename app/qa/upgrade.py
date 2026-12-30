@@ -74,7 +74,17 @@ def artifact(path, commit, pin=None, version=VERSION):
     require(sidecar == [actual, path.name] and (not pin or actual == pin), f"Wrong SHA256: {path}")
     if path.name == "LifeOS.exe":
         marker = f"{version} · {commit[:8]}".encode()
-        require(marker in path.read_bytes(), f"Missing diagnostic build ID {marker!r}: {path}")
+        if version == VERSION:
+            # The packaging gate verified the ID twice, before compression and
+            # after unpacking. Bind that evidence to this exact packed payload.
+            info = json.loads(path.with_name("UPX.json").read_text("utf-8"))
+            require(info["version"] == version and info["commit"] == commit
+                    and info["restored_build_id"] == marker.decode()
+                    and info["packed_sha256"] == actual
+                    and info["packed_bytes"] == path.stat().st_size < info["original_bytes"]
+                    and b"UPX!" in path.read_bytes(), "Packed diagnostic build ID mismatch")
+        else:
+            require(marker in path.read_bytes(), f"Missing diagnostic build ID {marker!r}: {path}")
     return actual
 
 
