@@ -33,6 +33,7 @@ pub struct AskTurn {
     pub supplements: Vec<AskInput>,
     pub views: Vec<ViewedFrame>,
     pub(super) trail: Vec<follow::Focus>,
+    pub(super) focusSeq: u64,
     pub(super) stages: Vec<String>,
     pub(super) memoryUsed: usize,
     pub(super) memoryHints: Vec<String>,
@@ -92,6 +93,7 @@ impl Default for AskTurn {
             supplements: Vec::new(),
             views: Vec::new(),
             trail: Vec::new(),
+            focusSeq: 0,
             stages: Vec::new(),
             memoryUsed: 0,
             memoryHints: Vec::new(),
@@ -311,7 +313,7 @@ pub struct AskState {
 impl Default for AskState {
     fn default() -> Self {
         Self {
-            nav: follow::Navigation::default(),
+            nav: follow::Navigation::new(),
             region: ask_region::Region::default(),
             chats: Vec::new(),
             chatPending: Vec::new(),
@@ -1930,13 +1932,16 @@ impl Model {
         }
         self.ask.chatState = state.into();
         t.readStages(j);
-        let focus = t.readTrail(j);
-        if state == "done" && t.revision == self.cfg.configRevision {
-            self.ask.nav.reconcile(&t);
-        }
-        if state == "working" || state == "done" {
-            if let Some(step) = focus.filter(|_| t.revision == self.cfg.configRevision) {
-                self.offerFollow(step);
+        if state == "working" {
+            self.liveSteps(&mut t, j);
+        } else if state == "done" {
+            let focus = t.readTrail(j);
+            if t.revision == self.cfg.configRevision {
+                self.ask.nav.reconcile(&t);
+                // Do not steal control from a verified show_moment destination.
+                if let Some(step) = focus.filter(|_| j["reveal"].is_null()) {
+                    self.offerFollow(step);
+                }
             }
         } else if state == "error" {
             self.ask.nav.pause();
@@ -2015,8 +2020,9 @@ impl Model {
             t.image = t.image && j["image"].boolean();
         }
         self.readEvidence(t, j);
-        // A verified local result may be selected only if the playhead and
-        // configuration have not changed since the request began.
+        // An explicit, verified show_moment may supersede our own navigation
+        // but never a manual seek, a change of permissions or an opt-out.
+        let owned = self.followStep().is_some_and(|s| s.mid == t.mid);
         if self.cfg.historyTools
             && self.ask.chatOpen
             && self.sheet == "-"
@@ -2025,15 +2031,19 @@ impl Model {
             && !self.player.playing
             && !self.player.gliding
             && !self.ask.nav.paused
-            && self.ask.nav.current.is_none()
-            && t.trail.is_empty()
-            && self.player.pos == t.startPosition
-            && self.player.lane == t.startLane
+            && self.ask.nav.enabled
+            && (owned
+                || (self.ask.nav.current.is_none()
+                    && self.player.pos == t.startPosition
+                    && self.player.lane == t.startLane))
             && t.revision == self.cfg.configRevision
         {
             if let Some(target) = t.refs.get(t.reveal as usize) {
-                self.player.lane = target.lane;
-                self.moveTo(target.t);
+                let start = t.refStarts[t.reveal as usize];
+                if start > 0 && self.referenceKnownMissing(target.lane, target.t, start) {
+                    return;
+                }
+                self.commitReveal(t, target, start);
                 self.player.pinned.clone_from(&target.marks);
                 t.pick = t.reveal;
             }

@@ -718,7 +718,7 @@ fn history(v: &Value, ep: &crate::model_config::Config, scope: &Scope) -> Vec<ru
             .as_array()
             .into_iter()
             .flatten()
-            .any(|step| step["kind"] != "text");
+            .any(|step| !matches!(step["kind"].as_str(), Some("text" | "match" | "sample")));
         let covered = (!inspected || v["textOnly"] != true)
             && (!r["decisionImage"].as_bool().unwrap_or(false)
                 || v["decisionAccess"]["images"] == true)
@@ -2058,7 +2058,7 @@ mod tests {
     ) {
         provider_with_grants(move |_| tools, replies, on_first)
     }
-    fn provider_with_grants(
+    pub(super) fn provider_with_grants(
         tools: impl Fn(usize) -> bool + Send + 'static,
         replies: Vec<(Value, &'static str)>,
         on_first: impl FnOnce() + Send + 'static,

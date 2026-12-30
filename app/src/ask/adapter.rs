@@ -403,6 +403,7 @@ async fn agent_run(
     let mut rendered = 0;
     let mut result: Option<String> = None;
     let mut truncated = false;
+    let mut incomplete = None;
     let mut loop_aborted = false;
     let mut timer = tokio::time::interval(STREAM_PERIOD);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -417,6 +418,7 @@ async fn agent_run(
                     metrics.start();
                     view.reset_text();
                     result=None;
+                    incomplete=None;
                 }
                 Some(AgentEvent::MessageUpdate{message:AgentMessage::Llm(Message::Assistant{..}),delta})=>{
                     // Thinking and tool arguments can progress without repainting.
@@ -425,6 +427,23 @@ async fn agent_run(
                         control.progress();
                     }
                     view.delta(delta);
+                }
+                Some(AgentEvent::ProviderRetry{..})=>{
+                    // The previous partial belongs to a discarded attempt.
+                    view.reset_text();
+                    view.status="连接中断，正在重试".into();
+                    view.publish(&progress);
+                }
+                Some(AgentEvent::TurnEnd {message: AgentMessage::Llm(Message::User {content,..}),..})=>{
+                    // Only TurnEnd can signal the SDK's own pre-request stop
+                    // marker. Ordinary user input also emits MessageEnd.
+                    if let [Content::Text{text}]=content.as_slice() {
+                        if text.starts_with("[Agent stopped: Max turns reached (") {
+                            incomplete=Some("本轮工具操作次数已达上限。请缩小查询范围后继续。");
+                        } else if text.starts_with("[Agent stopped: Max tokens reached (") {
+                            incomplete=Some("本轮新增内容已达上限。请缩小查询范围后继续。");
+                        }
+                    }
                 }
                 Some(AgentEvent::LoopDetected { aborted: true, .. }) => loop_aborted = true,
                 Some(AgentEvent::ToolExecutionStart{tool_call_id,tool_name,args})=>{
@@ -467,7 +486,15 @@ async fn agent_run(
                         control.progress();
                     }
                     metrics.complete(&usage,estimate);
-                    if content.iter().any(|c|matches!(c,Content::ToolCall{..})){
+                    let has_call=content.iter().any(|c|matches!(c,Content::ToolCall{..}));
+                    if matches!(stop_reason, StopReason::Refusal) {
+                        incomplete=Some("模型拒绝回答或内容被服务拦截。请调整问题后重试。");
+                    } else if matches!(stop_reason, StopReason::Aborted) {
+                        incomplete=Some("本次请求已停止，可以重新提问。");
+                    } else if matches!(stop_reason, StopReason::ToolUse) && !has_call {
+                        incomplete=Some("模型声明调用工具，但没有返回有效的调用内容。请重试或检查工具支持。");
+                    }
+                    if has_call && !matches!(stop_reason, StopReason::Refusal | StopReason::Aborted | StopReason::Error) {
                         let stage=content.iter().filter_map(|c|match c{Content::Text{text}=>Some(text.as_str()),_=>None}).collect::<String>();
                         eyes.public_stage(&stage);
                     }
@@ -497,7 +524,12 @@ async fn agent_run(
         }
     }
     agent.finish().await;
-    if let Some(ms) = slot.provider.rate_limit_ms() {
+    use yo_transport::Failure;
+    if let Some(failure) = slot.provider.failure() {
+        let ms = match failure {
+            Failure::Notice(text) => return Err(text.into()),
+            Failure::Throttled(ms) => ms,
+        };
         if ms > 0 {
             if let Some(end) = Instant::now().checked_add(Duration::from_millis(ms)) {
                 *RETRY_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = Some((grant, end));
@@ -511,10 +543,15 @@ async fn agent_run(
     if loop_aborted && result.is_none() {
         return Err("模型连续重复了相同操作，已停止。可以缩小时间范围或补充线索后重试。".into());
     }
-    let answer = result.ok_or(if eyes.attempted() || attached {
-        "模型没有完成回答。已尝试发送图片，请核对模型的视觉能力、上下文长度和服务状态。"
+    if let Some(text) = incomplete {
+        return Err(text.into());
+    }
+    let answer = result.ok_or(if !view.actions.is_empty() {
+        "工具调用后未收到最终回答。请重试，或缩小查询范围。"
+    } else if eyes.attempted() || attached {
+        "带图请求未收到最终回答。请重试，或改用纯文字。"
     } else {
-        "模型没有完成回答，请检查地址、模型名称及工具调用支持。本地搜索仍可用。"
+        "本轮未收到最终回答。请重试。"
     })?;
     if truncated && answer.trim().is_empty() {
         return Err("模型达到输出上限，尚未返回正文。请检查最大输出长度。".into());

@@ -1,7 +1,7 @@
 name: LifeOS 0.9.9 • Rust native parity
 on:
   push:
-    branches: [feature/lifeos-099]
+    branches: [feature/lifeos-099, fix/ask-live-099]
     tags: ["v*.*.*"]
   workflow_dispatch:
 permissions:

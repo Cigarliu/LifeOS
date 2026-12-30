@@ -1,6 +1,9 @@
 //! Deterministic samples of the production Direct2D presentation path. Both
-//! fronts are predecoded synthetic AVC fixtures. No archive or network I/O.
+//! fronts are predecoded synthetic AVC fixtures. Live regression uses an
+//! isolated synthetic archive and a loopback-only model endpoint.
 use super::*;
+#[cfg(test)]
+mod live;
 
 impl Ui {
     pub(super) fn followScreens(&mut self, center: i64) {
@@ -26,8 +29,13 @@ impl Ui {
         v.timeline.runs[0][6].app = "msedge".into();
         v.timeline.runs[1][7].app = "WeChat".into();
         v.setDraft("主屏的航拍文章拍的是哪里？副屏讨论了什么？");
-        v.act("ask/send", 0);
-        assert!(v.asking() && !v.ask.nav.enabled);
+        let capture = std::env::var("LIFEOS_FOLLOW_CAPTURE").as_deref() == Ok("1");
+        #[cfg(test)]
+        if capture {
+            self.captureLiveFollow(center);
+        }
+        self.model.act("ask/send", 0);
+        assert!(self.model.asking() && self.model.ask.nav.enabled);
         let second = center + 120000;
         let event = |lane: i32, at: i64, kind: &str, bounds: [i32; 4]| {
             json!({
@@ -41,7 +49,6 @@ impl Ui {
         let note = event(1, second, "inspect", [3900, 2600, 8730, 5150]);
         let first = "我先核对文章标题下方的地点。";
         let next = "再看副屏项目讨论里的两条消息。";
-        let capture = std::env::var("LIFEOS_FOLLOW_CAPTURE").as_deref() == Ok("1");
         let mut journal = Vec::new();
         for i in 0..180 {
             let now = i as f64 * 1000. / 12.;
@@ -49,12 +56,9 @@ impl Ui {
             self.model.advanceFollow();
             match i {
                 0 => self.reply(json!({"state":"working","liveInput":true,"text":"正在查找相关时刻","partial":first})),
-                4 => {
-                    self.reply(json!({"state":"working","liveInput":true,"text":"正在核对标题","partial":"","stages":[first],"focus":main,"activity":["查看时刻文字  ·  主屏  ·  15:10:00"]}));
-                    assert_eq!(self.model.player.pos,start,"navigation is opt-in");
-                }
+                4 => assert_eq!(self.model.player.pos,start),
                 9 => {
-                    self.fixtureClick("ask/track");
+                    self.reply(json!({"state":"working","liveInput":true,"text":"正在核对标题","partial":"","stages":[first],"focus":main,"activity":["查看时刻文字  ·  主屏  ·  15:10:00"]}));
                     assert_eq!(self.model.player.pos,center);
                 }
                 21 => self.reply(json!({"state":"working","text":"正在放大地点标注","focus":title,"activity":["查看时刻文字  ·  主屏  ·  15:10:00","放大画面细节  ·  主屏"]})),

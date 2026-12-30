@@ -559,7 +559,11 @@ def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, previous, 
     require(snapshot(root) == original, "Login changed paused history or preferences")
     if setup:
         subprocess.run([folder / "unins000.exe", *SILENT], timeout=90, check=True)
-        wait_for(lambda: not folder.exists() and registration() is None, "Uninstall incomplete")
+        # Inno's post-uninstall callback can clear Run just after removing
+        # the installation directory. Check all three before fixture cleanup.
+        wait_for(lambda: not folder.exists() and registration() is None and login_value() is None,
+                 "Uninstall left the installation, registration or login command behind")
+        time.sleep(0.5)
         require(login_value() is None, "Uninstall left its own login command behind")
         require(snapshot(root) == original, "Uninstall removed history")
     driver(harness, "reopen", work, env)

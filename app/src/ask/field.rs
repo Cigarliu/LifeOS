@@ -489,3 +489,7 @@ fn continuity_trial(correction_only: bool) {
     reset();
     assert_eq!(passed, prompts.len() - if correction_only { 2 } else { 0 });
 }
+
+#[cfg(all(test, windows, feature = "acceptance"))]
+#[path = "live_follow.rs"]
+pub(crate) mod live_follow;

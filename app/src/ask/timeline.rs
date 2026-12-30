@@ -317,6 +317,7 @@ impl SampleTimeline {
             return Err("已停止浏览".into());
         }
         let mut items = vec![];
+        let before_ids = refs.len();
         for (row, key) in rows.into_iter().zip(keys) {
             let at = center
                 .filter(|t| (row.start..row.stop).contains(t))
@@ -324,11 +325,12 @@ impl SampleTimeline {
             let title = foreground::label(db.ask_app(row.app).unwrap_or_default());
             let source = json!({"start":row.t,"at":at,"lane":row.lane,"app":title,"appKey":key,
                     "sampled":true,"text":"","keyword":"","marks":[]});
-            let reused = refs
-                .iter()
-                .any(|r| r["pending"] != true && discovery::same_frame(r, &source));
+            let reused = refs.iter().any(|r| {
+                r["pending"] != true && r["discarded"] != true && discovery::same_frame(r, &source)
+            });
             let id = if let Some(i) = refs.iter().position(|r| {
                 r["pending"] != true
+                    && r["discarded"] != true
                     && r["at"] == at
                     && r["start"] == row.t
                     && r["lane"] == row.lane
@@ -358,7 +360,12 @@ impl SampleTimeline {
         if items.is_empty() && remaining == 0 && probe.partial {
             return Err("来源已满，请使用现有来源".into());
         }
+        if stopped() {
+            refs.truncate(before_ids);
+            return Err("已停止浏览".into());
+        }
         search.completed.fetch_add(1, Ordering::Relaxed);
+        search.observe_first("sample", &items, &refs);
         Ok(
             json!({"strategy":strategy,"from":lo,"until":hi,"items":items,
             "evidence":"foreground_sample","coverage":search.scope.coverage(lo,hi,args,&items),
@@ -485,6 +492,39 @@ mod tests {
     }
 
     #[test]
+    fn timeline_follow_selects_one_real_sample_and_keeps_the_held_frame_key() {
+        let f = fixture(-1);
+        let tool = &f.tool;
+        let page = tool.sample(&json!({"at":433,"count":2}), || false).unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 2);
+        let hit = &page["items"][0];
+        let sample = tool
+            .sample(&json!({"at":431,"screen":2}), || false)
+            .unwrap();
+        assert_eq!(sample["items"][0]["at"], 431);
+        let gap = tool.sample(&json!({"app":"absent"}), || false).unwrap();
+        assert_eq!(gap["items"], json!([]));
+        let mut msg = json!({});
+        tool.0
+            .discovery
+            .trace
+            .lock()
+            .unwrap()
+            .render(&mut msg, true);
+        let steps = msg["trail"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["at"], hit["at"]);
+        assert_eq!(steps[0]["lane"].as_i64().unwrap() + 1, hit["screen"]);
+        assert_eq!(steps[1]["lane"], 1);
+        assert_eq!(steps[1]["at"], 431);
+        assert_eq!(steps[1]["start"], 15);
+        assert!(steps
+            .iter()
+            .all(|x| x["kind"] == "sample" && x["crop"] == false));
+        assert!(!msg.to_string().contains("private-ocr"));
+    }
+
+    #[test]
     fn held_and_unindexed_sources_keep_exact_focus_and_grant_bounds() {
         let f = fixture(-1);
         let tool = &f.tool;
@@ -607,6 +647,14 @@ mod tests {
         tool.0.epoch.store(1, Ordering::Release);
         assert!(tool.sample(&json!({}), || false).is_err());
         assert!(tool.0.ids.lock().unwrap().is_empty());
+        let mut msg = json!({});
+        tool.0
+            .discovery
+            .trace
+            .lock()
+            .unwrap()
+            .render(&mut msg, false);
+        assert!(msg["focus"].is_null());
     }
 
     #[test]

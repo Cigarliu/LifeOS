@@ -131,6 +131,8 @@ pub(super) fn snapshot(ticket: u64, msg: &mut Value) {
         "status",
         "stages",
         "focus",
+        "focusLead",
+        "focusSeq",
         "partial",
         "text",
         "activity",
@@ -354,6 +356,8 @@ pub(super) fn advance(s: &Search, v: &Value, item: Value, mut done: Option<Value
         state["supplements"] = json!([]);
         state["stages"] = json!([]);
         state["focus"] = Value::Null;
+        state["focusLead"] = Value::Null;
+        state["focusSeq"] = Value::Null;
         state["partial"] = json!("");
         state["activity"] = json!([]);
     } else {

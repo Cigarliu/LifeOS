@@ -40,6 +40,28 @@ struct Hit {
 }
 
 impl Search {
+    // One representative per successful page. Use the locally issued frame
+    // key, never a search argument, inventory suggestion or model timestamp.
+    pub(in crate::ask) fn observe_first(&self, kind: &str, items: &[Value], refs: &[Value]) {
+        let Some(first) = items.first() else { return };
+        let Some(row) = first["id"]
+            .as_u64()
+            .and_then(|id| id.checked_sub(1))
+            .and_then(|index| refs.get(index as usize))
+            .filter(|r| r["pending"] != true && r["discarded"] != true)
+        else {
+            return;
+        };
+        let Ok((lane, at)) = self.location(row) else {
+            return;
+        };
+        if first["screen"] != lane + 1 || first["at"] != at || self.expired() {
+            return;
+        }
+        self.discovery
+            .observe(&json!({"kind":kind,"lane":lane,"at":at,"start":row["start"]}));
+    }
+
     pub(crate) fn discover(&self, request: &Value, cancel: impl Fn() -> bool) -> Res<Value> {
         let grant = [self.scope.lane, self.scope.from, self.scope.until];
         let (query, mut state, generation) = {
@@ -297,6 +319,10 @@ impl Search {
         if partial && remaining == 0 && refs.len() == before_ids && (blocked || !bookmarks) {
             return Err(FULL.into());
         }
+        if stopped() {
+            refs.truncate(before_ids);
+            return Err("已停止检索".into());
+        }
         // More bookmarks may point to different times on the same held frame.
         if paged && partial && !blocked && (remaining > 0 || bookmarks) {
             for (i, word) in state.words.iter_mut().enumerate() {
@@ -318,7 +344,6 @@ impl Search {
         } else {
             "no_literal_match"
         };
-        self.completed.fetch_add(1, Ordering::Relaxed);
         let mut page = json!({"from":lo,"until":hi,"items":items,"remaining":remaining,
             "coverage":self.scope.coverage(lo,hi,args,&items),
             "evidence":if browse {"foreground_and_optional_ocr"} else {"literal_ocr"},
@@ -334,6 +359,8 @@ impl Search {
             candidates["note"] = json!("同一时段的前台候选，独立于检索条件，非文字命中。用 list_apps 或按应用复查。文字未命中不能判断未打开。");
             page["foreground"] = candidates;
         }
+        self.completed.fetch_add(1, Ordering::Relaxed);
+        self.observe_first("match", &items, &refs);
         Ok(page)
     }
 }

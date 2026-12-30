@@ -20,6 +20,15 @@ def extract():
             executable, "-v", "error", "-f", "h264", "-i", root / (lane + ".avc"),
             "-pix_fmt", "bgra", "-f", "rawvideo", "-",
         ])
+        # Keep the matching compressed first picture for the isolated Ask
+        # worker. The tool decodes the archive rather than a preview bitmap.
+        target = root.parents[1] / "target"
+        target.mkdir(exist_ok=True)
+        first = subprocess.check_output([
+            executable, "-v", "error", "-f", "h264", "-i", root / (lane + ".avc"),
+            "-frames:v", "1", "-c:v", "copy", "-f", "h264", "-",
+        ])
+        (target / f"live-{lane}.avc").write_bytes(first)
         size = 1920 * 1080 * 4
         if len(packed) != (max(frames) + 1) * size:
             raise ValueError("Unexpected RenderLab fixture")

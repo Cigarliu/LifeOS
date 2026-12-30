@@ -11,11 +11,79 @@ use yoagent::{
     Content, Message,
 };
 
+/// Do not keep the upstream body, URL, keys or generated text in the failure
+/// state. The SDK uses Error for both a failed attempt and a failed turn.
+#[derive(Clone, Copy)]
+pub(super) enum Failure {
+    Throttled(u64),
+    Notice(&'static str),
+}
+
+fn status(message: &str) -> Option<u16> {
+    // yoagent 0.28.4 classifies HTTP errors with a fixed "HTTP <code> "
+    // prefix. An error *inside* a successful stream uses structured JSON.
+    if let Some(rest) = message.strip_prefix("HTTP ") {
+        return rest.split_whitespace().next()?.parse().ok();
+    }
+    let value: serde_json::Value = serde_json::from_str(message).ok()?;
+    let code = &value["error"]["code"];
+    code.as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .or_else(|| code.as_str()?.parse().ok())
+}
+
+impl Failure {
+    fn from_provider(error: &ProviderError, image: bool) -> Self {
+        use ProviderError::*;
+        let (message, code) = match error {
+            RateLimited { retry_after_ms } => return Self::Throttled(retry_after_ms.unwrap_or(0)),
+            ContextOverflow { .. } => {
+                return Self::Notice(
+                    "本轮内容超出模型的上下文窗口。请缩小查询范围或减少附图后重试。",
+                )
+            }
+            Cancelled => return Self::Notice("本次请求已停止，可以重新提问。"),
+            Api(s) | Network(s) | Auth(s) => (s, status(s)),
+            Other(_) => {
+                return Self::Notice("无法建立或解析模型的流式响应。请确认服务支持流式对话。")
+            }
+        };
+        let notice = match code {
+            Some(429 | 503 | 529) => return Self::Throttled(0),
+            Some(401) => "模型服务未接受凭据（401）。请检查密钥是否有效。",
+            Some(403) => "模型服务拒绝访问（403）。请检查账号和模型权限。",
+            Some(402) => "模型服务要求付费（402）。请检查账户余额和额度。",
+            Some(404) => "模型接口或模型不存在（404）。请核对服务地址和模型名称。",
+            Some(408 | 504) => "模型服务或网关等待超时。请稍后重试。",
+            Some(413) => "请求过大（413）。请减少附图或缩小查询范围后重试。",
+            Some(502) => "网关未能连接上游模型（502）。请稍后重试。",
+            Some(500..=599) => "模型服务内部出错。请稍后重试。",
+            _ if matches!(error, Auth(_)) => "模型服务拒绝认证。请检查密钥和模型权限。",
+            _ if matches!(error, Network(_)) => {
+                "与模型服务的连接中断或未能建立。请检查网络后重试。"
+            }
+            _ if message.contains("reasoning_content") => {
+                "模型未接受工具调用所需的思考记录。请尝试关闭思考或工具后重试。"
+            }
+            _ if message.contains("tool_calls")
+                || message.contains("tool_choice")
+                || message.contains("function calling") =>
+            {
+                "模型未接受工具调用格式。请检查模型的工具支持或关闭工具后重试。"
+            }
+            Some(400 | 422) if image => "模型未接受带图请求。请核对视觉能力或改用纯文字重试。",
+            Some(400 | 422) => "模型未接受本轮请求参数。请检查模型、工具和思考设置。",
+            _ => "模型服务在生成时报告错误。请稍后重试。",
+        };
+        Self::Notice(notice)
+    }
+}
+
 #[derive(Clone, Default)]
-pub(super) struct Transport(Arc<Mutex<Option<Eyes>>>, Arc<Mutex<Option<u64>>>);
+pub(super) struct Transport(Arc<Mutex<Option<Eyes>>>, Arc<Mutex<Option<Failure>>>);
 
 impl Transport {
-    pub fn rate_limit_ms(&self) -> Option<u64> {
+    pub fn failure(&self) -> Option<Failure> {
         *self.1.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn bind(&self, eyes: Option<Eyes>) {
@@ -25,6 +93,54 @@ impl Transport {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = eyes;
     }
 }
+// DeepSeek's thinking/tool protocol can reject a continuation without its
+// reasoning_content. Restrict the SDK switch to the current tool chain on
+// the outbound copy. Never replay a prior question, correction or model.
+// https://api-docs.deepseek.com/guides/thinking_mode/
+fn deepseek_continuation(config: &mut StreamConfig) -> bool {
+    let Some(cfg) = config.model_config.as_mut() else {
+        return false;
+    };
+    if config.tools.is_empty()
+        || cfg.id != config.model
+        || !matches!(
+            config.model.as_str(),
+            "deepseek-v4-flash" | "deepseek-v4-pro" | "deepseek-flash" | "deepseek-reasoner"
+        )
+    {
+        return false;
+    }
+    let Some(compat) = cfg.compat.as_mut() else {
+        return false;
+    };
+    let mut in_current_turn = true;
+    let mut replay = false;
+    for message in config.messages.iter_mut().rev() {
+        match message {
+            Message::User { .. } => in_current_turn = false,
+            Message::Assistant { model, content, .. } => {
+                let tool_step = in_current_turn
+                    && model == &config.model
+                    && content
+                        .iter()
+                        .any(|c| matches!(c, Content::ToolCall { .. }));
+                if tool_step {
+                    replay |= content.iter().any(
+                        |c| matches!(c, Content::Thinking { thinking, .. } if !thinking.is_empty()),
+                    );
+                } else {
+                    content.retain(|c| !matches!(c, Content::Thinking { .. }));
+                }
+            }
+            _ => {}
+        }
+    }
+    // Compaction should never remove the active user prompt. Fail closed
+    // if no prompt remains, even when the host guard has already run.
+    compat.replays_reasoning_content = replay && !in_current_turn;
+    compat.replays_reasoning_content
+}
+
 #[async_trait::async_trait]
 impl StreamProvider for Transport {
     fn protocol(&self) -> Option<ApiProtocol> {
@@ -36,6 +152,7 @@ impl StreamProvider for Transport {
         tx: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
         cancel: CancellationToken,
     ) -> Result<Message, ProviderError> {
+        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let fail = || ProviderError::Other("画面已过期或对话已停止".into());
         let eyes = self
             .0
@@ -97,15 +214,27 @@ impl StreamProvider for Transport {
                 );
             }
         }
+        let replay = deepseek_continuation(&mut config);
+        let attached = config.messages.iter().any(|m| {
+            matches!(m, Message::User { content, .. } | Message::ToolResult { content, .. }
+                if content.iter().any(|c| matches!(c, Content::Image { .. })))
+        });
         let reply = match OpenAiCompatProvider.stream(config, tx, cancel).await {
-            // A user's retry must not fan out into additional throttled requests.
-            // Keep the structured delay, never forward the provider's body.
-            Err(ProviderError::RateLimited { retry_after_ms }) => {
-                *self.1.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(retry_after_ms.unwrap_or_default());
-                return Err(ProviderError::Other("服务暂时限流".into()));
+            Ok(message) => message,
+            Err(error) => {
+                let failure = Failure::from_provider(&error, attached);
+                *self.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(failure);
+                // Do not let the SDK fan out throttled requests. Preserve its
+                // transient network retry behavior for approved text requests.
+                if matches!(failure, Failure::Throttled(_)) {
+                    return Err(ProviderError::Other("服务暂时限流".into()));
+                }
+                // Never automatically resend a reasoning-bearing tool chain.
+                if replay && matches!(error, ProviderError::Network(_)) {
+                    return Err(ProviderError::Other("本次工具请求连接中断".into()));
+                }
+                return Err(error);
             }
-            other => other?,
         };
         eyes.delivered(sent).map_err(|_| fail())?;
         Ok(reply)

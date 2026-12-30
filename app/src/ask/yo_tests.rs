@@ -742,3 +742,277 @@ fn rate_limit_repeated_then_cold_retry_keeps_only_successful_history() {
     f.close();
     let _=std::fs::remove_dir_all(root);
 }
+
+/// A real HTTP/SSE peer. Never log the request bodies, which include system
+/// instructions. Handling a rejected continuation must not trigger a loop.
+fn scripted_peer(
+    count: usize,
+    handle: impl Fn(usize, &Value) -> (u16, String) + Send + 'static,
+) -> (Endpoint, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let ep = Endpoint::new(base, "protocol".into(), String::new()).unwrap();
+    let worker = std::thread::spawn(move || {
+        for i in 0..count {
+            let start = Instant::now();
+            let mut stream = loop {
+                if let Ok((s, _)) = listener.accept() {
+                    break s;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "request {i}");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let (status, data) = handle(i, &request(&mut stream));
+            let mime = if status == 200 {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
+            write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).unwrap();
+        }
+    });
+    (ep, worker)
+}
+
+fn ask_chunk(delta: Value, end: Option<&str>) -> String {
+    let event = json!({"choices":[{"index":0, "delta":delta, "finish_reason":end}]});
+    let done = if end.is_some() {
+        "data: [DONE]\n\n"
+    } else {
+        ""
+    };
+    format!("data: {event}\n\n{done}")
+}
+
+#[test]
+fn deepseek_tool_continuation_requires_current_reasoning_only() {
+    for (model, replay) in [("deepseek-v4-flash", true), ("other-model", false)] {
+        let f = fixture();
+        let (mut ep, server) = scripted_peer(2, move |index, body| {
+            assert_eq!(body["model"], model);
+            if index == 0 {
+                assert!(!body.to_string().contains("private-fixture"));
+                let (mut delta, end) = call("lookup", "search_history", json!({"keyword":"ZX42"}));
+                delta["reasoning_content"] = json!("private-fixture");
+                return (200, ask_chunk(delta, Some(end)));
+            }
+            let rows = body["messages"].as_array().unwrap();
+            assert_eq!(rows.last().unwrap()["role"], "tool");
+            let tool_call = rows.iter().find(|m| m["tool_calls"].is_array()).unwrap();
+            if replay && tool_call["reasoning_content"] != "private-fixture" {
+                return (
+                    400,
+                    json!({"error":{"message":"Missing reasoning_content for a tool call"}})
+                        .to_string(),
+                );
+            }
+            assert_eq!(
+                body.to_string().matches("private-fixture").count(),
+                usize::from(replay)
+            );
+            (200, ask_chunk(reply("已完成").0, Some("stop")))
+        });
+        ep.profile.model = model.into();
+        ep.profile.thinking = true;
+        let out = run(&f.0, Some(ep), &json!({"q":"查找","consent":true}), |e| {
+            assert!(!e.to_string().contains("private-fixture"));
+        });
+        server.join().unwrap();
+        f.close();
+        let answer = out.unwrap();
+        assert_eq!(answer["text"], "已完成");
+        assert!(!answer.to_string().contains("private-fixture"));
+    }
+}
+
+#[test]
+fn model_error_notices_are_specific_private_and_not_retried_blindly() {
+    for (status, body, hint) in [
+        (401, "fixture-private-error", "401"),
+        (403, "fixture-private-error", "403"),
+        (404, "fixture-private-error", "404"),
+        (413, "fixture-private-error", "413"),
+        (
+            400,
+            "context_length_exceeded fixture-private-error",
+            "上下文",
+        ),
+        (400, "invalid tool_choice fixture-private-error", "工具"),
+        (
+            400,
+            "missing reasoning_content fixture-private-error",
+            "思考",
+        ),
+        (504, "fixture-private-error", "超时"),
+        (
+            200,
+            "data: {\"error\":{\"code\":429,\"message\":\"fixture-private-error\"}}\n\n",
+            "限流",
+        ),
+        (
+            200,
+            "data: {\"error\":{\"code\":500,\"message\":\"fixture-private-error\"}}\n\n",
+            "服务内部",
+        ),
+    ] {
+        let f = fixture();
+        let (ep, server) = scripted_peer(1, move |_, _| (status, body.to_owned()));
+        let err = run(&f.0, Some(ep), &json!({"q":"查询","consent":true}), |ev| {
+            assert!(!ev.to_string().contains("fixture-private-error"));
+        })
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains(hint), "{status} should mention {hint}: {err}");
+        assert!(!err.contains("fixture-private-error"));
+        f.close();
+    }
+}
+
+#[test]
+fn interrupted_text_stream_retries_once_in_place_and_discards_failed_attempt() {
+    let f = fixture();
+    let (mut ep, server) = scripted_peer(2, |i, req| {
+        assert!(!req["messages"].to_string().contains("未完草稿"));
+        if i == 0 {
+            (200, ask_chunk(reply("未完草稿").0, None))
+        } else {
+            (200, ask_chunk(reply("最终回答").0, Some("stop")))
+        }
+    });
+    ep.profile.confirm_text = false;
+    let progress = std::cell::RefCell::new(vec![]);
+    let out = run(&f.0, Some(ep), &json!({"q":"试验"}), |event| {
+        progress.borrow_mut().push(event)
+    })
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(out["text"], "最终回答");
+    assert!(!out.to_string().contains("未完草稿"));
+    assert!(progress
+        .into_inner()
+        .iter()
+        .any(|p| string(p, "text").contains("重试") && p["partial"] == ""));
+    f.close();
+}
+
+#[test]
+fn broken_stream_then_user_retry_does_not_replay_a_failed_answer() {
+    let f = fixture();
+    let (ep, server) = scripted_peer(2, |i, req| {
+        assert!(!req["messages"].to_string().contains("未完草稿"));
+        if i == 0 {
+            (200, ask_chunk(reply("未完草稿").0, None))
+        } else {
+            (200, ask_chunk(reply("重试成功").0, Some("stop")))
+        }
+    });
+    let retry = Endpoint::new(
+        ep.profile.base.clone(),
+        ep.profile.model.clone(),
+        String::new(),
+    )
+    .unwrap();
+    let q = json!({"q":"试验","consent":true});
+    let err = run(&f.0, Some(ep), &q, |_| {}).unwrap_err();
+    assert!(err.contains("中断") && !err.contains("未完草稿"));
+    let out = run(&f.0, Some(retry), &q, |_| {}).unwrap();
+    server.join().unwrap();
+    assert_eq!(out["text"], "重试成功");
+    f.close();
+}
+
+#[test]
+fn model_refusal_and_incomplete_tool_have_distinct_no_answer_reasons() {
+    for (reason, hint) in [("content_filter", "拦截"), ("tool_calls", "调用内容")] {
+        let f = fixture();
+        let (ep, server) = provider(true, vec![(reply("不完整的回答").0, reason)]);
+        let err = run(&f.0, Some(ep), &json!({"q":"试验","consent":true}), |_| {}).unwrap_err();
+        assert!(err.contains(hint) && !err.contains("不完整的回答"), "{err}");
+        server.join().unwrap();
+        f.close();
+    }
+}
+
+#[test]
+fn deepseek_new_live_input_cannot_replay_old_tool_reasoning() {
+    let _guard = CONSENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    reset();
+    let mut f = fixture();
+    let (mut first, _) = call("before", "read_moment", json!({"at":2500}));
+    let (mut next, _) = call("after", "list_apps", json!({}));
+    first["reasoning_content"] = json!("private-before-steer");
+    next["reasoning_content"] = json!("private-after-steer");
+    let (mut ep, server) = provider_when_started(
+        true,
+        vec![
+            (json!([first]), "tool_calls"),
+            (next, "tool_calls"),
+            reply("已核对"),
+        ],
+        || {
+            assert!(interrupt(
+                &json!({"id":40,"inputId":41,"mode":"steer","q":"改查应用"}),
+                0
+            ))
+        },
+    );
+    ep.profile.model = "deepseek-v4-pro".into();
+    ep.profile.thinking = true;
+    ep.profile.confirm_text = false;
+    let mut v = json!({"cid":39,"mid":40,"id":40,"q":"查记录","scope":"all","lane":0});
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+    session::begin(&v, 0, true);
+    let out = run(&f.0, Some(ep), &v, |e| {
+        assert!(!e.to_string().contains("private-"))
+    })
+    .unwrap();
+    assert!(session::end(0, &mut v).is_empty());
+    let requests = server.join().unwrap();
+    assert!(requests[1]["messages"].to_string().contains("改查应用"));
+    assert!(!requests[1]["messages"].to_string().contains("private-"));
+    let last = requests[2]["messages"].to_string();
+    assert!(!last.contains("private-before-steer"));
+    assert_eq!(last.matches("private-after-steer").count(), 1);
+    assert!(!out.to_string().contains("private-"));
+    assert!(!v.to_string().contains("private-"));
+    assert_eq!(out["text"], "已核对");
+    reset();
+    f.close();
+}
+
+#[test]
+fn deepseek_network_failure_does_not_resend_private_tool_chain() {
+    let f = fixture();
+    let (mut ep, server) = scripted_peer(3, |i, body| {
+        if i == 0 {
+            let (mut delta, end) = call("lookup", "search_history", json!({"keyword":"ZX42"}));
+            delta["reasoning_content"] = json!("private-retry");
+            return (200, ask_chunk(delta, Some(end)));
+        }
+        if i == 1 {
+            assert!(body["messages"].to_string().contains("private-retry"));
+            return (200, ask_chunk(reply("未完成").0, None));
+        }
+        assert!(!body["messages"].to_string().contains("private-retry"));
+        (200, ask_chunk(reply("重试成功").0, Some("stop")))
+    });
+    ep.profile.model = "deepseek-v4-flash".into();
+    ep.profile.thinking = true;
+    ep.profile.confirm_text = false;
+    let mut retry = Endpoint::new(
+        ep.profile.base.clone(),
+        ep.profile.model.clone(),
+        String::new(),
+    )
+    .unwrap();
+    retry.profile.confirm_text = false;
+    retry.profile.thinking = true;
+    let q = json!({"q":"查询"});
+    let err = run(&f.0, Some(ep), &q, |_| {}).unwrap_err();
+    assert!(err.contains("中断"));
+    let out = run(&f.0, Some(retry), &q, |_| {}).unwrap();
+    server.join().unwrap();
+    assert_eq!(out["text"], "重试成功");
+    f.close();
+}

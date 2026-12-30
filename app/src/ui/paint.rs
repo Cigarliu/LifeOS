@@ -2247,6 +2247,7 @@ impl Ui {
         self.round(rect(W / 2. - 2., y - 7., 4., 39.), 2., 0x27426026, 0.);
         self.round(rect(W / 2. - 1., y - 7., 2., 39.), 1., 0xffffffff, 0.);
         self.round(rect(W / 2. - 4., y - 10., 8., 8.), 4., 0xffffffff, 0.);
+        self.followPlayhead(y - 6.);
         if self.model.pointer.hoverTime >= 0
             && self.model.sheet == "-"
             && !self.model.player.playing

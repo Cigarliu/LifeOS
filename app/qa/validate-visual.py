@@ -6,6 +6,7 @@ from html import escape
 import json
 from pathlib import Path
 import sys
+import subprocess
 
 from PIL import Image, ImageChops
 
@@ -124,6 +125,53 @@ def inspect_video(im, lane, landscape=False, portrait=False, enlarged=False):
 
     sw, sh = extent(-1, 0)+extent(1, 0)-1, extent(0, -1)+extent(0, 1)-1
     return {"lane": lane, "rgb": c, "size": [sw, sh], "aspect": round(sw/max(sh, 1), 4)}
+
+
+def live_follow(root, changes, problems):
+    """The server withholds every next reply until its previous action is visible."""
+    timing = json.loads((root / "live-timing.json").read_text(encoding="utf-8"))
+    frames = timing["frames"]
+    if timing["fps"] != 12 or len(frames) != 48:
+        problems.append("live follow: missing samples")
+        return
+    for i, frame in enumerate(frames):
+        waiting = 0 if i < 6 or i >= 42 else (i - 6) // 12 + 1
+        state = "working" if i < 42 else "done"
+        if (frame["frame"] != i or frame["state"] != state or frame["waiting"] != waiting
+                or frame["replay"] or (waiting and (not frame["enabled"] or frame["paused"]))):
+            problems.append(f"live follow: invalid worker/renderer synchronization at {i}")
+        with Image.open(root / f"live-{i:03}.png") as image:
+            if image.size != (1440, 900) or image.format != "PNG":
+                problems.append(f"live follow: invalid frame {i}")
+            image.verify()
+    main, zoom, secondary = [frames[i] for i in (17, 29, 41)]
+    if (frames[5]["at"] == main["at"] or main["lane"] != 0 or main["at"] != zoom["at"]
+            or zoom["lane"] != 0 or zoom["bounds"] != [1700, 6200, 3840, 8020]
+            or secondary["lane"] != 1 or secondary["at"] != main["at"] + 120000
+            or len({f["rail"] for f in frames[6:18]}) < 3):
+        problems.append("live follow: missing animated seek, region or screen switch")
+    region = (58, 183, 893, 658)
+    for a, b, rect, minimum in (
+        (5, 17, (8, 824, 1432, 900), 750),
+        (17, 29, region, 72000),
+        (29, 41, region, 90000),
+    ):
+        with Image.open(root / f"live-{a:03}.png") as first, Image.open(root / f"live-{b:03}.png") as second:
+            delta = ImageChops.difference(first.crop(rect).convert("RGB"), second.crop(rect).convert("RGB"))
+            changed = sum(delta.convert("L").histogram()[16:])
+            changes[f"live-{b:03}"] = changed
+            if changed < minimum:
+                problems.append(f"live follow: no visible change between {a} and {b}")
+    try:
+        from imageio_ffmpeg import get_ffmpeg_exe
+        ffmpeg = get_ffmpeg_exe()
+    except ImportError:
+        ffmpeg = "ffmpeg"
+    subprocess.run([
+        ffmpeg, "-v", "error", "-y", "-framerate", "12", "-i", root / "live-%03d.png",
+        "-frames:v", "48", "-c:v", "libx264", "-threads", "2", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", root / "live-follow.mp4",
+    ], check=True, timeout=60)
 
 
 def main(root):
@@ -357,15 +405,16 @@ def main(root):
         if timing["fps"] != 12 or len(frames) != 180 or any(
                 q["frame"] != i or abs(q["milliseconds"] - i * 1000 / 12) > 1 for i, q in enumerate(frames)):
             problems.append("follow: invalid sample sequence")
-        if (frames[4]["enabled"] or not frames[15]["enabled"] or frames[15]["at"] == frames[4]["at"]
+        if (not frames[4]["enabled"] or not frames[15]["enabled"] or frames[15]["at"] == frames[4]["at"]
                 or frames[28]["at"] != frames[15]["at"] or frames[28]["bounds"] == frames[15]["bounds"]
                 or frames[40]["lane"] != 1 or not frames[48]["merged"] or not frames[57]["paused"]
                 or frames[69]["paused"] or any((f["step"], f["total"]) != (5, 5) for f in frames[69:79])
                 or any(not frames[i]["replay"] or frames[i]["step"] != k or frames[i]["total"] != 5
                        or frames[i]["lane"] != int(k >= 3) for k, i in enumerate((84, 105, 126, 147, 168), 1))
                 or frames[179]["replay"] or frames[179]["at"] != frames[4]["at"]):
-            problems.append("follow: opt-in, zoom, lane switch, coalescing, pause, replay or return failed")
+            problems.append("follow: default tracking, zoom, lane switch, coalescing, pause, replay or return failed")
         if timing["complete"]:
+            live_follow(root, changes, problems)
             for i in range(180):
                 with Image.open(root / f"follow-{i:03}.png") as frame:
                     if frame.size != (1440,900) or frame.format != "PNG":
@@ -458,6 +507,9 @@ def main(root):
     <h1>LifeOS 0.9.9 · 原生回溯</h1>
     <p>使用两路 128 × 96 合成 AVC 录像，检查画面比例、双屏区分、文字对比度及控件状态变化。点击图片查看原图。</p>
     <p>跟随序列使用两路 1920 × 1080 合成素材，按每秒 12 帧采样原生画面，覆盖同帧放大、换屏、手动接管、回放和返回。此项只验证交互与绘制，真实历史性能需单独验收。</p>"""
+    if (root / "live-follow.mp4").is_file():
+        html += ('<p>实时跟随使用回环模型、独立合成历史和真实工具调用。每次模型请求等待上一段画面采样结束后再答复，全程未触发回放。时钟采样不代表推理耗时。</p>'
+                 '<video controls muted preload="metadata" style="max-width:100%" src="live-follow.mp4"></video>')
     html += "<pre>" + escape("\n".join(problems)) + "</pre><main>" + "".join(cards) + "</main>"
     (root/"visual-summary.html").write_text(html, encoding="utf-8")
     if problems:

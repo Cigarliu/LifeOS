@@ -8,6 +8,7 @@ pub(super) struct Trace {
     notes: Vec<Value>,
     stages: Vec<String>,
     serial: u64,
+    observations: u64,
 }
 impl Trace {
     pub(super) fn note(&mut self, row: Value) {
@@ -23,6 +24,8 @@ impl Trace {
             return;
         }
         let kind = match r["kind"].as_str() {
+            Some("match") => "match",
+            Some("sample") => "sample",
             Some("text") => "text",
             Some("compare") => "compare",
             _ => "inspect",
@@ -41,6 +44,7 @@ impl Trace {
             self.steps.remove(0);
         }
         self.steps.push(step);
+        self.observations += 1;
         self.serial = self.serial.wrapping_add(1);
     }
     pub(super) fn render(&self, out: &mut Value, done: bool) {
@@ -52,7 +56,14 @@ impl Trace {
                 out["trail"] = json!(self.steps);
             }
         } else if let Some(last) = self.steps.last() {
+            // Fast tools can finish together between two UI messages. Retain
+            // the latest four host-issued positions, never pixels or OCR.
             out["focus"] = last.clone();
+            out["focusSeq"] = json!(self.observations);
+            if self.steps.len() > 1 {
+                let n = self.steps.len();
+                out["focusLead"] = json!(&self.steps[n.saturating_sub(4)..n - 1]);
+            }
         }
     }
 }

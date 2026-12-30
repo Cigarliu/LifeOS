@@ -46,8 +46,26 @@ fn follow_up_can_reject_a_false_lead_discover_an_alias_and_cite_fresh_evidence()
         "refs":[{"at":3500,"lane":0,"text":"old-ocr"}]});
     let args = json!({"q":"不是游戏，是画图的那个","consent":true,"scope":"all","lane":0,"context":[prior]});
     f.0.scope = Scope::new(&args, 3999).unwrap();
-    let out = run(&f.0, Some(ep), &args, |_| {}).unwrap();
+    let live = Mutex::new(Vec::new());
+    let out = run(&f.0, Some(ep), &args, |event| {
+        if event["state"] == "working" && event["focus"].is_object() {
+            live.lock().unwrap().push(event["focus"].clone());
+        }
+    })
+    .unwrap();
     let requests = server.join().unwrap();
+    let live = live.into_inner().unwrap();
+    assert!(
+        !live.is_empty(),
+        "search must reach the UI before completion"
+    );
+    assert!(live.iter().all(|step| step["kind"] == "match"
+        && step["at"] == 3300
+        && step["lane"] == 0
+        && step["start"] == 3300
+        && step.get("text").is_none()
+        && step.get("keyword").is_none()));
+    assert_eq!(out["trail"], json!([live[0]]));
     let first = requests[0]["messages"].to_string();
     assert!(first.contains("MA 里") && first.contains("指游戏吗") && first.contains("画图"));
     assert!(!first.contains("old-ocr") && !first.contains("Mirage Atlas"));
@@ -69,6 +87,50 @@ fn follow_up_can_reject_a_false_lead_discover_an_alias_and_cite_fresh_evidence()
     assert_eq!(out["refs"][0]["at"], 3300);
     assert_eq!(out["refs"][0]["app"], "Mirage Atlas");
     assert_eq!(f.0.ids.lock().unwrap().len(), 1);
+    f.close()
+}
+
+#[test]
+fn pages_follow_only_the_first_issued_hit_and_never_inventory_or_withheld_rows() {
+    let mut f = fixture();
+    add_discovery_frame(&mut f, 0, 3300, "Atlas", "ZX42 visible");
+    f.1.star(0, 2345, true).unwrap();
+    let s = &f.0;
+    let trail = || {
+        let mut msg = json!({});
+        s.discovery.trace.lock().unwrap().render(&mut msg, true);
+        msg["trail"].as_array().cloned().unwrap_or_default()
+    };
+    let miss = s.discover(&json!({"keyword":"absent"}), || false).unwrap();
+    assert!(miss["foreground"].is_object());
+    assert!(s
+        .discover(&json!({"keyword":"ZX42","screen":2}), || false)
+        .is_err());
+    assert!(s.discover(&json!({"keyword":"ZX42"}), || true).is_err());
+    assert!(trail().is_empty());
+    let hits = s.discover(&json!({"keyword":"ZX42"}), || false).unwrap();
+    assert!(hits["items"].as_array().unwrap().len() > 1);
+    assert_eq!(trail().len(), 1);
+    assert_eq!(trail()[0]["at"], hits["items"][0]["at"]);
+    let browse = s.discover(&json!({"keyword":""}), || false).unwrap();
+    assert_eq!(browse["items"][0]["at"], 2500);
+    assert_eq!(trail()[1]["at"], 2500);
+    assert_eq!(trail()[1]["start"], 2000);
+    s.discover(&json!({"bookmarks":true}), || false).unwrap();
+    let route = trail();
+    assert_eq!(route.len(), 3);
+    assert_eq!(route[2]["at"], 2345);
+    assert_eq!(route[2]["start"], 2000);
+    assert!(route.iter().all(|step| step["kind"] == "match"));
+    let items = [json!({"screen":1,"id":1,"at":2200})];
+    for hidden in ["pending", "discarded"] {
+        let mut row = json!({"lane":0,"start":2000,"at":2200});
+        row[hidden] = json!(true);
+        s.observe_first("match", &items, &[row]);
+    }
+    s.epoch.store(1, Ordering::Release);
+    assert!(s.discover(&json!({"keyword":"ZX42"}), || false).is_err());
+    assert_eq!(trail(), route);
     f.close()
 }
 

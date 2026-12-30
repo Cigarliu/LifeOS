@@ -803,7 +803,7 @@ fn supplements_wait_for_the_host_even_after_approving_a_one_shot_request() {
 }
 
 #[test]
-fn local_navigation_is_opt_in_and_playhead_input_wins_until_resume() {
+fn live_navigation_starts_on_tool_results_and_playhead_input_wins_until_resume() {
     let mut m = open_chat(json!([]), false, false);
     m.setDraft("两块屏幕上分别显示了什么？");
     let request = submit(&mut m);
@@ -813,8 +813,7 @@ fn local_navigation_is_opt_in_and_playhead_input_wins_until_resume() {
     m.update(&working(&a));
     m.update(&working(&a));
     assert_eq!(m.turn().unwrap().trail.len(), 1);
-    assert_eq!(m.player.pos, 140);
-    m.act("ask/track", 0);
+    assert!(m.asking() && m.ask.nav.enabled);
     assert_eq!((m.player.lane, m.player.pos), (1, 350));
     m.act("seek", 174);
     m.update(&working(&b));
@@ -902,4 +901,63 @@ fn crop_consent_is_bound_to_the_selected_frame_and_steering_only_appends_text() 
     assert_eq!(input["mode"], "steer");
     assert!(input.get("image").is_none() && input.get("selection").is_none());
     assert!(input["q"].str().contains("8.0%"));
+}
+
+#[test]
+fn fast_local_search_and_sample_are_visible_before_done_and_respect_manual_control() {
+    let mut m = open_chat(json!([]), false, false);
+    m.setDraft("时间轴上找这两个文件");
+    let request = submit(&mut m);
+    let a = json!({"kind":"match","lane":0,"at":222,"start":220});
+    let b = json!({"kind":"sample","lane":1,"at":342,"start":340});
+    let event = json!({"type":"ask","id":request["id"],"cid":50,"state":"working","focusSeq":2,"focusLead":[a],"focus":b});
+    m.update(&event);
+    assert!(m.asking());
+    assert_eq!((m.player.lane, m.player.pos), (0, 222));
+    let turn = m.turn().unwrap();
+    assert_eq!(turn.trail.len(), 2);
+    assert_eq!(turn.trail[0].label(), "检索命中");
+    assert_eq!(turn.trail[1].label(), "时间轴抽样");
+    assert!(m.followDelay().is_some());
+    m.update(&event);
+    assert_eq!(m.turn().unwrap().trail.len(), 2);
+    assert_eq!(m.ask.nav.merged, 0);
+    m.act("seek", 115);
+    assert!(m.ask.nav.paused && m.followDelay().is_none());
+    m.update(&json!({"type":"ask","id":request["id"],"cid":50,"state":"done","text":"已定位","searched":true,"trail":[a,b],"refs":[b],"reveal":0}));
+    assert_eq!(m.player.pos, 115);
+}
+
+#[test]
+fn opt_out_and_stale_grants_block_live_and_explicit_final_navigation() {
+    for case in ["default", "off", "expired", "disabled"] {
+        let mut m = open_chat(json!([]), false, false);
+        if case == "off" {
+            m.act("ask/track", 0);
+        }
+        m.setDraft("帮我定位原文");
+        let request = submit(&mut m);
+        if case == "expired" {
+            m.cfg.configRevision += 1;
+        }
+        if case == "disabled" {
+            m.cfg.historyTools = false;
+        }
+        let item = json!({"kind":"match","lane":1,"at":282,"start":280});
+        m.update(&json!({"type":"ask","id":request["id"],"cid":50,"state":"working","focus":item}));
+        let expected = if case == "default" {
+            (1, 282)
+        } else {
+            (0, 140)
+        };
+        assert_eq!((m.player.lane, m.player.pos), expected, "{case}");
+        let selected = json!({"lane":0,"at":260,"start":250});
+        m.update(&json!({"type":"ask","id":request["id"],"cid":50,"state":"done","text":"这里","searched":true,"refs":[selected],"reveal":0}));
+        assert_eq!(
+            m.player.pos,
+            if case == "default" { 260 } else { 140 },
+            "{case}"
+        );
+        assert!(m.followDelay().is_none());
+    }
 }
