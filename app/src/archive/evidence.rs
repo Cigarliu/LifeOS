@@ -1,5 +1,6 @@
 //! Read-only frame evidence. Selection is evaluated on demand against the
 //! current archive only. No sidecar text index or decrypted cross-query cache.
+use super::window::Breaks;
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,8 +115,7 @@ impl Archive {
             }
         }
         sql.push_str(" ORDER BY 2 DESC,1 DESC LIMIT 1024");
-        const GAP: &str = "SELECT EXISTS(SELECT 1 FROM breaks
-            WHERE a<=?2 AND (b IS NULL OR (b>?1 AND b>a)))";
+        let mut breaks = Breaks::default();
         loop {
             if cancel() {
                 return Ok((vec![], None));
@@ -153,7 +153,7 @@ impl Archive {
                     &[key.lane, key.at],
                     |row| {
                         let app = row.n(0);
-                        let stop = row.n(1);
+                        let stop = breaks.stop(&self.db, key.at, row.n(1))?;
                         if apps.contains_key(&app) && stop > key.at && stop > scope.from {
                             source = Some((app, stop, crypt(row.bytes(2), false)?));
                         }
@@ -171,10 +171,9 @@ impl Archive {
                     prior.filter(|(a, s, _)| *a == app && Some(s) == line.as_ref())
                 {
                     let group = &mut hits[idx];
-                    if stop == group.oldest
-                        && stop.saturating_sub(key.at) <= 20_000
-                        && self.db.one(GAP, &[key.at, stop])? == 0
-                    {
+                    // Both endpoints are live and the prior sample has
+                    // already been cut at the first interruption.
+                    if stop == group.oldest && stop.saturating_sub(key.at) <= 20_000 {
                         group.oldest = key.at;
                         group.count += 1;
                         last[m] = line.map(|s| (app, s, idx));

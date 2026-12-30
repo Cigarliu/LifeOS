@@ -8,6 +8,24 @@ const DELETE_GROUPS: usize = 2;
 const DELETE_BYTES: i64 = 2 * 1024 * 1024;
 
 impl Archive {
+    // A bookmarked group or a long static sample can outlive retention.
+    // Removing an interruption that overlaps such a sample would make its
+    // pixels readable again. Per lane, only the last sample before b can
+    // cross a, or it is itself inside [a,b). Both are covering-index seeks.
+    pub(super) fn prune_breaks(&self, cutoff: i64, limit: i64) -> Res<()> {
+        self.db.exec(
+            "DELETE FROM breaks WHERE a IN (
+                SELECT br.a FROM breaks br WHERE br.b<?1 AND
+                (br.b<=br.a OR (
+                    NOT COALESCE((SELECT stop>br.a FROM frames INDEXED BY moments
+                        WHERE m=0 AND t<br.b ORDER BY t DESC LIMIT 1),0)
+                    AND NOT COALESCE((SELECT stop>br.a FROM frames INDEXED BY moments
+                        WHERE m=1 AND t<br.b ORDER BY t DESC LIMIT 1),0)
+                )) ORDER BY br.b LIMIT ?2)",
+            &[cutoff, limit],
+        )
+    }
+
     /// The owning thread runs optional writes without waiting behind another
     /// connection. Always restore normal durability-path timeout on error.
     pub fn try_idle<T>(&self, f: impl FnOnce(&Self) -> Res<T>) -> Res<T> {
@@ -90,21 +108,14 @@ impl Archive {
             }
             after[m as usize] = g;
         }
-        let expired = || {
-            self.db
-                .one("SELECT EXISTS(SELECT 1 FROM breaks WHERE b<?)", &[cutoff])
-        };
-        let breaks = expired()? != 0;
+        let breaks = self
+            .db
+            .one("SELECT EXISTS(SELECT 1 FROM breaks WHERE b<?)", &[cutoff])?
+            != 0;
         let mut deleted = Vec::new();
+        let mut more_breaks = false;
         if breaks || !remove.is_empty() {
             self.db.transaction(|| {
-                if breaks {
-                    self.db.exec(
-                        "DELETE FROM breaks WHERE a IN
-                         (SELECT a FROM breaks WHERE b<? ORDER BY b LIMIT 64)",
-                        &[cutoff],
-                    )?;
-                }
                 let mut labels = HashSet::new();
                 for &(m, g) in &remove {
                     let args = [m, g];
@@ -125,6 +136,11 @@ impl Archive {
                     )?;
                     self.db
                         .exec("DELETE FROM frames WHERE m=? AND g=?", &args)?;
+                }
+                if breaks {
+                    self.prune_breaks(cutoff, 64)?;
+                    // A retained break alone must not schedule endless retries.
+                    more_breaks = self.db.one("SELECT changes()", &[])? == 64;
                 }
                 // Only retire labels referenced by this batch. An unrelated
                 // freshly allocated label may not yet have a committed frame.
@@ -156,7 +172,7 @@ impl Archive {
             self.sources.retain(|_, v| *v != id);
         }
         self.prune_after = more.then_some(after);
-        more |= breaks && expired()? != 0;
+        more |= more_breaks;
         let free = self.db.one("PRAGMA freelist_count", &[])?;
         if free > 0 {
             self.db.exec("PRAGMA incremental_vacuum(256)", &[])?;
@@ -174,6 +190,40 @@ mod tests {
     use crate::archive::tests::{db, frame};
 
     const NOW: i64 = 10 * 86_400_000;
+
+    #[test]
+    fn retention_cannot_reopen_an_interrupted_bookmarked_frame() {
+        for background in [false, true] {
+            let mut a = db();
+            frame(&mut a, 0, 1000, 1000, None);
+            frame(&mut a, 1, 1700, 1700, None);
+            frame(&mut a, 1, 3700, 1700, Some(1700));
+            a.star(0, 1200, true).unwrap();
+            a.star(1, 3900, true).unwrap();
+            a.test_break(1500, 2000).unwrap();
+            a.test_break(6000, 6500).unwrap();
+            let prune = |a: &mut Archive| {
+                if background {
+                    assert!(!a.prune_background(NOW, 7, 1).unwrap());
+                } else {
+                    a.prune(NOW, 7, 1).unwrap();
+                }
+            };
+            prune(&mut a);
+            assert_eq!(a.stars().unwrap(), [(1, 3900), (0, 1200)]);
+            assert!(a.clip(0, 1499).is_ok());
+            assert!(a.clip(0, 2500).is_err());
+            assert!(a.clip(1, 2500).is_err());
+            assert_eq!(a.timeline().unwrap()["gaps"], json!([[1500, 2000, 1]]));
+            a.star(0, 1200, false).unwrap();
+            prune(&mut a);
+            assert!(a.clip(1, 2500).is_err());
+            assert!(a.clip(1, 3900).is_ok());
+            a.star(1, 3900, false).unwrap();
+            prune(&mut a);
+            assert_eq!(a.db.one("SELECT COUNT(*) FROM breaks", &[]).unwrap(), 0);
+        }
+    }
 
     fn labelled(a: &mut Archive, m: i64, t: i64, g: i64, name: &str) -> i64 {
         let app = a.label(name.into(), || "icon".into()).unwrap();

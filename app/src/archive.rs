@@ -581,13 +581,7 @@ impl Archive {
         }
     }
     pub fn stars(&self) -> Res<Vec<(i64, i64)>> {
-        let mut out = vec![];
-        self.db
-            .query("SELECT m,t FROM stars ORDER BY t DESC", &[], |r| {
-                out.push((r.n(0), r.n(1)));
-                Ok(())
-            })?;
-        Ok(out)
+        self.visible_stars(0, i64::MAX, -1)
     }
     pub fn star(&self, m: i64, t: i64, add: bool) -> Res<()> {
         if add {
@@ -640,7 +634,7 @@ impl Archive {
         self.prune_after = None;
         let cutoff = now - days * 86400000;
         let limit = gib * 1073741824;
-        self.db.exec("DELETE FROM breaks WHERE b<?", &[cutoff])?;
+        self.prune_breaks(cutoff, -1)?;
         let mut excess = self.bytes()? - limit;
         if excess <= 0
             && self.db.one(
@@ -682,6 +676,7 @@ impl Archive {
                 self.db
                     .exec("DELETE FROM frames WHERE m=? AND g=?", &[m, g])?
             }
+            self.prune_breaks(cutoff, -1)?;
             self.sweep()
         })?;
         self.reload()?;
@@ -1220,10 +1215,18 @@ mod tests {
         assert_eq!(search(), 4);
         a.db.exec("INSERT INTO breaks VALUES(4001,4100,1)", &[])
             .unwrap();
-        assert_eq!(search(), 8);
+        // The sample at 4001 on each screen is entirely unavailable. Each
+        // lane keeps its initial hit and one group on each side of the gap.
+        assert_eq!(search(), 6);
+        assert!(a
+            .find_range("RTK", "all", &Value::Null, "", 4001, 6001, || false)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty());
         a.db.exec("DELETE FROM words WHERE m=0 AND t=12001", &[])
             .unwrap();
-        assert_eq!(search(), 9);
+        assert_eq!(search(), 7);
         assert_eq!(a.db.one("SELECT COUNT(*) FROM frames", &[]).unwrap(), 180);
     }
     #[test]

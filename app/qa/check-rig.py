@@ -36,6 +36,11 @@ CHECKS = [
     "ask::tests::citations_recheck_recording_interruptions_after_a_text_hit",
     "ask::tests::app_scan_has_a_bounded_cursor_and_never_mints_a_source",
     "ask::tests::visual_record_checks_interruptions_and_scope_clock",
+    "ask::tests::foreground_bindings_expire_uncited_answers_on_either_screen",
+    "ask::tests::foreground_consent_never_rebinds_a_missing_or_replaced_screen",
+    "ask::tests::app_browse_bounds_the_same_work_for_unknown_and_out_of_scope_labels",
+    "ask::tests::app_browse_resumes_tied_screen_times_without_repeating_a_clipped_frame",
+    "ask::tests::damaged_ocr_preserves_the_app_but_never_reuses_stale_text_or_crosses_a_break",
 ]
 YOAGENT_CHECKS = [
     "ask::tests::visual_tools_follow_profile_and_attachment_without_keyword_routing",

@@ -11,19 +11,70 @@ fn interrupted(db: &Db, start: i64, at: i64) -> Res<bool> {
         &[at, start],
     )? != 0)
 }
-pub(crate) fn visible_source(db: &Db, lane: i64, start: i64, at: i64) -> Res<bool> {
-    Ok((0..=1).contains(&lane)
-        && start > 0
-        && start <= at
-        && db.one(
-            "SELECT 1 FROM frames WHERE m=?1 AND t=?2 AND stop>?3
-                       AND t=(SELECT max(t) FROM frames WHERE m=?1 AND t<=?3)",
-            &[lane, start, at],
+// A reused integer primary key must not make a deleted app look live.
+// Hash only the two sealed rows, without DPAPI-opening icons or titles on
+// chat restore. The caller already holds the archive's read snapshot.
+fn app_identity(db: &Db, app: i64) -> Res<String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let mut key = String::with_capacity(64);
+    let mut read = |r: &crate::db::Row| {
+        let mut h = Sha256::new();
+        h.update(app.to_le_bytes());
+        for i in 0..=1 {
+            let blob = r.bytes(i);
+            h.update((blob.len() as u64).to_le_bytes());
+            h.update(blob);
+        }
+        for b in h.finalize().iter() {
+            write!(key, "{b:02x}").expect("writing to a String");
+        }
+        Ok(())
+    };
+    let sql = "SELECT a.body,t.body FROM apps a LEFT JOIN app_titles t ON t.id=a.id WHERE a.id=?";
+    if let Err(e) = db.query(sql, &[app], &mut read) {
+        // Read-only access to an unmigrated 0.7.1 archive.
+        if db.one(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='app_titles')",
+            &[],
         )? != 0
-        && !interrupted(db, start, at)?)
+        {
+            return Err(e);
+        }
+        db.query("SELECT body,NULL FROM apps WHERE id=?", &[app], &mut read)?;
+    }
+    Ok(key)
+}
+
+pub(crate) fn visible_source(
+    db: &Db,
+    lane: i64,
+    start: i64,
+    at: i64,
+    expected: Option<&str>,
+) -> Res<bool> {
+    if !(0..=1).contains(&lane) || start <= 0 || start > at {
+        return Ok(false);
+    }
+    let app = db.one(
+        "SELECT CASE WHEN ?4 THEN app ELSE 1 END FROM frames WHERE m=?1 AND t=?2 AND stop>?3
+                   AND t=(SELECT max(t) FROM frames WHERE m=?1 AND t<=?3)
+                   AND NOT EXISTS(SELECT 1 FROM breaks
+                       WHERE a=(SELECT max(a) FROM breaks WHERE a<=?3 AND (b IS NULL OR b>a))
+                       AND (b IS NULL OR b>?2))",
+        &[lane, start, at, expected.is_some() as i64],
+    )?;
+    Ok(app > 0
+        && match expected {
+            Some(key) => !key.is_empty() && app_identity(db, app)? == key,
+            None => true,
+        })
 }
 
 impl Archive {
+    pub(crate) fn app_identity(&self, app: i64) -> Res<String> {
+        app_identity(&self.db, app)
+    }
     pub fn begin_snapshot(&self) -> Res<()> {
         self.db.exec("BEGIN", &[])
     }

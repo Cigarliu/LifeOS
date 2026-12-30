@@ -9,7 +9,7 @@ python3 qa/check-rig.py --runtime yoagent
 
 The runner creates an isolated copy of the current app sources, adds Rig 0.47.2 with a dedicated Cargo.lock and changes the runtime selection in that copy. The Rig build removes the yoagent adapter, its unit tests and its entire dependency from the temporary source tree. Rig executes the requests. The Windows build keeps its original dependencies.
 
-Both commands select the same 20 contract tests. A loopback HTTP fixture emits scripted OpenAI-compatible SSE responses. Each framework owns its conversation and tool loop. LifeOS prepares the authorized prompt and prior roles, supplies scoped tools, and verifies references before navigation. The tests cover corrections, alternate tool choices, empty results, tool-disabled requests, cancellation, reopening stored history, transcript limits and a seven-question protocol exercise. The runner fails if a named test disappears. Some reused test names contain `yoagent` even in the Rig build.
+Both commands select the same 25 contract tests. The yoagent build also runs seven tests for capabilities that are unavailable in this Rig adapter. A loopback HTTP fixture emits scripted OpenAI-compatible SSE responses. Each framework owns its conversation and tool loop. LifeOS prepares the authorized prompt and prior roles, supplies scoped tools, and verifies references before navigation. The tests cover corrections, alternate tool choices, empty results, tool-disabled requests, cancellation, reopening stored history, transcript limits and an eight-question protocol exercise. The runner fails if a named test disappears. Some reused test names contain `yoagent` even in the Rig build.
 
 One case records a localized product name at the selected time, with no matching OCR. A four-frame sample ends before that time. The test checks that the model receives the separate process observation and the sample limits and can request a fresh citation. Other cases check recording breaks, metadata redaction, changes to permissions and bounded history scans. The scripted responses test the integration. They cannot measure whether a particular model selects the right tools.
 
@@ -36,7 +36,7 @@ python3 qa/check-rig.py --runtime rig --external evaluate
 python3 qa/check-rig.py --runtime yoagent --external evaluate
 ```
 
-Each command requests a separate run. Quick uses seven generated questions. Evaluate uses the 200-case inventory with both adapters in text-only mode. The 30 visual cases are marked unsupported. Read the numeric reports in the current directory, named `LifeOS-<runtime>-<mode>.json`. Running a command successfully does not imply a perfect model score. The script refuses to overwrite existing results. The optional tests receive the explicitly configured endpoint and use temporary synthetic archives. They do not read desktop history or saved model settings.
+Each command requests a separate run. Quick uses eight generated questions. Evaluate uses the 200-case inventory with both adapters in text-only mode. The 30 visual cases are marked unsupported. Read the numeric reports in the current directory, named `LifeOS-<runtime>-<mode>.json`. Running a command successfully does not imply a perfect model score. The script refuses to overwrite existing results. The optional tests receive the explicitly configured endpoint and use temporary synthetic archives. They do not read desktop history or saved model settings.
 
 ## Scope of this proof
 

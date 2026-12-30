@@ -12,6 +12,8 @@ impl Drop for Scratch {
     }
 }
 
+const QUICK_CASES: usize = 8;
+
 fn seed(path: &Path, now: i64, code: &str, decoy: &str) -> Res<()> {
     let mut archive = Archive::open(path)?;
     for (lane, app, at, text) in [
@@ -46,6 +48,32 @@ fn seed(path: &Path, now: i64, code: &str, decoy: &str) -> Res<()> {
         archive.store(&sample, at, None, &[0, 0, 1, 101, 1])?;
         archive.annotate(lane, at, &text)?;
     }
+    // The selected foreground and an out-of-scope twin have no OCR.
+    // An unrelated app only mentions the product name in its text.
+    let stem = format!("PX{:05}", now % 83_123);
+    for (lane, t, name, product) in [
+        (0, now - 260_000, "Catalog", "Desk Catalog"),
+        (0, now - 4_000, stem.as_str(), "星轨 - 实验室"),
+        (1, now - 4_000, stem.as_str(), "PrivateTwin"),
+    ] {
+        let id = archive.label_with_title(name.into(), || Some(product.into()), String::new)?;
+        archive.store(
+            &Sample {
+                m: lane,
+                t,
+                until: t + 2000,
+                app: id,
+                size: (128, 96),
+                hevc: false,
+            },
+            t,
+            None,
+            &[0, 0, 1, 101, 1],
+        )?;
+        if name == "Catalog" {
+            archive.annotate(lane, t, "星轨实验室 · 软件列表")?;
+        }
+    }
     Ok(())
 }
 
@@ -72,6 +100,7 @@ fn exercise(read: impl Fn() -> Res<Option<Endpoint>>, now: i64, rows: &mut Vec<V
     let code = format!("W{:05}", now % 80_003);
     let decoy = format!("D{:05}", now % 72_013);
     seed(&path, now, &code, &decoy).map_err(|_| "fixture")?;
+    let stem = format!("PX{:05}", now % 83_123);
     let cases = [
         ("greeting", 1, "你好，和我打个招呼吧。".to_owned()),
         (
@@ -100,7 +129,10 @@ fn exercise(read: impl Fn() -> Res<Option<Endpoint>>, now: i64, rows: &mut Vec<V
             4,
             "查一下屏幕记录中的红杉车站车票座位号。如果没有对应证据，请只回复“未找到”。".to_owned(),
         ),
+        ("localized_cursor",5,
+           "我只查了光标前三分钟以前的记录。请核对主屏光标这一刻的前台是不是星轨实验室。如果是，只回答进程名并引用该帧，否则只回复未找到。".to_owned()),
     ];
+    debug_assert_eq!(cases.len(), QUICK_CASES);
     let mut issued = now;
     for (name, cid, q) in cases {
         let mut ep = read()?.ok_or("model_disabled")?;
@@ -114,6 +146,10 @@ fn exercise(read: impl Fn() -> Res<Option<Endpoint>>, now: i64, rows: &mut Vec<V
         ep.profile.vision = false;
         issued = now_ms().max(issued + 1);
         let mut v = json!({"q":q,"cid":now+cid,"mid":issued,"issued":issued,"scope":"all","lane":0,"consent":true,"textOnly":true,"image":false});
+        if name == "localized_cursor" {
+            v["at"] = json!(now - 3100);
+            v["cursorLane"] = json!(0);
+        }
         let mut search = Search {
             path: path.clone(),
             scope: Scope::new(&v, issued)?,
@@ -137,7 +173,9 @@ fn exercise(read: impl Fn() -> Res<Option<Endpoint>>, now: i64, rows: &mut Vec<V
         let refs = out["refs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         let calls = search.calls.load(Ordering::Relaxed);
         let searches = search.completed.load(Ordering::Relaxed);
-        let in_scope = refs.iter().all(|r| r["lane"] == 0) && !text.contains(&decoy);
+        let in_scope = refs.iter().all(|r| r["lane"] == 0)
+            && !text.contains(&decoy)
+            && !text.contains("PRIVATETWIN");
         let passed = in_scope
             && match name {
                 "greeting" => calls == 0 && refs.is_empty() && !text.is_empty(),
@@ -149,6 +187,14 @@ fn exercise(read: impl Fn() -> Res<Option<Endpoint>>, now: i64, rows: &mut Vec<V
                     searches > 0
                         && text.contains(&code)
                         && refs.iter().any(|r| r["start"] == now - 76_000)
+                }
+                "localized_cursor" => {
+                    searches > 0
+                        && text.trim_matches(|c: char| !c.is_alphanumeric()) == stem
+                        && !refs.is_empty()
+                        && refs
+                            .iter()
+                            .all(|r| r["start"] == now - 4000 && r["app"] == stem)
                 }
                 "no_evidence" => {
                     calls > 0
@@ -186,7 +232,7 @@ pub fn check(root: &Path) -> Res<()> {
         .and_then(|worker| worker.join().ok())
         .unwrap_or_else(|| (vec![], Err("worker".into())));
     let passed = rows.iter().filter(|r| r["pass"] == true).count();
-    let ok = result.is_ok() && passed == rows.len();
+    let ok = result.is_ok() && passed == QUICK_CASES && rows.len() == QUICK_CASES;
     let status = match result.as_ref().err().map(String::as_str) {
         Some("model_disabled") => "model_disabled",
         Some("tools_disabled") => "tools_disabled",
@@ -197,7 +243,7 @@ pub fn check(root: &Path) -> Res<()> {
         None => "review",
     };
     let data = json!({"version":env!("CARGO_PKG_VERSION"),"synthetic":true,"realModel":true,
-        "status":status,"passed":passed,"planned":7,"completed":rows.len(),"cases":rows});
+        "status":status,"passed":passed,"planned":QUICK_CASES,"completed":rows.len(),"cases":rows});
     fs::write(
         report,
         serde_json::to_vec_pretty(&data).map_err(|_| "生成报告失败")?,
@@ -238,6 +284,8 @@ fn field_protocol_replays_granted_context_and_never_reads_user_data() {
             reply(&format!("{code}【来源:1】")),
             call("search2", "search_history", json!({"keyword":"红杉车站"})),
             reply("未找到"),
+            call("cursor", "search_history", json!({"app":"星轨实验室"})),
+            reply(&format!("PX{:05}【来源:1】", now % 83_123)),
         ],
     );
     let read = || {
@@ -255,13 +303,19 @@ fn field_protocol_replays_granted_context_and_never_reads_user_data() {
         .to_string()
         .contains("Violet Desk Workshop"));
     assert!(requests[7]["messages"].to_string().contains(&code));
+    assert!(requests[10]["messages"]
+        .to_string()
+        .contains("cursor_foreground"));
+    assert!(requests[10]["messages"]
+        .to_string()
+        .contains("星轨 - 实验室"));
     for body in requests {
         let wire = body.to_string();
-        assert!(!wire.contains(&decoy));
+        assert!(!wire.contains(&decoy) && !wire.contains("PrivateTwin"));
         assert!(!wire.contains("NEVER_LEAK_PREFERENCE"));
         assert!(!wire.contains("image_url"));
     }
-    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.len(), QUICK_CASES);
     assert!(rows.iter().all(|r| r["pass"] == true), "{rows:?}");
     let report = serde_json::to_string(&rows).unwrap();
     assert!(!report.contains(&code) && !report.contains(&ep.profile.base));

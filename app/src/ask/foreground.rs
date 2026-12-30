@@ -28,6 +28,73 @@ impl Scope {
     }
 }
 
+// Freeze just the frame identities for the one-shot consent comparison.
+// An empty list is meaningful: a new frame must not fill a gap after consent.
+// Discard any keys supplied by the caller, even when tools are disabled.
+pub(super) fn bind(s: &Search, ep: &crate::model_config::Config, v: &mut Value) {
+    v["oldCursor"] = Value::Null;
+    v["cursorBindings"] = Value::Null;
+    if !ep.tools || s.expired() {
+        return;
+    }
+    let Some(at) = s
+        .scope
+        .focus
+        .filter(|&t| v["at"] == t && (s.scope.from..s.scope.until).contains(&t))
+    else {
+        return;
+    };
+    let selected = if s.scope.lane >= 0 {
+        s.scope.lane
+    } else {
+        let Some(lane @ 0..=2) = v["cursorLane"].as_i64() else {
+            return;
+        };
+        lane
+    };
+    let mut keys = vec![];
+    if let Ok(db) = Archive::cursor_snapshot(&s.path) {
+        for lane in 0..=1 {
+            if selected != 2 && lane != selected {
+                continue;
+            }
+            if let Ok((frame, _, _)) = db.ask_frame_at(lane, at) {
+                if let Ok(key) = db.app_identity(frame.app) {
+                    if !key.is_empty() {
+                        keys.push(json!({"lane":lane, "at":at, "start":frame.start, "appKey":key}));
+                    }
+                }
+            }
+        }
+        if db.end_snapshot().is_err() {
+            keys.clear();
+        }
+    }
+    if selected != 2 {
+        if let Some(key) = keys.first() {
+            v["oldCursor"] = json!({"at":at,"lane":selected,"start":key["start"]});
+        }
+    }
+    v["cursorBindings"] = Value::Array(keys);
+}
+
+pub(super) fn bound(
+    db: &Archive,
+    keys: &Value,
+    lane: i64,
+    at: i64,
+    frame: &crate::archive::ask_read::Frame,
+) -> bool {
+    keys.as_array().into_iter().flatten().any(|k| {
+        k["lane"] == lane
+            && k["at"] == at
+            && k["start"] == frame.start
+            && db
+                .app_identity(frame.app)
+                .is_ok_and(|key| !key.is_empty() && k["appKey"] == key)
+    })
+}
+
 // Send only the current cursor, as untrusted user-role data. No automatic
 // search, OCR, image attachment, source allocation or permission widening.
 pub(super) fn prompt(
@@ -57,10 +124,7 @@ pub(super) fn prompt(
                     let Ok((frame, name, product)) = db.ask_frame_at(lane, at) else {
                         continue;
                     };
-                    // A cursor explicitly bound during consent may not be
-                    // silently reassigned to another retained frame.
-                    let bound = &v["oldCursor"];
-                    if bound["lane"] == lane && bound["at"] == at && bound["start"] != frame.start {
+                    if !bound(&db, &v["cursorBindings"], lane, at, &frame) {
                         continue;
                     }
                     let Ok(stop) = db.ask_stop(frame.start, frame.stop.min(s.scope.until)) else {

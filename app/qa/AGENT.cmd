@@ -1,7 +1,7 @@
 @echo off
 setlocal
 pushd "%~dp0" || exit /b 2
-echo Real model test - 7 synthetic questions, using your enabled LifeOS provider.
+echo Real model test - 8 synthetic questions, using your enabled LifeOS provider.
 echo No screen capture, private history, saved preferences or screenshots are used.
 echo Network requests to the configured model may incur charges.
 choice /C YN /N /M "Send synthetic test questions now? [Y/N] "

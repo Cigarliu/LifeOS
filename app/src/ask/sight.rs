@@ -87,6 +87,7 @@ pub(super) struct Session {
     prompt: Mutex<Option<(u64, String)>>,
     quality: String,
     focus: Option<(i64, i64)>,
+    cursor_bindings: Value,
     lock: tokio::sync::Mutex<()>,
     ledger: Mutex<Ledger>,
     budget: usize,
@@ -152,6 +153,7 @@ impl Eyes {
             access: Arc::new(AtomicU8::new(state)),
             prompt: Mutex::new(None),
             focus,
+            cursor_bindings: v["cursorBindings"].clone(),
             quality: profile.quality.clone(),
             lock: Default::default(),
             ledger: Default::default(),
@@ -291,16 +293,21 @@ impl Eyes {
             if selected >= 0 && lane != selected {
                 continue;
             }
-            let Ok(row) = record(&db, lane, t) else {
+            let Ok((frame, name, _)) = db.ask_frame_at(lane, t) else {
                 continue;
             };
+            if self.cursor_bindings.is_array()
+                && !foreground::bound(&db, &self.cursor_bindings, lane, t, &frame)
+            {
+                continue;
+            }
             let i = if let Some(i) = refs.iter().position(|r| r["lane"] == lane && r["at"] == t) {
                 i
             } else {
                 if refs.len() >= self.s.discovery.limit() {
                     return Err("已达到本轮来源上限".into());
                 }
-                refs.push(json!({"pending":true,"sampled":true,"lane":lane,"start":row["t"],"at":t,"app":cut(&string(&row,"app"),80),"text":"","keyword":"","marks":[]}));
+                refs.push(json!({"pending":true,"sampled":true,"lane":lane,"start":frame.start,"at":t,"app":foreground::label(&name),"text":"","keyword":"","marks":[]}));
                 refs.len() - 1
             };
             ids.push(i + 1);

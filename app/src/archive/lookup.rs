@@ -1,6 +1,7 @@
 //! Both interfaces resolve the live source frame at read time. Candidate
 //! filters never supply text, frame positions, process names or permissions.
 use super::evidence::{Cursor, Scope};
+use super::window::{Breaks, BOOKMARKS};
 use super::*;
 use lifeos_core::search::{Hit as SearchHit, Page, Query};
 
@@ -96,6 +97,7 @@ impl Archive {
             // Resolve names only for encountered, authorized rows. In particular,
             // don't fast-return if a name is absent from the global catalog.
             let mut names = HashMap::new();
+            let mut breaks = Breaks::default();
             let mut keys = vec![];
             let mut more = false;
             let mut scanned = 0;
@@ -124,7 +126,7 @@ impl Archive {
                             && *names
                                 .entry(id)
                                 .or_insert_with(|| self.matches_app(id, &app))
-                            && self.ask_stop(t, stop)? > from.max(t)
+                            && breaks.stop(&self.db, t, stop)? > from.max(t)
                         {
                             if keys.len() == limit {
                                 more = true;
@@ -367,21 +369,28 @@ impl Archive {
             }
         };
         let lo = [self.lower(0, from)?, self.lower(1, from)?];
+        let mut breaks = Breaks::default();
         let sql = if star {
-            "SELECT m,t,0 FROM stars WHERE (t,m)<(?1,?2) AND t>=?3 AND t<?4 ORDER BY t DESC,m DESC LIMIT 128"
+            BOOKMARKS
         } else {
             // Seek per screen so a long interval on one display never causes
             // an unbounded scan on the other before the requested date.
-            "SELECT m,t,app FROM frames INDEXED BY moments WHERE m=0 AND (t,m)<(?1,?2)
+            "SELECT m,t,app,stop FROM frames INDEXED BY moments WHERE m=0 AND (t,m)<(?1,?2)
              AND t>=?5 AND t<?4 AND stop>?3 AND ?7 IN (-1,0)
-             UNION ALL SELECT m,t,app FROM frames INDEXED BY moments WHERE m=1 AND (t,m)<(?1,?2)
+             UNION ALL SELECT m,t,app,stop FROM frames INDEXED BY moments WHERE m=1 AND (t,m)<(?1,?2)
              AND t>=?6 AND t<?4 AND stop>?3 AND ?7 IN (-1,1)
              ORDER BY 2 DESC,1 DESC LIMIT 128"
         };
         loop {
             let mut scanned = 0;
-            let args = [current[0], current[1], from, until, lo[0], lo[1], lane];
-            self.db.query(sql, &args[..if star { 4 } else { 7 }], |r| {
+            let bounds = [current[0], current[1], from, until, lo[0], lo[1], lane];
+            let bookmarks = [current[0], current[1], from, until, 128];
+            let args = if star {
+                bookmarks.as_slice()
+            } else {
+                bounds.as_slice()
+            };
+            self.db.query(sql, args, |r| {
                 if next.is_some() || cancel() {
                     return Ok(());
                 }
@@ -389,6 +398,15 @@ impl Archive {
                 let (m, t) = (r.n(0), r.n(1));
                 let prior = current;
                 current = [t, m];
+                // Consume invalid rows for pagination but never count them
+                // against the result limit or use them for date thinning.
+                if star {
+                    if !breaks.bookmark(&self.db, r)? {
+                        return Ok(());
+                    }
+                } else if breaks.stop(&self.db, t, r.n(3))? <= t.max(from) {
+                    return Ok(());
+                }
                 let mut best = None;
                 let mut marks = vec![];
                 for which in 0..2 {
@@ -396,16 +414,8 @@ impl Archive {
                         continue;
                     }
                     let (at, app) = if star {
-                        let Ok(c) = self.clip(which, t) else {
-                            continue;
-                        };
-                        (
-                            c.t,
-                            self.db.one(
-                                "SELECT app FROM frames INDEXED BY moments WHERE m=? AND t=?",
-                                &[which, c.t],
-                            )?,
-                        )
+                        let col = if which == 0 { 2 } else { 5 };
+                        (r.n(col), r.n(col + 2))
                     } else {
                         if q.is_empty() && last[m as usize].saturating_sub(t) < 10000 {
                             continue;

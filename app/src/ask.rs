@@ -800,26 +800,7 @@ fn prepare(s: &mut Search, v: &mut Value, ep: &crate::model_config::Config) -> R
         Some(t) => json!(attachment_start(s, t)?),
         None => Value::Null,
     };
-    // Bind the old cursor to the exact frame. It is not a source and it
-    // does not imply that a viewer has inspected that moment.
-    v["oldCursor"] = Value::Null;
-    if ep.tools {
-        let lane = if s.scope.lane >= 0 {
-            Some(s.scope.lane)
-        } else {
-            v["cursorLane"].as_i64()
-        };
-        if let (Some(m @ (0 | 1)), Some(at)) = (
-            lane,
-            v["at"]
-                .as_i64()
-                .filter(|t| *t > 0 && (s.scope.from..s.scope.until).contains(t)),
-        ) {
-            if let Ok(row) = sight::read_record(&s.path, m, at) {
-                v["oldCursor"] = json!({"at":at,"lane":m,"start":row["t"]});
-            }
-        }
-    }
+    foreground::bind(s, ep, v);
     let memories = if ep.tools && ep.memories {
         Some(
             crate::chat_store::recall(&s.path, "")
@@ -1477,7 +1458,7 @@ mod tests {
         f.close();
     }
     #[test]
-    fn uncited_cursor_survives_display_switch_but_expired_locations_do_not() {
+    fn legacy_cursor_survives_display_switch_but_expired_locations_do_not() {
         let mut f = fixture();
         let mut ep = Endpoint::new("https://example.invalid".into(), "m".into(), "key".into())
             .unwrap()
@@ -1487,6 +1468,8 @@ mod tests {
         let mut v = json!({"cid":19,"mid":1,"q":"这是什么","scope":"all","lane":2,"cursorLane":0,"at":2400});
         f.0.scope = Scope::new(&v, 3999).unwrap();
         prepare(&mut f.0, &mut v, &ep).unwrap();
+        // 0.7.1 saved the pointer, without ever attaching its app name.
+        v.as_object_mut().unwrap().remove("cursorBindings");
         for (i, k) in ["none", "refs", "views"].iter().enumerate() {
             v["mid"] = json!(i + 1);
             let mut a = json!({"state":"done","text":"待确认"});

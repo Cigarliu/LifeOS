@@ -47,20 +47,22 @@ jobs:
           if ($LASTEXITCODE) {exit 1}
           python qa/prepare-scenes.py
           if ($LASTEXITCODE) {exit 1}
-          cargo test --release --locked --features acceptance --bin lifeos capture::hevc_check::tests:: -- --nocapture
+          python qa/test-gate.py --release --features acceptance --bin lifeos capture::hevc_check::tests:: -- --nocapture
           if ($LASTEXITCODE) {exit 1}
-          cargo test --release --locked --features acceptance --bin lifeos coverage_reference -- --nocapture
+          python qa/test-gate.py --release --features acceptance --bin lifeos coverage_reference -- --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          python qa/test-gate.py --release --features acceptance --bin lifeos resident::acceptance::stress_archive_roundtrip_and_cleanup -- --exact --nocapture
           if ($LASTEXITCODE) {exit 1}
           foreach ($mode in @('cancel','close','escape','dda','wgc')) {
             $env:LIFEOS_TEST_WELCOME=$mode
-            cargo test --release --locked --features acceptance --bin lifeos native_welcome -- --ignored --nocapture
+            python qa/test-gate.py --release --features acceptance --bin lifeos native_welcome -- --ignored --nocapture
             if ($LASTEXITCODE) {exit 1}
           }
-          cargo test --release --locked --features acceptance --bin lifeos native_ui_roundtrip -- --ignored --nocapture
+          python qa/test-gate.py --release --features acceptance --bin lifeos native_ui_roundtrip -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
-          cargo test --release --locked --features acceptance --bin lifeos native_open_timeout -- --ignored --nocapture
+          python qa/test-gate.py --release --features acceptance --bin lifeos native_open_timeout -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
-          cargo test --release --locked --features acceptance --lib native_tray_uses_dpi_and_restores_gdi_state -- --nocapture
+          python qa/test-gate.py --release --features acceptance --lib native_tray_uses_dpi_and_restores_gdi_state -- --nocapture
           if ($LASTEXITCODE -or !(Test-Path target/tray.png)) {throw 'Native tray fixture missing'}
       - name: Check visual evidence
         run: |
@@ -99,15 +101,15 @@ jobs:
         run: |
           cargo test --locked --release -- --nocapture
           if ($LASTEXITCODE) {exit 1}
-          cargo test --locked --release --bin lifeos history_sizes_g08 -- --ignored --nocapture
+          python qa/test-gate.py --release --bin lifeos history_sizes_g08 -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
-          cargo test --locked --release --bin lifeos year_scale_memory_index -- --ignored --nocapture
+          python qa/test-gate.py --release --bin lifeos year_scale_memory_index -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
-          cargo test --locked --release --bin lifeos real_dual_index -- --ignored --nocapture
+          python qa/test-gate.py --release --bin lifeos real_dual_index -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
-          cargo test --locked --release --bin lifeos paced_model_parity -- --ignored --nocapture
+          python qa/test-gate.py --release --bin lifeos paced_model_parity -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
-          cargo test --locked --release --bin lifeos repeated_recognition_parity -- --ignored --nocapture
+          python qa/test-gate.py --release --bin lifeos repeated_recognition_parity -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
       - name: Build acceptance executable with the same locked dependencies
         run: |
@@ -170,7 +172,8 @@ jobs:
       - working-directory: app
         run: |
           python3 qa/check-boundary.py
-          python3 qa/check-rig.py
+          python3 qa/check-rig.py --runtime rig
+          python3 qa/check-rig.py --runtime yoagent
   core:
     name: Rust core on Linux and Apple Silicon type check
     runs-on: ubuntu-24.04
@@ -188,7 +191,7 @@ jobs:
           python3 qa/check-architecture.py
           cargo test --locked -p lifeos-core
           cargo test --locked --lib --bin lifeos
-          cargo test --locked --bin lifeos warm_instance_is_clean_and_expires -- --ignored
+          python3 qa/test-gate.py --bin lifeos warm_instance_is_clean_and_expires -- --ignored
 
       - name: Check Darwin ARM64 test and core targets
         working-directory: app

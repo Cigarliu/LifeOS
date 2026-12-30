@@ -26,13 +26,13 @@ fn external_synthetic_comparison() {
             let passed = rows.iter().filter(|row| row["pass"] == true).count();
             let status = if result.is_err() {
                 "incomplete"
-            } else if passed == 7 {
+            } else if passed == QUICK_CASES {
                 "pass"
             } else {
                 "review"
             };
             save(&json!({"version":env!("CARGO_PKG_VERSION"),"status":status,
-                "synthetic":true,"realModel":true,"planned":7,"completed":rows.len(),
+                "synthetic":true,"realModel":true,"planned":QUICK_CASES,"completed":rows.len(),
                 "passed":passed,"cases":rows}))
             .unwrap();
             assert!(result.is_ok(), "incomplete external run");

@@ -269,7 +269,14 @@ fn environment() -> Res<(Config, bool)> {
 // must never be copied into the persistent model profile by an Ask response.
 static PROFILE_WRITE: Mutex<()> = Mutex::new(());
 fn env_scope(c: &Config) -> Value {
-    json!({"v":if c.tools {2}else{1},"base":c.base,"model":c.model,"tools":c.tools})
+    // Keep only an account fingerprint inside the DPAPI-protected preference.
+    // Rotation at the same URL/model must not inherit a prior direct grant.
+    use sha2::{Digest, Sha256};
+    let account = Sha256::digest(c.key.as_bytes())
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<String>();
+    json!({"v":2,"base":c.base,"model":c.model,"tools":c.tools,"account":account})
 }
 fn env_direct(db: &Db, c: &Config) -> Res<bool> {
     if !c.enabled
@@ -851,6 +858,10 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        let original = std::mem::replace(&mut c.key, "rotated".into());
+        assert!(!env_direct(&db, &c).unwrap());
+        c.key = original;
+        assert!(env_direct(&db, &c).unwrap());
         c.model = "other".into();
         assert!(!env_direct(&db, &c).unwrap());
         drop(db);

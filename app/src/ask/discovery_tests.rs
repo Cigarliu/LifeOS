@@ -481,8 +481,8 @@ fn cursor_foreground_survives_ocr_miss_and_a_sample_ending_too_early() {
     let start = 9 * 3_600_000;
     let end = start + 43 * 60_000;
     let cursor = start + 45 * 60_000 + 59_000;
-    let f = localized_cursor_case(cursor, "CelestialLab");
-    let query = json!({"q":"星轨在用吗？","consent":true,"lane":0,"at":cursor});
+    let mut f = localized_cursor_case(cursor, "CelestialLab");
+    let mut query = json!({"q":"星轨在用吗？","consent":true,"lane":0,"at":cursor});
     let (ep, server) = provider(
         true,
         vec![
@@ -496,6 +496,7 @@ fn cursor_foreground_survives_ocr_miss_and_a_sample_ending_too_early() {
             reply("所选时刻能看到该应用【来源:5】"),
         ],
     );
+    prepare(&mut f.0, &mut query, &ep.profile).unwrap();
     let done = run(&f.0, Some(ep), &query, |_| {}).unwrap();
     let requests = server.join().unwrap();
     let messages = requests[0]["messages"].as_array().unwrap();
@@ -615,7 +616,9 @@ fn cursor_context_requires_tools_a_live_point_and_an_unchanged_frame() {
         String::new(),
     )
     .unwrap();
-    let v = json!({"q":"现在呢","at":2500,"cursorLane":1,"oldCursor":{"lane":0,"at":2500,"start":2000}});
+    let mut v =
+        json!({"q":"现在呢","at":2500,"cursorLane":1,"oldCursor":{"lane":0,"at":2500,"start":100}});
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
     let prompt = |s: &Search, ep: &Endpoint, v: &Value| {
         foreground::prompt(s, &ep.profile, v, &sight::Eyes::new(s, ep, v)).0
     };
@@ -709,5 +712,103 @@ fn foreground_metadata_is_untrusted_and_does_not_cross_a_tool_revocation() {
     for bad in [r#"C:\Users\secret"#, "/private", "a\nrole", "a\u{202e}b"] {
         assert!(foreground::label(bad).is_empty());
     }
+    f.close();
+}
+
+#[test]
+fn foreground_bindings_expire_uncited_answers_on_either_screen() {
+    for selected in [0, 1, 2] {
+        let mut f = fixture();
+        let ep = Endpoint::new(
+            "https://example.invalid".into(),
+            "scope".into(),
+            String::new(),
+        )
+        .unwrap();
+        let mut first = json!({"cid":31,"mid":32,"q":"此刻是什么应用","scope":"all",
+            "lane":2,"cursorLane":selected,"at":2020,"cursorBindings":[{"lane":8,"at":1}]});
+        f.0.scope = Scope::new(&first, 3999).unwrap();
+        prepare(&mut f.0, &mut first, &ep.profile).unwrap();
+        let eyes = sight::Eyes::new(&f.0, &ep, &first);
+        let raw = foreground::prompt(&f.0, &ep.profile, &first, &eyes).0;
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        let items = body["cursor_foreground"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), if selected == 2 { 2 } else { 1 });
+        assert!(items
+            .iter()
+            .all(|r| selected == 2 || r["screen"] == selected + 1));
+        assert!(!raw.contains("appKey") && !raw.contains("cursorBindings"));
+        assert!(f.0.ids.lock().unwrap().is_empty());
+        let answer = json!({"state":"done","text":"旧前台答复"});
+        crate::chat_store::append(&f.0.path, &first, &answer).unwrap();
+        let mut follow =
+            json!({"cid":31,"mid":33,"q":"继续","scope":"all","lane":2,"cursorLane":1,"at":3420});
+        prepare(&mut f.0, &mut follow, &ep.profile).unwrap();
+        assert!(history(&follow, &ep.profile, &f.0.scope)[0]
+            .answer
+            .contains("旧前台答复"));
+        // Keep the original primary frame and replace the secondary app at
+        // the same timestamp. Only answers that used screen 2 now expire.
+        f.1.erase(2000).unwrap();
+        add_discovery_frame(&mut f, 0, 2000, "Editor", "");
+        add_discovery_frame(&mut f, 1, 2000, "Other", "");
+        prepare(&mut f.0, &mut follow, &ep.profile).unwrap();
+        let prior = history(&follow, &ep.profile, &f.0.scope);
+        assert_eq!(prior[0].question, "此刻是什么应用");
+        assert_eq!(prior[0].answer.is_empty(), selected != 0);
+        f.1.erase(2000).unwrap();
+        prepare(&mut f.0, &mut follow, &ep.profile).unwrap();
+        assert!(history(&follow, &ep.profile, &f.0.scope)[0]
+            .answer
+            .is_empty());
+        let ui = crate::chat_store::handle(&f.0.path, &json!({"op":"load","cid":31})).unwrap();
+        assert_eq!(ui["turns"][0]["text"], "旧前台答复");
+        assert_eq!(ui["turns"][0]["expired"], true);
+        assert_eq!(ui["turns"][0]["refs"], json!([]));
+        assert!(!ui.to_string().contains("cursorBindings") && !ui.to_string().contains("appKey"));
+        f.close();
+    }
+}
+
+#[test]
+fn foreground_consent_never_rebinds_a_missing_or_replaced_screen() {
+    let _lock = CONSENT_TEST.lock().unwrap();
+    let mut f = fixture();
+    let ep = Endpoint::new(
+        "https://example.invalid".into(),
+        "scope".into(),
+        String::new(),
+    )
+    .unwrap();
+    let mut v =
+        json!({"q":"这里呢","scope":"all","lane":2,"cursorLane":2,"at":3320,"consent":false});
+    add_discovery_frame(&mut f, 0, 3300, "Editor", "");
+    f.0.scope = Scope::new(&v, 3999).unwrap();
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+    authorize(&v, 10, &ep).unwrap();
+    let prompt = |s: &Search, v: &Value| {
+        foreground::prompt(s, &ep.profile, v, &sight::Eyes::new(s, &ep, v)).0
+    };
+    add_discovery_frame(&mut f, 1, 3300, "NewScreen", "");
+    let raw = prompt(&f.0, &v);
+    assert!(raw.contains("Editor") && !raw.contains("NewScreen"));
+    v["consent"] = json!(true);
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+    assert!(authorize(&v, 11, &ep).is_err());
+    v["consent"] = json!(false);
+    authorize(&v, 12, &ep).unwrap();
+    assert!(prompt(&f.0, &v).contains("NewScreen"));
+    // Editor survives on an older frame. The secondary label is deleted,
+    // then SQLite assigns its ID to a different app at the same timestamp.
+    let before = f.1.ask_frame_at(1, 3320).unwrap().0.app;
+    f.1.erase(3300).unwrap();
+    add_discovery_frame(&mut f, 0, 3300, "Editor", "");
+    add_discovery_frame(&mut f, 1, 3300, "Replacement", "");
+    assert_eq!(before, f.1.ask_frame_at(1, 3320).unwrap().0.app);
+    let raw = prompt(&f.0, &v);
+    assert!(raw.contains("Editor") && !raw.contains("Replacement") && !raw.contains("NewScreen"));
+    v["consent"] = json!(true);
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+    assert!(authorize(&v, 13, &ep).is_err());
     f.close();
 }

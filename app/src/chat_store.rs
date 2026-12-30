@@ -153,6 +153,13 @@ fn turn(v: &Value, out: &Value) -> Res<Value> {
         let c = &v["oldCursor"];
         row["oldCursor"] = json!({"at":n(c,"at"),"lane":n(c,"lane"),"start":n(c,"start")});
     }
+    // Private dependency keys, never the sent labels or a clickable source.
+    // Queued questions share the prompt, so each saved answer needs them.
+    if v["tools"] == true && v["cursorBindings"].is_array() {
+        row["cursorBindings"] = Value::Array(items(&v["cursorBindings"]).take(2).map(|c|
+            json!({"at":n(c,"at"),"lane":n(c,"lane"),"start":n(c,"start"),"appKey":s(c,"appKey")})
+        ).collect());
+    }
     if out["contextTurns"].is_u64() {
         row["contextTurns"] = out["contextTurns"].clone();
         row["contextQuestions"] = json!(n(out, "contextQuestions"));
@@ -377,27 +384,38 @@ fn delete(db: &Db, cid: i64) -> Res<()> {
 }
 
 fn check_sources(db: &Db, row: &mut Value) -> Res<()> {
-    let visible = |r: &Value, key: &str| -> Res<bool> {
+    let visible = |r: &Value, key: &str, app: Option<&str>| -> Res<bool> {
         match (r["lane"].as_i64(), r["at"].as_i64(), r[key].as_i64()) {
             (Some(lane @ (0 | 1)), Some(at), Some(start)) if start > 0 && at >= start => {
-                crate::archive::visible_source(db, lane, start, at)
+                crate::archive::visible_source(db, lane, start, at, app)
             }
             _ => Ok(false),
         }
     };
-    if row["image"] == true && !visible(row, "attachmentStart")? {
+    if row["image"] == true && !visible(row, "attachmentStart", None)? {
         row["expired"] = json!(true);
         row["attachmentStart"] = Value::Null;
     }
-    // A cursor only guides a later read; losing it need not erase a text answer.
-    if row["oldCursor"].is_object() && !visible(&row["oldCursor"], "start")? {
+    // Unlike a legacy position-only hint, the new prompt can name an app
+    // without any tool call. On expiry keep the text locally, never replay it.
+    let bindings = row.as_object_mut().ok_or(BAD)?.remove("cursorBindings");
+    if let Some(bindings) = bindings {
+        for c in items(&bindings) {
+            if !visible(c, "start", Some(s(c, "appKey")))? {
+                row["expired"] = json!(true);
+                row["oldCursor"] = Value::Null;
+                break;
+            }
+        }
+    } else if row["oldCursor"].is_object() && !visible(&row["oldCursor"], "start", None)? {
+        // A legacy cursor only guides a later read.
         row["oldCursor"] = Value::Null;
     }
     let mut positions = vec![];
     for key in ["refs", "views"] {
         let mut live = vec![];
         for r in items(&row[key]) {
-            let valid = visible(r, "start")?;
+            let valid = visible(r, "start", None)?;
             if key == "refs" {
                 positions.push(valid.then_some(live.len()));
             }
