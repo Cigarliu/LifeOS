@@ -1312,18 +1312,35 @@ impl Ui {
                     self.model.ask.chatReviewDraft = true;
                     self.model.act("ask/send", 0);
                     assert!(self.model.turn().unwrap().awaitingConsent);
-                    self.reply(json!({"state":"confirm","model":"验收样例","canRemember":false,"text":"已恢复草稿文字，请核对当前范围和附件。将问题和最多 1 轮问答摘录发往 https://example.invalid。可发送范围内的光标时间、前台应用名、屏幕文字摘录、可见时长、记录缺口和索引变化。最多 12 次检索、144 个活动片段、12 条来源。不发送截图。"}));
+                    self.reply(json!({"state":"confirm","model":"验收样例","canRemember":false,"text":"已恢复草稿文字，请核对当前范围和附件。将问题和最多 1 轮问答摘录发往 https://example.invalid。可发送范围内的光标时间、前台应用名、屏幕文字摘录、收藏线索、可见时长、记录缺口和索引变化。最多 60 次检索与复核、96 个活动片段、12 个不同画面。同帧可重复核实。不发送截图。"}));
                     self.snap("ask-restored-draft", false);
                     assert!(
                         self.hasHit("ask/allow")
                             && self.hasHit("ask/stop")
                             && !self.hasHit("ask/remember")
                     );
+                    self.model = before_error.clone();
+                    self.model.cfg.directTextEnabled = true;
+                    self.model
+                        .setDraft("请回顾后台关注命中，哪些被标成了误报？");
+                    self.model.act("ask/send", 0);
+                    self.reply(json!({"state":"confirm","canRemember":false,"text":"本次允许查关注命中的时间、屏幕和反馈。标题仅在本地筛选。"}));
+                    self.model.act("ask/allow", 0);
+                    self.reply(
+                        json!({"state":"working","liveInput":false,"text":"正在核对关注记录"}),
+                    );
+                    self.model.setDraft("只看副屏的记录");
+                    self.snap("ask-one-shot", false);
+                    assert!(
+                        !self.hasHit("ask/steer")
+                            && !self.hasHit("ask/queue")
+                            && self.hasHit("ask/stop")
+                    );
                     self.model = before_error;
                     self.model.act("ask/new", 0);
                     self.model.setDraft("刚才在哪看到 needle？");
                     self.model.act("ask/send", 0);
-                    self.reply(json!({"state":"confirm","model":"验收样例","canRemember":true,"text":"将问题发往 https://example.invalid。可发送范围内的光标时间、前台应用名、屏幕文字摘录、可见时长、记录缺口和索引变化。最多 12 次检索、144 个活动片段、12 条来源。不发送截图。"}));
+                    self.reply(json!({"state":"confirm","model":"验收样例","canRemember":true,"text":"将问题发往 https://example.invalid。可发送范围内的光标时间、前台应用名、屏幕文字摘录、收藏线索、可见时长、记录缺口和索引变化。最多 60 次检索与复核、96 个活动片段、12 个不同画面。同帧可重复核实。不发送截图。"}));
                     assert!(
                         self.model.ask.chatState == "confirm",
                         "Ask explicit permission"

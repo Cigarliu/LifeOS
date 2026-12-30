@@ -13,6 +13,10 @@ fn native_ui_roundtrip() {
     // a start command. Capture cannot become active even if the test hides the UI.
     let (tx, rx) = mpsc::channel();
     TX.set(tx.clone()).unwrap();
+    // Setup includes the real OCR model and can take longer on a cold CI VM.
+    // Start the normal UI watchdog only once the sample archive can serve.
+    let start = Instant::now();
+    let (prepared, ready) = mpsc::sync_channel(0);
     let worker = std::thread::spawn(move || {
         let mut s = State::new(":memory:".into()).unwrap();
         // Model a previously approved WGC session for the DDA switch below.
@@ -28,7 +32,7 @@ fn native_ui_roundtrip() {
         s.pending_dir = Some(("pending".into(), false));
         s.control(&json!({"cmd":"moveCancel"})).unwrap();
         assert!(s.control(&approve).is_err());
-        s.replay = Some(Replay::new().unwrap());
+        // Use normal lazy playback initialization on the first frame request.
         let a = now() - 4500;
         for (m, t, key, code) in [
             (0, a, a, idr(36)),
@@ -63,6 +67,7 @@ fn native_ui_roundtrip() {
             .exec("INSERT OR REPLACE INTO options VALUES(8,0)", &[])
             .unwrap();
         assert_eq!(s.read_timeline().unwrap()["prefs"]["transparency"], 0);
+        prepared.send(()).unwrap();
         s.serve(rx);
         assert!(!s.life.started && s.record.is_none());
         assert_eq!(
@@ -91,7 +96,15 @@ fn native_ui_roundtrip() {
         }
         message(v)
     }
+    ready
+        .recv_timeout(Duration::from_secs(60))
+        .expect("bridge fixture preparation");
+    eprintln!(
+        "Isolated archive prepared in {} ms",
+        start.elapsed().as_millis()
+    );
     let code = unsafe { shell(mode, exercise_loading, None, None) };
+    eprintln!("Native bridge exit code {code}");
     let _ = tx.send(AppCommand::Control(Action::Exit, Value::Null));
     worker.join().unwrap();
     assert_eq!(code, 0);
