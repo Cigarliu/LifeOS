@@ -613,6 +613,7 @@ dependencies = [
  "qppocr-core",
  "qppocr-kernels",
  "reqwest",
+ "serde",
  "serde_json",
  "sha2",
  "tokio",

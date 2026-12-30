@@ -128,10 +128,11 @@ def measure(directory, executable):
 def validate(report, code, tokens):
     arms = report["arms"]
     local = arms["local"]
+    print("Small model status",local["status"],"generated",tokens,"summary",local.get("summary"),"transport",local.get("transport"),"errors",[row["error"] for row in local["cases"] if row["error"]][:3], flush=True)
     if (report["synthetic"] is not True or report["suite"] != "activity-v1"
             or report["planned"] != CASES or arms["rules"]["status"] != "complete"
             or arms["cloud"]["status"] != "unavailable"
-            or local["status"] not in ("complete", "partial")):
+            or local["status"] != "complete"):
         raise ValueError("Expected synthetic rules and small-model results only")
     cases = local["cases"]
     if [case["id"] for case in cases] != [f"s{i:02}" for i in range(1, CASES + 1)]:

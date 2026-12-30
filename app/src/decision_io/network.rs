@@ -6,6 +6,7 @@ use reqwest::{
     redirect::Policy,
     Client, Url,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -112,8 +113,13 @@ impl Config {
     fn body(&self, input: &Value) -> Value {
         match self.kind {
             Protocol::Chat => {
+                // Constrain only the wire format, with no label or rule hints.
+                let verdict = json!({"anyOf":[{"type":"boolean"},{"type":"null"}]});
                 json!({"model":self.model,"temperature":0,"max_tokens":192,"stream":false,
-              "response_format":{"type":"json_object"},
+              "response_format":{"type":"json_schema","json_schema":{
+              "name":"activity_decision","strict":true,"schema":{
+              "type":"object","additionalProperties":false,"required":["boundary","memory","wake"],
+              "properties":{"boundary":verdict,"memory":verdict,"wake":verdict}}}},
               "messages":[{"role":"system","content":INSTRUCTIONS},{"role":"user","content":input.to_string()}]})
             }
             Protocol::SystemOne => {
@@ -128,44 +134,77 @@ impl Config {
     }
 }
 
-fn parse(kind: Protocol, body: &Value) -> Result<Value, Failure> {
+// Typed deserialization rejects repeated fields. A Value map by itself would
+// silently keep only the last verdict for a task.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Triple<T> {
+    boundary: T,
+    memory: T,
+    wake: T,
+}
+
+#[derive(Deserialize)]
+struct CloudAnswer {
+    #[serde(rename = "type")]
+    kind: String,
+    choice: String,
+}
+#[derive(Deserialize)]
+struct CloudReply {
+    answers: Triple<CloudAnswer>,
+}
+
+fn parse(kind: Protocol, bytes: &[u8]) -> Result<Value, Failure> {
     match kind {
         Protocol::Chat => {
-            let choice = &body["choices"][0];
-            if choice["finish_reason"]
-                .as_str()
-                .is_some_and(|s| s != "stop")
-            {
+            #[derive(Deserialize)]
+            struct Message {
+                content: String,
+            }
+            #[derive(Deserialize)]
+            struct Choice {
+                message: Message,
+                finish_reason: Option<String>,
+            }
+            #[derive(Deserialize)]
+            struct ChatReply {
+                choices: Vec<Choice>,
+            }
+            let reply: ChatReply = serde_json::from_slice(bytes).map_err(|_| Failure::Invalid)?;
+            let [choice] = reply.choices.as_slice() else {
+                return Err(Failure::Invalid);
+            };
+            if choice.finish_reason.as_deref().is_some_and(|s| s != "stop") {
                 return Err(Failure::Invalid);
             }
-            let text = choice["message"]["content"]
-                .as_str()
-                .ok_or(Failure::Invalid)?
-                .trim();
+            let text = choice.message.content.trim();
             let text = text
                 .strip_prefix("```json")
                 .and_then(|s| s.strip_suffix("```"))
                 .unwrap_or(text);
-            serde_json::from_str(text.trim()).map_err(|_| Failure::Invalid)
+            let a: Triple<Value> =
+                serde_json::from_str(text.trim()).map_err(|_| Failure::Invalid)?;
+            Ok(json!({"boundary":a.boundary,"memory":a.memory,"wake":a.wake}))
         }
         Protocol::SystemOne => {
-            if body["answers"].as_object().map(|obj| obj.len()) != Some(3) {
-                return Err(Failure::Invalid);
-            }
-            let mut out = json!({});
-            for key in ["boundary", "memory", "wake"] {
-                let q = &body["answers"][key];
-                if q["type"] != "choice" {
+            let a = serde_json::from_slice::<CloudReply>(bytes)
+                .map_err(|_| Failure::Invalid)?
+                .answers;
+            let value = |q: CloudAnswer| {
+                if q.kind != "choice" {
                     return Err(Failure::Invalid);
                 }
-                out[key] = match q["choice"].as_str() {
-                    Some("yes") => json!(true),
-                    Some("no") => json!(false),
-                    Some("unknown") => Value::Null,
-                    _ => return Err(Failure::Invalid),
-                };
-            }
-            Ok(out)
+                match q.choice.as_str() {
+                    "yes" => Ok(json!(true)),
+                    "no" => Ok(json!(false)),
+                    "unknown" => Ok(Value::Null),
+                    _ => Err(Failure::Invalid),
+                }
+            };
+            Ok(
+                json!({"boundary":value(a.boundary)?,"memory":value(a.memory)?,"wake":value(a.wake)?}),
+            )
         }
     }
 }
@@ -294,7 +333,7 @@ impl Provider for Remote {
                 self.input_tokens += i;
                 self.output_tokens += o;
             }
-            let answer = parse(self.config.kind, &v)?;
+            let answer = parse(self.config.kind, &bytes)?;
             crate::decision_lab::validate(answer.clone())?;
             Ok(answer)
         });
@@ -374,6 +413,11 @@ mod tests {
             assert_eq!(remote.decide(&state).unwrap(), expected);
             let request = worker.join().unwrap();
             if kind == Protocol::Chat {
+                let format = &request["response_format"];
+                assert_eq!(format["type"], "json_schema");
+                let schema = &format["json_schema"]["schema"];
+                assert_eq!(schema["additionalProperties"], false);
+                assert_eq!(schema["required"], json!(["boundary", "memory", "wake"]));
                 assert_eq!(request["messages"][1]["content"], state.to_string());
             } else {
                 assert_eq!(request["state"], state.to_string());
@@ -412,6 +456,21 @@ mod tests {
         }
     }
     #[test]
+    fn repeated_or_missing_verdict_is_an_error() {
+        for text in [
+            r#"{"boundary":true,"memory":false,"memory":true,"wake":null}"#,
+            r#"{"memory":false,"wake":null}"#,
+        ] {
+            let v = json!({"choices":[{"message":{"content":text}}]});
+            assert_eq!(
+                parse(Protocol::Chat, v.to_string().as_bytes()),
+                Err(Failure::Invalid)
+            );
+        }
+        let more=br#"{"answers":{"boundary":{"type":"choice","choice":"no"},"memory":{"type":"choice","choice":"no","choice":"yes"},"wake":{"type":"choice","choice":"unknown"}}}"#;
+        assert_eq!(parse(Protocol::SystemOne, more), Err(Failure::Invalid));
+    }
+    #[test]
     fn failed_output_not_an_abstention_and_no_key_via_plain_lan() {
         for base in [
             "http://example.invalid/v1",
@@ -433,12 +492,12 @@ mod tests {
         assert_eq!(
             parse(
                 Protocol::Chat,
-                &json!({"choices":[{"message":{"content":"{}"},"finish_reason":"length"}]})
+                br#"{"choices":[{"message":{"content":"{}"},"finish_reason":"length"}]}"#
             ),
             Err(Failure::Invalid)
         );
         assert_eq!(
-            parse(Protocol::SystemOne, &json!({"answers":{}})),
+            parse(Protocol::SystemOne, br#"{"answers":{}}"#),
             Err(Failure::Invalid)
         );
         let (url, worker) = serve("200 OK", "z".repeat(MAX_BODY + 1), "");

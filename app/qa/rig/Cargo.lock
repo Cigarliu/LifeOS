@@ -774,6 +774,7 @@ dependencies = [
  "rig-agent",
  "rig-core",
  "rig-reqwest",
+ "serde",
  "serde_json",
  "sha2",
  "tokio",
