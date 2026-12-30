@@ -44,8 +44,13 @@ PAIRS = [
 MIN_MATCH = 0.60
 
 
-def scenes(z):
+def scenes(z, candidate=False):
     meta = json.loads(z.read("evidence/visual-checks.json"))
+    if candidate:
+        for added in ("watch-rules","watch-hits","watch-service","watch-review"):
+            if added not in meta["screens"] or "evidence/"+added+".png" not in z.namelist():
+                raise ValueError("Missing watch scene " + added)
+            del meta["screens"][added]
     if meta["failures"] or len(meta["screens"]) != 70:
         raise ValueError("Expected 70 successful visual checks")
     return {"evidence/" + s + ".png" for s in meta["screens"]} | {
@@ -88,7 +93,7 @@ def compare(reference, candidate, output):
     crops = {}
     with ZipFile(reference) as a, ZipFile(candidate) as b:
         keys = scenes(a)
-        if scenes(b) != keys or len(keys) != 97:
+        if scenes(b, candidate=True) != keys or len(keys) != 97:
             raise ValueError("Expected the same 97 scenes as the reference")
         for p in sorted(keys):
             if len(PurePosixPath(p).parts) != 2 or ".." in p:

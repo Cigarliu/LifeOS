@@ -1962,6 +1962,12 @@ impl Ui {
             false,
         );
         self.button(
+            rect(805., header + 121., 88., 31.),
+            "watch/open",
+            "后台关注  ›",
+            false,
+        );
+        self.button(
             rect(633., header, 94., 30.),
             "excludeApps",
             &self.exclusionTitle(),
@@ -3091,6 +3097,7 @@ impl Ui {
             "time" => self.calendar(),
             "settings" => self.settings(),
             "model" => self.modelEditor(),
+            "watch" => self.watchPanel(),
             _ => self.dialog(),
         }
         // Keep pointer and keyboard targets aligned throughout the opening.

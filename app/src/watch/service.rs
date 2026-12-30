@@ -1,0 +1,293 @@
+//! Scheduled only by the existing capture maintenance opportunity. The
+//! recording thread never opens a connection, decrypts OCR or decodes images.
+use super::*;
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+static ACTIVE: Mutex<Weak<AtomicBool>> = Mutex::new(Weak::new());
+pub(crate) fn revoke() {
+    if let Some(current) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).upgrade() {
+        current.store(true, Ordering::Release);
+    }
+}
+struct Flight {
+    task: JoinHandle<(Res<evaluate::Review>, u32)>,
+    stop: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+pub(crate) struct Watch {
+    book: Book,
+    status: String,
+    blocked: bool,
+    flight: Option<Flight>,
+    next: Option<Instant>,
+    floor: i64,
+    latest: [i64; 2],
+    digests: [Option<[u8; 32]>; 2],
+    lane: usize,
+}
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.interrupt()
+    }
+}
+impl Watch {
+    pub(crate) fn open(db: &Archive, now: i64) -> Self {
+        let mut w = Self::default();
+        match Book::load(db) {
+            Ok(mut book) => {
+                let expired = book
+                    .hits
+                    .iter()
+                    .any(|h| h.at > now || h.at <= now.saturating_sub(7 * DAY))
+                    || book
+                        .policies
+                        .iter()
+                        .any(|p| p.state == Status::Enabled && !p.active(now));
+                book.clean(now);
+                if expired && book.store(db).is_err() {
+                    w.blocked = true;
+                    w.status = "清理过期关注数据失败，验证已停用".into();
+                }
+                w.book = book;
+            }
+            Err(_) => {
+                w.blocked = true;
+                w.status = "读取关注设置失败，后台验证已停用".into();
+            }
+        }
+        w
+    }
+    pub(crate) fn interrupt(&mut self) {
+        if let Some(flight) = &self.flight {
+            flight.stop.store(true, Ordering::Release);
+        }
+        self.floor = 0;
+        self.digests = [None; 2];
+    }
+    pub(crate) fn started(&mut self, now: i64) {
+        self.floor = now;
+        self.latest = [0; 2];
+    }
+    fn save(&mut self, db: &Archive, book: Book) -> Res<()> {
+        if self.blocked {
+            return Err("关注数据不可读，未进行操作".into());
+        }
+        book.store(db)?;
+        self.book = book;
+        Ok(())
+    }
+    pub(crate) fn propose(&mut self, db: &Archive, v: Value) -> Res<()> {
+        let mut book = self.book.clone();
+        let proposal = serde_json::from_value(v).map_err(|_| "关注建议格式有误")?;
+        book.propose(proposal)?;
+        self.save(db, book)
+    }
+    pub(crate) fn forget(&mut self, db: &Archive, from: i64) -> Res<()> {
+        self.interrupt();
+        if self.blocked {
+            return Err("关注数据损坏，无法清理关联记录".into());
+        }
+        if self.book.policies.is_empty() && self.book.hits.is_empty() {
+            return Ok(());
+        }
+        let mut book = self.book.clone();
+        book.hits.retain(|h| h.at < from);
+        for p in &mut book.policies {
+            for t in &mut p.last_hit {
+                if *t >= from {
+                    *t = 0
+                }
+            }
+            if from == 0 {
+                p.pause();
+            }
+        }
+        if from == 0 {
+            book.stats = Usage::default();
+            book.checks = 0;
+            book.unknown = 0;
+            book.policies.retain(|p| p.state != Status::Draft);
+        }
+        self.save(db, book)
+    }
+    pub(crate) fn command(&mut self, db: &Archive, v: &Value, now: i64) -> Value {
+        self.interrupt();
+        let mut book = self.book.clone();
+        book.clean(now);
+        if !self.blocked
+            && (book.hits.len() != self.book.hits.len()
+                || book
+                    .policies
+                    .iter()
+                    .zip(&self.book.policies)
+                    .any(|(a, b)| a.state != b.state))
+            && self.save(db, book.clone()).is_err()
+        {
+            self.blocked = true;
+            self.status = "清理过期关注数据失败".into();
+        }
+        let result = if self.blocked {
+            Err(self.status.clone())
+        } else if v["action"] == "list" {
+            Ok("")
+        } else {
+            book.edit(v, now).and_then(|note| {
+                self.save(db, book.clone())?;
+                self.status.clear();
+                self.next = None;
+                Ok(note)
+            })
+        };
+        match result {
+            Ok(note) => json!({"type":"watch","watch":book.view(&self.status),"message":note}),
+            Err(e) => json!({"type":"watch","error":true,"message":e}),
+        }
+    }
+    fn finish(&mut self, db: &Archive, now: i64) {
+        let Some(f) = self.flight.take() else { return };
+        if !f.task.is_finished() {
+            self.flight = Some(f);
+            return;
+        }
+        let res = f.task.join();
+        if f.stop.load(Ordering::Acquire) {
+            return;
+        }
+        match res {
+            Ok((Ok(review), elapsed_ms)) => {
+                self.latest[review.lane] = review.at;
+                self.digests[review.lane] = Some(review.digest);
+                if review.answers.is_empty() {
+                    self.book.stats.dedup = self.book.stats.dedup.saturating_add(1);
+                    return;
+                }
+                let failed = review.image_failed;
+                let mut book = self.book.clone();
+                let u = &mut book.stats;
+                u.batches = u.batches.saturating_add(1);
+                u.saved_ms.insert(0, elapsed_ms);
+                u.saved_ms.truncate(128);
+                if review.answers.iter().any(|(_, _, image)| *image) {
+                    u.visual = u.visual.saturating_add(1)
+                }
+                if failed {
+                    u.failures = u.failures.saturating_add(1)
+                }
+                book.apply(review, now);
+                if self.save(db, book).is_err() {
+                    self.status = "无法保存验证结果，后台已停用".into();
+                    self.blocked = true;
+                } else if failed {
+                    self.status = "补图失败，相关问题按证据不足处理".into();
+                    self.next = Some(Instant::now() + Duration::from_secs(120));
+                } else {
+                    self.status = "最近一次判断已完成".into();
+                }
+            }
+            _ => {
+                self.next = Some(Instant::now() + Duration::from_secs(120));
+                self.book.stats.failures = self.book.stats.failures.saturating_add(1);
+                if self.book.store(db).is_err() {
+                    self.blocked = true;
+                }
+                self.status = "判断服务或证据不可用，已退避 2 分钟".into();
+            }
+        }
+    }
+    pub(crate) fn tick(&mut self, db: &Archive, path: &Path, now: i64) {
+        if self.blocked {
+            return;
+        }
+        if self.flight.is_some() {
+            self.finish(db, now);
+        }
+        if self.floor <= 0 || self.flight.is_some() || self.next.is_some_and(|v| Instant::now() < v)
+        {
+            return;
+        }
+        if self.book.policies.is_empty() {
+            return;
+        }
+        self.next = Some(Instant::now() + Duration::from_secs(20));
+        let had = self.book.hits.len();
+        let active = self
+            .book
+            .policies
+            .iter()
+            .filter(|p| p.state == Status::Enabled)
+            .count();
+        self.book.clean(now);
+        if (had != self.book.hits.len()
+            || active
+                != self
+                    .book
+                    .policies
+                    .iter()
+                    .filter(|p| p.state == Status::Enabled)
+                    .count())
+            && self.book.store(db).is_err()
+        {
+            self.status = "关注数据无法更新，后台已停用".into();
+            self.blocked = true;
+            return;
+        }
+        if !self.book.can_run(now) {
+            return;
+        }
+        for _ in 0..2 {
+            let lane = self.lane;
+            self.lane = 1 - lane;
+            let job = match self.book.prepare(
+                db,
+                lane,
+                now,
+                self.floor,
+                self.latest[lane],
+                self.digests[lane],
+            ) {
+                Ok(Some(j)) => j,
+                Ok(None) => continue,
+                Err(_) => {
+                    self.status = "无法读取观察记录".into();
+                    return;
+                }
+            };
+            let service = self.book.service.clone();
+            let path = path.to_owned();
+            let stop = Arc::new(AtomicBool::new(false));
+            let cancel = stop.clone();
+            *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&stop);
+            #[cfg(windows)]
+            if crate::cancelled() {
+                stop.store(true, Ordering::Release);
+                return;
+            }
+            let handle = std::thread::Builder::new()
+                .name("lifeos-shadow".into())
+                .spawn(move || {
+                    let start = Instant::now();
+                    let out = job.run(&path, &service, &cancel);
+                    (
+                        out,
+                        start.elapsed().as_millis().min(u32::MAX as u128) as u32,
+                    )
+                });
+            match handle {
+                Ok(task) => self.flight = Some(Flight { task, stop }),
+                Err(_) => self.status = "无法启动验证任务".into(),
+            }
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

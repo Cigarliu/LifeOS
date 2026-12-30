@@ -244,6 +244,121 @@ impl Ui {
     fn configuration(&mut self, j: Value) {
         self.model.update(&j)
     }
+    fn watchScreens(&mut self) {
+        assert!(self.isolated && self.hasHit("watch/open"));
+        let click = |ui: &mut Self, id: &str| {
+            let r = ui.bounds(id);
+            let s = &ui.surface;
+            let x = (((r.left + r.right) / 2. - s.left) * s.scale).round() as isize;
+            let y = (((r.top + r.bottom) / 2. - s.top) * s.scale).round() as isize;
+            let p = LPARAM(x | (y << 16));
+            assert!(ui.input(ui.host, WM_LBUTTONDOWN, WPARAM(0), p));
+            assert_eq!(ui.model.pointer.pressed, id);
+            assert!(ui.input(ui.host, WM_LBUTTONUP, WPARAM(0), p));
+        };
+        let saved = self.model.clone();
+        click(self, "watch/open");
+        self.configuration(json!({"type":"watch","watch":{
+            "base":"https://example.invalid/v1/systemone","model":"example","hasKey":true,
+            "allowText":true,"allowImages":true,"status":"已启用 1 条","checks":18,"unknown":2,
+            "policies":[
+                {"id":3,"state":"draft","app":"editor","title":"文档导出","question":"前台编辑器是否显示了文档导出完成的结果？","cooldown_minutes":30},
+                {"id":2,"state":"enabled","app":"","title":"文件同步","question":"是否有文件同步完成？","cooldown_minutes":10,"expires":1721012034000i64},
+                {"id":1,"state":"paused","app":"viewer","title":"查看预览","question":"是否打开了文档预览？","cooldown_minutes":5}
+            ],
+            "hits":[
+                {"id":5,"policy_id":2,"title":"文件同步","at":1720013034000i64,"lane":1,"app":"editor","reason":"文字与应用命中","feedback":""},
+                {"id":4,"policy_id":2,"title":"文件同步","at":1720012034000i64,"lane":0,"app":"viewer","reason":"文字与应用命中","feedback":"correct"}
+            ]
+        }}));
+        self.snap("watch-rules", false);
+        assert!(
+            self.hasHit("watch/review/3")
+                && self.hasHit("watch/pause/2")
+                && self.hasHit("watch/drop/1")
+                && !self.hasHit("watch/enable")
+        );
+        click(self, "watch/review/3");
+        self.snap("watch-review", false);
+        assert!(
+            self.hasHit("watch/enable")
+                && self.hasHit("watch/images")
+                && !self.model.watch.images
+                && !self.hasHit("watch/pause/2")
+        );
+        // Stress long CJK questions and URLs. The confirmation is withheld
+        // until the last line is visible, also on the portrait surface.
+        self.model.watch.data["policies"][0]["question"] = "证".repeat(240).into();
+        self.model.watch.data["base"] =
+            format!("https://example.invalid/{}", "x".repeat(750)).into();
+        for (width, height) in [(1920, 1080), (1080, 1920), (1440, 900)] {
+            self.resizeFixture(width, height);
+            self.model.watch.scroll = 0;
+            self.native(1.);
+            assert!(self.hasHit("watch/next") && !self.hasHit("watch/enable"));
+            for _ in 0..20 {
+                if !self.hasHit("watch/next") {
+                    break;
+                }
+                click(self, "watch/next");
+                self.native(1.);
+            }
+            let r = self.bounds("watch/enable");
+            assert_eq!(
+                self.controlAt((r.left + r.right) / 2., (r.top + r.bottom) / 2.),
+                "watch/enable"
+            );
+        }
+        self.model.act("esc", 0);
+        self.model.watch.data["base"] = "https://example.invalid/v1/systemone".into();
+        self.model.act("watch/hits", 0);
+        self.snap("watch-hits", false);
+        assert!(self.hasHit("watch/seek/5") && self.hasHit("watch/incorrect/4"));
+        click(self, "watch/correct/5");
+        assert!(self.model.watch.pending && self.model.watch.locating.is_none());
+        self.configuration(json!({"type":"watch","watch":self.model.watch.data}));
+        self.native(1.);
+        click(self, "watch/service");
+        self.snap("watch-service", false);
+        assert!(
+            self.hasHit("cfg/field1")
+                && self.hasHit("watch/text")
+                && !self.hasHit("cfg/eye")
+                && !self.hasHit("cfg/models")
+                && self.model.cfg.provider.input[1].is_empty()
+        );
+        // Equal-length dummy values must produce identical key-field pixels.
+        // Neither image is written to disk.
+        click(self, "cfg/field1");
+        let mut prior: Option<Vec<u8>> = None;
+        for dummy in ["widthiii", "widthWWW"] {
+            self.model.selecting = true;
+            self.replaceQuery(dummy);
+            self.native(1.);
+            assert!(self
+                .surface
+                .layouts
+                .borrow()
+                .keys()
+                .all(|key| !key.0.contains(dummy)));
+            let image = self.read(true);
+            if let Some(previous) = prior.as_ref() {
+                for y in 332..369 {
+                    let span = (y * 1440 + 414) * 4..(y * 1440 + 1024) * 4;
+                    assert!(
+                        previous[span.clone()] == image[span],
+                        "unmasked service key"
+                    );
+                }
+            }
+            prior = Some(image);
+        }
+        self.model.act("esc", 0);
+        assert!(self.model.cfg.provider.input[1].is_empty());
+        self.model.act("esc", 0);
+        assert_eq!(self.model.sheet, "settings");
+        self.model = saved;
+    }
     fn reply(&mut self, mut j: Value) {
         j["type"] = "ask".into();
         j["id"] = self.model.ask.chatId.into();
@@ -727,6 +842,7 @@ impl Ui {
                     self.model.act("prefs", 0);
                     self.snap("ask-settings", false);
                     assert!(self.hasHit("cfg/open"), "provider accessible in settings");
+                    self.watchScreens();
                     self.model.act("cfg/open", 0);
                     self.configuration(json!({"type":"modelConfig","enabled":true,"base":"https://example.invalid/v1","model":"example-vision","hasKey":true,"tools":true,"vision":true,"thinking":true,"effort":"high","context":262144,"output":65536}));
                     assert!(

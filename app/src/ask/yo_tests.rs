@@ -219,6 +219,10 @@ fn visual_permission_changes_preserve_authorized_dialogue_on_the_wire() {
         f.close();
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(calls.len(), 10);
+        for payload in calls.iter().chain([&first, &second]) {
+            let wire = payload.to_string();
+            assert!(!wire.contains("appKey") && !wire.contains("attachmentKey"));
+        }
         assert_eq!(
             calls[0]["tools"].to_string().contains("inspect_frames"),
             before == "ask"
@@ -414,7 +418,8 @@ fn compaction_reserves_only_images_for_the_next_request() {
         AgentMessage::Llm(Message::user("old ".repeat(680))),
         AgentMessage::Llm(Message::user("刚才的画面")),
     ];
-    let frame = json!({"lane":0,"at":2500,"start":2000,"app":"Editor"});
+    let frame = json!({"lane":0,"at":2500,"start":2000,"app":"Editor",
+        "appKey":sight::record(&f.1, 0, 2500).unwrap()["appKey"]});
     eyes.queue_for_test(frame.clone(), 150);
     eyes.queue_for_test(frame, 160);
     assert_eq!(reserve.tokens(), 310);

@@ -218,7 +218,7 @@ impl Default for ConfigState {
 impl Model {
     pub fn editingProvider(&self) -> bool {
         let c = &self.cfg.provider;
-        self.sheet == "model"
+        (self.sheet == "model" || self.watchService())
             && (0..7).contains(&c.field)
             && c.popup.is_empty()
             && !c.saving
@@ -275,6 +275,10 @@ impl Model {
         self.focus = format!("cfg/field{field}");
     }
     pub fn providerChanged(&mut self) {
+        if self.watchService() {
+            self.watch.allowText = false;
+            self.watch.allowImages = false;
+        }
         let c = &mut self.cfg.provider;
         if c.soulPage {
             c.soulFollow = true;

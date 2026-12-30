@@ -50,6 +50,8 @@ use archive::storage;
 mod ui;
 #[cfg(windows)]
 mod vision;
+#[cfg(any(windows, test))]
+mod watch;
 #[cfg(windows)]
 use resident::{cancelled, now};
 fn main() {
@@ -84,6 +86,8 @@ fn main() {
             ask::field::check(&root)
         };
         std::process::exit(if result.is_ok() { 0 } else { 2 });
+    } else if mode.as_deref() == Some(std::ffi::OsStr::new("--watch-check")) {
+        std::process::exit(watch::report::run());
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--activity-check")) {
         std::process::exit(activity_check::run());
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--measure")) {

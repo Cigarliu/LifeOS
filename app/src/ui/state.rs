@@ -9,6 +9,7 @@ pub use lifeos_core::view::*;
 pub struct Model {
     pub(super) ask: AskState,
     pub(super) cfg: ConfigState,
+    pub(super) watch: WatchState,
     pub(super) option: i32,
     pub(super) scroll: i32,
     pub(super) scrollMax: i32,
@@ -42,6 +43,7 @@ impl Default for Model {
         Self {
             ask: Default::default(),
             cfg: Default::default(),
+            watch: Default::default(),
             option: 0,
             scroll: 0,
             scrollMax: 0,
@@ -322,7 +324,7 @@ impl Model {
     pub fn modal(&self) -> bool {
         matches!(
             self.sheet.as_str(),
-            "line" | "model" | "settings" | "help" | "text" | "confirm" | "diag"
+            "line" | "model" | "watch" | "settings" | "help" | "text" | "confirm" | "diag"
         )
     }
     pub fn moving(&self) -> bool {
@@ -711,6 +713,11 @@ impl Model {
             return;
         }
         match kind {
+            "watch" => {
+                self.watchMessage(j);
+                repaint();
+                return;
+            }
             "modelConfig" | "modelSaved" | "modelError" | "modelResult" => {
                 self.providerMessage(j);
                 repaint();
@@ -754,7 +761,10 @@ impl Model {
                 }
             }
             _ if self.sheet == "welcome" => return,
-            "timeline" => self.readTimeline(j),
+            "timeline" => {
+                self.readTimeline(j);
+                self.finishWatchSeek(id > 0);
+            }
             "enter" => {
                 self.prefs.diagnostics.push_str(&format!(
                     "回溯呼出    原生首绘 {} ms · 就绪 {} ms\n",
@@ -1095,6 +1105,13 @@ impl Model {
         self.schedule();
     }
     pub fn checkWindow(&mut self) {
+        if self.watch.locating.is_some() {
+            if ms() - self.timeline.windowRequested >= 10000. {
+                self.finishWatchSeek(false);
+                repaint();
+            }
+            return;
+        }
         if !self.timeline.timelineReady
             || (!self.timeline.earlier && !self.timeline.later)
             || self.probe.measuring
@@ -1136,12 +1153,16 @@ impl Model {
                 return;
             }
         }
+        self.requestWindow(self.player.pos);
+    }
+
+    pub(super) fn requestWindow(&mut self, at: i64) {
         self.timeline.waitingWindow = true;
         self.timeline.failedWindowAt = -1;
-        self.timeline.requestedAt = self.player.pos;
+        self.timeline.requestedAt = at;
         self.timeline.windowRequested = ms();
         self.timeline.windowId += 1;
-        send(json!({"cmd":"window","id":self.timeline.windowId,"at":self.player.pos}).to_string());
+        send(json!({"cmd":"window","id":self.timeline.windowId,"at":at}).to_string());
     }
 }
 
@@ -1393,6 +1414,8 @@ impl Model {
             self.scroll = 0;
         } else if self.player.large {
             self.player.large = false;
+        } else if !self.ask.chatOpen && self.returnToHits() {
+            return;
         } else if self.ask.chatOpen
             && self.ask.chatState == "confirm"
             && self.ask.chatPop.is_empty()
@@ -1523,6 +1546,10 @@ impl Model {
         }
         if self.probe.measuring && !matches!(op, "measure" | "diagCopy" | "copy") {
             self.stopProbe("已停止自测");
+        }
+        if self.sheet == "watch" || op.starts_with("watch/") {
+            self.watchAction(op);
+            return;
         }
         if let Some(command) = op.strip_prefix("cfg/") {
             self.providerAction(command);

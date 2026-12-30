@@ -109,6 +109,7 @@ fn visual_wire_reads_dual_frames_zoom_and_earlier_moment_without_ocr() {
     ep.profile.visual = "always".into();
     f.0.scope = Scope {
         lane: -1,
+        cursor_lane: -1,
         now: 12099,
         from: 8100,
         until: 12100,

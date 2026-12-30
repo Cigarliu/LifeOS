@@ -91,7 +91,7 @@ impl Search {
         self.completed.fetch_add(1, Ordering::Relaxed);
         Ok(
             json!({"items":items,"from":lo,"until":hi,"scanned_from":page.before.unwrap_or(lo),
-            "coverage":self.scope.coverage(lo,hi,args),
+            "coverage":self.scope.coverage(lo,hi,args,&items),
             "partial":resume.is_some(),"resume":resume,
             "note":"屏幕可见片段，非输入焦点、操作或任务证明。相邻页可能切分同一片段。空白和未扫描区间不能排除活动。按 at 和 screen 复查后才能引用。"}),
         )

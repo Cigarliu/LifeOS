@@ -10,6 +10,7 @@ impl State {
         }
     }
     pub(super) fn interrupt(&mut self, reason: i64) {
+        self.watch.interrupt();
         if reason != 1 {
             self.idx.reset();
         }
@@ -148,6 +149,7 @@ impl State {
                 border_notice(3);
             }
             self.record = Some(result?);
+            self.watch.started(now());
             Ok(())
         }
     }
@@ -188,6 +190,9 @@ impl State {
                 .is_some_and(Recorder::maintenance_ready)
         {
             return;
+        }
+        if self.idx.enabled && self.life.ready() {
+            self.watch.tick(&self.db, &self.path, now());
         }
         if Instant::now() >= self.prune {
             self.maintain_history();

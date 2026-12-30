@@ -118,7 +118,10 @@ impl State {
                 let all = v["all"].as_bool().ok_or("缺少删除范围")?;
                 self.replay = None;
                 self.idx.reset();
-                crate::ask::with_archive(|| self.db.erase(if all { 0 } else { now() - 900000 }))?;
+                let cut = if all { 0 } else { now() - 900000 };
+                let cleared = self.watch.forget(&self.db, cut);
+                crate::ask::with_archive(|| self.db.erase(cut))?;
+                cleared?;
                 self.timeline()?;
                 post(json!({"message":"已删除指定范围内的历史"}))
             }

@@ -12,7 +12,7 @@ use std::{
 const WINDOW_MS: i64 = 8 * 60 * 60 * 1_000;
 const PAGES: usize = 48;
 const TIME: Duration = Duration::from_secs(5);
-const REPORT: &str = "LifeOS-082-Activity.html";
+const REPORT: &str = "LifeOS-090-Activity.html";
 
 #[derive(Default)]
 struct Summary {
@@ -183,7 +183,7 @@ fn inspect(path: &Path, max_pages: usize, budget: Duration) -> Res<Summary> {
 
 // Stage in the same directory and replace the directory entry rather than
 // following a pre-existing output link to an unrelated file.
-fn publish(output: &Path, html: &str) -> std::io::Result<()> {
+pub(crate) fn publish(output: &Path, html: &str) -> std::io::Result<()> {
     let temp = output.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = fs::File::create_new(&temp)?;
     let result = file.write_all(html.as_bytes());

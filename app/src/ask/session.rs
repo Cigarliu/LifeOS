@@ -266,6 +266,12 @@ fn push(v: &mut Value, key: &str, item: Value) {
 // SQLite work: user inputs, hide/reopen and revocation stay responsive.
 pub(super) fn advance(s: &Search, v: &Value, item: Value, mut done: Option<Value>) -> Res<Value> {
     let id = item["inputId"].clone();
+    // Only the completion event may deliver a proposed watch to the owner.
+    // The durable transcript and any resumed UI must not redeliver it.
+    let draft = done
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .and_then(|fields| fields.remove("watchDraft"));
     if let Some(out) = done.as_mut() {
         let mut current = v.clone();
         {
@@ -337,6 +343,14 @@ pub(super) fn advance(s: &Search, v: &Value, item: Value, mut done: Option<Value
     }
     let mut event = json!({"state":"working","text":"正在继续回答","partial":"","activity":[]});
     project(state, &mut event);
+    if let Some(draft) = draft {
+        if let Some(last) = event["priorTurns"]
+            .as_array_mut()
+            .and_then(|turns| turns.last_mut())
+        {
+            last["watchDraft"] = draft;
+        }
+    }
     Ok(event)
 }
 pub(super) fn end(ticket: u64, v: &mut Value) -> Vec<Value> {

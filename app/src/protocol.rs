@@ -7,7 +7,7 @@ use serde_json::Value;
 macro_rules! actions {
     ($($name:ident => $label:literal),+ $(,)?)=>{
         #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-        pub enum Action { $($name,)+ OcrReady, Consent, Folder }
+        pub enum Action { $($name,)+ OcrReady, Consent, Folder, Proposed }
         impl Action {
             pub fn from_ui(name:&str)->Option<Self>{
                 match name { $($label=> Some(Self::$name),)+ _=>None }
@@ -24,7 +24,7 @@ actions! {
     LabRun=>"labRun", LabOpen=>"labOpen", Clip=>"clip", Star=>"star", Text=>"text",
     Window=>"window", CancelFind=>"cancelFind", Ask=>"ask", ChatStore=>"chatStore",
     AskInput=>"askInput", VisualDecision=>"visualDecision", CancelAsk=>"cancelAsk",
-    ModelConfig=>"modelConfig", ModelSave=>"modelSave", ModelList=>"modelList", ModelTest=>"modelTest"
+    Watch=>"watch", ModelConfig=>"modelConfig", ModelSave=>"modelSave", ModelList=>"modelList", ModelTest=>"modelTest"
 }
 #[derive(Debug)]
 pub enum AppCommand {

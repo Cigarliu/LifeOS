@@ -335,7 +335,8 @@ async fn host_contract_runs_without_an_agent_and_denies_ungranted_operations() {
             "sample_timeline",
             "show_moment",
             "list_apps",
-            "list_activities"
+            "list_activities",
+            "propose_watch"
         ]
     );
     let rejected = tools[5].execute(json!({"screen":2}), context()).await;
@@ -474,6 +475,7 @@ fn localized_cursor_case(cursor: i64, stem: &str) -> Fixture {
         until: cursor + 20,
         now: cursor + 19,
         lane: 0,
+        cursor_lane: 0,
         focus: Some(cursor),
     };
     f
@@ -935,5 +937,142 @@ fn activity_paging_and_uncited_turn_expire_after_erasure() {
     let mut many = vec![];
     activities::merge(&mut many, (0..169).map(|i| json!([i])));
     assert_eq!(many, [Value::Null]);
+    f.close();
+}
+
+#[test]
+fn cursor_coverage_distinguishes_time_screen_and_returned_intervals() {
+    let mut f = fixture();
+    let v = json!({"lane":2,"at":2500,"scope":"all","cursorLane":0});
+    f.0.scope = Scope::new(&v, 3999).unwrap();
+    let status = |page: Value| page["coverage"]["cursor"][0]["status"].clone();
+    let app_page = |args| f.0.list_apps(&args, || false).unwrap();
+    assert_eq!(status(app_page(json!({"until":2500}))), "after_range");
+    assert_eq!(status(app_page(json!({"from":2501}))), "before_range");
+    assert_eq!(status(app_page(json!({"screen":2}))), "other_screen");
+    assert_eq!(status(app_page(json!({"screen":1}))), "returned");
+    let missed =
+        f.0.discover(&json!({"keyword":"absent","screen":1}), || false)
+            .unwrap();
+    assert_eq!(missed["coverage"]["cursor_in_time_range"], true);
+    assert_eq!(status(missed), "not_in_items");
+    let sampled = timeline::SampleTimeline(f.0.clone())
+        .sample(&json!({"strategy":"earliest","count":1,"screen":1}), || {
+            false
+        })
+        .unwrap();
+    assert_eq!(sampled["coverage"]["cursor_in_time_range"], true);
+    assert_eq!(status(sampled), "not_in_items");
+    // A held frame began earlier and both displays have evidence. The
+    // cursor preview and source ID still target the precise chosen point.
+    let preview = f.0.discover(&json!({"keyword":""}), || false).unwrap();
+    assert_eq!(preview["items"][0]["screen"], 1);
+    assert_eq!(preview["items"][0]["from"], 2000);
+    assert_eq!(preview["items"][0]["at"], 2500);
+    assert_eq!(status(preview), "returned");
+    f.0.scope.cursor_lane = -1;
+    let split = f.0.activities(&json!({"screen":1}), || false).unwrap();
+    assert_eq!(
+        split["coverage"]["cursor"],
+        json!([
+            {"screen":1,"status":"returned"},{"screen":2,"status":"other_screen"}
+        ])
+    );
+    f.close();
+}
+
+#[test]
+fn missing_or_out_of_scope_cursor_never_moves_to_a_different_screen() {
+    let mut f = fixture();
+    let mut ep = Endpoint::new(
+        "https://example.invalid".into(),
+        "test".into(),
+        String::new(),
+    )
+    .unwrap();
+    ep.profile.vision = true;
+    for (at, cursor) in [(2500, 1), (2500, 9), (4700, 0)] {
+        let mut v = json!({"q":"这里呢","scope":"all","at":at,"lane":0,"cursorLane":cursor});
+        f.0.scope = Scope::new(&v, 3999).unwrap();
+        prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+        let eyes = sight::Eyes::new(&f.0, &ep, &v);
+        assert!(eyes.cursor().is_none());
+        assert!(v["oldCursor"].is_null());
+        assert_eq!(foreground::prompt(&f.0, &ep.profile, &v, &eyes).0, "这里呢");
+    }
+    let mut v = json!({"q":"这里呢","scope":"all","at":3500,"lane":2,"cursorLane":2});
+    f.0.scope = Scope::new(&v, 3999).unwrap();
+    add_discovery_frame(&mut f, 0, 3490, "Current", "secret");
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+    let eyes = sight::Eyes::new(&f.0, &ep, &v);
+    let raw = foreground::prompt(&f.0, &ep.profile, &v, &eyes).0;
+    let user: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(user["cursor_foreground"]["items"][0]["app"], "Current");
+    assert_eq!(user["cursor_foreground"]["unavailable_screens"], json!([2]));
+    assert!(!raw.contains("secret") && !raw.contains("appKey"));
+    f.close();
+}
+
+#[test]
+fn same_process_different_product_invalidates_text_sample_and_visual_ids() {
+    let mut f = fixture();
+    let replace = |f: &mut Fixture, title: &str| {
+        let app =
+            f.1.label_with_title("Shell".into(), || Some(title.into()), String::new)
+                .unwrap();
+        f.1.store(
+            &Sample {
+                m: 0,
+                t: 3300,
+                until: 3400,
+                app,
+                size: (128, 96),
+                hevc: false,
+            },
+            3300,
+            None,
+            &[1],
+        )
+        .unwrap();
+        f.1.annotate(0, 3300, "OtherProcess").unwrap();
+    };
+    replace(&mut f, "Original");
+    let page =
+        f.0.discover(&json!({"keyword":"OtherProcess"}), || false)
+            .unwrap();
+    assert_eq!(page["evidence"], "literal_ocr");
+    assert_eq!(page["items"][0]["app"], "Shell");
+    assert_eq!(page["items"][0]["product"], "Original");
+    assert!(!page.to_string().contains("appKey"));
+    let sample = timeline::SampleTimeline(f.0.clone())
+        .sample(&json!({"at":3310,"count":1}), || false)
+        .unwrap();
+    assert_eq!(sample["items"][0]["id"], 2);
+    let out = f.0.verified("检查【来源:1,2】", "m", None).unwrap();
+    assert!(!out.to_string().contains("appKey"));
+    let mut ep = Endpoint::new(
+        "https://example.invalid".into(),
+        "test".into(),
+        String::new(),
+    )
+    .unwrap();
+    ep.profile.vision = true;
+    ep.profile.visual = "always".into();
+    let eyes = sight::Eyes::new(&f.0, &ep, &json!({}));
+    eyes.queue_for_test(f.0.ids.lock().unwrap()[1].clone(), 10);
+    f.1.erase(3300).unwrap();
+    replace(&mut f, "Replacement");
+    for id in [1, 2] {
+        assert!(f
+            .0
+            .verified(&format!("检查【来源:{id}】"), "m", None)
+            .is_err());
+    }
+    assert!(eyes.take_images(|_, _, _| panic!("replaced")).is_err());
+    let fresh =
+        f.0.discover(&json!({"keyword":"OtherProcess"}), || false)
+            .unwrap();
+    assert_eq!(fresh["items"][0]["id"], 3);
+    assert_eq!(fresh["items"][0]["product"], "Replacement");
     f.close();
 }

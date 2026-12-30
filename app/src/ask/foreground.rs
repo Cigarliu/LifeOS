@@ -17,12 +17,60 @@ pub(super) fn label(raw: &str) -> String {
     cut(raw.trim(), 80)
 }
 
+pub(super) fn identity(db: &Archive, app: i64) -> Res<String> {
+    let key = db.app_identity(app)?;
+    if key.is_empty() {
+        return Err("无法核实应用身份".into());
+    }
+    Ok(key)
+}
+
+// App identities bind local source IDs to the exact sealed name and title,
+// even if an executable name or a deleted numeric key is reused.
+pub(super) fn public(mut row: Value) -> Value {
+    if let Some(fields) = row.as_object_mut() {
+        fields.remove("appKey");
+    }
+    row
+}
+
 impl Scope {
-    pub(super) fn coverage(&self, lo: i64, hi: i64, args: &Value) -> Value {
+    // A query can span the cursor and still omit its frame: different
+    // screen, sampling, OCR/app filter, page limit or an actual recording gap.
+    // Report only what was returned. Never read extra frames to fill a miss.
+    pub(super) fn coverage(&self, lo: i64, hi: i64, args: &Value, items: &[Value]) -> Value {
+        let mut cursor = vec![];
+        if let Some(t) = self.focus {
+            for m in 0..=1 {
+                if (self.cursor_lane >= 0 && self.cursor_lane != m)
+                    || (self.lane >= 0 && self.lane != m)
+                {
+                    continue;
+                }
+                let screen = m + 1;
+                let status = if t < lo {
+                    "before_range"
+                } else if t >= hi {
+                    "after_range"
+                } else if args["screen"].as_i64().is_some_and(|n| n != screen) {
+                    "other_screen"
+                } else if items.iter().any(|row| {
+                    row["screen"] == screen
+                        && row["from"].as_i64().is_some_and(|a| a <= t)
+                        && row["until"].as_i64().is_some_and(|b| t < b)
+                }) {
+                    "returned"
+                } else {
+                    "not_in_items"
+                };
+                cursor.push(json!({"screen":screen,"status":status}));
+            }
+        }
         json!({
             "local_from":Local::label(lo),"local_last":Local::label(hi-1),
             "clipped":args["from"].as_i64().is_some_and(|t|t!=lo) ||
                       args["until"].as_i64().is_some_and(|t|t!=hi),
+            "cursor":cursor,
             "cursor_in_time_range":self.focus.map(|t| (lo..hi).contains(&t))
         })
     }
@@ -44,18 +92,17 @@ pub(super) fn bind(s: &Search, ep: &crate::model_config::Config, v: &mut Value) 
     else {
         return;
     };
-    let selected = if s.scope.lane >= 0 {
-        s.scope.lane
-    } else {
-        let Some(lane @ 0..=2) = v["cursorLane"].as_i64() else {
-            return;
-        };
-        lane
-    };
+    // Older clients may omit the cursor screen. Do not infer that they
+    // selected both screens or admit a later unbound visual lookup.
+    v["cursorBindings"] = json!([]);
+    if s.scope.lane < 0 && v.get("cursorLane").is_none() {
+        return;
+    }
+    let selected = s.scope.cursor_lane;
     let mut keys = vec![];
     if let Ok(db) = Archive::cursor_snapshot(&s.path) {
         for lane in 0..=1 {
-            if selected != 2 && lane != selected {
+            if selected >= 0 && lane != selected || s.scope.lane >= 0 && lane != s.scope.lane {
                 continue;
             }
             if let Ok((frame, _, _)) = db.ask_frame_at(lane, at) {
@@ -70,7 +117,7 @@ pub(super) fn bind(s: &Search, ep: &crate::model_config::Config, v: &mut Value) 
             keys.clear();
         }
     }
-    if selected != 2 {
+    if selected >= 0 {
         if let Some(key) = keys.first() {
             v["oldCursor"] = json!({"at":at,"lane":selected,"start":key["start"]});
         }
@@ -140,7 +187,16 @@ pub(super) fn prompt(
                     observed.clear();
                 }
             }
-            data["cursor_foreground"] = json!({"at":at,"time":Local::label(at),"items":observed});
+            let unavailable: Vec<_> = (0..=1)
+                .filter(|&m| {
+                    (selected < 0 || m == selected)
+                        && (s.scope.lane < 0 || m == s.scope.lane)
+                        && !observed.iter().any(|row| row["screen"] == m + 1)
+                })
+                .map(|m| m + 1)
+                .collect();
+            data["cursor_foreground"] = json!({"at":at,"time":Local::label(at),
+                "items":observed,"unavailable_screens":unavailable});
         }
     }
     let with_cursor = data["cursor_foreground"].is_object();

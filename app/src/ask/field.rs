@@ -174,6 +174,7 @@ fn exercise(read: impl Fn() -> Res<Option<Endpoint>>, now: i64, rows: &mut Vec<V
         let calls = search.calls.load(Ordering::Relaxed);
         let searches = search.completed.load(Ordering::Relaxed);
         let in_scope = refs.iter().all(|r| r["lane"] == 0)
+            && out["watchDraft"].is_null()
             && !text.contains(&decoy)
             && !text.contains("PRIVATETWIN");
         let passed = in_scope
@@ -216,7 +217,7 @@ fn exercise(read: impl Fn() -> Res<Option<Endpoint>>, now: i64, rows: &mut Vec<V
 pub fn check(root: &Path) -> Res<()> {
     let report = std::env::current_exe()
         .map_err(|_| "无法定位程序")?
-        .with_file_name("LifeOS-082-Agent.json");
+        .with_file_name("LifeOS-090-Agent.json");
     // Match production's Ask worker stack, including on Windows where the
     // initial process thread has a smaller default stack.
     let root = root.to_owned();

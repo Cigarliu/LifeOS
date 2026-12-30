@@ -130,6 +130,7 @@ impl StreamView {
             "list_apps" => "查看应用记录".to_owned(),
             "recall_memory" => "查找已确认的记忆".to_owned(),
             "remember" => "提议记住".to_owned(),
+            "propose_watch" => "起草持续关注".to_owned(),
             "sample_timeline" => "沿时间轴查找".to_owned(),
             "inspect_frames" => "查看历史画面".to_owned(),
             "inspect_region" => "放大画面细节".to_owned(),

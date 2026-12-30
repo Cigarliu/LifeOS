@@ -16,7 +16,10 @@ impl runtime::Runtime for Alternate {
             .tools
             .iter()
             .any(|t| matches!(t.name(), "inspect_frames" | "remember")));
-        events(json!({"state":"working","partial":"pending","visualToken":101}));
+        events(
+            json!({"state":"working","partial":"pending","visualToken":101,
+            "watchDraft":watch_args(),"priorTurns":[{"state":"done","watchDraft":watch_args()}]}),
+        );
         events(json!({"state":"confirm","text":"spoofed","visualToken":102}));
         events(json!({"state":"done","refs":[{"lane":1,"at":1}],"reveal":0}));
         Ok(runtime::Answer {
@@ -63,6 +66,8 @@ fn replacing_runtime_keeps_grants_context_and_citations_in_host() {
     let events = events.into_inner().unwrap();
     assert_eq!(events.len(), 1);
     assert!(events[0]["visualToken"].is_null());
+    assert!(events[0]["watchDraft"].is_null() && events[0]["priorTurns"].is_null());
+    assert!(done.get("watchDraft").is_none());
     assert_eq!(done["refs"], json!([]));
     assert!(done["reveal"].is_null());
     assert_eq!(done["text"], "没有证据");

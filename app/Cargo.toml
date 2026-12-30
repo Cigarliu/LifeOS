@@ -6,14 +6,14 @@ exclude = ["win", "vendor/qppocr-kernels"]
 [package]
 default-run = "lifeos"
 name = "lifeos"
-version = "0.8.2"
+version = "0.9.0"
 edition = "2021"
 publish = false
 [dependencies]
 lifeos-core = { path = "core" }
 sha2 = {version="0.11",default-features=false}
 serde_json = "1"
-serde = {version="1",features=["derive"],optional=true}
+serde = {version="1",features=["derive"]}
 yoagent = { version = "=0.28.4", default-features = false }
 base64 = "=0.22.1"
 async-trait = "0.1"
@@ -45,7 +45,7 @@ codegen-units = 1
 debug=0
 
 [features]
-decision-lab = ["dep:serde"]
+decision-lab = []
 acceptance = ["lifeos-win/acceptance"]
 
 [patch.crates-io]

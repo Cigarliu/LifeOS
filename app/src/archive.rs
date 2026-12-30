@@ -1,4 +1,5 @@
 mod identity;
+mod watch;
 pub(crate) use access::visible_source;
 mod access;
 pub(crate) mod activity;

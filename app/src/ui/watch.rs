@@ -1,0 +1,565 @@
+//! Watch rules are proposed by Ask. The only path to activation goes through
+//! a native review of a persisted rule. The host owns every durable change.
+use super::*;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum WatchPage {
+    #[default]
+    Rules,
+    Hits,
+    Service,
+    Review(u64),
+    Delete(u64),
+}
+
+#[derive(Default, Clone)]
+pub(super) struct WatchState {
+    pub page: WatchPage,
+    pub index: usize,
+    pub data: Value,
+    pub pending: bool,
+    pub locating: Option<u64>,
+    pub fromHits: bool,
+    pub returnAt: Option<(i32, i64)>,
+    pub allowText: bool,
+    pub allowImages: bool,
+    pub images: bool,
+    pub scroll: i32,
+    pub limit: i32,
+    pub message: String,
+    pub failed: bool,
+}
+
+impl WatchState {
+    pub const ROWS: usize = 4;
+    pub fn rows(&self) -> &[Value] {
+        let key = if self.page == WatchPage::Hits {
+            "hits"
+        } else {
+            "policies"
+        };
+        self.data[key]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+    pub fn pages(&self) -> usize {
+        self.rows().len().div_ceil(Self::ROWS).max(1)
+    }
+    pub fn entry(&self, id: u64) -> Option<&Value> {
+        self.rows().iter().find(|r| r["id"].as_u64() == Some(id))
+    }
+    pub fn ready(&self) -> bool {
+        self.data["allowText"].as_bool() == Some(true)
+            && ["base", "model"]
+                .iter()
+                .all(|k| self.data[k].as_str().is_some_and(|s| !s.is_empty()))
+    }
+    fn submit(&mut self, mut op: Value) {
+        op["cmd"] = "watch".into();
+        self.pending = true;
+        self.failed = false;
+        self.message.clear();
+        send(op.to_string());
+    }
+}
+
+impl Model {
+    pub(super) fn watchService(&self) -> bool {
+        self.sheet == "watch" && self.watch.page == WatchPage::Service
+    }
+    fn resetWatchEditor(&mut self) {
+        // The two services share just the transient keyboard/IME buffer.
+        // Never seed it with credentials or grants from the Ask provider.
+        self.cfg.provider = ProviderEdit::default();
+        self.composition.clear();
+        self.selecting = false;
+        self.pendingHigh = 0;
+        self.caret = 0;
+        self.watch.images = false;
+        self.watch.scroll = 0;
+        self.watch.limit = 0;
+        self.watch.allowText = false;
+        self.watch.allowImages = false;
+    }
+
+    pub(super) fn watchMessage(&mut self, j: &Value) {
+        if self.sheet != "watch" || self.watch.locating.is_some() {
+            return;
+        }
+        let saving = self.cfg.provider.saving;
+        let w = &mut self.watch;
+        w.pending = false;
+        w.failed = j["error"].boolean() || !j["watch"].is_object();
+        w.message = j["message"].str();
+        if w.failed {
+            if w.message.is_empty() {
+                w.message = "操作未完成，请重试。".into();
+            }
+            if w.page == WatchPage::Service {
+                self.cfg.provider.saving = false;
+                self.cfg.provider.note(&w.message, true);
+            }
+            return;
+        }
+        w.data = j["watch"].clone();
+        if w.page == WatchPage::Service && !saving {
+            return;
+        }
+        // A replaced snapshot cancels a pending review. A click must never
+        // confirm different content, even when its row index is unchanged.
+        if w.page != WatchPage::Hits {
+            w.page = WatchPage::Rules;
+        }
+        w.index = w.index.min(w.pages() - 1);
+        self.resetWatchEditor();
+    }
+
+    // A hit can outlive its source. Request a fresh timeline window before
+    // moving the cursor, even for a timestamp that was already in memory.
+    pub(super) fn finishWatchSeek(&mut self, received: bool) {
+        let Some(id) = self.watch.locating.take() else {
+            return;
+        };
+        self.timeline.waitingWindow = false;
+        if self.sheet != "watch" {
+            return;
+        }
+        if let Some(row) = self.watch.entry(id).filter(|_| received) {
+            let lane = row["lane"].num(-1) as i32;
+            let at = row["at"].num(-1);
+            if (0..=1).contains(&lane)
+                && at >= 0
+                && (self.timeline.first..=self.timeline.last).contains(&at)
+                && self.frameAt(lane, at) == at
+                && self
+                    .segment(lane, at)
+                    .is_some_and(|s| row["app"] == s.app.trim())
+            {
+                self.watch = WatchState {
+                    page: WatchPage::Hits,
+                    index: self.watch.index,
+                    returnAt: Some((lane, at)),
+                    ..Default::default()
+                };
+                self.sheet = "-".into();
+                if self.ask.chatOpen {
+                    self.askAction("toggle");
+                }
+                forgetFrames();
+                self.player.lane = lane;
+                self.moveTo(at);
+                self.tell("按 Esc 返回命中记录");
+                return;
+            }
+        }
+        self.watch.failed = true;
+        self.watch.message = if received {
+            "原画面已不可用，未跳转。"
+        } else {
+            "定位未完成，请重试。"
+        }
+        .into();
+    }
+
+    pub(super) fn returnToHits(&mut self) -> bool {
+        if self.watch.returnAt.take() != Some((self.player.lane, self.player.pos)) {
+            return false;
+        }
+        self.sheet = "watch".into();
+        self.toast.clear();
+        self.watch.submit(json!({"action":"list"}));
+        true
+    }
+
+    fn watchConfigAction(&mut self, op: &str) {
+        if matches!(op, "cfg/field0" | "cfg/field1" | "cfg/field2") {
+            self.providerFocus(itemIndex(op, 9));
+            return;
+        }
+        let c = &mut self.cfg.provider;
+        let w = &mut self.watch;
+        c.field = -1;
+        self.composition.clear();
+        self.selecting = false;
+        self.pendingHigh = 0;
+        match op {
+            "watch/text" => {
+                w.allowText = !w.allowText;
+                w.allowImages = false;
+            }
+            "watch/images" if w.allowText => w.allowImages = !w.allowImages,
+            "watch/remove" => {
+                c.eraseKey();
+                c.hasKey = false;
+                c.clearKey = true;
+                w.allowText = false;
+                w.allowImages = false;
+            }
+            "cfg/save" => {
+                if w.allowText && (c.input[0].trim().is_empty() || c.input[2].trim().is_empty()) {
+                    c.note("请先填写接口地址和模型名称。", true);
+                    return;
+                }
+                c.saving = true;
+                w.submit(json!({"action":"save","base":c.input[0].trim(),
+                    "key":c.input[1].trim(),"clearKey":c.clearKey,"model":c.input[2].trim(),
+                    "allowText":w.allowText,"allowImages":w.allowText && w.allowImages}));
+            }
+            _ => (),
+        }
+    }
+
+    pub(super) fn watchAction(&mut self, op: &str) {
+        use WatchPage::*;
+        if op == "watch/open" && self.sheet == "settings" && !self.prefs.watch {
+            self.cancelAsk();
+            self.sheet = "watch".into();
+            self.watch = WatchState::default();
+            self.resetWatchEditor();
+            self.watch.submit(json!({"action":"list"}));
+            return;
+        }
+        if self.sheet != "watch" {
+            return;
+        }
+        if op == "esc" {
+            if self.watch.locating.is_some() {
+                self.finishWatchSeek(false);
+                self.watch.message.clear();
+                return;
+            }
+            if matches!(self.watch.page, Rules | Hits) || self.watch.pending {
+                self.sheet = "settings".into();
+                self.watch = WatchState::default();
+            } else {
+                self.watch.page = if self.watch.page == Service && self.watch.fromHits {
+                    Hits
+                } else {
+                    Rules
+                };
+                self.watch.index = self.watch.index.min(self.watch.pages() - 1);
+                self.watch.message.clear();
+            }
+            self.resetWatchEditor();
+            return;
+        }
+        if self.watch.pending || self.watch.locating.is_some() {
+            return;
+        }
+        if self.watchService() {
+            if matches!(op, "watch/prev" | "watch/next") {
+                return;
+            }
+            return self.watchConfigAction(op);
+        }
+        let w = &mut self.watch;
+        if op == "watch/refresh" {
+            w.submit(json!({"action":"list"}));
+            return;
+        }
+        if !w.data.is_object() {
+            return;
+        }
+        if matches!(w.page, Review(_) | Delete(_)) && matches!(op, "watch/prev" | "watch/next") {
+            if w.limit > 0 {
+                w.scroll =
+                    (w.scroll + if op == "watch/next" { 180 } else { -180 }).clamp(0, w.limit);
+            }
+            return;
+        }
+        if op == "watch/service" && matches!(w.page, Rules | Hits | Review(_)) {
+            w.fromHits = w.page == Hits;
+            w.page = Service;
+            w.allowText = w.data["allowText"].boolean();
+            w.allowImages = w.allowText && w.data["allowImages"].boolean();
+            let c = &mut self.cfg.provider;
+            c.loaded = true;
+            c.input[0] = w.data["base"].str();
+            c.input[2] = w.data["model"].str();
+            c.hasKey = w.data["hasKey"].boolean();
+            return;
+        }
+        match w.page {
+            Review(id) => {
+                if w.entry(id).is_some_and(|r| r["state"] == "enabled") {
+                    if op == "watch/pause" {
+                        w.submit(json!({"action":"pause","id":id}));
+                    }
+                    return;
+                }
+                if !w.ready() {
+                    return;
+                }
+                let permit = w.data["allowImages"].as_bool() == Some(true);
+                if op == "watch/images" && permit {
+                    w.images = !w.images;
+                }
+                if op == "watch/enable" && w.scroll == w.limit {
+                    w.submit(json!({"action":"enable","id":id,"images":permit && w.images}));
+                }
+                return;
+            }
+            Delete(id) => {
+                if op == "watch/delete" && w.scroll == w.limit {
+                    w.submit(json!({"action":"delete","id":id}));
+                }
+                return;
+            }
+            _ => (),
+        }
+        w.message.clear();
+        match op {
+            "watch/rules" | "watch/hits" => {
+                w.page = if op == "watch/rules" { Rules } else { Hits };
+                w.index = 0;
+            }
+            "watch/next" => w.index = (w.index + 1).min(w.pages() - 1),
+            "watch/prev" => w.index = w.index.saturating_sub(1),
+            _ => {
+                let Some((action, key)) = op.rsplit_once('/') else {
+                    return;
+                };
+                let Ok(id) = key.parse::<u64>() else { return };
+                let Some(row) = w.entry(id) else { return };
+                let state = row["state"].as_str().unwrap_or_default();
+                match (w.page, action) {
+                    (Rules, "watch/review")
+                        if matches!(state, "draft" | "paused" | "expired" | "enabled") =>
+                    {
+                        w.limit = -1; // Wait for the first layout of the full scope.
+                        w.images = false;
+                        w.page = Review(id);
+                    }
+                    (Rules, "watch/pause") if state == "enabled" => {
+                        w.submit(json!({"action":"pause","id":id}));
+                    }
+                    (Rules, "watch/drop") => {
+                        w.limit = -1;
+                        w.page = Delete(id);
+                    }
+                    (Hits, "watch/seek") => {
+                        let at = row["at"].num(-1);
+                        if at < 0 || !(0..=1).contains(&row["lane"].num(-1)) {
+                            w.failed = true;
+                            w.message = "原画面已不可用，未跳转。".into();
+                            return;
+                        }
+                        w.locating = Some(id);
+                        self.requestWindow(at);
+                    }
+                    (Hits, "watch/correct" | "watch/incorrect") => {
+                        w.submit(json!({"action":"feedback","id":id,"feedback":&action[6..]}));
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command() -> Option<Value> {
+        COMMANDS.with_borrow_mut(|queue| {
+            let item = queue.pop_front()?;
+            assert!(
+                queue.is_empty(),
+                "one click submitted more than one command"
+            );
+            let Effect::Send(body) = item else {
+                panic!("unexpected effect")
+            };
+            let value: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(value["cmd"], "watch");
+            Some(value)
+        })
+    }
+
+    fn reply(text: bool, images: bool) -> Value {
+        json!({"type":"watch","watch":{
+            "allowText":text,"allowImages":images,"hasKey":true,
+            "base":"https://example.invalid/decide","model":"fixture",
+            "policies":[{"id":2,"state":"draft","question":"Q?"},{"id":5,"state":"enabled"}],
+            "hits":[{"id":7,"policy_id":5}]}})
+    }
+
+    fn open(text: bool, images: bool) -> Model {
+        COMMANDS.with_borrow_mut(VecDeque::clear);
+        let mut m = Model {
+            sheet: "settings".into(),
+            ..Default::default()
+        };
+        m.cfg.configuredModel = "ask-only".into();
+        m.act("watch/open", 0);
+        assert_eq!(command().unwrap(), json!({"cmd":"watch","action":"list"}));
+        m.update(&reply(text, images));
+        m
+    }
+
+    #[test]
+    fn watch_requires_native_review_and_independent_grants() {
+        for (text, images, choose) in [
+            (false, false, true),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let mut m = open(text, images);
+            m.act("watch/enable", 0);
+            m.act("watch/review/2", 0);
+            m.act("watch/enable", 0);
+            assert!(command().is_none(), "unreviewed grant");
+            m.watch.limit = 0; // simulate a complete visible review
+            if choose {
+                m.act("watch/images", 0);
+            }
+            m.act("watch/enable", 0);
+            m.act("watch/enable", 0);
+            if text {
+                assert_eq!(
+                    command().unwrap(),
+                    json!({"cmd":"watch","action":"enable","id":2,"images":images && choose})
+                );
+            } else {
+                assert!(command().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn watch_cancels_pending_approval_on_snapshot_change_or_escape() {
+        let mut m = open(true, true);
+        for refresh in [false, true] {
+            m.act("watch/review/2", 0);
+            m.act("watch/images", 0);
+            assert!(m.watch.images);
+            if refresh {
+                m.update(&reply(true, true))
+            } else {
+                m.act("esc", 0)
+            }
+            m.act("watch/enable", 0);
+            assert!(command().is_none() && !m.watch.images);
+        }
+        m.act("watch/drop/2", 0);
+        assert!(command().is_none());
+        m.act("esc", 0);
+        m.act("watch/delete", 0);
+        assert!(command().is_none());
+        m.act("watch/drop/2", 0);
+        m.watch.limit = 0;
+        m.act("watch/delete", 0);
+        assert_eq!(
+            command().unwrap(),
+            json!({"cmd":"watch","action":"delete","id":2})
+        );
+    }
+
+    #[test]
+    fn watch_changes_clear_permissions_and_never_reuse_a_key_at_another_target() {
+        let mut m = open(true, true);
+        m.act("watch/service", 0);
+        assert!(m.watchService() && m.cfg.provider.input[1].is_empty());
+        m.act("cfg/field1", 0);
+        assert!(m.editingProvider());
+        m.cfg.provider.input[1] = "fixture".into();
+        m.providerChanged();
+        assert!(!m.watch.allowText && !m.watch.allowImages);
+        m.act("watch/text", 0);
+        m.act("watch/images", 0);
+        m.act("cfg/field0", 0);
+        m.cfg.provider.input[0] = "https://different.invalid/decide".into();
+        m.providerChanged();
+        m.act("watch/images", 0);
+        m.act("cfg/save", 0);
+        let cmd = command().unwrap();
+        assert_eq!(
+            cmd,
+            json!({"cmd":"watch","action":"save",
+            "base":"https://different.invalid/decide","model":"fixture","key":"",
+            "clearKey":true,"allowText":false,"allowImages":false})
+        );
+        m.update(&json!({"type":"watch","error":true,"message":"fixture"}));
+        assert!(m.watchService() && !m.cfg.provider.saving && m.cfg.provider.error);
+        m.act("esc", 0);
+        m.act("esc", 0);
+        m.update(&reply(true, true));
+        assert_eq!(m.sheet, "settings");
+        assert!(m.watch.data.is_null() && m.cfg.provider.input[1].is_empty());
+        assert_eq!(m.cfg.configuredModel, "ask-only");
+    }
+
+    #[test]
+    fn watch_pause_and_feedback_use_persisted_ids_and_clamp_pages() {
+        let mut m = open(true, true);
+        m.act("watch/pause/2", 0);
+        m.act("watch/pause/5", 0);
+        assert_eq!(
+            command().unwrap(),
+            json!({"cmd":"watch","action":"pause","id":5})
+        );
+        let mut state = reply(true, true);
+        state["watch"]["hits"] = json!([{"id":1},{"id":2},{"id":3},{"id":4},{"id":7}]);
+        m.update(&state);
+        m.act("watch/hits", 0);
+        m.act("watch/next", 0);
+        assert_eq!(m.watch.index, 1);
+        for feedback in ["correct", "incorrect"] {
+            m.act(&format!("watch/{feedback}/7"), 0);
+            assert_eq!(
+                command().unwrap(),
+                json!({"cmd":"watch","action":"feedback","id":7,"feedback":feedback})
+            );
+            m.update(&reply(true, true));
+            assert!(m.watch.page == WatchPage::Hits && m.watch.index == 0);
+        }
+    }
+
+    #[test]
+    fn watch_hit_checks_exact_lane_time_and_app_before_leaving_the_list() {
+        let mut m = open(true, false);
+        m.update(&json!({"type":"timeline","runs":[[100,200,0,"original"]],"times":[[100],[]]}));
+        let original = (m.player.lane, m.player.pos);
+        m.watch.data["hits"][0] = json!({"id":7,"at":30,"lane":1,"app":"editor"});
+        m.act("watch/hits", 0);
+        for (times, app, found) in [
+            (json!([[30], [29]]), "editor", false),
+            (json!([[30], []]), "editor", false),
+            (json!([[30], [30]]), "other", false),
+            (json!([[30], [30]]), "editor", true),
+        ] {
+            m.act("watch/seek/7", 0);
+            let ticket = m.timeline.windowId;
+            let Some(Effect::Send(request)) = COMMANDS.with_borrow_mut(VecDeque::pop_front) else {
+                panic!("missing window request")
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(&request).unwrap(),
+                json!({"cmd":"window","id":ticket,"at":30})
+            );
+            let mut response = json!({"type":"timeline","windowId":ticket+1,"times":times,
+                "runs":[[20,100,0,"editor"],[20,100,1,app],[100,200,0,"original"]]});
+            m.update(&response);
+            assert_eq!(m.watch.locating, Some(7), "ignore stale window");
+            response["windowId"] = ticket.into();
+            m.update(&response);
+            assert!(m.watch.locating.is_none());
+            if !found {
+                assert_eq!((m.player.lane, m.player.pos), original);
+                assert!(m.watch.failed && m.sheet == "watch");
+            }
+        }
+        assert_eq!((m.player.lane, m.player.pos), (1, 30));
+        assert_eq!(m.sheet, "-");
+        assert!(matches!(
+            COMMANDS.with_borrow_mut(VecDeque::pop_front),
+            Some(Effect::Forget)
+        ));
+        m.act("esc", 0);
+        assert_eq!(command().unwrap(), json!({"cmd":"watch","action":"list"}));
+        assert!(m.sheet == "watch" && m.watch.page == WatchPage::Hits);
+    }
+}

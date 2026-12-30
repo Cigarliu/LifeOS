@@ -1,0 +1,254 @@
+//! One authorized screen + time range per batch. OCR and pixels are ephemeral.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+pub(super) struct Job {
+    pub lane: usize,
+    pub app: String,
+    pub times: Vec<i64>,
+    pub rules: Vec<Rule>,
+    pub previous: Option<[u8; 32]>,
+}
+pub(super) struct Review {
+    pub lane: usize,
+    pub at: i64,
+    pub app: String,
+    pub answers: Vec<(u64, Option<bool>, bool)>,
+    pub digest: [u8; 32],
+    pub image_failed: bool,
+}
+
+impl Book {
+    pub(super) fn prepare(
+        &self,
+        db: &Archive,
+        lane: usize,
+        now: i64,
+        session: i64,
+        last: i64,
+        previous: Option<[u8; 32]>,
+    ) -> Res<Option<Job>> {
+        if !self.can_run(now) || lane > 1 {
+            return Ok(None);
+        }
+        // Lag a little behind capture to allow async OCR to commit. Never reuse
+        // an old foreground label across an interruption or across an app switch.
+        let end = now.saturating_sub(4000);
+        let start = session.max(now.saturating_sub(60_000));
+        if end < start {
+            return Ok(None);
+        }
+        let rows = db.watch_pair(lane as i64, start, end)?;
+        let Some(frame) = rows.first() else {
+            return Ok(None);
+        };
+        if frame.start <= last || db.interrupted(frame.start, now)? {
+            return Ok(None);
+        }
+        let Some(app) = db
+            .ask_app(frame.app)
+            .filter(|n| !n.is_empty() && n.chars().count() <= 80 && !n.contains(['/', '\\', ':']))
+        else {
+            return Ok(None);
+        };
+        let rules: Vec<_> = self
+            .policies
+            .iter()
+            .filter(|r| r.eligible(lane, now, app) && r.since <= frame.start)
+            .cloned()
+            .collect();
+        if rules.is_empty() || rules.len() > 10 {
+            return Ok(None);
+        }
+        let floor = rules.iter().map(|r| r.since).max().unwrap_or(start);
+        let times = rows
+            .iter()
+            .rev()
+            .map(|f| f.start)
+            .filter(|&t| t >= floor)
+            .collect();
+        Ok(Some(Job {
+            lane,
+            app: app.into(),
+            times,
+            rules,
+            previous,
+        }))
+    }
+    pub(super) fn apply(&mut self, review: Review, now: i64) {
+        if !self.can_run(now) || review.lane > 1 || review.at > now {
+            return;
+        }
+        for (id, value, visual) in review.answers {
+            let Some(rule) = self.policies.iter_mut().find(|p| p.id == id) else {
+                continue;
+            };
+            if !rule.eligible(review.lane, now, &review.app)
+                || review.at < rule.since
+                || (visual && (!rule.images || !self.service.images))
+            {
+                continue;
+            }
+            self.checks = self.checks.saturating_add(1);
+            if value.is_none() {
+                self.unknown = self.unknown.saturating_add(1)
+            }
+            if value != Some(true) {
+                continue;
+            }
+            let Some(next) = self.next.checked_add(1) else {
+                continue;
+            };
+            self.next = next;
+            rule.last_hit[review.lane] = now;
+            self.hits.insert(
+                0,
+                Hit {
+                    id: next,
+                    policy_id: id,
+                    at: review.at,
+                    lane: review.lane as i64,
+                    app: review.app.clone(),
+                    feedback: String::new(),
+                    visual,
+                },
+            );
+        }
+        self.clean(now);
+    }
+}
+
+fn granted(cancel: &AtomicBool) -> Res<()> {
+    if cancel.load(Ordering::Acquire) || crate::privacy::check().is_err() {
+        Err("已取消后台判断".into())
+    } else {
+        Ok(())
+    }
+}
+
+impl Job {
+    pub fn run(self, path: &Path, service: &Settings, cancel: &AtomicBool) -> Res<Review> {
+        granted(cancel)?;
+        if !service.text || (!service.images && self.rules.iter().any(|r| r.images)) {
+            return Err("未获授权".into());
+        }
+        let db = Archive::cursor_snapshot(path)?;
+        let mut texts = Vec::new();
+        let lane = self.lane as i64;
+        for &t in &self.times {
+            let (source, name, _) = db.ask_frame_at(lane, t)?;
+            if source.start != t || name.trim() != self.app {
+                return Err("观察记录已变更".into());
+            }
+            texts.push(Some(db.watch_text(lane, t)?.ok_or("文字索引未完成")?));
+        }
+        db.end_snapshot()?;
+        drop(db);
+        let app = self.app.clone();
+        self.evaluate(&service.provider()?, &texts, cancel, |times| {
+            let mut images = Vec::new();
+            for &t in times {
+                granted(cancel)?;
+                images.push(image(path, lane, t, &app)?);
+            }
+            Ok(images)
+        })
+    }
+    fn evaluate(
+        self,
+        provider: &dyn DecisionProvider,
+        texts: &[Option<String>],
+        cancel: &AtomicBool,
+        visuals: impl FnOnce(&[i64]) -> Res<Vec<String>>,
+    ) -> Res<Review> {
+        let at = *self.times.last().ok_or("缺少新画面")?;
+        if texts.len() != self.times.len() || texts.len() > 2 {
+            return Err("观察数量无效".into());
+        }
+        let questions: Vec<_> = self
+            .rules
+            .iter()
+            .map(|r| r.draft.question.clone())
+            .collect();
+        let mut h = Sha256::new();
+        h.update(self.app.as_bytes());
+        for r in &self.rules {
+            h.update(r.id.to_le_bytes());
+        }
+        h.update(serde_json::to_vec(texts).map_err(|_| "观察无效")?);
+        let digest: [u8; 32] = h.finalize().into();
+        let mut review = Review {
+            at,
+            lane: self.lane,
+            app: self.app,
+            answers: vec![],
+            digest,
+            image_failed: false,
+        };
+        if self.previous == Some(digest) && !self.rules.iter().any(|p| p.images) {
+            return Ok(review);
+        }
+        let records: Vec<_> = texts
+            .iter()
+            .zip(&self.times)
+            .map(|(text, t)| json!({"距末帧毫秒":at-t,"文字摘录":text}))
+            .collect();
+        let evidence = json!({"本机前台进程":review.app,"时间顺序从早到晚":records}).to_string();
+        granted(cancel)?;
+        let results = provider.decide(&questions, &evidence, &[], cancel)?;
+        if results.len() != self.rules.len() {
+            return Err("回答数量不符".into());
+        }
+        let mut pending = Vec::new();
+        for (i, (r, v)) in self.rules.iter().zip(results).enumerate() {
+            if r.images && v.is_none() {
+                pending.push(i)
+            }
+            review.answers.push((r.id, v, false));
+        }
+        if !pending.is_empty() {
+            granted(cancel)?;
+            let subset: Vec<_> = pending.iter().map(|&i| questions[i].clone()).collect();
+            let resolved = visuals(&self.times).and_then(|images| {
+                granted(cancel)?;
+                if images.len() != texts.len() {
+                    return Err("缺少已授权画面".into());
+                }
+                provider.decide(&subset, &evidence, &images, cancel)
+            });
+            match resolved {
+                Ok(v) if v.len() == pending.len() => {
+                    for (i, a) in pending.into_iter().zip(v) {
+                        review.answers[i].1 = a;
+                        review.answers[i].2 = true;
+                    }
+                }
+                _ => review.image_failed = true,
+            }
+        }
+        granted(cancel)?;
+        Ok(review)
+    }
+}
+#[cfg(windows)]
+fn image(path: &Path, lane: i64, t: i64, app: &str) -> Res<String> {
+    use base64::Engine;
+    let db = Archive::cursor_snapshot(path)?;
+    let (f, name, _) = db.ask_frame_at(lane, t)?;
+    if f.start != t || name.trim() != app {
+        return Err("观察记录已变更".into());
+    }
+    db.end_snapshot()?;
+    let bytes = crate::vision::inspect_source(path, lane, t, t, 960, None)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+#[cfg(not(windows))]
+fn image(_: &Path, _: i64, _: i64, _: &str) -> Res<String> {
+    Err("当前平台不支持".into())
+}
+#[cfg(test)]
+mod tests;

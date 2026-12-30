@@ -15,7 +15,7 @@ impl SoulLayout {
 impl Ui {
     // Build directly from UTF-16. The provider key and personal prompt must
     // never become keys in the persistent DirectWrite label cache.
-    fn privateLayout(
+    pub(super) fn privateLayout(
         &self,
         mut value: Vec<u16>,
         size: f32,
@@ -38,7 +38,7 @@ impl Ui {
         result.unwrap()
     }
 
-    fn configField(&mut self, bounds: Rect, i: usize, placeholder: &str) {
+    pub(super) fn configField(&mut self, bounds: Rect, i: usize, placeholder: &str) {
         let c = &self.model.cfg.provider;
         let id = format!("cfg/field{i}");
         let active = self.model.editingProvider() && c.field == i as i32;
@@ -58,7 +58,7 @@ impl Ui {
         let mut field = bounds;
         field.left += 12.;
         field.right -= 12.;
-        if i == 1 || i == 2 {
+        if (i == 1 || i == 2) && !self.model.watchService() {
             field.right -= 30.;
         }
         if c.loaded && !c.saving {
@@ -74,7 +74,7 @@ impl Ui {
             0
         };
         let mut value = Vec::with_capacity(n + composing);
-        if i == 1 && !c.showKey {
+        if i == 1 && (!c.showKey || self.model.watchService()) {
             value.resize(n + composing, '•' as u16);
         } else {
             value.extend(source.encode_utf16().take(k));
@@ -134,6 +134,9 @@ impl Ui {
                 );
             }
             self.unclip();
+        }
+        if self.model.watchService() {
+            return;
         }
         if i == 1 {
             let (x, y) = (bounds.right - 22., bounds.top + 20.5);

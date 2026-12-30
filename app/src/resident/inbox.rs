@@ -15,7 +15,7 @@ pub(super) fn message(command: AppCommand) {
         AppCommand::Control(action, mut v) => {
             use Action::*;
             match action {
-                Consent | Folder | OcrReady => return,
+                Consent | Folder | OcrReady | Proposed => return,
                 AskInput => {
                     if !crate::ask::interrupt(&v, ask_epoch().load(Ordering::Acquire)) {
                         post(
@@ -28,6 +28,21 @@ pub(super) fn message(command: AppCommand) {
                     return crate::ask::visual_decision(ask_epoch().load(Ordering::Acquire), &v)
                 }
                 _ => (),
+            }
+            if matches!(
+                action,
+                Show | Lock
+                    | Pause
+                    | Exit
+                    | DisplayChanged
+                    | Ocr
+                    | Erase
+                    | Privacy
+                    | Retention
+                    | MoveApproved
+                    | Watch
+            ) {
+                crate::watch::revoke();
             }
             let destructive = matches!(action, Lock | Exit | Erase | MoveApproved | Retention);
             if destructive

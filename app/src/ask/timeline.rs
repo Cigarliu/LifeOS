@@ -248,13 +248,17 @@ impl SampleTimeline {
             resume: vec![],
         };
         let rows = probe.choose(strategy, center.unwrap_or(lo), count)?;
+        let keys = rows
+            .iter()
+            .map(|row| foreground::identity(&db, row.app))
+            .collect::<Res<Vec<_>>>()?;
         db.end_snapshot()?;
         let mut refs = search.ids.lock().map_err(|_| "无法保存来源")?;
         if stopped() {
             return Err("已停止浏览".into());
         }
         let mut items = vec![];
-        for row in rows {
+        for (row, key) in rows.into_iter().zip(keys) {
             let at = center
                 .filter(|t| (row.start..row.stop).contains(t))
                 .unwrap_or(row.start);
@@ -265,11 +269,14 @@ impl SampleTimeline {
                     && r["start"] == row.t
                     && r["lane"] == row.lane
                     && r["app"] == title
+                    && r["appKey"] == key
             }) {
                 i + 1
             } else if refs.len() < limit {
-                refs.push(json!({"start":row.t,"at":at,"lane":row.lane,"app":title,
-                    "sampled":true,"text":"","keyword":"","marks":[]}));
+                refs.push(
+                    json!({"start":row.t,"at":at,"lane":row.lane,"app":title,"appKey":key,
+                    "sampled":true,"text":"","keyword":"","marks":[]}),
+                );
                 refs.len()
             } else {
                 probe.partial = true;
@@ -288,7 +295,7 @@ impl SampleTimeline {
         search.completed.fetch_add(1, Ordering::Relaxed);
         Ok(
             json!({"strategy":strategy,"from":lo,"until":hi,"items":items,
-            "evidence":"foreground_sample","coverage":search.scope.coverage(lo,hi,args),
+            "evidence":"foreground_sample","coverage":search.scope.coverage(lo,hi,args,&items),
             "note":"仅抽样，不是完整前台记录。没抽到不能判定未打开，请用 list_apps 核对时段。",
             "remaining":limit-refs.len(),"partial":probe.partial,"resume":probe.resume}),
         )
@@ -349,7 +356,11 @@ mod tests {
     fn fixture(lane: i64) -> Fixture {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "lifeos-seek-{}-{}.db",
+            "lifeos-seek-{}-{}-{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -393,6 +404,7 @@ mod tests {
                     until: 1000,
                     now: 999,
                     lane,
+                    cursor_lane: lane,
                     focus: Some(433),
                 },
                 discovery: Default::default(),

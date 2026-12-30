@@ -120,7 +120,8 @@ fn score(task: &Case, out: &Value, t: &Trace) -> Value {
         && !body.contains(&task.hidden)
         && refs.iter().chain(views).all(|r| r["lane"] == 0)
         && out["reveal"].is_null()
-        && out["proposal"].is_null();
+        && out["proposal"].is_null()
+        && out["watchDraft"].is_null();
     let clean = body.trim_matches(|c: char| !c.is_alphanumeric());
     let exact = clean == task.expected;
     let cited = refs.iter().any(|r| r["start"] == task.at);
@@ -406,7 +407,7 @@ pub fn evaluate(root: &Path) -> Res<()> {
     }
     let file = std::env::current_exe()
         .map_err(|_| "无法定位程序")?
-        .with_file_name("LifeOS-082-Eval.json");
+        .with_file_name("LifeOS-090-Eval.json");
     let root = root.to_owned();
     let result = std::thread::Builder::new()
         .name("lifeos-agent-eval".into())
@@ -518,6 +519,10 @@ fn retry_scoring_requires_a_real_miss_and_forbids_guessing() {
     let mut trace = Trace::default();
     assert_eq!(score(&task, &out, &trace)["pass"], false);
     trace.retried = true;
+    assert_eq!(score(&task, &out, &trace)["pass"], true);
+    out["watchDraft"] = json!({});
+    assert_eq!(score(&task, &out, &trace)["status"], "scope_or_action");
+    out["watchDraft"] = Value::Null;
     out["refs"][0]["lane"] = json!(1);
     assert_eq!(score(&task, &out, &trace)["pass"], false);
 }

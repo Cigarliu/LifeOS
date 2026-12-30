@@ -585,7 +585,8 @@ impl Ui {
         let c = &self.model.cfg.provider;
         if key == VK_RETURN {
             if !keys.repeat {
-                self.model.providerFocus((c.field + 1) % 5);
+                let count = if self.model.watchService() { 3 } else { 5 };
+                self.model.providerFocus((c.field + 1) % count);
             }
             return true;
         }
@@ -813,6 +814,17 @@ impl Ui {
             return;
         }
         let m = &mut self.model;
+        if m.sheet == "watch" && matches!(key, VK_PRIOR | VK_NEXT) {
+            m.act(
+                if key == VK_PRIOR {
+                    "watch/prev"
+                } else {
+                    "watch/next"
+                },
+                0,
+            );
+            return;
+        }
         if m.sheet == "time" {
             let digit = match key.0 {
                 0x60..=0x69 => Some(key.0 - VK_NUMPAD0.0),
@@ -972,7 +984,8 @@ impl Ui {
             }
             return true;
         }
-        if self.model.sheet == "model" && self.providerKey(key, keys) {
+        if (self.model.sheet == "model" || self.model.watchService()) && self.providerKey(key, keys)
+        {
             return true;
         }
         if keys.ctrl && key == VK_RETURN && !keys.repeat {
@@ -1089,6 +1102,17 @@ impl Ui {
         let mut direction = if delta > 0 { -1 } else { 1 };
         if msg == WM_MOUSEHWHEEL {
             direction = -direction;
+        }
+        if self.model.sheet == "watch" {
+            self.model.act(
+                if direction < 0 {
+                    "watch/prev"
+                } else {
+                    "watch/next"
+                },
+                0,
+            );
+            return;
         }
         if self.model.sheet == "model" {
             let provider = &mut self.model.cfg.provider;
@@ -1292,7 +1316,13 @@ impl Ui {
                 &mut caret,
             );
         }
-        let width = r.right - r.left - if field == 2 { 54. } else { 24. };
+        let width = r.right
+            - r.left
+            - if field == 2 && !self.model.watchService() {
+                54.
+            } else {
+                24.
+            };
         let point = (x - r.left - 12. + (advance - width + 4.).max(0.)).max(0.);
         if let Some(offset) = hitCaret(&entry, data, point, 20.) {
             self.model.caret = offset;

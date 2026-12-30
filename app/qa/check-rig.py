@@ -16,6 +16,11 @@ rig-core = {version="=0.47.2",default-features=false,features=["reqwest","native
 rig-agent = {version="=0.47.2",default-features=false}
 """
 CHECKS = [
+    "ask::tests::watch_draft_is_optional_and_only_a_native_tool_can_supply_it",
+    "ask::tests::watch_draft_strictly_rejects_commands_invalid_args_and_stale_calls",
+    "ask::tests::cursor_coverage_distinguishes_time_screen_and_returned_intervals",
+    "ask::tests::missing_or_out_of_scope_cursor_never_moves_to_a_different_screen",
+    "ask::tests::same_process_different_product_invalidates_text_sample_and_visual_ids",
     "ask::tests::activity_hints_are_scoped_and_citations_require_a_new_read",
     "ask::tests::activity_paging_and_uncited_turn_expire_after_erasure",
     "ask::field::field_protocol_replays_granted_context_and_never_reads_user_data",
@@ -45,6 +50,7 @@ CHECKS = [
     "ask::tests::damaged_ocr_preserves_the_app_but_never_reuses_stale_text_or_crosses_a_break",
 ]
 YOAGENT_CHECKS = [
+    "ask::tests::live_followups_get_separate_drafts_without_replaying_them_from_chat",
     "ask::tests::visual_tools_follow_profile_and_attachment_without_keyword_routing",
     "ask::tests::ask_visual_rejection_is_scoped_and_continues_text_without_reasking",
     "ask::tests::visual_permission_cancel_does_not_start_next_request",

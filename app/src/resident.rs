@@ -91,6 +91,7 @@ fn folder_selected(p: &[u16]) {
     }
 }
 struct State {
+    watch: crate::watch::Watch,
     border: Border,
     announce_grant: bool,
     record: Option<Recorder>,
@@ -145,6 +146,7 @@ impl State {
             diag["上次采集中断标记异常"] = json!(e);
         }
         Ok(Self {
+            watch: crate::watch::Watch::open(&db, now()),
             border: Border::new(package, pref),
             announce_grant: false,
             record: None,
@@ -217,7 +219,18 @@ impl State {
             | Action::Pause
             | Action::Privacy
             | Action::ChatStore => return self.session_action(cmd, v),
+            Action::Proposed
+                if !self.life.locked
+                    && v["ticket"].as_u64() == Some(ask_epoch().load(Ordering::Acquire)) =>
+            {
+                if let Err(e) = self.watch.propose(&self.db, v["draft"].clone()) {
+                    if self.life.shown {
+                        post(json!({"message":e}));
+                    }
+                }
+            }
             _ if !self.life.shown || self.life.locked => return Ok(()),
+            Action::Watch => post(self.watch.command(&self.db, v, now())),
             Action::ModelConfig
             | Action::ModelSave
             | Action::ModelList

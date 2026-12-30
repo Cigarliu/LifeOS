@@ -10,6 +10,7 @@ pub(super) struct Access {
     sources: usize,
     memories: Option<Arc<Vec<String>>>,
     pending: Arc<Mutex<Option<String>>>,
+    pub(super) watch: Arc<Mutex<Option<crate::watch::Draft>>>,
 }
 
 impl Default for Access {
@@ -26,6 +27,7 @@ impl Access {
             sources: (available_tokens as usize / 2048).clamp(6, LIMIT),
             memories: memories.map(Arc::new),
             pending: Default::default(),
+            watch: Default::default(),
         }
     }
     pub(super) fn limit(&self) -> usize {
@@ -43,6 +45,9 @@ impl Access {
     pub(super) fn proposal(&self) -> Option<String> {
         self.pending.lock().ok()?.clone()
     }
+    pub(super) fn take_watch(&self) -> Option<crate::watch::Draft> {
+        self.watch.lock().ok()?.take()
+    }
 }
 
 pub(super) fn describe(instruction: &mut String) {
@@ -50,9 +55,9 @@ pub(super) fn describe(instruction: &mut String) {
         "追问时结合上文理解省略和指代，以用户最新纠正为准。旧答案和已确认的偏好只作线索，不能代替本轮证据。",
         "缩写、昵称、译名和屏幕上的名称可能不同。结合上下文提出候选，用记录核实，避免把同名对象混为一谈。",
         "遇到简称或拼写不准的应用名，可先看 list_apps，结合首字母、全称、中文和英文译名、拼写相近的应用提出候选。字面未命中时尝试短词、别名或用 keywords 并查不同写法。名称相似只作线索，再按应用、当前屏幕、时段或画面核实。",
-        "判断打开或使用了什么应用，先核对 list_apps 的前台进程名和产品名，而非只搜 OCR。应用名和文字筛选取交集。用 read_moment 或 sample_timeline 按时刻核对来源。前台只说明该屏当时可见，不能推断启动、操作或后台状态。桌面标签也可能表示未知。",
+        "判断本机应用先核对指定时刻的前台进程名和产品名，可用 list_apps 了解分布。OCR 命中可能仅是另一应用内的文字，不等于该名称的进程处于前台。应用名和文字筛选取交集。前台只说明该屏当时可见，不能推断启动、操作或后台状态。桌面标签也可能表示未知。",
         "需要还原经过时可用 list_activities 看连续区间与双屏重叠，按需核对代表帧、文字或图像。应用可见和文字索引变化均不能证明任务归属或完成。",
-        "核对时区、查询范围和光标。cursor_in_time_range=false 表明本次查询未涵盖光标。OCR 未命中、部分扫描、有限抽样或缺口不能证明没有打开或没有发生，只说明实际查过的时段、屏幕和证据局限。",
+        "区分授权范围、所查时段和实际返回的区间。coverage.cursor 按屏说明光标在查询前后（before_range、after_range）、查了别屏（other_screen）、结果未覆盖（not_in_items）或确有区间覆盖（returned）。询问所选时刻时，若未覆盖且光标可用，按光标的 at 和 screen 用 read_moment 精确核实。OCR 未命中、部分扫描、有限抽样或缺口不能证明没有打开或没有发生。",
         "证据有歧义时说明不同可能，必要时只追问一个关键区别。只使用当前可用的工具，记忆提议仍需用户确认。"
     ));
 }
@@ -60,6 +65,7 @@ pub(super) fn describe(instruction: &mut String) {
 pub(super) fn register(tools: &mut Vec<Box<dyn HostTool>>, s: &Search) {
     tools.push(Box::new(Apps(s.clone())));
     tools.push(Box::new(activities::Activities(s.clone())));
+    tools.push(Box::new(proposals::ProposeWatch(s.clone())));
     if s.discovery.memories.is_some() {
         tools.push(Box::new(Recall(s.clone())));
         tools.push(Box::new(Remember(s.clone())));
@@ -141,6 +147,9 @@ impl Search {
         let app = string(args, "app");
         let priority = self.scope.focus.filter(|&t| {
             (lo..hi).contains(&t)
+                && (selected < 0
+                    || self.scope.cursor_lane < 0
+                    || self.scope.cursor_lane == selected)
                 && browse
                 && app.is_empty()
                 && args.get("from").is_none()
@@ -181,7 +190,9 @@ impl Search {
             let mut rows = std::mem::take(page["items"].as_array_mut().ok_or("来源不可用")?);
             if let Some(t) = priority {
                 for m in 0..=1 {
-                    if selected < 0 || m == selected {
+                    if (selected < 0 || m == selected)
+                        && (self.scope.cursor_lane < 0 || m == self.scope.cursor_lane)
+                    {
                         if let Ok(row) = db.moment(m, t) {
                             rows.retain(|r| r["id"] != row["id"]);
                             rows.insert(0, row)
@@ -218,7 +229,13 @@ impl Search {
             if at >= stop {
                 continue;
             }
-            unique.push((lane, start, at, word, row));
+            let point = priority
+                .filter(|t| {
+                    (at..stop).contains(t)
+                        && (self.scope.cursor_lane < 0 || lane == self.scope.cursor_lane)
+                })
+                .unwrap_or(at);
+            unique.push((lane, start, point, word, row));
         }
         // A miss is about the literal filter, not about what was visible.
         // Include a small independent process inventory. No new source ids,
@@ -228,6 +245,13 @@ impl Search {
         } else {
             None
         };
+        for (lane, start, at, _, row) in unique.iter_mut().take(6) {
+            let (frame, _, _) = db.ask_frame_at(*lane, *at)?;
+            if frame.start != *start {
+                return Err("来源已变化".into());
+            }
+            row["appKey"] = json!(foreground::identity(&db, frame.app)?);
+        }
         db.end_snapshot()?;
         let mut refs = self.ids.lock().map_err(|_| "无法保存来源")?;
         if stopped() {
@@ -245,6 +269,7 @@ impl Search {
                     && r["sampled"] != true
                     && r["start"] == start
                     && r["app"] == label
+                    && r["appKey"] == row["appKey"]
                     && r["text"] == excerpt
                     && r["marks"] == row["marks"]
             }) {
@@ -252,7 +277,7 @@ impl Search {
             } else if refs.len() < limit {
                 refs.push(
                     json!({"start":start,"at":at,"lane":lane,"marks":row["marks"],
-                    "app":label,"text":excerpt,"keyword":word}),
+                    "app":label,"appKey":row["appKey"],"text":excerpt,"keyword":word}),
                 );
                 refs.len() - 1
             } else {
@@ -262,7 +287,7 @@ impl Search {
             let r = &refs[idx];
             let mut item = json!({"id":idx+1,"at":at,"time":Local::label(at),"screen":lane+1,
                 "app":r["app"],"product":row["product"].as_str().map(foreground::label),
-                "from":at,"until":row["stop"],"ocr":r["text"],"keyword":word});
+                "from":start.max(lo),"until":row["stop"],"ocr":r["text"],"keyword":word});
             if row["ocr_unavailable"] == true {
                 item["ocr_unavailable"] = json!(true);
             }
@@ -282,7 +307,7 @@ impl Search {
         };
         self.completed.fetch_add(1, Ordering::Relaxed);
         let mut page = json!({"from":lo,"until":hi,"items":items,"remaining":limit-refs.len(),
-            "coverage":self.scope.coverage(lo,hi,args),
+            "coverage":self.scope.coverage(lo,hi,args,&items),
             "evidence":if browse {"foreground_and_optional_ocr"} else {"literal_ocr"},
             "status":status,"partial":partial});
         if !resume.is_empty() {
@@ -326,7 +351,12 @@ impl Search {
         }
         page["from"] = json!(lo);
         page["until"] = json!(hi);
-        page["coverage"] = self.scope.coverage(lo, hi, args);
+        page["coverage"] = self.scope.coverage(
+            lo,
+            hi,
+            args,
+            page["items"].as_array().ok_or("应用记录无效")?,
+        );
         page["evidence"] = json!("recorded_foreground");
         page["note"] = json!("仅表示录制时可见的前台应用。区间为各应用最近一段，统计限本页。缺失记录、后台或其他屏幕无法据此排除。");
         self.completed.fetch_add(1, Ordering::Relaxed);

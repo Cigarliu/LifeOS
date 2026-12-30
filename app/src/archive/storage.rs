@@ -144,6 +144,9 @@ pub fn relocate(root: &Path, current: &mut PathBuf, db: &mut Archive, dir: &Path
                 return Err("历史记录数量不一致".into());
             }
         }
+        if db.watch_read()? != copy.watch_read()? {
+            return Err("关注设置迁移验证失败".into());
+        }
         crate::chat_store::verify_copy(&db.db, &copy.db)?;
         // One synchronous transaction selects the new archive on next startup.
         config(root)?.put(

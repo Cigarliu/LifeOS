@@ -39,6 +39,8 @@ mod presenter;
 mod rich;
 pub(crate) mod shell;
 mod state;
+mod watch;
+mod watch_paint;
 use ask::*;
 use ask_paint::*;
 use config::*;
@@ -50,6 +52,7 @@ use paint::*;
 use presenter::*;
 use rich::*;
 use state::*;
+use watch::{WatchPage, WatchState};
 #[cfg(feature = "acceptance")]
 mod gestures;
 #[cfg(feature = "acceptance")]
