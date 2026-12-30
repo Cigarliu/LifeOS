@@ -484,7 +484,13 @@ impl Ui {
         self.snap("about-error", false);
         self.fixtureClick("about/check");
         info["status"] = json!("available");
-        info["version"] = json!("0.9.3");
+        // Keep the synthetic release ahead of the actual binary on every build.
+        info["version"] = json!(format!(
+            "{}.{}.{}",
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR"),
+            env!("CARGO_PKG_VERSION_PATCH").parse::<u64>().unwrap() + 1
+        ));
         info["message"] = json!("");
         info["bytes"] = json!(8388608);
         info["notes"] = json!(concat!(
