@@ -29,10 +29,24 @@ impl Retention {
     }
     pub fn save(self, a: &Archive) -> Res<()> {
         a.db.exec(
-            "INSERT OR REPLACE INTO options(id,v) VALUES(5,?),(6,?)",
+            "INSERT OR REPLACE INTO options(id,v) VALUES(5,?),(6,?),(9,0)",
             &[self.days, self.gib],
         )
     }
+}
+
+// A restored copy opens paused for review. An ordinary pause continues
+// to enforce retention. Resuming or changing limits ends review permanently.
+pub(crate) fn preview(a: &Archive) -> Res<bool> {
+    Ok(a.option(9, 0)? == 1 && a.option(1, 0)? == 1)
+}
+fn freeze(a: &Archive) -> Res<()> {
+    a.db.exec("PRAGMA secure_delete=ON", &[])?;
+    a.db.exec(
+        "INSERT OR REPLACE INTO options(id,v) VALUES(1,1),(9,1)",
+        &[],
+    )?;
+    crate::watch::pause_restored(a)
 }
 
 fn io(e: std::io::Error) -> String {
@@ -101,15 +115,29 @@ pub fn backup(db: &Archive, dir: &Path) -> Res<()> {
         return Err("目录中已有历史备份".into());
     }
     let snapshot = checked_copy(db, dir)?;
-    // A receipt belongs to the closed file, not to its transient WAL.
-    snapshot.db.exec("PRAGMA wal_checkpoint(TRUNCATE)", &[])?;
-    drop(snapshot);
-    let digest = file_digest(&dir.join("history.db"))?;
-    let protected = super::crypt(&digest, true)?;
-    use std::io::Write;
-    let mut out = fs::File::create_new(seal).map_err(io)?;
-    out.write_all(&protected).map_err(io)?;
-    out.sync_all().map_err(io)
+    let mut created_seal = false;
+    let result = (|| -> Res<()> {
+        // Remove active grants from the copy, never from the live archive.
+        freeze(&snapshot)?;
+        if snapshot.db.one("PRAGMA wal_checkpoint(TRUNCATE)", &[])? != 0 {
+            return Err("备份正在使用中，无法封存".into());
+        }
+        drop(snapshot);
+        let digest = file_digest(&dir.join("history.db"))?;
+        let protected = super::crypt(&digest, true)?;
+        use std::io::Write;
+        let mut out = fs::File::create_new(&seal).map_err(io)?;
+        created_seal = true;
+        out.write_all(&protected).map_err(io)?;
+        out.sync_all().map_err(io)
+    })();
+    if result.is_err() {
+        if created_seal {
+            let _ = fs::remove_file(seal);
+        }
+        let _ = fs::remove_file(dir.join("history.db"));
+    }
+    result
 }
 
 /// Only invoked from the history panel. Limit the scan to a week of
@@ -158,7 +186,6 @@ fn file_digest(path: &Path) -> Res<Vec<u8>> {
 
 /// A restore always uses a fresh directory. Never execute an input database
 /// or change location.db before checking the local account seal and SQLite.
-#[cfg(any(test, feature = "acceptance"))]
 pub fn restore(root: &Path, from: &Path, target: &Path) -> Res<()> {
     if !root.is_absolute() || !from.is_absolute() || !target.is_absolute() {
         return Err("恢复路径无效".into());
@@ -197,15 +224,32 @@ pub fn restore(root: &Path, from: &Path, target: &Path) -> Res<()> {
             return Err("未能验证恢复结果".into());
         }
         // Do not reactivate recording, an old endpoint or its grants.
-        copy.set_option(1, 1)?;
-        crate::watch::pause_restored(&copy)?;
+        freeze(&copy)?;
         copy.db.exec("PRAGMA wal_checkpoint(TRUNCATE)", &[])?;
         drop(copy);
-        config(root)?.put(
-            "INSERT OR REPLACE INTO location(id,path) VALUES(1,?)",
-            &[],
-            target.to_str().ok_or("无效的恢复目录")?.as_bytes(),
-        )
+        let prior = resolve(root).ok().filter(|p| p.is_file());
+        let db = config(root)?;
+        db.exec("PRAGMA secure_delete=ON", &[])?;
+        db.transaction(|| {
+            crate::model_config::revoke_on_restore(root, &db)?;
+            db.exec("DELETE FROM location WHERE id=2", &[])?;
+            if let Some(previous) = prior
+                .as_ref()
+                .and_then(|path| path.parent())
+                .and_then(|dir| dir.to_str())
+            {
+                db.put(
+                    "INSERT INTO location(id,path) VALUES(2,?)",
+                    &[],
+                    &super::crypt(previous.as_bytes(), true)?,
+                )?;
+            }
+            db.put(
+                "INSERT OR REPLACE INTO location(id,path) VALUES(1,?)",
+                &[],
+                target.to_str().ok_or("无效的恢复目录")?.as_bytes(),
+            )
+        })
     })();
     if result.is_err() {
         // Only the files this invocation created, never an existing folder.
@@ -220,6 +264,59 @@ pub fn restore(root: &Path, from: &Path, target: &Path) -> Res<()> {
         let _ = fs::remove_dir(target);
     }
     result
+}
+
+pub fn previous_location(root: &Path) -> Res<Option<PathBuf>> {
+    if !root.join("location.db").is_file() {
+        return Ok(None);
+    }
+    let db = config(root)?;
+    let mut previous = None;
+    db.query("SELECT path FROM location WHERE id=2", &[], |row| {
+        let value = super::crypt(row.bytes(0), false)?;
+        let dir = PathBuf::from(std::str::from_utf8(&value).map_err(|_| "备份位置无效")?);
+        if dir.is_absolute() {
+            previous = Some(dir);
+        }
+        Ok(())
+    })?;
+    Ok(previous)
+}
+
+/// Reopen only the previous location recorded by this offline tool.
+/// Fresh copies and the archive under review are both retained.
+pub fn return_to_previous(root: &Path, expected: &Path) -> Res<()> {
+    if previous_location(root)?.as_deref() != Some(expected) {
+        return Err("原位置已改变".into());
+    }
+    local(expected)?;
+    let path = expected.join("history.db");
+    if !path.is_file() {
+        return Err("找不到原历史库".into());
+    }
+    let old = Archive::open(&path)?;
+    let mut valid = false;
+    old.db.query("PRAGMA quick_check", &[], |row| {
+        if row.bytes(0) != b"ok" {
+            return Err("原历史库损坏".into());
+        }
+        valid = true;
+        Ok(())
+    })?;
+    if !valid {
+        return Err("无法验证原库".into());
+    }
+    freeze(&old)?;
+    let db = config(root)?;
+    db.transaction(|| {
+        crate::model_config::revoke_on_restore(root, &db)?;
+        db.put(
+            "INSERT OR REPLACE INTO location(id,path) VALUES(1,?)",
+            &[],
+            expected.to_str().ok_or("原目录无效")?.as_bytes(),
+        )?;
+        db.exec("DELETE FROM location WHERE id=2", &[])
+    })
 }
 
 fn checked_copy(db: &Archive, dir: &Path) -> Res<Archive> {
@@ -349,7 +446,24 @@ mod tests {
         let a = Archive::open(&orig).unwrap();
         a.set_option(1, 0).unwrap();
         a.set_option(5, 30).unwrap();
+        let mut a = a;
+        let app = a.label("Test".into(), String::new).unwrap();
+        a.store(
+            &Sample {
+                app,
+                m: 0,
+                t: 100,
+                until: 2000,
+                size: (120, 80),
+                hevc: false,
+            },
+            100,
+            None,
+            b"abc",
+        )
+        .unwrap();
         backup(&a, &from).unwrap();
+        assert!(!preview(&a).unwrap());
         drop(a);
         assert!(restore(&root, &from, &root).is_err());
         let source = from.join("history.db");
@@ -367,6 +481,24 @@ mod tests {
         assert_eq!(copy.option(5, 0).unwrap(), 30);
         assert_eq!(fs::read(source).unwrap(), bytes);
         drop(copy);
+        let mut active = Archive::open(&resolve(&root).unwrap()).unwrap();
+        let future = 40 * 86400000;
+        active.prune(future, 30, 2).unwrap();
+        assert!(!active.prune_recording(future, 30, 2, &[]).unwrap());
+        assert!(active.clip(0, 500).is_ok());
+        active.set_option(1, 0).unwrap();
+        active.set_option(1, 1).unwrap();
+        assert!(!preview(&active).unwrap());
+        active.prune(future, 30, 2).unwrap();
+        assert!(active.clip(0, 500).is_err());
+        drop(active);
+        assert_eq!(previous_location(&root).unwrap().as_ref(), Some(&root));
+        assert!(return_to_previous(&root, &target).is_err());
+        return_to_previous(&root, &root).unwrap();
+        assert_eq!(resolve(&root).unwrap(), orig);
+        assert!(previous_location(&root).unwrap().is_none());
+        assert!(target.join("history.db").is_file());
+        assert!(preview(&Archive::open(&orig).unwrap()).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

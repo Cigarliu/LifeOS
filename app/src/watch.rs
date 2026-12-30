@@ -176,7 +176,6 @@ struct Usage {
     dedup: u64,
     saved_ms: Vec<u32>,
 }
-#[cfg(any(test, feature = "acceptance"))]
 pub(crate) fn pause_restored(db: &Archive) -> Res<()> {
     if db.watch_read()?.is_some() {
         let mut book = Book::load(db)?;

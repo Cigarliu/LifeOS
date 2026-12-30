@@ -634,6 +634,9 @@ impl Archive {
         )
     }
     pub fn prune(&mut self, now: i64, days: i64, gib: i64) -> Res<()> {
+        if storage::preview(self)? {
+            return Ok(());
+        }
         self.prune_after = None;
         let cutoff = now - days * 86400000;
         let limit = gib * 1073741824;

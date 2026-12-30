@@ -55,8 +55,43 @@ pub(crate) fn post_event(value: AppEvent, page: u32) {
         d.pending.insert(id, (page, value));
     }
 }
-pub(crate) fn update_tray(paused: i32, failure: i32) {
-    delivery().post(STATUS, paused as _, failure as _);
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RecordingIssue {
+    #[default]
+    None,
+    Fault,
+    Privacy,
+}
+impl RecordingIssue {
+    fn from_error(error: &str) -> Self {
+        match error {
+            "" => Self::None,
+            crate::privacy::BLOCKED => Self::Privacy,
+            _ => Self::Fault,
+        }
+    }
+    fn from_status(code: isize) -> Self {
+        match code {
+            x if x == Self::Privacy as isize => Self::Privacy,
+            x if x == Self::None as isize => Self::None,
+            _ => Self::Fault,
+        }
+    }
+}
+#[test]
+fn tray_privacy_is_neither_normal_capture_nor_a_device_fault() {
+    for (detail, expected) in [
+        ("", RecordingIssue::None),
+        (crate::privacy::BLOCKED, RecordingIssue::Privacy),
+        ("encoder unavailable", RecordingIssue::Fault),
+    ] {
+        let code = RecordingIssue::from_error(detail) as isize;
+        assert_eq!(RecordingIssue::from_status(code), expected);
+    }
+}
+
+pub(crate) fn update_tray(paused: bool, error: &str) {
+    delivery().post(STATUS, paused as _, RecordingIssue::from_error(error) as _);
 }
 pub(crate) fn lab_stage(code: i32) {
     let d = delivery();
@@ -144,7 +179,6 @@ pub(crate) unsafe fn unique_instance() -> i32 {
     }
     0
 }
-#[cfg(feature = "acceptance")]
 pub(crate) unsafe fn measurement_guard() -> i32 {
     claim() as i32
 }
@@ -193,7 +227,9 @@ impl Ui {
             format!("LifeOS · 双屏对比中 · {}", self.labTip())
         } else if self.authorizing {
             "LifeOS · 等待记录方式确认，采集暂停".into()
-        } else if self.failed {
+        } else if self.recordingIssue == RecordingIssue::Privacy {
+            format!("LifeOS · {}", crate::privacy::BLOCKED)
+        } else if self.recordingIssue == RecordingIssue::Fault {
             "LifeOS · 采集异常，请打开硬件诊断".into()
         } else if self.paused {
             "LifeOS · 已暂停".into()
@@ -220,8 +256,12 @@ impl Ui {
             i.uCallbackMessage = TRAY;
             i.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             i.hIcon = icon::tray(
-                self.paused || self.open || self.locked || self.authorizing,
-                self.failed,
+                self.paused
+                    || self.open
+                    || self.locked
+                    || self.authorizing
+                    || self.recordingIssue == RecordingIssue::Privacy,
+                self.recordingIssue == RecordingIssue::Fault,
             );
             label(&mut i.szTip, &tip);
             if let Some(b) = balloon {
@@ -350,7 +390,7 @@ impl Ui {
             "quit" => unsafe { PostQuitMessage(0) },
             "chooseFolder" => {
                 if self.selected.is_some() && self.testDir.is_empty() && self.entered {
-                    self.post(PICK, 0)
+                    self.post(PICK, (self.model.sheet == "privacy") as isize)
                 }
             }
             s if s.starts_with("key") => {
@@ -766,7 +806,9 @@ impl Ui {
             "双屏对比中"
         } else if self.authorizing {
             "等待确认"
-        } else if self.failed {
+        } else if self.recordingIssue == RecordingIssue::Privacy {
+            "隐私保护 · 双屏已暂停"
+        } else if self.recordingIssue == RecordingIssue::Fault {
             "采集异常"
         } else if self.paused {
             "已暂停"
@@ -980,7 +1022,7 @@ impl Ui {
                 if !self.dialogOpen && !self.welcoming && self.open && !self.locked && current {
                     if self.selected.is_some() {
                         self.dialogOpen = true;
-                        self.modal = Some(Modal::Folder);
+                        self.modal = Some(Modal::Folder(b.0 == 1));
                     }
                 }
             }
@@ -1093,9 +1135,10 @@ impl Ui {
                 _ => (),
             },
             STATUS => {
-                let notify = !self.failed && b.0 != 0;
+                let issue = RecordingIssue::from_status(b.0);
+                let notify = issue == RecordingIssue::Fault && issue != self.recordingIssue;
                 self.paused = a.0 != 0;
-                self.failed = b.0 != 0;
+                self.recordingIssue = issue;
                 self.tray(
                     false,
                     notify.then_some("采集未就绪。请打开回溯，查看右上角的硬件诊断。"),
@@ -1309,7 +1352,7 @@ static DEFERRED:RefCell<VecDeque<(u32,WPARAM,LPARAM)>>=const{RefCell::new(VecDeq
 // borrow before entering it so lock/disconnect is processed immediately.
 pub(super) enum Modal {
     Menu(bool, bool, &'static str, [String; 2]),
-    Folder,
+    Folder(bool),
     Border(u32, Complete),
 }
 impl Modal {
@@ -1323,7 +1366,9 @@ impl Modal {
                         w, paused, welcome, status, &keys[0], &keys[1],
                     ))
                 }
-                Modal::Folder => folder = Some(settings::choose_history(w)),
+                Modal::Folder(backup) => {
+                    folder = Some((backup, settings::choose_history(w, backup)))
+                }
                 Modal::Border(request, cb) => consent::border_dialog(request, cb),
             }
         }
@@ -1337,12 +1382,12 @@ impl Modal {
             }
             if ui.open {
                 match folder {
-                    Some(Ok(Some(path))) => {
+                    Some((backup, Ok(Some(path)))) if backup == (ui.model.sheet == "privacy") => {
                         if let Some(selection) = ui.selected {
-                            selection(&path, ui.model.sheet == "privacy")
+                            selection(&path, backup)
                         }
                     }
-                    Some(Err(_)) => ui
+                    Some((_, Err(_))) => ui
                         .model
                         .update(&json!({"message":"无法打开系统目录选择器，请重试。"})),
                     _ => (),

@@ -145,7 +145,39 @@ pub fn cancel_history_picker() {
 }
 /// # Safety
 /// Run on the owner window's STA, with no outstanding mutable UI borrow.
-pub unsafe fn choose_history(owner: HWND) -> Result<Option<Vec<u16>>> {
+pub unsafe fn choose_history(owner: HWND, backup: bool) -> Result<Option<Vec<u16>>> {
+    if backup {
+        history_folder(
+            Some(owner),
+            w!("备份 LifeOS 历史 · 选择空的本地个人目录"),
+            w!("选择备份目录"),
+        )
+    } else {
+        history_folder(
+            Some(owner),
+            w!("迁移 LifeOS 历史 · 选择本地个人目录"),
+            w!("选择迁移目录"),
+        )
+    }
+}
+pub fn restore_folder() -> Result<Option<Vec<u16>>> {
+    use windows::Win32::System::Com::*;
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let choice = history_folder(
+            None,
+            w!("恢复 LifeOS 历史 · 选择含 LifeOS.snapshot 的目录"),
+            w!("选择本机备份"),
+        );
+        CoUninitialize();
+        choice
+    }
+}
+unsafe fn history_folder(
+    owner: Option<HWND>,
+    title: PCWSTR,
+    button: PCWSTR,
+) -> Result<Option<Vec<u16>>> {
     let picker: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
     picker.SetOptions(
         picker.GetOptions()?
@@ -154,10 +186,10 @@ pub unsafe fn choose_history(owner: HWND) -> Result<Option<Vec<u16>>> {
             | FOS_PATHMUSTEXIST
             | FOS_DONTADDTORECENT,
     )?;
-    let _ = picker.SetTitle(w!("选择本地个人目录 · 迁移 LifeOS 历史"));
-    let _ = picker.SetOkButtonLabel(w!("选择此目录"));
+    let _ = picker.SetTitle(title);
+    let _ = picker.SetOkButtonLabel(button);
     PICKER.with_borrow_mut(|slot| *slot = Some(picker.clone()));
-    let result = picker.Show(Some(owner));
+    let result = picker.Show(owner);
     PICKER.with_borrow_mut(|slot| *slot = None);
     if let Err(error) = result {
         if error.code() == ERROR_CANCELLED.to_hresult() {

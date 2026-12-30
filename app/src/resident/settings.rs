@@ -12,6 +12,9 @@ impl State {
                 {
                     return Err("请先确认记录方式并恢复记录".into());
                 }
+                if self.error == crate::privacy::BLOCKED || crate::privacy::check().is_err() {
+                    return Err(crate::privacy::BLOCKED.into());
+                }
                 INTERRUPT.store(false, Ordering::Release);
                 self.armed = true;
                 post(json!({"type":"beginLab"}));
@@ -53,7 +56,9 @@ impl State {
                     v["days"].as_i64().unwrap_or(0),
                     v["gib"].as_i64().unwrap_or(0),
                 )?;
-                if (r.days < self.retention.days || r.gib < self.retention.gib)
+                if (storage::preview(&self.db)?
+                    || r.days < self.retention.days
+                    || r.gib < self.retention.gib)
                     && v["confirm"] != true
                 {
                     return Err("请确认缩小历史保留范围".into());
@@ -61,9 +66,10 @@ impl State {
                 r.save(&self.db)?;
                 self.retention = r;
                 self.replay = None;
-                self.db.prune(now(), r.days, r.gib)?;
-                self.timeline()?;
-                post(json!({"message":"已更新历史保留范围"}))
+                self.db
+                    .prune(now(), r.days, r.gib)
+                    .map_err(|e| format!("已保存保留范围，清理未完成 · {e}"))?;
+                self.finish_archive("已更新历史保留范围", post)
             }
             Action::Folder
                 if self.life.shown
@@ -95,8 +101,8 @@ impl State {
                         Ok(()) => "已验证备份，原库继续使用".to_owned(),
                         Err(e) => format!("备份未完成，原库未切换 · {e}"),
                     };
-                    post(json!({"type":"move","busy":false,"message":note}));
-                    return self.timeline();
+                    self.finish_archive(&note, post);
+                    return Ok(());
                 }
                 let result = crate::ask::with_archive(|| {
                     storage::relocate(&self.root, &mut self.path, &mut self.db, &dir)
@@ -106,8 +112,12 @@ impl State {
                     Ok(false) => "已切换至新库，原文件未能移除，请检查旧目录".to_owned(),
                     Err(e) => format!("迁移未完成，继续使用原库 · {e}"),
                 };
-                post(json!({"type":"move","busy":false,"message":note}));
-                self.timeline()?;
+                self.finish_archive(&note, post);
+            }
+            // Only the native welcome callback can grant the first capture.
+            // A preferences change is valid only after a backend was approved.
+            Action::Backend if self.backend == 0 => {
+                return Err("请先从托盘选择恢复记录，在欢迎页确认记录方式。".into());
             }
             Action::Backend if !self.picking => {
                 let chosen = v["path"]
@@ -148,10 +158,13 @@ impl State {
                     _ => return Err("无法确认删除范围".into()),
                 };
                 let cleared = self.watch.forget(&self.db, cut);
-                crate::ask::with_archive(|| self.db.erase(cut))?;
-                cleared?;
-                self.timeline()?;
-                post(json!({"message":"已删除指定范围内的历史"}))
+                let erased = crate::ask::with_archive(|| self.db.erase(cut));
+                match (erased, cleared) {
+                    (Err(e), Err(w)) => return Err(format!("历史清理异常 · {e} · {w}")),
+                    (Err(e), Ok(())) => return Err(format!("历史清理异常 · {e}")),
+                    (Ok(()), Err(w)) => return Err(format!("历史已删除，关联关注清理失败 · {w}")),
+                    (Ok(()), Ok(())) => self.finish_archive("已删除指定范围内的历史", post),
+                }
             }
             _ => (),
         }

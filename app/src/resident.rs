@@ -304,6 +304,9 @@ impl State {
                     match action {
                         Action::Text => post(json!({"type":"text","id":v["id"],"text":e})),
                         Action::Ready => fatal(&e),
+                        Action::Erase | Action::MoveApproved | Action::Retention => {
+                            self.finish_archive(&e, post)
+                        }
                         _ => post(json!({"message":e})),
                     }
                 }
@@ -465,7 +468,7 @@ fn open_worker(path: PathBuf, rx: Receiver<AppCommand>) {
                         Action::Exit => return,
                         Action::Start => {
                             border_notice(0);
-                            update_tray(1, 1)
+                            update_tray(true, &e)
                         }
                         Action::Ready => {
                             if let Some(page) = boot.page {

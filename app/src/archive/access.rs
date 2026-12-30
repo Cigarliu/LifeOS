@@ -100,6 +100,12 @@ impl Archive {
         )
     }
     pub fn set_option(&self, id: i64, value: i64) -> Res<()> {
+        if id == 1 && value == 0 {
+            return self.db.exec(
+                "INSERT OR REPLACE INTO options(id,v) VALUES(1,0),(9,0)",
+                &[],
+            );
+        }
         self.db
             .exec("INSERT OR REPLACE INTO options VALUES(?,?)", &[id, value])
     }

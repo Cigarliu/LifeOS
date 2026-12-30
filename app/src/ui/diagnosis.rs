@@ -22,7 +22,7 @@ fn sections(report: &str) -> Sections<'_> {
         let has = |words: &[&str]| words.iter().any(|word| key.contains(word));
         let index = if key.ends_with("异常") {
             0
-        } else if has(&["CPU", "工作集", "本地识别"]) {
+        } else if has(&["CPU", "工作集", "本地识别", "隐私保护"]) {
             1
         } else if has(&["资源复用", "屏幕", "采集", "授权", "图形", "采样", "显卡"])
         {
@@ -171,7 +171,7 @@ impl Ui {
         }
         let (id, title, hint) = match self.model.prefs.backend {
             3 => ("prefs", "更改采集方式", "DDA"),
-            0 => ("prefs", "选择采集方式", "未选择"),
+            0 => ("pause", "在欢迎页确认记录方式", "尚未确认"),
             _ => (
                 "access",
                 if self.model.prefs.border == "allowed" {
@@ -254,7 +254,11 @@ impl Ui {
         let extent = if cursor { 39. } else { 0. };
         self.panelShell(
             rect(993., 70., 378., 366. + extent),
-            "本机历史",
+            if self.model.prefs.restored {
+                "本地历史 · 恢复核对"
+            } else {
+                "本地历史"
+            },
             "Windows DPAPI",
         );
         self.text(
@@ -267,7 +271,7 @@ impl Ui {
         );
         self.text(
             rect(1017., 149., 330., 23.),
-            &self.model.estimate,
+            &self.model.prefs.estimate,
             12.,
             450,
             0x526783ff,

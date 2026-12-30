@@ -1198,6 +1198,12 @@ impl Model {
             self.tell("请先处理当前草稿，再开始回顾");
             return;
         }
+        // Search may show an older page whose scope is replaced on return
+        // to the newest turn. Only prepare a review against the final scope.
+        if self.ask.chatNewer {
+            self.tell("请先回到最新消息，确认范围后再开始回顾");
+            return;
+        }
         self.setDraft("回顾所选时段的工作。按时间梳理主要进展，附上可核对的出处。多屏时长去重，标明记录缺口和待确认事项。");
     }
     pub fn restoreAskInput(&mut self, value: &str) {

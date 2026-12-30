@@ -383,7 +383,7 @@ pub fn remember_text(root: &Path, expected: &Config, current: impl Fn() -> bool)
     }
     .map_err(|_| "未能保存发送偏好，本次未发送。请检查本地设置。".into())
 }
-fn save(root: &Path, c: &Config) -> Res<()> {
+fn seal_config(c: &Config) -> Res<Vec<u8>> {
     let mut data = c.fields();
     data["v"] = json!(1);
     data["cursorConsent"] = json!(2);
@@ -392,7 +392,35 @@ fn save(root: &Path, c: &Config) -> Res<()> {
     let sealed = crypt(&plain, true);
     plain.fill(0);
     std::hint::black_box(&plain);
-    let sealed = sealed?;
+    sealed
+}
+
+// Called only by the offline restore tool under the same instance lock as
+// the app. The caller keeps revocation and switching paths in one transaction.
+pub(crate) fn revoke_on_restore(root: &Path, db: &Db) -> Res<()> {
+    if db.one(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='model_profile'",
+        &[],
+    )? != 0
+    {
+        let mut c = read(root)?;
+        c.confirm_text = true;
+        c.memories = false;
+        c.summarize = false;
+        if c.visual == "always" {
+            c.visual = "ask".into();
+        }
+        db.put(
+            "INSERT OR REPLACE INTO model_profile VALUES(1,?)",
+            &[],
+            &seal_config(&c)?,
+        )?;
+    }
+    db.exec("DROP TABLE IF EXISTS env_text_grant", &[])
+}
+
+fn save(root: &Path, c: &Config) -> Res<()> {
+    let sealed = seal_config(c)?;
     let db = Db::open(&root.join("location.db"))?;
     db.exec("PRAGMA synchronous=FULL", &[])?;
     db.exec("PRAGMA secure_delete=ON", &[])?;
@@ -651,6 +679,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn restored_history_needs_new_grants_and_rollback_is_atomic() {
+        let temp = Temp::new();
+        let c = Config {
+            base: "https://example.invalid/v1".into(),
+            model: "demo".into(),
+            key: "test".into(),
+            enabled: true,
+            confirm_text: false,
+            vision: true,
+            visual: "always".into(),
+            memories: true,
+            summarize: true,
+            ..Config::default()
+        };
+        save(&temp.0, &c).unwrap();
+        let db = Db::open(&temp.0.join("location.db")).unwrap();
+        db.exec(
+            "CREATE TABLE env_text_grant(id INTEGER PRIMARY KEY, body BLOB NOT NULL)",
+            &[],
+        )
+        .unwrap();
+        assert!(db
+            .transaction(|| {
+                revoke_on_restore(&temp.0, &db)?;
+                Err("simulated switch failure".into())
+            })
+            .is_err());
+        assert!(!read(&temp.0).unwrap().confirm_text);
+        db.transaction(|| revoke_on_restore(&temp.0, &db)).unwrap();
+        let restored = read(&temp.0).unwrap();
+        assert!(restored.confirm_text && !restored.memories && !restored.summarize);
+        assert_eq!(restored.visual, "ask");
+        assert_eq!(restored.key, c.key);
+        assert_eq!(
+            db.one(
+                "SELECT count(*) FROM sqlite_master WHERE name='env_text_grant'",
+                &[]
+            )
+            .unwrap(),
+            0
+        );
+    }
     #[test]
     fn text_preference_is_independent_and_limited_to_the_saved_service() {
         let temp = Temp::new();

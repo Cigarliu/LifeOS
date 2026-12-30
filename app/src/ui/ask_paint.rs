@@ -761,6 +761,16 @@ impl Ui {
                 } else {
                     self.model.ask.chatScope as usize
                 }];
+                let lane = if pinned { self.model.ask.imageLane } else { 2 };
+                let scope_name = format!(
+                    "{label} · {}",
+                    match lane {
+                        0 => "主屏",
+                        1 => "副屏",
+                        _ => "全部屏幕",
+                    }
+                );
+                let label = scope_name.as_str();
                 let width = self.measure(label, 12.5, 450) + 56.;
                 let scope = rect(left - 4., y - 15., width, 30.);
                 let hot = adjustable
@@ -2254,7 +2264,20 @@ impl Ui {
             a += 33.;
             // Provider names, permission prompts and errors are plain text.
             let noteText = if confirm && !t.provider.is_empty() {
-                format!("模型  ·  {}\n{}", t.provider, t.answer)
+                let scope = if self.model.cfg.historyTools && t.visualToken == 0 {
+                    format!(
+                        "可查范围  ·  {}  ·  {}\n",
+                        SCOPE_LABELS[t.scope as usize],
+                        match t.lane {
+                            0 => "主屏",
+                            1 => "副屏",
+                            _ => "全部屏幕",
+                        }
+                    )
+                } else {
+                    String::new()
+                };
+                format!("模型  ·  {}\n{scope}{}", t.provider, t.answer)
             } else {
                 t.answer.clone()
             };
@@ -2275,20 +2298,20 @@ impl Ui {
             self.askTag(rect(l, a, 78., 34.), "stop", "取消", false);
             if t.canRemember {
                 self.button(
-                    rect(r - 266., a, 112., 34.),
-                    "ask/allow",
-                    "仅本次发送",
+                    rect(r - 276., a, 140., 34.),
+                    "ask/remember",
+                    "以后直接发送",
                     false,
                 );
                 self.button(
-                    rect(r - 144., a, 144., 34.),
-                    "ask/remember",
-                    "以后直接发送",
+                    rect(r - 126., a, 126., 34.),
+                    "ask/allow",
+                    "仅本次发送",
                     true,
                 );
                 self.text(
                     rect(l, a + 42., 418., 23.),
-                    "仅对当前模型的文字生效。可在设置中恢复确认。",
+                    "“以后直接发送”仅限当前模型的文字，可在设置中撤回。",
                     12.,
                     400,
                     MUTED,

@@ -901,13 +901,21 @@ impl Ui {
     pub fn button(&mut self, r: Rect, id: &str, title: &str, primary: bool) {
         let hot = self.surface.hover == id;
         let pressed = hot && self.model.pointer.pressed == id;
-        let c = match (primary, pressed, hot) {
-            (true, true, _) => 0x174fc7ff,
-            (true, false, true) => 0x195feaff,
-            (true, false, false) => 0x236ef6ff,
-            (false, true, _) => 0xdde9ffff,
-            (false, false, true) => 0xffffffff,
-            _ => 0xffffffaf,
+        let c = if primary && id == "confirm" && title == "永久删除" {
+            if hot {
+                0xab3024ff
+            } else {
+                0xc34031ff
+            }
+        } else {
+            match (primary, pressed, hot) {
+                (true, true, _) => 0x174fc7ff,
+                (true, false, true) => 0x195feaff,
+                (true, false, false) => 0x236ef6ff,
+                (false, true, _) => 0xdde9ffff,
+                (false, false, true) => 0xffffffff,
+                _ => 0xffffffaf,
+            }
         };
         self.round(r, 11., c, 0.);
         if hot && !primary {
@@ -1612,7 +1620,9 @@ impl Ui {
         }
         if matches!(name, "settings" | "expanded" | "warning") || name.starts_with("hotkey") {
             if id == "pathNote" {
-                t = if m.prefs.backend == 3 {
+                t = if m.prefs.backend == 0 {
+                    "请从托盘恢复记录"
+                } else if m.prefs.backend == 3 {
                     "所有屏幕，无黄边"
                 } else if m.prefs.border == "allowed" {
                     "已申请无黄边"
@@ -1651,7 +1661,8 @@ impl Ui {
                 t = match m.prefs.backend {
                     3 => "DDA · 桌面复制",
                     2 => "WGC · 限频",
-                    _ => "WGC · 原速",
+                    1 => "WGC · 原速",
+                    _ => "尚未确认",
                 }
                 .into();
                 r.right = r.left + 105.;
@@ -1696,6 +1707,7 @@ impl Ui {
             match t.as_str() {
                 "已开启" if !m.prefs.ocr => t = "已关闭".into(),
                 "暂停自动记录" if m.prefs.paused => t = "恢复自动记录".into(),
+                "回溯期间暂停" if m.prefs.restored => t = "恢复核对中".into(),
                 "回溯期间暂停" if m.prefs.paused => t = "记录已暂停".into(),
                 _ => {}
             }
@@ -1788,7 +1800,7 @@ impl Ui {
                     if fill == 0x12a777ff {
                         if !self.model.prefs.error.is_empty() {
                             fill = 0xe67355ff;
-                        } else if self.model.prefs.paused {
+                        } else if self.model.prefs.paused || self.model.prefs.privacyBlocked {
                             fill = 0x8392aeff;
                         }
                     }
@@ -2024,7 +2036,7 @@ impl Ui {
                 1,
             );
         }
-        if self.model.prefs.backend != 3 {
+        if matches!(self.model.prefs.backend, 1 | 2) {
             let label = match self.model.prefs.border.as_str() {
                 "allowed" => "恢复黄边",
                 "pending" => "正在申请",
@@ -2829,7 +2841,13 @@ impl Ui {
                 "diag" => self.diagnosticPanel(),
                 "privacy" => self.privacyPanel(),
                 "confirm" => {
-                    self.card(rect(460., 307., 520., 286.), "请确认", true);
+                    let (title, action) = match self.model.confirmAction.as_str() {
+                        "backupApproved" => ("备份本地历史", "开始备份"),
+                        "moveApproved" => ("迁移本地历史", "确认迁移"),
+                        cmd if cmd.contains("\"cmd\":\"erase\"") => ("永久删除记录", "永久删除"),
+                        _ => ("请确认", "确认"),
+                    };
+                    self.card(rect(460., 307., 520., 286.), title, true);
                     self.paragraph(
                         rect(487., 380., 466., 120.),
                         &self.model.confirmation.clone(),
@@ -2837,7 +2855,7 @@ impl Ui {
                         true,
                     );
                     self.button(rect(731., 527., 105., 37.), "cancel", "取消", false);
-                    self.button(rect(848., 527., 105., 37.), "confirm", "确认", true);
+                    self.button(rect(848., 527., 105., 37.), "confirm", action, true);
                 }
                 "text" => {
                     self.widget("text");
@@ -2916,7 +2934,7 @@ impl Ui {
             "ask/history" => "对话与跟进",
             "ask/new" => "新对话",
             "ask/help" => "检索与隐私",
-            "ask/attach" => "添加画面或文字",
+            "ask/attach" => "添加画面、文字或工作回顾",
             "ask/detach" => "移除附件",
             "ask/scope" => "历史检索范围",
             "ask/stop" => "停止生成",
@@ -2984,7 +3002,7 @@ impl Ui {
         };
         let label = match hover.as_str() {
             "ask/attach" if !m.cfg.historyTools => "添加截图",
-            "ask/attach" if !m.cfg.visionEnabled => "添加附近的文字",
+            "ask/attach" if !m.cfg.visionEnabled => "添加附近文字或工作回顾",
             "ask/stop" if m.ask.chatState == "confirm" => "取消发送",
             "ask/detach" if !m.ask.chatImage => "移除所选范围",
             "ask/send"
@@ -2996,7 +3014,11 @@ impl Ui {
                 "请先输入问题"
             }
             "status" if !m.prefs.error.is_empty() => m.prefs.error.as_str(),
+            "status" if m.prefs.restored => {
+                "核对副本中。恢复录制或应用保留设置会按规则清理过期记录"
+            }
             "status" if m.prefs.paused => "已暂停记录",
+            "status" if m.prefs.privacyBlocked => crate::privacy::BLOCKED,
             "star" if m.starred() => "取消收藏 · F",
             "play" if m.player.playing => "暂停回溯 · 空格",
             _ => label.unwrap(),
@@ -3062,6 +3084,7 @@ impl Ui {
             || self.dialogOpen
             || !m.timeline.timelineReady
             || !m.prefs.error.is_empty()
+            || m.prefs.privacyBlocked
         {
             return 1.;
         }

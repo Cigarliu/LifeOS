@@ -363,7 +363,13 @@ function Start-LifeOSComparison {
         Write-Host '  2   完整 100 个数字，每版约 7 分钟'
         Write-Host '  3   回放压力  纯合成素材，每版 100 次呼出，无须实际录屏'
         Write-Host '  4   完整采集和回放压力'
-        $key = Read-Host '输入 1 至 4 开始，直接回车取消'
+        Write-Host '1、2、4 会实录两屏，两版合计约 4–5、15、20–30 分钟，结束后自动打开本机报告。'
+        do {
+            $key = Read-Host '输入 1 至 4 开始，直接回车取消'
+            if ([string]::IsNullOrWhiteSpace($key)) { return }
+            $key=$key.Trim()
+            if ($key -notmatch '^[1234]$') { Write-Host '请输入 1、2、3 或 4。' -ForegroundColor Yellow }
+        } until ($key -match '^[1234]$')
         $choice = switch ($key) {
             '1' { 'Quick' }
             '2' { 'Full' }

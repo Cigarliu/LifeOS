@@ -93,6 +93,17 @@ impl State {
                 self.waiting();
                 self.retry = Instant::now()
             }
+            Action::Pause if self.backend == 0 => {
+                // Resume opens the welcome page. Stay paused until its native
+                // callback arrives, including if the picker fails or is closed.
+                self.armed = false;
+                self.life.paused = true;
+                self.tray();
+                self.db.set_option(1, 1)?;
+                if self.life.started && !self.life.locked && !self.picking {
+                    self.request(false);
+                }
+            }
             Action::Pause => {
                 self.armed = false;
                 self.life.paused = !self.life.paused;

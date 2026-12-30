@@ -1112,16 +1112,27 @@ impl Ui {
                 }
                 self.fixtureAct("esc", 0);
                 self.fixtureAct("privacy", 0);
-                self.model.update(&json!({"type":"storageEstimate","text":"近 7 天视频 1.4 GiB，按此估算 30 天约 6.0 GiB。"}));
+                self.model.update(
+                    &json!({"type":"storageEstimate","text":"近 7 天视频 0.1 MiB，记录不足一周。"}),
+                );
                 self.snap("privacy", false);
                 assert!(self.hasHit("backup"));
+                self.model.update(&json!({"type":"target","path":r"D:\LifeOS\备份\2026-12-30\history.db","backup":true}));
+                self.snap("privacy-backup", false);
+                assert_eq!(self.model.confirmAction, "backupApproved");
+                self.fixtureAct("cancel", 0);
+                assert_eq!(self.model.sheet, "privacy");
+                self.native(1.);
                 assert!(self.hasHit("eraseCursor"));
                 self.fixtureAct("eraseCursor", 0);
                 self.snap("privacy-range", false);
                 self.fixtureAct("esc", 0);
                 self.fixtureAct("esc", 0);
                 self.fixtureAct("prefs", 0);
+                let folder =
+                    std::mem::replace(&mut self.model.prefs.folder, r"D:\LifeOS\History".into());
                 self.snap("settings", false);
+                self.model.prefs.folder = folder;
                 self.fixtureAct("backend", 0);
                 self.snap("picker", false);
                 self.fixtureAct("select", 0);
@@ -1240,6 +1251,7 @@ impl Ui {
                         "text profile has no image actions"
                     );
                     assert!(self.hasHit("ask/review"));
+                    self.snap("ask-review-menu", false);
                     let scope = self.model.ask.chatScope;
                     self.model.act("ask/review", 0);
                     assert_eq!(scope, self.model.ask.chatScope);
@@ -1263,7 +1275,7 @@ impl Ui {
                     self.model.act("ask/new", 0);
                     self.model.setDraft("刚才在哪看到 needle？");
                     self.model.act("ask/send", 0);
-                    self.reply(json!({"state":"confirm","model":"验收样例","canRemember":true,"text":"将问题发往 https://example.invalid。可查范围内的应用及最多 12 条记录。不发送截图。"}));
+                    self.reply(json!({"state":"confirm","model":"验收样例","canRemember":true,"text":"将问题发往 https://example.invalid。可向模型发送所选范围内的光标时间和前台应用名、屏幕文字摘录、可见时长、记录缺口与索引变化。最多 12 次检索、144 个活动片段、12 条来源。不发送截图。"}));
                     assert!(
                         self.model.ask.chatState == "confirm",
                         "Ask explicit permission"
@@ -1275,6 +1287,7 @@ impl Ui {
                             && self.hasHit("ask/stop"),
                         "distinct choices for text"
                     );
+                    assert!(self.bounds("ask/remember").right < self.bounds("ask/allow").left);
                     {
                         let turn = self.model.turnMut().unwrap();
                         let full = turn.height;
@@ -1499,7 +1512,8 @@ impl Ui {
                     );
                     self.model.setDraft("帮我看一下这张图");
                     self.model.act("ask/send", 0);
-                    self.reply(json!({"state":"confirm","model":"example-vision","canRemember":false,"text":"将问题发往 https://example.invalid。可查范围内的应用及最多 12 条记录。将发送屏幕 1 在 12月28日 15:10:00 的一张完整画面。多轮工具调用可能重发这张图。"}));
+                    let shot = self.model.turn().unwrap().at;
+                    self.reply(json!({"state":"confirm","model":"example-vision","canRemember":false,"text":format!("将问题发往 https://example.invalid。可发送所选范围内的应用和屏幕文字摘录。将发送屏幕 1 在 {} {} 的一张完整画面。多轮工具调用可能重发这张图。",dayLabel(shot),clockLabel(shot,true))}));
                     self.snap("ask-image-permission", false);
                     assert!(
                         !self.hasHit("ask/remember")
@@ -1514,7 +1528,8 @@ impl Ui {
                     );
                     self.model.setDraft("这里是什么？");
                     self.model.act("ask/send", 0);
-                    self.reply(json!({"state":"confirm","model":"example-vision","visualToken":44,"text":"模型想查看主屏 12月28日 15:10:00 的画面。允许后，本轮可向 https://example.invalid 发送双屏范围内最多 6 张历史画面或局部。"}));
+                    let shot = self.model.turn().unwrap().at;
+                    self.reply(json!({"state":"confirm","model":"example-vision","visualToken":44,"text":format!("模型想查看主屏 {} {} 的画面。允许后，本轮可向 https://example.invalid 发送双屏范围内最多 6 张历史画面或局部。",dayLabel(shot),clockLabel(shot,true))}));
                     self.snap("ask-visual-permission", false);
                     assert!(
                         self.hasHit("ask/see")

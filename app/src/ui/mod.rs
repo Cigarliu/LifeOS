@@ -277,7 +277,7 @@ struct Ui {
     open: bool,
     paused: bool,
     locked: bool,
-    failed: bool,
+    recordingIssue: shell::RecordingIssue,
     authorizing: bool,
     generation: i32,
     lab: i32,

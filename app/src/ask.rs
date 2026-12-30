@@ -1008,7 +1008,7 @@ fn dispatch(
                 ""
             };
             let mut access = if ep.profile.tools {
-                format!("含范围内的光标时间和前台应用名。可查应用、活动时段与索引变化，最多 {} 次检索、{} 个活动片段、{} 条来源。", s.discovery.calls(),s.discovery.calls() * s.discovery.limit().min(12) as u64,s.discovery.limit())
+                format!("可向模型发送所选范围内的光标时间和前台应用名、屏幕文字摘录、可见时长、记录缺口与索引变化。最多 {} 次检索、{} 个活动片段、{} 条来源。", s.discovery.calls(),s.discovery.calls() * s.discovery.limit().min(12) as u64,s.discovery.limit())
             } else {
                 "本轮不提供历史工具。".to_string()
             };

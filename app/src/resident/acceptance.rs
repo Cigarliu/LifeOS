@@ -15,6 +15,11 @@ fn native_ui_roundtrip() {
     TX.set(tx.clone()).unwrap();
     let worker = std::thread::spawn(move || {
         let mut s = State::new(":memory:".into()).unwrap();
+        // Model a previously approved WGC session for the DDA switch below.
+        // The bridge has no start instruction and must never open a recorder.
+        s.picking = true;
+        s.control(&json!({"cmd":"_wgc","serial":0,"status":2}))
+            .unwrap();
         s.life.shown = true;
         assert!(s.control(&json!({"cmd":"labRun"})).is_err());
         assert!(!s.armed);
@@ -158,6 +163,61 @@ fn closed_or_locked_welcome_cannot_resume() {
             .unwrap();
         assert!(s.life.paused && s.backend == 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn first_capture_after_decline_requires_an_active_welcome_callback() {
+    let mut s = State::new(":memory:".into()).unwrap();
+    s.life.started = true;
+    s.picking = true;
+    let welcome = |status| json!({"cmd":"_wgc","serial":0,"status":status});
+    s.control(&welcome(0)).unwrap();
+    s.life.shown = true;
+    for path in [3, 2, 1] {
+        let error = s
+            .control(&json!({"cmd":"backend","path":path}))
+            .unwrap_err();
+        assert!(error.contains("欢迎页"));
+        assert_eq!(s.db.option(7, 0).unwrap(), 0);
+    }
+    s.life.shown = false;
+    s.control(&welcome(3)).unwrap(); // stale callback
+    assert!(s.life.paused && !s.picking && s.backend == 0);
+    for choice in [0, 3] {
+        s.control(&json!({"cmd":"pause"})).unwrap();
+        assert!(s.life.paused && s.picking && s.backend == 0);
+        assert_eq!(s.db.option(1, 0).unwrap(), 1);
+        assert!(!s.life.active(s.backend > 0, s.picking));
+        s.control(&welcome(choice)).unwrap();
+    }
+    assert!(!s.picking && s.life.active(s.backend > 0, s.picking));
+    assert_eq!(s.db.option(7, 0).unwrap(), 3);
+    assert_eq!(s.db.option(1, 1).unwrap(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn privacy_pause_is_separate_from_a_recording_failure() {
+    let mut s = State::new(":memory:".into()).unwrap();
+    s.error = crate::privacy::BLOCKED.into();
+    s.life.started = true;
+    s.life.shown = true;
+    s.backend = 3;
+    assert_eq!(
+        s.control(&json!({"cmd":"labRun"})).unwrap_err(),
+        crate::privacy::BLOCKED
+    );
+    assert!(!s.armed);
+    let blocked = s.read_timeline().unwrap();
+    assert_eq!(blocked["privacyBlocked"], true);
+    assert!(blocked.get("error").is_none());
+    assert_eq!(blocked["diag"]["隐私保护"], crate::privacy::BLOCKED);
+    s.error = "encoder".into();
+    let failed = s.read_timeline().unwrap();
+    assert!(failed.get("privacyBlocked").is_none());
+    assert!(failed["diag"].get("隐私保护").is_none());
+    assert_eq!(failed["error"], "encoder");
 }
 
 #[cfg(test)]

@@ -11,7 +11,6 @@ pub struct Model {
     pub(super) ask: AskState,
     pub(super) cfg: ConfigState,
     pub(super) watch: WatchState,
-    pub(super) estimate: String,
     pub(super) option: i32,
     pub(super) scroll: i32,
     pub(super) scrollMax: i32,
@@ -47,7 +46,6 @@ impl Default for Model {
             ask: Default::default(),
             cfg: Default::default(),
             watch: Default::default(),
-            estimate: String::new(),
             option: 0,
             scroll: 0,
             scrollMax: 0,
@@ -374,6 +372,8 @@ impl Model {
                 "记录未就绪 · 请查看硬件诊断"
             } else if self.prefs.paused {
                 "已暂停记录"
+            } else if self.prefs.privacyBlocked {
+                "隐私保护已暂停双屏记录"
             } else {
                 "还没有记录 · 返回桌面后自动开始"
             }
@@ -512,9 +512,11 @@ impl Model {
             self.prefs.folder = j["prefs"]["folder"].str();
             self.prefs.transparency = j["prefs"]["transparency"].num(0).clamp(0, 35) as i32;
             self.prefs.days = j["prefs"]["days"].num(7) as i32;
+            self.prefs.restored = j["prefs"]["restored"].boolean();
             self.prefs.originalDays = self.prefs.days;
             self.prefs.gib = j["prefs"]["gib"].num(2) as i32;
             self.prefs.originalGib = self.prefs.gib;
+            self.prefs.privacyBlocked = j["privacyBlocked"].boolean();
             self.prefs.error = j["error"].str();
             self.prefs.history = j["diag"]["历史库"].str();
             self.prefs.diag = j["diag"].to_string();
@@ -641,6 +643,8 @@ impl Model {
         self.timeline.timelineReady = true;
         if !self.prefs.error.is_empty() {
             self.tell("记录未就绪 · 请查看硬件诊断");
+        } else if self.prefs.privacyBlocked && !self.prefs.paused {
+            self.tell("隐私保护已暂停双屏记录");
         }
     }
 
@@ -813,10 +817,10 @@ impl Model {
                     _ => (),
                 }
             }
-            "storageEstimate" if self.sheet=="privacy" => self.estimate=j["text"].str(),
+            "storageEstimate" if self.sheet=="privacy" => self.prefs.estimate=j["text"].str(),
             "move" => self.prefs.busy = j["busy"].boolean(),
             "target" if j["backup"] == true => self.ask(
-                format!("备份历史、对话和关注设置到以下位置？原库保留。仅供当前 Windows 账户恢复，请勿保存到共享目录。\n{}",j["path"].str()),
+                format!("备份历史、对话和关注规则，保留原库。仅当前账户可恢复，请勿选共享目录。退出后可用 RESTORE.cmd 或 LifeOS Restore 恢复。\n{}",j["path"].str()),
                 "backupApproved"),
             "target" => self.ask(
                 format!(
@@ -1807,7 +1811,7 @@ impl Model {
                 }
                 .into();
                 if op == "privacy" {
-                    self.estimate.clear();
+                    self.prefs.estimate.clear();
                     send(modelCommand("storageEstimate", ""));
                 }
                 if op == "prefs" {
@@ -1856,14 +1860,15 @@ impl Model {
                 }
             }
             "apply" => {
-                let reduce = self.prefs.days < self.prefs.originalDays
+                let reduce = self.prefs.restored
+                    || self.prefs.days < self.prefs.originalDays
                     || self.prefs.gib < self.prefs.originalGib;
                 let command =
                     json!({"cmd":"retention","days":self.prefs.days,"gib":self.prefs.gib,"confirm":reduce})
                         .to_string();
                 if reduce {
                     self.ask(
-                        "缩短保留范围会立即清理较早的画面和文字。收藏所在的视频段会保留。继续吗？",
+                        if self.prefs.restored {"应用后将结束恢复核对，立即按所选天数和容量清理过期记录。继续吗？"}else{"缩短保留范围会立即清理较早的画面和文字。收藏所在的视频段会保留。继续吗？"},
                         command,
                     );
                 } else {
@@ -1877,16 +1882,20 @@ impl Model {
                     return;
                 }
                 let d = clockParts(cut);
-                self.ask(&format!("永久删除从 {} 年{} {} 起至今的双屏画面、文字和收藏？已有对话与偏好保留。无法撤销。",d.year,dayLabel(cut),clockLabel(cut,true)),
+                self.ask(&format!("永久删除从 {} 年{} {} 起至今的双屏画面、文字和收藏？此前的相同画面、已有对话与偏好保留。无法撤销。",d.year,dayLabel(cut),clockLabel(cut,true)),
                     json!({"cmd":"erase","all":false,"from":cut}).to_string());
             }
             "eraseAll" | "eraseRecent" => {
                 let all = op == "eraseAll";
-                self.ask(if all{"永久删除全部画面、文字、收藏和对话？已保存的个人偏好仍会保留。此操作无法撤销。"}
+                self.ask(if all{"永久删除当前库的全部画面、文字、收藏和对话？个人偏好、其他库和备份保留。无法撤销。"}
                     else{"永久删除最近 15 分钟的双屏画面、文字和收藏？已有对话和偏好保留。无法撤销。"},
                     json!({"cmd":"erase","all":all}).to_string());
             }
             "lab" | "labRun" => {
+                if self.prefs.privacyBlocked {
+                    self.tell("隐私保护已暂停双屏记录，暂时无法对比采集方式");
+                    return;
+                }
                 if self.prefs.paused || self.prefs.backend == 0 || self.prefs.border == "pending" {
                     self.tell("请先确认采集方式并恢复记录");
                     return;
@@ -1904,6 +1913,9 @@ impl Model {
                         self.prefs.diagnostics, self.probe.probeNote
                     ));
                 }
+            }
+            "backend" if self.prefs.backend == 0 => {
+                self.tell("请先从托盘选择恢复记录，在欢迎页确认记录方式。");
             }
             "backend" | "days" | "gib" => {
                 self.picker = op.into();
@@ -2062,6 +2074,22 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privacy_pause_and_unconfigured_capture_have_distinct_actions() {
+        let mut m = Model::default();
+        m.update(&json!({"type":"timeline","runs":[],"times":[[],[]],
+            "backend":0,"privacyBlocked":true}));
+        assert!(m.message.contains("隐私保护"));
+        assert!(m.gap(0, 0).contains("隐私保护"));
+        assert!(m.prefs.error.is_empty());
+        m.act("backend", 0);
+        assert_eq!(m.picker, "-");
+        assert!(m.message.contains("欢迎页"));
+        m.update(&json!({"type":"timeline","runs":[],"times":[[],[]],
+            "backend":3,"error":"encoder"}));
+        assert!(!m.prefs.privacyBlocked && m.gap(0, 0).contains("硬件诊断"));
+    }
 
     #[test]
     fn timeline_rejects_invalid_runs_and_frames_from_before_a_gap() {

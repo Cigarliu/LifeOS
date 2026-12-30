@@ -44,6 +44,9 @@ impl Archive {
     /// True requests another idle slice. Explicit retention changes use the
     /// synchronous prune, which completes the entire pass before returning.
     pub fn prune_recording(&mut self, now: i64, days: i64, gib: i64, pending: &[i64]) -> Res<bool> {
+        if super::storage::preview(self)? {
+            return Ok(false);
+        }
         // A writer on another connection must not consume the next video
         // deadline. This connection has one owner. Restore its normal timeout
         // on both success and failure, before any further recording writes.

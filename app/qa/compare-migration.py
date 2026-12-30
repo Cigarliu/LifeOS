@@ -135,6 +135,10 @@ def compare(reference, candidate, output, baseline_090=False):
             additions |= {"watch-d1","watch-official"}
         if WATCH_MODES & candidate_names:
             additions |= WATCH_MODES
+        if "privacy-range" in candidate_names or "ask-review-draft" in candidate_names:
+            additions |= {"privacy-range","ask-review-draft"}
+        if "privacy-backup" in candidate_names or "ask-review-menu" in candidate_names:
+            additions |= {"privacy-backup","ask-review-menu"}
         if CHAT_SCROLL & candidate_names:
             additions |= CHAT_SCROLL
         if UPDATE & candidate_names:
@@ -161,6 +165,20 @@ def compare(reference, candidate, output, baseline_090=False):
             row = dict(scene=p, exact=opaque and not diff.any(), opaque=opaque, **metrics(diff))
             name = PurePosixPath(p).stem
             exclude = None
+            if name=="privacy" and "privacy-range" in candidate_names:
+                # 0.9.7 expands the history flyout. Keep the rest of the UI
+                # pixel-gated and verify the hierarchy inside the new panel.
+                exclude = (968,120,1396,501)
+                def color(y1,y2):
+                    ink=new[y1:y2,1016:1235,:3]
+                    return (int(((ink[:,:,2]-ink[:,:,0])>95).sum()),
+                            int(((ink[:,:,0]-ink[:,:,2])>75).sum()),
+                            int((ink[:,:,0]<115).sum()))
+                details=[color(a,b) for a,b in [(230,268),(278,321),(321,356),(360,399)]]
+                row["historyActions"]=details
+                if (details[0][0]<140 or min(details[1][2],details[2][2])<140
+                        or details[3][1]<140 or any(c[1]>8 for c in details[:3])):
+                    failures.add(p)
             if split and name in RELAYOUT:
                 exclude = (392, 44, 1048, 856)
             elif about and name in SETTINGS:

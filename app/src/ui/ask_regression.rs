@@ -114,6 +114,46 @@ fn closing_while_editing_the_page_boundary_keeps_a_precise_draft_anchor() {
 }
 
 #[test]
+fn review_waits_for_the_latest_scope_before_preparing_a_draft() {
+    for scroll in [false, true] {
+        let mut m = open_chat(
+            json!([{"mid":100,"scope":"today","q":"first","text":"old"}]),
+            true,
+            false,
+        );
+        assert!(m.ask.chatNewer && m.ask.restoreScopeAtTail);
+        assert_eq!(m.ask.chatScope, 0);
+        m.act("ask/attach", 0);
+        COMMANDS.with_borrow_mut(VecDeque::clear);
+        m.act("ask/review", 0);
+        assert!(m.message.contains("回到最新"));
+        assert!(m.ask.chatDraft.is_empty() && !m.asking());
+        assert_eq!(m.ask.chatScope, 0);
+        assert!(COMMANDS.with_borrow(VecDeque::is_empty));
+        if scroll {
+            m.chatFetch(50, 0, 1);
+        } else {
+            m.act("ask/latest", 0);
+        }
+        m.update(&json!({
+            "type":"chatStore", "op":"load", "request":m.ask.chatLoad, "cid":50,
+            "after":if scroll {100} else {0}, "hasNewer":false,
+            "turns":[{"mid":120,"scope":"all","q":"last","text":"latest"}]
+        }));
+        assert!(!m.ask.chatNewer && m.ask.chatDraft.is_empty());
+        assert_eq!(m.ask.chatScope, 3);
+        m.act("ask/scope", 0);
+        m.act("ask/setScope0", 0);
+        m.act("ask/attach", 0);
+        COMMANDS.with_borrow_mut(VecDeque::clear);
+        m.act("ask/review", 0);
+        assert!(m.ask.chatDraft.contains("回顾"));
+        assert!(COMMANDS.with_borrow(VecDeque::is_empty));
+        assert_eq!(submit(&mut m)["scope"], "today");
+    }
+}
+
+#[test]
 fn latest_button_preserves_a_manually_narrowed_scope() {
     let mut m = open_chat(
         json!([{"mid":100,"scope":"all","q":"first","text":"old"}]),

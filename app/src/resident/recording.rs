@@ -2,12 +2,10 @@
 use super::*;
 impl State {
     pub(super) fn tray(&self) {
-        {
-            update_tray(
-                self.life.paused as _,
-                (!self.error.is_empty() && !self.life.paused) as _,
-            )
-        }
+        update_tray(
+            self.life.paused,
+            if self.life.paused { "" } else { &self.error },
+        );
     }
     pub(super) fn interrupt(&mut self, reason: i64) {
         self.watch.interrupt();
@@ -70,7 +68,9 @@ impl State {
         }
         self.border.screens = [0; 2];
         self.backend = path;
-        self.error.clear();
+        if self.error != crate::privacy::BLOCKED {
+            self.error.clear();
+        }
         self.retry = Instant::now();
         for k in [
             "采集",

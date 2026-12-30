@@ -43,6 +43,7 @@ Source: "..\release\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\release\NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
+Name: "{userprograms}\LifeOS Restore"; Filename: "{app}\LifeOS.exe"; Parameters: "--recover-archive"; WorkingDir: "{app}"
 Name: "{userprograms}\LifeOS"; Filename: "{app}\LifeOS.exe"; WorkingDir: "{app}"
 
 [Run]

@@ -23,6 +23,8 @@
 
 上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-097) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
 
+**这一版可以先试三件事。** 在双屏分别显示一段文字，按 Ctrl + Alt + Space 回看两边，再按 Ctrl + K 找到文字。打开 Ask 选择时间范围，从加号菜单选择「工作回顾」，核对范围再发送。右上角「本地历史」可以备份，退出后用绿色版的 RESTORE.cmd 或安装版的 LifeOS Restore 恢复至独立副本。
+
 **选择安装方式。** [分支构建](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-097) 提供 Windows x64 绿色包和当前用户安装包。进入「设置 → 关于 LifeOS」可核对版本和提交、查看更新内容和切换下载线路。默认检查并下载正式版，安装前请确认，也可单独开启空闲安装。模型设置分为连接、能力与上下文、隐私与偏好。
 
 **后台关注，先静默试用。** 告诉 Ask 想持续关注什么，它可以起草规则。在「设置 → 后台关注 → d1 / Jev 设置」单独授权并启用规则后，后台才会检查新记录。逐条选择仅文字、按需附图或每次附图，命中可人工核对。每次附图另需服务授权，旧规则不会自动启用。本版不会主动打扰你。正常聊天始终直接使用完整 Agent。[了解数据发送范围](app/README.md)
@@ -54,7 +56,7 @@
 从 [Releases](https://github.com/Cigarliu/LifeOS/releases/tag/v0.5.3) 下载 `LifeOS-0.5.3-Windows-x64.zip`，解压后运行 **LifeOS.exe**。单文件约 5.15 MiB，内含中英文识别模型。无需安装、登录或另行下载模型。程序尚未签名，下载后可核对 [SHA256SUMS](https://github.com/Cigarliu/LifeOS/releases/download/v0.5.3/SHA256SUMS)。
 
 > [!IMPORTANT]
-> 只在有权记录的桌面上使用。首次确认「开始记录」后，LifeOS 会在托盘记录所有活动屏幕。**应用筛选只影响搜索**，当前版本没有排除敏感应用的功能。处理敏感内容前请先暂停，确认托盘状态后再继续。
+> 只在有权记录的桌面上使用。首次确认「开始记录」后，LifeOS 会在托盘记录所有活动屏幕。**应用筛选只影响搜索**，0.5.3 没有排除敏感应用的功能。处理敏感内容前请先暂停，确认托盘状态后再继续。
 
 | 默认按键 | 用途 |
 | --- | --- |

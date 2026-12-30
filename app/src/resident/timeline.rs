@@ -8,6 +8,32 @@ impl State {
         }
         Ok(())
     }
+    // The native overlay discards its old view before confirming a mutation.
+    // Every exit needs a fresh timeline, even on rejection or a read error.
+    // Never resurrect a pre-deletion snapshot or retry a write here.
+    pub(super) fn finish_archive(&mut self, note: &str, mut emit: impl FnMut(Value)) {
+        self.opening = None;
+        if !self.life.shown || self.life.locked {
+            return;
+        }
+        emit(json!({"type":"move","busy":false}));
+        let reply = match self.read_timeline() {
+            Ok(mut v) => {
+                v["message"] = json!(note);
+                v
+            }
+            Err(e) => json!({
+                "type":"timeline", "runs":[], "times":[[],[]], "icons":{}, "stars":[],
+                "paused":self.life.paused, "ocr":self.idx.enabled, "backend":self.backend,
+                "prefs":{"days":self.retention.days,"gib":self.retention.gib,
+                    "folder":self.path.parent().map(|p|p.to_string_lossy())},
+                "diag":{"历史库":"读取失败"}, "error":e,
+                "message":format!("{note} · 时间轴读取失败 · {e}")
+            }),
+        };
+        emit(reply);
+    }
+
     pub(super) fn read_timeline(&mut self) -> Res<Value> {
         self.read_window(None)
     }
@@ -55,7 +81,7 @@ impl State {
             self.retention.days, self.retention.gib
         ));
         let transparency = self.db.option(8, 14)?;
-        v["prefs"] = json!({"transparency":transparency.clamp(0,35),"days":self.retention.days,"gib":self.retention.gib,
+        v["prefs"] = json!({"restored":storage::preview(&self.db)?,"transparency":transparency.clamp(0,35),"days":self.retention.days,"gib":self.retention.gib,
             "folder":self.path.parent().map(|p|p.to_string_lossy())});
         self.border.report(&mut self.diag);
         v["backend"] = json!(self.backend);
@@ -67,7 +93,63 @@ impl State {
         v["diag"] = self.diag.clone();
         v["paused"] = json!(self.life.paused);
         v["ocr"] = json!(self.idx.enabled);
-        v["error"] = json!(self.error);
+        if self.error == crate::privacy::BLOCKED {
+            v["privacyBlocked"] = json!(true);
+            v["diag"]["隐私保护"] = json!(crate::privacy::BLOCKED);
+        } else {
+            v["error"] = json!(self.error);
+        }
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_archive_change_unblocks_view_without_reusing_prepared_frames() {
+        let mut s = State::new(":memory:".into()).unwrap();
+        s.life.shown = true;
+        for v in [
+            json!({"cmd":"erase","all":false,"from":i64::MAX}),
+            json!({"cmd":"moveApproved","backup":true}),
+            json!({"cmd":"retention","days":2,"gib":8}),
+        ] {
+            s.opening = Some(json!({"stale":true}));
+            let error = s.control(&v).unwrap_err();
+            let mut sent = Vec::new();
+            s.finish_archive(&error, |reply| sent.push(reply));
+            assert!(s.opening.is_none());
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0], json!({"type":"move","busy":false}));
+            assert_eq!(sent[1]["type"], "timeline");
+            assert_eq!(sent[1]["message"], error);
+            assert!(sent[1].get("stale").is_none());
+            assert!(sent[1]["prefs"]["days"].is_i64());
+        }
+    }
+
+    #[test]
+    fn archive_read_failure_keeps_both_errors_and_never_posts_while_hidden() {
+        let mut s = State::new(":memory:".into()).unwrap();
+        s.life.shown = true;
+        s.life.paused = false;
+        s.db.db.exec("DROP TABLE frames", &[]).unwrap();
+        let mut sent = Vec::new();
+        s.finish_archive("历史清理异常", |reply| sent.push(reply));
+        assert_eq!(sent.len(), 2);
+        let result = &sent[1];
+        assert_eq!(result["type"], "timeline");
+        assert_eq!(result["times"], json!([[], []]));
+        assert_eq!(result["paused"], false);
+        let message = result["message"].as_str().unwrap();
+        let cause = result["error"].as_str().unwrap();
+        assert!(!cause.is_empty() && message.contains(cause) && message.contains("历史清理异常"));
+        for (shown, locked) in [(false, false), (true, true)] {
+            s.life.shown = shown;
+            s.life.locked = locked;
+            s.finish_archive("ignored", |_| panic!("hidden archive reply"));
+        }
     }
 }
