@@ -178,6 +178,7 @@ pub struct AskState {
     pub chatThumbs: Vec<(i32, i64)>,
     pub chatIndex: i32,
     pub chatScroll: i32,
+    pub(super) chatGrab: Option<AskScrollGrab>,
     pub chatLimit: i32,
     pub chatScope: i32,
     pub chatId: i64,
@@ -236,6 +237,7 @@ impl Default for AskState {
             chatThumbs: Vec::new(),
             chatIndex: -1,
             chatScroll: 0,
+            chatGrab: None,
             chatLimit: 0,
             chatScope: 0,
             chatId: 0,
@@ -285,6 +287,168 @@ impl Default for AskState {
         }
     }
 }
+// The rightmost gutter is outside message actions (which stop at x + 438).
+// Its entire width accepts input even when only the narrow thumb is drawn.
+pub(super) const ASK_SCROLLBAR: &str = "ask/scrollbar";
+
+#[derive(Clone, Copy)]
+pub(super) struct AskScrollGrab {
+    cid: i64,
+    fraction: f32,
+    y: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct AskScrollbar {
+    track: Rect,
+    top: f32,
+    height: f32,
+    travel: f32,
+    limit: i32,
+}
+
+impl AskScrollbar {
+    pub(super) fn new(track: Rect, scroll: i32, limit: i32) -> Option<Self> {
+        let span = track.bottom - track.top;
+        if limit <= 0 || span < 24. {
+            return None;
+        }
+        let height = (span * span / (span + limit as f32)).clamp(22., span - 1.);
+        let travel = span - height;
+        let top = track.top + travel * (scroll.clamp(0, limit) as f32 / limit as f32);
+        Some(Self {
+            track,
+            top,
+            height,
+            travel,
+            limit,
+        })
+    }
+
+    pub(super) fn thumb(self) -> Rect {
+        rect(self.track.right - 8., self.top, 3., self.height)
+    }
+
+    fn grip(self, y: f32) -> f32 {
+        if (self.top..=self.top + self.height).contains(&y) {
+            (y - self.top) / self.height
+        } else {
+            // A track press centers the thumb and immediately starts a drag.
+            0.5
+        }
+    }
+
+    fn scroll(self, grab: AskScrollGrab) -> i32 {
+        let y = grab.y - self.track.top - grab.fraction * self.height;
+        ((y / self.travel).clamp(0., 1.) * self.limit as f32).round() as i32
+    }
+}
+
+impl AskState {
+    pub(super) fn startScrollDrag(&mut self, bar: AskScrollbar, y: f32) {
+        self.chatGrab = Some(AskScrollGrab {
+            cid: self.chatCid,
+            fraction: bar.grip(y),
+            y,
+        });
+        self.chatGlide = -999.;
+        self.chatSeek = 0;
+        self.moveScrollDrag(bar, y);
+    }
+
+    pub(super) fn moveScrollDrag(&mut self, bar: AskScrollbar, y: f32) {
+        let Some(grab) = &mut self.chatGrab else {
+            return;
+        };
+        grab.y = y;
+        self.chatScroll = bar.scroll(*grab);
+        self.chatOrigin = self.chatScroll;
+        self.chatTarget = self.chatScroll;
+        self.chatTail = self.chatScroll == self.chatLimit && !self.chatNewer;
+    }
+
+    // Recompute the grip after measuring a new page or a growing answer.
+    // The thumb stays under the cursor even when its height changes.
+    pub(super) fn alignScrollDrag(&mut self, track: Rect) {
+        if let Some(grab) = self.chatGrab {
+            if let Some(bar) = AskScrollbar::new(track, self.chatScroll, self.chatLimit) {
+                self.moveScrollDrag(bar, grab.y);
+            }
+        }
+    }
+
+    pub(super) fn advanceChatScroll(&mut self, now: f64, motion: bool) {
+        if self.chatGlide < 0. {
+            return;
+        }
+        let u = if motion {
+            ((now - self.chatGlide) as f32 / 125.).clamp(0., 1.)
+        } else {
+            1.
+        };
+        let remain = 1. - u;
+        self.chatScroll = self.chatTarget
+            - ((self.chatTarget - self.chatOrigin) as f32 * remain * remain * remain) as i32;
+        if self.chatScroll == self.chatTarget {
+            self.chatGlide = -999.;
+            self.chatTail = self.chatTarget >= self.chatLimit && !self.chatNewer;
+        }
+    }
+
+    pub(super) fn queueChatScroll(&mut self, delta: i32, now: f64, motion: bool) {
+        if self.chatGrab.is_some() || delta == 0 {
+            return;
+        }
+        // Several touchpad events may arrive between frames. Accumulate
+        // their destination without postponing the first visible motion.
+        let coalesce = self.chatGlide >= 0. && now - self.chatGlide < 8.;
+        if !coalesce {
+            self.advanceChatScroll(now, motion);
+        }
+        let continuing =
+            self.chatGlide >= 0. && (self.chatTarget - self.chatScroll).signum() == delta.signum();
+        let base = if continuing {
+            self.chatTarget
+        } else {
+            self.chatScroll
+        };
+        if !coalesce || !continuing {
+            self.chatOrigin = self.chatScroll;
+            self.chatGlide = now;
+        }
+        self.chatTarget = base.saturating_add(delta).clamp(0, self.chatLimit.max(0));
+        self.chatTail = false;
+        self.chatSeek = 0;
+        if !motion || self.chatScroll == self.chatTarget {
+            self.advanceChatScroll(now, false);
+        }
+    }
+}
+
+impl Ui {
+    pub(super) fn askScrollbar(&self) -> Option<AskScrollbar> {
+        let m = &self.model;
+        let ask = &m.ask;
+        if m.sheet != "-"
+            || m.player.large
+            || !ask.chatOpen
+            || !ask.chatPop.is_empty()
+            || m.restoringChat()
+            || ask.chatGrab.is_some_and(|g| g.cid != ask.chatCid)
+        {
+            return None;
+        }
+        let track = self
+            .surface
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.id == ASK_SCROLLBAR)?
+            .r;
+        AskScrollbar::new(track, ask.chatScroll, ask.chatLimit)
+    }
+}
+
 impl Model {
     pub fn askRevealing(&self) -> bool {
         self.ask.chatOpen && intro::motion() && ms() - self.ask.chatStart < 185.
@@ -541,6 +705,7 @@ impl Model {
         a.chatScope = 0;
         a.chatScroll = 0;
         a.chatLimit = 0;
+        a.chatGrab = None;
         a.chatTail = true;
         a.chatGlide = -999.;
         a.chatLoadedDraft.clear();
@@ -2156,4 +2321,69 @@ fn draft_and_retry_can_only_branch_from_persisted_answers() {
     ];
     assert_eq!(branchParent(&rows), 3);
     assert_eq!(branchParent(&rows[1..]), 0);
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+
+    #[test]
+    fn scrollbar_grip_keeps_its_position_during_reflow_and_clamps_both_ends() {
+        let track = rect(439., 200., 19., 400.);
+        assert!(AskScrollbar::new(track, 0, 0).is_none());
+        let mut a = AskState {
+            chatScroll: 600,
+            chatLimit: 1200,
+            chatGlide: 20.,
+            chatSeek: 7,
+            ..Default::default()
+        };
+        let bar = AskScrollbar::new(track, a.chatScroll, a.chatLimit).unwrap();
+        let thumb = bar.thumb();
+        assert_eq!((thumb.top, thumb.bottom), (350., 450.));
+        a.startScrollDrag(bar, 375.);
+        assert_eq!(a.chatScroll, 600);
+        assert!(a.chatGlide < 0. && a.chatSeek == 0 && !a.chatTail);
+        a.chatLimit = 2800;
+        a.alignScrollDrag(track);
+        let changed = AskScrollbar::new(track, a.chatScroll, a.chatLimit).unwrap();
+        let thumb = changed.thumb();
+        assert!((thumb.top + (thumb.bottom - thumb.top) * 0.25 - 375.).abs() < 0.1);
+        a.moveScrollDrag(changed, -250.);
+        assert_eq!(a.chatScroll, 0);
+        a.moveScrollDrag(changed, 900.);
+        assert_eq!(a.chatScroll, a.chatLimit);
+        assert!(a.chatTail);
+        a.chatNewer = true;
+        a.moveScrollDrag(changed, 900.);
+        assert!(!a.chatTail, "there are later pages beyond this window");
+        let very_long = AskScrollbar::new(track, 1, 50_000).unwrap().thumb();
+        assert!((very_long.bottom - very_long.top - 22.).abs() < 0.01);
+    }
+
+    #[test]
+    fn wheel_bursts_keep_their_first_timestamp_and_reverse_immediately() {
+        let mut a = AskState {
+            chatLimit: 1000,
+            chatScroll: 100,
+            ..Default::default()
+        };
+        for time in 10..18 {
+            a.queueChatScroll(20, time as f64, true);
+        }
+        assert_eq!(a.chatTarget, 260);
+        assert_eq!(a.chatGlide, 10.);
+        a.queueChatScroll(20, 18., true);
+        assert!(a.chatScroll > 100 && a.chatTarget == 280);
+        let visible = a.chatScroll;
+        a.queueChatScroll(-20, 19., true);
+        assert_eq!(a.chatTarget, visible - 20);
+        a.advanceChatScroll(145., true);
+        assert_eq!(a.chatScroll, visible - 20);
+        assert!(a.chatGlide < 0. && !a.chatTail);
+        a.queueChatScroll(1500, 150., false);
+        assert!(a.chatTail && a.chatScroll == a.chatLimit);
+        a.queueChatScroll(-50, 160., false);
+        assert!(!a.chatTail && a.chatScroll == 950);
+    }
 }

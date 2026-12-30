@@ -25,6 +25,7 @@ REFERENCE_090 = "bf4092974a000131fa83282ecbec49206b3debc5eab0518feb226e44eb0a0f7
 RUN_090 = 52675757746
 WATCH = {"watch-rules", "watch-hits", "watch-service", "watch-review"}
 ABOUT = {"about", "about-update", "about-download", "about-ready", "about-error"}
+CHAT_SCROLL = {"ask-table","ask-scroll-hover","ask-scroll-drag","ask-long-scroll"}
 UPDATE = set("""update-routes update-custom update-checking update-progress-768 update-badge update-badge-ready
 update-retry update-confirm-portable update-confirm update-later update-ready-narrow""".split())
 TABS = {"model-capabilities", "model-privacy"}
@@ -129,6 +130,10 @@ def compare(reference, candidate, output, baseline_090=False):
         split = baseline_090 or bool(TABS & candidate_names)
         about = baseline_090 or bool(ABOUT & candidate_names)
         additions = (TABS if split else set()) | (ABOUT if about else set())
+        if "watch-d1" in candidate_names or "watch-official" in candidate_names:
+            additions |= {"watch-d1","watch-official"}
+        if CHAT_SCROLL & candidate_names:
+            additions |= CHAT_SCROLL
         if UPDATE & candidate_names:
             additions |= UPDATE
         if COMPACT & candidate_names:

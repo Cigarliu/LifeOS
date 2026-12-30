@@ -28,6 +28,113 @@ fn hit(at: i64) -> Review {
         image_failed: false,
     }
 }
+
+#[test]
+fn scores_never_create_hits_or_grant_unknowns_an_image_retry() {
+    use std::{sync::atomic::AtomicBool, time::SystemTime};
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let now = stamp.as_millis() as i64;
+    let dir = std::env::temp_dir().join(format!(
+        "lifeos-choice-{}-{}",
+        std::process::id(),
+        stamp.as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("history.db");
+    let mut db = Archive::open(&path).unwrap();
+    let app = db.label("Editor".into(), String::new).unwrap();
+    let at = now - 6000;
+    // Deliberately unavailable pixels: even on Windows geometry fails before
+    // decode. image_failed then records exactly whether a retry was attempted.
+    db.store(
+        &Sample {
+            m: 0,
+            t: at,
+            until: at + 2000,
+            app,
+            size: (1, 1),
+            hevc: false,
+        },
+        at,
+        None,
+        &[1],
+    )
+    .unwrap();
+    db.annotate(0, at, "合成观察").unwrap();
+
+    for model in [provider::DEFAULT_MODEL, "d1-2b"] {
+        for score in [0.0, 1.0] {
+            for grant in [false, true] {
+                let answer = |choice: &str| {
+                    json!({
+                        "type":"choice","choice":choice,"confidence":score,
+                        "probabilities":{"yes":score,"no":1.0-score,"unknown":0.0}
+                    })
+                };
+                let (base, request) = provider::tests::local_reply(
+                    false,
+                    json!({
+                        "answers":{"q1":answer("unknown"),"q2":answer("yes"),"q3":answer("no")}
+                    }),
+                );
+                let mut b = Book::default();
+                b.edit(
+                    &json!({"action":"save","base":base,"model":model,
+                    "allowText":true,"allowImages":true}),
+                    now - 12000,
+                )
+                .unwrap();
+                for id in 1..=3 {
+                    b.propose(Draft {
+                        question: format!("命题 {id}"),
+                        ..draft()
+                    })
+                    .unwrap();
+                    // Rules are sent newest first. Both definite answers may
+                    // use images but must never retry.
+                    b.edit(
+                        &json!({"action":"enable","id":id,"images":id != 3 || grant}),
+                        now - 10000,
+                    )
+                    .unwrap();
+                }
+                assert_eq!(b.policies[0].images, grant, "first rule is 3");
+                let job = b
+                    .prepare(&db, 0, now, now - 12000, 0, None)
+                    .unwrap()
+                    .unwrap();
+                let review = job.run(&path, &b.service, &AtomicBool::new(false)).unwrap();
+                let (_, body) = request.join().unwrap();
+                assert_eq!(body["model"], model);
+                assert!(body["questions"]["q1"]["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("命题 3"));
+                assert!(body.get("assets").is_none());
+                assert_eq!(review.image_failed, grant);
+                assert_eq!(
+                    review.answers,
+                    [
+                        (3, None, false),
+                        (2, Some(true), false),
+                        (1, Some(false), false)
+                    ]
+                );
+                b.apply(review, now);
+                assert_eq!((b.checks, b.unknown, b.hits.len()), (3, 1, 1));
+                assert_eq!(b.hits[0].policy_id, 2);
+                assert!(!b.hits[0].visual);
+                let saved = serde_json::to_string(&b).unwrap();
+                assert!(!saved.contains("confidence") && !saved.contains("probabilities"));
+            }
+        }
+    }
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn agent_suggestions_never_authorize_an_action_or_endpoint() {
     let mut b = Book::default();

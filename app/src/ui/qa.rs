@@ -255,6 +255,151 @@ impl Ui {
         assert!(self.input(self.host, WM_LBUTTONUP, WPARAM(0), p));
     }
 
+    // Use the same hit map, DirectWrite layouts and Win32 messages as production.
+    // Synthetic content only. Capture source navigation and the long transcript
+    // separately so transient drag state cannot alter the frozen parity scenes.
+    pub(super) fn chatScrollScreens(&mut self) {
+        let saved = self.model.clone();
+        let hover = std::mem::take(&mut self.surface.hover);
+        let mouse = |ui: &mut Self, msg: u32, x: f32, y: f32| {
+            let s = &ui.surface;
+            let px = ((x - s.left) * s.scale).round() as i16;
+            let py = ((y - s.top) * s.scale).round() as i16;
+            let lp = LPARAM((px as u16 as isize) | ((py as u16 as isize) << 16));
+            assert!(ui.input(ui.host, msg, WPARAM(0), lp));
+        };
+        let a = &mut self.model.ask;
+        a.chatPop.clear();
+        a.chatTail = false;
+        a.chatScroll = 0;
+        a.chatGlide = -999.;
+        let turn = self.model.turnMut().unwrap();
+        turn.q = "今天在沟通哪些项目？".into();
+        turn.answer=concat!(
+            "## 会话记录\n",
+            "| 序号 | 会话 | 时间 | 屏幕线索 |\n",
+            "| --- | --- | --- | --- |\n",
+            "| 1 | **测试小组** | 09:36:39（屏 1）| 在会话列表中看到群名，无法确认是否打开对话。 |\n",
+            "| 2 | **界面设计讨论** | 10:20:10（屏 2）| 正在核对新版的界面细节。 |\n",
+            "| 3 | **桌面工具交流组** | 11:41:23（屏 1）| 在搜索结果中出现了群名。 |\n",
+            "| 4 | **跨平台应用开发小组** | 14:32:43（屏 1）| 讨论多屏环境下的窗口位置和滚动体验。 |\n\n",
+            "## 使用概况\n- 今天有四段相关记录。\n- **集中时段** 为上午和午后。\n\n",
+            "## 说明\n1. **采样间隔** 可能影响短暂事件的识别。\n2. **屏幕文字** 只能说明内容曾经可见。\n").into();
+        turn.answer
+            .push_str(&"\n- 部分记录来自会话列表。请核对原画面后再判断。".repeat(12));
+        turn.remeasure = true;
+        turn.height = 0.;
+        self.clearAskMarkdown();
+        self.snap("ask-table", false);
+        let track = self.bounds(ASK_SCROLLBAR);
+        assert!(track.right - track.left >= 17.);
+        let latest = self.bounds("ask/latest");
+        assert!(
+            latest.bottom < track.top,
+            "jump action must not hide a single line"
+        );
+        let thumb = self.askScrollbar().unwrap().thumb();
+        let (x, y) = (thumb.left - 6., (thumb.top + thumb.bottom) / 2.);
+        mouse(self, WM_MOUSEMOVE, x, y);
+        assert_eq!(self.surface.hover, ASK_SCROLLBAR);
+        self.snap("ask-scroll-hover", false);
+        mouse(self, WM_LBUTTONDOWN, x, y);
+        assert!(self.model.ask.chatGrab.is_some());
+        let next = (track.top + track.bottom) * 0.5;
+        mouse(self, WM_MOUSEMOVE, x - 140., next);
+        self.snap("ask-scroll-drag", false);
+        let scrolled = self.model.ask.chatScroll;
+        assert!(scrolled > 0 && scrolled < self.model.ask.chatLimit);
+        mouse(self, WM_LBUTTONUP, x - 140., next);
+        assert!(self.model.ask.chatGrab.is_none());
+        assert_ne!(self.surface.hover, ASK_SCROLLBAR);
+        self.native(1.);
+        self.fixtureClick("ask/latest");
+        self.native(1.);
+        assert!(self.model.ask.chatTail && !self.hasHit("ask/latest"));
+        assert_eq!(self.model.ask.chatScroll, self.model.ask.chatLimit);
+
+        let turn = self.model.turnMut().unwrap();
+        turn.answer = (1..=320)
+            .map(|i| format!("- 第 {i} 条　**测试记录**　核对本次代码变更和测试结果。\n"))
+            .collect();
+        turn.remeasure = true;
+        self.native(1.);
+        let a = self.surface.rich.stats();
+        assert!(a.blocks >= 320 && a.cached <= 128);
+        // Scroll back and forth over the same small range at the tail.
+        // A cache tied to the first 128 items would relayout these on re-entry.
+        let loop_frames = |ui: &mut Self| {
+            let mut times = Vec::new();
+            for i in 0..32 {
+                ui.scrollAsk(if i % 16 < 8 { -36 } else { 36 });
+                ui.model.ask.advanceChatScroll(ms() + 150., false);
+                let start = Instant::now();
+                ui.native(1.);
+                times.push(start.elapsed().as_micros() as u64);
+            }
+            times.sort_unstable();
+            times
+        };
+        loop_frames(self);
+        let before = self.surface.rich.stats();
+        let samples = loop_frames(self);
+        let after = self.surface.rich.stats();
+        assert_eq!(before.parses, after.parses);
+        assert_eq!(before.layouts, after.layouts);
+        assert!(after.cached <= 128);
+        assert!((1..32 * 40).contains(&(after.visited - before.visited)));
+        let mut report = json!({"frames":32,"blocks":after.blocks,"cachedLayouts":after.cached,
+            "visited":after.visited-before.visited,"newLayouts":after.layouts-before.layouts,
+            "reparses":after.parses-before.parses,"nativeDrawP50us":samples[15],"nativeDrawP95us":samples[30],
+            "unit":"wall time around native draw submission, excluding display presentation","sortedUs":samples});
+        self.scrollAsk(-420);
+        self.model.ask.advanceChatScroll(ms() + 150., false);
+        self.snap("ask-long-scroll", false);
+        mouse(self, WM_LBUTTONDOWN, x, track.top + 4.);
+        assert!(self.model.ask.chatGrab.is_some());
+        mouse(self, WM_MOUSEMOVE, x - 200., track.bottom + 30.);
+        mouse(self, WM_LBUTTONUP, x - 200., track.bottom + 30.);
+        self.native(1.);
+        assert!(self.model.ask.chatTail && self.model.ask.chatGrab.is_none());
+        // Cross turn boundaries as well. The history window should be bounded
+        // and the composer must survive both a wheel burst and reverse motion.
+        let a = &mut self.model.ask;
+        a.chatDraft = "这段对话的结论是什么？".into();
+        a.chats[a.chatIndex as usize]=(1..=48).map(|i|AskTurn {
+            mid:i,done:true,q:format!("第 {i} 次检查的结果是什么？"),
+            answer:format!("已记录第 {i} 次检查。\n\n- **记录状态**　已保存\n- **测试结果**　滚动时保留输入草稿"),
+            ..Default::default()
+        }).collect();
+        self.clearAskMarkdown();
+        self.native(1.);
+        let init = self.model.ask.chatScroll;
+        let start = ms();
+        for i in 0..10 {
+            self.model.ask.queueChatScroll(-60, start + i as f64, true);
+        }
+        self.model.ask.advanceChatScroll(start + 16., true);
+        assert!(self.model.ask.chatScroll < init && !self.model.ask.chatTail);
+        self.model.ask.advanceChatScroll(start + 200., true);
+        self.native(1.);
+        assert!(self.model.ask.chatScroll < self.model.ask.chatLimit);
+        let times = loop_frames(self);
+        assert!(self.surface.rich.visibleMarkdown.len() < 10);
+        assert_eq!(self.model.ask.chatDraft, "这段对话的结论是什么？");
+        report["conversation"] =
+            json!({"turns":48,"frames":32,"nativeDrawP50us":times[15],"nativeDrawP95us":times[30]});
+        std::fs::write(
+            "target/evidence/ask-scroll.json",
+            serde_json::to_vec_pretty(&report).unwrap(),
+        )
+        .unwrap();
+        eprintln!("Ask scroll {report}");
+
+        self.model = saved;
+        self.surface.hover = hover;
+        self.clearAskMarkdown();
+    }
+
     // Exercise the production hit map and key dispatch with synthetic host
     // replies only. Isolated mode drops every external update command.
     fn aboutScreens(&mut self) {
@@ -733,6 +878,24 @@ impl Ui {
                 && self.hasHit("watch/text")
                 && !self.hasHit("cfg/eye")
                 && !self.hasHit("cfg/models")
+                && self.model.cfg.provider.input[1].is_empty()
+        );
+        self.fixtureClick("watch/official");
+        self.snap("watch-official", false);
+        assert!(
+            !self.model.watch.allowText
+                && !self.model.watch.allowImages
+                && !self.model.cfg.provider.hasKey
+        );
+        assert_eq!(
+            self.model.cfg.provider.input[0],
+            crate::watch::DEFAULT_ENDPOINT
+        );
+        self.fixtureClick("watch/self");
+        self.snap("watch-d1", false);
+        assert_eq!(self.model.cfg.provider.input[2], "d1-2b");
+        assert!(
+            self.model.cfg.provider.input[0].is_empty()
                 && self.model.cfg.provider.input[1].is_empty()
         );
         // Equal-length dummy values must produce identical key-field pixels.

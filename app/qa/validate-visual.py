@@ -16,8 +16,9 @@ update-routes update-custom update-checking update-progress-768 update-badge upd
 update-retry update-confirm-portable update-confirm update-later update-ready-narrow
 conflict typed welcome compatible diag privacy gap wide portrait hover highlight highlight-open scroll diag-bottom
 ask-setup ask-empty ask-greeting ask-permission ask-answer ask-history ask-desktop ask-settings model-editor model-capabilities model-privacy model-direct model-list model-effort ask-image ask-image-permission
+ask-table ask-scroll-hover ask-scroll-drag ask-long-scroll
 ask-rich ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
-ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-hits watch-service""".split()
+ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-hits watch-service watch-d1 watch-official""".split()
 
 # Region in the reference canvas, minimum pixels of high contrast foreground.
 # Labels, keycaps and dividers can shift a few pixels depending on installed fonts.
@@ -129,6 +130,18 @@ def main(root):
             lo, hi = image.convert("L").getextrema()
             if name != "enlarged" and hi-lo < 80:
                 local.append("flat or blank image")
+            if name.startswith("ask-scroll") or name in ("ask-table","ask-long-scroll"):
+                if foreground(image,(954,149,1370,640))<1800:
+                    local.append("empty chat viewport")
+                if foreground(image,(1102,97,1204,128))<60:
+                    local.append("missing header jump action")
+                if name=="ask-scroll-hover":
+                    with Image.open(root/"ask-table.png") as base:
+                        diff=ImageChops.difference(image,base.convert("RGB"))
+                        if not diff.crop((1379,141,1392,650)).getbbox():
+                            local.append("scrollbar does not expand")
+                        if diff.crop((955,146,1371,637)).getbbox():
+                            local.append("text reflowed on hover")
             if name == "hover":
                 with Image.open(root / "single.png") as base:
                     diff = ImageChops.difference(image, base.convert("RGB"))

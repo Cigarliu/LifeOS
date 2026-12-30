@@ -288,6 +288,10 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 
 // A JSON Value map would silently replace a repeated "yes" or "no". Enforce
 // exactly the requested IDs and one typed choice per ID, in any wire order.
+// d1-2b's confidence is the selected option's probability. Jev's describes
+// distribution shape. Neither confidence nor probabilities decides a hit,
+// an abstention or permission to request pixels. Only the choice crosses
+// this boundary.
 fn answers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Option<bool>>, D::Error> {
     #[derive(Deserialize)]
     struct Answer {
@@ -339,7 +343,7 @@ fn parse(bytes: &[u8], count: usize) -> Result<Vec<Option<bool>>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::Value;
     use std::{
@@ -355,12 +359,29 @@ mod tests {
     fn server(
         respond: impl FnOnce(&mut TcpStream) + Send + 'static,
     ) -> (Jev, thread::JoinHandle<(String, Value)>) {
+        let (url, handle) = capture(true, respond);
+        (Jev::new(&url, DEFAULT_MODEL, KEY).unwrap(), handle)
+    }
+
+    pub(in crate::watch) fn local_reply(
+        bearer: bool,
+        reply: Value,
+    ) -> (String, thread::JoinHandle<(String, Value)>) {
+        capture(bearer, move |socket| {
+            let body = reply.to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        })
+    }
+
+    fn capture(
+        bearer: bool,
+        respond: impl FnOnce(&mut TcpStream) + Send + 'static,
+    ) -> (String, thread::JoinHandle<(String, Value)>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!(
             "http://localhost:{}/v1/systemone",
             listener.local_addr().unwrap().port()
         );
-        let provider = Jev::new(&endpoint, DEFAULT_MODEL, KEY).unwrap();
         let thread = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             socket
@@ -373,7 +394,14 @@ mod tests {
             }
             assert!(header.starts_with("POST /v1/systemone "));
             let header = header.to_ascii_lowercase();
-            assert!(header.contains(&format!("authorization: bearer {KEY}\r\n")));
+            assert!(header.contains("\r\ncontent-type: application/json\r\n"));
+            assert_eq!(
+                header.matches("\r\nauthorization:").count(),
+                usize::from(bearer)
+            );
+            if bearer {
+                assert!(header.contains(&format!("\r\nauthorization: bearer {KEY}\r\n")));
+            }
             let n: usize = header
                 .lines()
                 .find_map(|s| s.strip_prefix("content-length: "))
@@ -387,7 +415,60 @@ mod tests {
             respond(&mut socket);
             (header, body)
         });
-        (provider, thread)
+        (endpoint, thread)
+    }
+
+    #[test]
+    fn choice_alone_survives_independent_score_reversals() {
+        for (choice, expected) in [("yes", Some(true)), ("no", Some(false)), ("unknown", None)] {
+            for confidence in [0.0, 1.0] {
+                for yes in [0.0, 1.0] {
+                    let body = json!({"answers":{"q1":{
+                        "type":"choice","choice":choice,"confidence":confidence,
+                        "probabilities":{"yes":yes,"no":1.0-yes,"unknown":0.0}
+                    }}});
+                    assert_eq!(
+                        parse(&serde_json::to_vec(&body).unwrap(), 1).unwrap(),
+                        [expected]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn jev_and_d1_use_the_same_choice_contract_with_optional_local_auth() {
+        // Construct the default request offline. Only loopback clients send.
+        let official = Jev::new(DEFAULT_ENDPOINT, DEFAULT_MODEL, KEY).unwrap();
+        let q = ["是否完成？".to_owned()];
+        let jpeg = [STANDARD.encode([0xff, 0xd8, 0xff, 1, 0xff, 0xd9])];
+        for images in [&jpeg[..0], &jpeg[..]] {
+            let mut expected: Value =
+                serde_json::from_slice(&official.body(&q, EVIDENCE, images).unwrap()).unwrap();
+            for (model, key) in [(DEFAULT_MODEL, KEY), ("d1-2b", KEY), ("d1-2b", "")] {
+                let reply = json!({"answers":{"q1":{"type":"choice","choice":"no",
+                    "confidence":0.01,"probabilities":{"yes":0.99,"no":0.01,"unknown":0.0}}}});
+                let (url, request) = local_reply(!key.is_empty(), reply);
+                let client = Jev::new(&url, model, key).unwrap();
+                assert_eq!(
+                    client
+                        .decide(&q, EVIDENCE, images, &AtomicBool::new(false))
+                        .unwrap(),
+                    [Some(false)]
+                );
+                let (headers, body) = request.join().unwrap();
+                expected["model"] = json!(model);
+                assert_eq!(body, expected);
+                assert_eq!(
+                    headers.matches("\r\ntypesafe-danger-zone-images:").count(),
+                    images.len()
+                );
+                assert_eq!(
+                    headers.contains("\r\ntypesafe-danger-zone-images: true\r\n"),
+                    !images.is_empty()
+                );
+            }
+        }
     }
 
     #[test]
@@ -503,6 +584,9 @@ mod tests {
     fn malformed_or_ambiguous_answers_never_become_hits_or_abstentions() {
         for raw in [
             r#"{"answers":{}}"#,
+            r#"{"answers":{"q1":{"type":"choice","confidence":1,"probabilities":{"yes":1}}}}"#,
+            r#"{"answers":{"q1":{"type":"choice","choice":true,"confidence":1}}}"#,
+            r#"{"answers":{"q1":{"type":"choice","choice":"yes","choice":"unknown","probabilities":{"yes":1}}}}"#,
             r#"{"answers":{"q1":{"type":"choice","choice":null}}}"#,
             r#"{"answers":{"q1":{"type":"choice","choice":"maybe"}}}"#,
             r#"{"answers":{"q1":{"type":"bool","choice":"yes"}}}"#,

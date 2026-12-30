@@ -13,6 +13,16 @@ pub struct AskEdit {
     pub extra: f32,
 }
 
+// The chat pane has a fixed logical width at every desktop scale. Only
+// waiting previews and the original input affect question wrapping.
+pub(super) struct AskBubble {
+    source: String,
+    waiting: bool,
+    width: f32,
+    height: f32,
+    layout: IDWriteTextLayout,
+}
+
 impl Ui {
     pub fn sparkle(&self, x: f32, y: f32, size: f32) {
         let star = |cx: f32, cy: f32, radius: f32, fill: u32| unsafe {
@@ -1506,7 +1516,12 @@ impl Ui {
             std::panic::resume_unwind(e);
         }
         let a = &self.model.ask;
-        if a.chatLoad == 0 && a.chatPop.is_empty() && !self.model.asking() && a.chatEdit == 0 {
+        if a.chatGrab.is_none()
+            && a.chatLoad == 0
+            && a.chatPop.is_empty()
+            && !self.model.asking()
+            && a.chatEdit == 0
+        {
             if a.chatMore && a.chatScroll < 150 {
                 self.model.chatFetch(a.chatCid, 0, -1);
             } else if a.chatNewer && a.chatLimit - a.chatScroll < 150 {
@@ -1518,16 +1533,7 @@ impl Ui {
     fn askRows(&mut self, x: f32, y: f32, end: f32, current: &mut [AskTurn]) {
         let a = &mut self.model.ask;
         if a.chatGlide >= 0. {
-            let mut u = ((ms() - a.chatGlide) as f32 / 125.).clamp(0., 1.);
-            if !intro::motion() {
-                u = 1.;
-            }
-            a.chatScroll = a.chatTarget
-                - ((a.chatTarget - a.chatOrigin) as f32 * (1. - u) * (1. - u) * (1. - u)) as i32;
-            if u >= 1. {
-                a.chatGlide = -999.;
-                a.chatTail = a.chatTarget >= a.chatLimit && !a.chatNewer;
-            }
+            a.advanceChatScroll(ms(), intro::motion());
         }
         let visible = ((end - y - 23.) as i32).max(1);
         let height = |row: &AskTurn| {
@@ -1589,6 +1595,8 @@ impl Ui {
         } else {
             a.chatScroll.clamp(0, a.chatLimit)
         };
+        let track = rect(x + 439., y, 19., end - y);
+        a.alignScrollDrag(track);
         let start = self.surface.hits.len();
         let mut rowTop = y + 17. - a.chatScroll as f32;
         self.clip(Rect {
@@ -1624,40 +1632,64 @@ impl Ui {
             h.r.top < h.r.bottom
         });
         let a = &self.model.ask;
-        if a.chatLimit > 0 {
-            let h = ((end - y) * (end - y) / (end - y + a.chatLimit as f32)).max(22.);
+        if let Some(bar) = AskScrollbar::new(track, a.chatScroll, a.chatLimit) {
+            let active = a.chatPop.is_empty() && self.model.sheet == "-";
+            let held = active && a.chatGrab.is_some();
+            let hot = held || (active && self.surface.hover == ASK_SCROLLBAR);
+            let thumb = bar.thumb();
+            let mid = (thumb.left + thumb.right) / 2.;
+            let width = if held {
+                9.
+            } else if hot {
+                7.
+            } else {
+                3.
+            };
+            if hot {
+                self.round(
+                    rect(mid - 5., track.top, 10., track.bottom - track.top),
+                    5.,
+                    0x4268de12,
+                    0.,
+                );
+            }
             self.round(
-                rect(
-                    x + 450.,
-                    y + (end - y - h) * a.chatScroll as f32 / a.chatLimit as f32,
-                    3.,
-                    h,
-                ),
-                1.5,
-                0x697eb34c,
-                0.,
-            );
-        }
-        if a.chatEdit == 0 && (a.chatNewer || a.chatScroll + 65 < a.chatLimit) && a.chatGlide < 0. {
-            let jump = rect(x + 212., end - 40., 34., 34.);
-            self.shadow(jump, 17.);
-            self.round(
-                jump,
-                17.,
-                if self.surface.hover == "ask/latest" {
-                    0xe5edffff
+                rect(mid - width / 2., thumb.top, width, thumb.bottom - thumb.top),
+                width / 2.,
+                if held {
+                    0x4268ded9
+                } else if hot {
+                    0x5775b8ac
                 } else {
-                    0xffffffff
+                    0x697eb34c
                 },
                 0.,
             );
-            self.round(jump, 17., 0xdce5faff, 1.);
-            self.askIcon(x + 229., end - 23., "latest", INDIGO);
+            if active {
+                self.hit(track, ASK_SCROLLBAR, false);
+            }
+        }
+        let a = &self.model.ask;
+        if a.chatEdit == 0 && (a.chatNewer || a.chatScroll + 65 < a.chatLimit) {
+            // Keep the action out of the text viewport, including the last
+            // visible line and its inline source chips.
+            let jump = rect(x + 168., y - 44., 102., 31.);
+            let hot = self.surface.hover == "ask/latest";
+            self.round(jump, 11., if hot { 0xdce8ffff } else { 0x4376e917 }, 0.);
+            self.askIcon(x + 186., y - 28.5, "latest", INDIGO);
+            self.text(
+                rect(x + 199., y - 44., 66., 31.),
+                "回到最新",
+                13.,
+                550,
+                INDIGO,
+                0,
+            );
             self.hit(jump, "ask/latest", false);
         }
     }
 
-    fn askBubble(&self, r: f32, mut a: f32, value: &str, mode: &str, waiting: bool) -> f32 {
+    fn shapeBubble(&self, value: &str, waiting: bool) -> AskBubble {
         let mut prompt = String::with_capacity(value.len());
         for c in value.chars() {
             if c == '\r' || (c == '\n' && prompt.ends_with("\n\n")) {
@@ -1674,18 +1706,55 @@ impl Ui {
         unsafe {
             let _ = question.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 23., 17.);
         }
-        let bubble = rect(r - w, a, w, self.textMetrics(&question).height + 18.);
+        AskBubble {
+            source: value.to_owned(),
+            waiting,
+            width: w,
+            height: self.textMetrics(&question).height + 18.,
+            layout: question,
+        }
+    }
+
+    fn askBubble(
+        &self,
+        r: f32,
+        mut a: f32,
+        value: &str,
+        mode: &str,
+        waiting: bool,
+        top: f32,
+        bottom: f32,
+    ) -> f32 {
+        let mut cache = self.surface.rich.bubbles.borrow_mut();
+        let question = if let Some(index) = cache
+            .iter()
+            .position(|q| q.waiting == waiting && q.source == value)
+        {
+            &cache[index]
+        } else {
+            if cache.len() == 24 {
+                cache.pop_front();
+            }
+            cache.push_back(self.shapeBubble(value, waiting));
+            cache.back().unwrap()
+        };
+        let bubble = rect(r - question.width, a, question.width, question.height);
+        let detail = matches!(mode, "steer" | "follow");
+        let next = bubble.bottom + 14. + if detail { 18. } else { 0. };
+        if a >= bottom || next <= top {
+            return next;
+        }
         let fill = if waiting { 0xeef2ffff } else { 0xe5ebffff };
         self.round(bubble, 16., fill, 0.);
         self.round(rect(r - 16., bubble.bottom - 15., 16., 15.), 4., fill, 0.);
         self.drawAskLayout(
             bubble.left + 13.,
             a + 9.,
-            &question,
+            &question.layout,
             if waiting { 0x425e9eff } else { 0x213767ff },
         );
         a = bubble.bottom + 14.;
-        if matches!(mode, "steer" | "follow") {
+        if detail {
             let label = match (mode, waiting) {
                 ("follow", true) => "等待上一条回答",
                 ("follow", false) => "追问",
@@ -1708,9 +1777,8 @@ impl Ui {
                 MUTED,
                 2,
             );
-            a += 18.;
         }
-        a
+        next
     }
 }
 
@@ -2068,9 +2136,9 @@ impl Ui {
                 .strip_prefix(&prefix)
                 .map_or_else(String::new, |key| format!("ask/{key}"));
         }
-        a = self.askBubble(r, a, &t.q, &t.mode, false);
+        a = self.askBubble(r, a, &t.q, &t.mode, false, y, end);
         for input in &t.supplements {
-            a = self.askBubble(r, a, &input.q, &input.mode, false);
+            a = self.askBubble(r, a, &input.q, &input.mode, false, y, end);
         }
         if t.image {
             let label = format!(
@@ -2084,7 +2152,11 @@ impl Ui {
         }
         let live = latest && self.model.ask.chatState == "working";
         if !confirm && (live || t.searched || !t.activity.is_empty()) {
-            a = self.askActivity(t, l, a, y, end, live);
+            if !t.expanded && (a >= end || a + 32. <= y) {
+                a += 32.;
+            } else {
+                a = self.askActivity(t, l, a, y, end, live);
+            }
         }
         if let Some(target) = t.refs.get(t.reveal as usize) {
             let screen = target.lane;
@@ -2216,14 +2288,22 @@ impl Ui {
             }
         }
         if !t.refs.is_empty() {
-            a = self.askReferences(t, l, a, y, end);
+            let next = a + 30. + 66. * t.refs.len() as f32;
+            a = if a >= end || next <= y {
+                next
+            } else {
+                self.askReferences(t, l, a, y, end)
+            };
         }
         if live {
             for input in &self.model.ask.chatPending {
-                a = self.askBubble(r, a, &input.q, &input.mode, true);
+                a = self.askBubble(r, a, &input.q, &input.mode, true, y, end);
             }
         }
-        if !pending {
+        let actions = if t.unsaved { 68. } else { 40. };
+        if !pending && (a >= end || a + actions <= y) {
+            a += actions;
+        } else if !pending {
             if t.unsaved {
                 self.text(
                     rect(l, a, 418., 24.),
@@ -2277,7 +2357,7 @@ impl Ui {
             }
             a += 40.;
         }
-        if !latest {
+        if !latest && a + 5. < end && a + 6. > y {
             self.round(rect(l, a + 5., 418., 1.), 0., 0x637ba51a, 0.);
         }
         t.height = (a - origin).ceil() + 20.;

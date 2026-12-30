@@ -184,6 +184,36 @@ impl Model {
         self.selecting = false;
         self.pendingHigh = 0;
         match op {
+            "watch/official" | "watch/self" => {
+                use crate::watch::{DEFAULT_ENDPOINT, DEFAULT_MODEL, SELF_HOSTED_MODEL};
+                let official = op == "watch/official";
+                let was_official = c.input[0].trim() == DEFAULT_ENDPOINT;
+                if official == was_official {
+                    return;
+                }
+                // Do not guess a private server address. The preset only
+                // updates the draft. Cancel leaves the saved profile intact.
+                c.eraseKey();
+                c.clearKey = true;
+                c.hasKey = false;
+                c.input[0] = if official {
+                    DEFAULT_ENDPOINT.into()
+                } else {
+                    String::new()
+                };
+                c.input[2] = if official {
+                    DEFAULT_MODEL
+                } else {
+                    SELF_HOSTED_MODEL
+                }
+                .into();
+                c.note("切换服务后请重新授权，保存后生效。", false);
+                self.focus.clear();
+                self.caret = 0;
+                w.allowText = false;
+                w.allowImages = false;
+                w.images = false;
+            }
             "watch/text" => {
                 w.allowText = !w.allowText;
                 w.allowImages = false;
@@ -456,6 +486,34 @@ mod tests {
             command().unwrap(),
             json!({"cmd":"watch","action":"delete","id":2})
         );
+    }
+
+    #[test]
+    fn changing_judgment_preset_disarms_text_and_images_and_isolates_credentials() {
+        let mut m = open(true, true);
+        m.act("watch/service", 0);
+        m.cfg.provider.input[1] = "fixture".into();
+        m.act("watch/official", 0);
+        assert_eq!(m.cfg.provider.input[0], crate::watch::DEFAULT_ENDPOINT);
+        assert_eq!(m.cfg.provider.input[2], crate::watch::DEFAULT_MODEL);
+        assert!(
+            m.cfg.provider.input[1].is_empty() && !m.cfg.provider.hasKey && m.cfg.provider.clearKey
+        );
+        assert!(!m.watch.allowText && !m.watch.allowImages);
+        m.act("cfg/field1", 0);
+        m.cfg.provider.input[1] = "fixture-two".into();
+        m.providerChanged();
+        assert!(!m.cfg.provider.clearKey);
+        m.act("watch/text", 0);
+        m.act("watch/images", 0);
+        m.act("watch/self", 0);
+        assert!(m.cfg.provider.input[0].is_empty() && m.cfg.provider.input[1].is_empty());
+        assert_eq!(m.cfg.provider.input[2], "d1-2b");
+        assert!(!m.watch.allowText && !m.watch.allowImages && m.cfg.provider.clearKey);
+        assert!(command().is_none());
+        m.act("esc", 0);
+        assert_eq!(m.watch.data["model"], "fixture");
+        assert_eq!(m.cfg.configuredModel, "ask-only");
     }
 
     #[test]

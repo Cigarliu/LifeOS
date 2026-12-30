@@ -866,7 +866,7 @@ impl Ui {
         } else if a.route == "direct" {
             "直接从 GitHub 下载更新包。"
         } else {
-            "自动选择直连或内置镜像。镜像会收到下载地址。"
+            "自动选择直连或内置镜像。镜像会收到更新清单和安装包地址。"
         };
         let footer = y + 206. + custom;
         self.text(

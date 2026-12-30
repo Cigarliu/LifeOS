@@ -390,7 +390,8 @@ impl Ui {
         let mut options = Vec::new();
         for hit in &self.surface.hits {
             let id = hit.id.as_str();
-            if id.is_empty() || id == "ask/inert" || id.starts_with("video") {
+            if id.is_empty() || matches!(id, "ask/inert" | ASK_SCROLLBAR) || id.starts_with("video")
+            {
                 continue;
             }
             if chat {
@@ -446,21 +447,7 @@ impl Ui {
     pub fn scrollAsk(&mut self, delta: i32) {
         let ask = &mut self.model.ask;
         if ask.chatPop.is_empty() {
-            ask.chatOrigin = ask.chatScroll;
-            let base = if ask.chatGlide >= 0. {
-                ask.chatTarget
-            } else {
-                ask.chatScroll
-            };
-            ask.chatTarget = (base + delta).clamp(0, ask.chatLimit.max(0));
-            ask.chatTail = false;
-            ask.chatGlide = ms();
-            ask.chatSeek = 0;
-            if !intro::motion() || ask.chatOrigin == ask.chatTarget {
-                ask.chatScroll = ask.chatTarget;
-                ask.chatGlide = -999.;
-                ask.chatTail = ask.chatScroll >= ask.chatLimit && !ask.chatNewer;
-            }
+            ask.queueChatScroll(delta, ms(), intro::motion());
         } else if !matches!(ask.chatPop.as_str(), "scope" | "attach") {
             ask.chatMenuScroll = (ask.chatMenuScroll + delta).clamp(0, ask.chatMenuLimit.max(0));
         }
@@ -1135,7 +1122,9 @@ impl Ui {
 impl Ui {
     fn updateCursor(&self) -> bool {
         let hover = self.surface.hover.as_str();
-        let cursor = if self.model.pointer.dragging {
+        let cursor = if self.model.ask.chatGrab.is_some() || hover == ASK_SCROLLBAR {
+            IDC_ARROW
+        } else if self.model.pointer.dragging {
             IDC_SIZEWE
         } else if matches!(
             hover,
@@ -1319,7 +1308,57 @@ impl Ui {
         }
     }
 
+    pub(super) fn cancelAskDrag(&mut self, w: HWND, release: bool) {
+        if self.model.ask.chatGrab.take().is_none() && self.model.pointer.pressed != ASK_SCROLLBAR {
+            return;
+        }
+        self.model.pointer.pressed.clear();
+        if self.surface.hover == ASK_SCROLLBAR {
+            self.surface.hover.clear();
+        }
+        if release && !w.is_invalid() && unsafe { GetCapture() } == w {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        repaint();
+    }
+
+    // Native capture continues outside the window. Never forward the final
+    // release to the button or text field that happens to lie under the pointer.
+    fn dragAskScrollbar(&mut self, w: HWND, msg: u32, x: f32, y: f32) {
+        let Some(bar) = self.askScrollbar() else {
+            self.cancelAskDrag(w, true);
+            return;
+        };
+        self.model.ask.moveScrollDrag(bar, y);
+        if msg == WM_LBUTTONUP {
+            self.cancelAskDrag(w, true);
+            self.surface.hover = self.controlAt(x, y);
+        }
+        repaint();
+    }
+
     fn pressPointer(&mut self, w: HWND, x: f32, y: f32, inRail: bool, id: String) {
+        if id == ASK_SCROLLBAR {
+            if let Some(bar) = self.askScrollbar() {
+                // Scrolling is independent of input focus, selection and IME.
+                self.model.ask.startScrollDrag(bar, y);
+                self.model.pointer.pressed = id;
+                self.model.pointer.hoverTime = -1;
+                self.surface.hover = ASK_SCROLLBAR.into();
+                if !w.is_invalid() {
+                    unsafe {
+                        SetCapture(w);
+                    }
+                    if unsafe { GetCapture() } != w {
+                        self.cancelAskDrag(w, false);
+                    }
+                }
+                repaint();
+            }
+            return;
+        }
         let m = &mut self.model;
         // Keep the horizontal offset until fieldCaret maps the click into
         // a scrolled mirror URL. Leaving the editor cancels its transient IME text.
@@ -1512,6 +1551,12 @@ impl Ui {
         let point = mousePoint(lp);
         let p = self.surface.point(point.x, point.y);
         let (x, y, rail) = (p.X, p.Y, 820. - self.surface.top);
+        if self.model.ask.chatGrab.is_some() {
+            if matches!(msg, WM_MOUSEMOVE | WM_LBUTTONUP) {
+                self.dragAskScrollbar(w, msg, x, y);
+            }
+            return;
+        }
         if self.model.resultsView.slidingBar && matches!(msg, WM_MOUSEMOVE | WM_LBUTTONUP) {
             let m = &mut self.model;
             if m.editingSearch() {
@@ -1606,6 +1651,12 @@ impl Ui {
                 return self.queryIME(w, msg, lp);
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if self.model.ask.chatGrab.is_some() {
+                    self.cancelAskDrag(w, true);
+                    if wp.0 == VK_ESCAPE.0 as usize {
+                        return true;
+                    }
+                }
                 if !self.inputKeys(w, msg, wp, lp) {
                     return false;
                 }
@@ -1622,6 +1673,7 @@ impl Ui {
                 }
             }
             WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS => {
+                self.cancelAskDrag(w, msg != WM_CAPTURECHANGED);
                 self.model.resultsView.slidingBar = false;
                 self.model.pointer.dragging = false;
                 self.model.pointer.pressed.clear();
@@ -1646,6 +1698,7 @@ impl Ui {
                 self.surface.hover.clear();
                 repaint();
             }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL if self.model.ask.chatGrab.is_some() => (),
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 self.wheelInput(w, msg, wp, lp);
                 repaint();
@@ -1909,6 +1962,92 @@ mod tests {
         assert_eq!(ui.model.focus, "ask/attach");
         ui.keyFocus(false);
         assert_eq!(ui.model.focus, "ask/scope");
+    }
+
+    fn scroll_fixture() -> Ui {
+        let mut ui = Ui::default();
+        ui.model.ask.chatOpen = true;
+        ui.model.ask.chatScroll = 600;
+        ui.model.ask.chatLimit = 1200;
+        ui.model.ask.chatDraft = "正在编辑".into();
+        ui.model.caret = 3;
+        ui.model.focus = "ask/input".into();
+        ui.model.selecting = true;
+        ui.model.composition = "ni".into();
+        ui.hit(rect(40., 640., 398., 40.), "ask/input", false);
+        ui.hit(rect(439., 200., 19., 400.), ASK_SCROLLBAR, false);
+        ui
+    }
+
+    fn send_pointer(ui: &mut Ui, msg: u32, x: i16, y: i16) {
+        let lp = LPARAM((x as u16 as isize) | ((y as u16 as isize) << 16));
+        assert!(ui.input(HWND::default(), msg, WPARAM(0), lp));
+    }
+
+    #[test]
+    fn ask_drag_owns_pointer_outside_and_retains_the_composer_selection() {
+        let mut ui = scroll_fixture();
+        let pos = ui.model.player.pos;
+        // Press the wider gutter, not the three-pixel thumb itself.
+        send_pointer(&mut ui, WM_MOUSEMOVE, 440, 375);
+        assert_eq!(ui.surface.hover, ASK_SCROLLBAR);
+        send_pointer(&mut ui, WM_LBUTTONDOWN, 440, 375);
+        assert_eq!(ui.model.ask.chatScroll, 600);
+        send_pointer(&mut ui, WM_MOUSELEAVE, 0, 0);
+        assert!(ui.model.ask.chatGrab.is_some());
+        send_pointer(&mut ui, WM_MOUSEMOVE, -80, 250);
+        assert_eq!(ui.model.ask.chatScroll, 100);
+        send_pointer(&mut ui, WM_MOUSEMOVE, -10, -55);
+        assert_eq!(ui.model.ask.chatScroll, 0);
+        send_pointer(&mut ui, WM_LBUTTONUP, 80, 650);
+        assert!(ui.model.ask.chatGrab.is_none() && ui.model.pointer.pressed.is_empty());
+        assert!(ui.model.ask.chatTail && ui.model.ask.chatScroll == 1200);
+        assert_eq!(ui.model.caret, 3);
+        assert!(ui.model.selecting && ui.model.focus == "ask/input");
+        assert_eq!(ui.model.composition, "ni");
+        assert_eq!(ui.model.ask.chatDraft, "正在编辑");
+        assert_eq!(ui.model.player.pos, pos);
+        // Click the track above the thumb, then release outside the window.
+        send_pointer(&mut ui, WM_LBUTTONDOWN, 450, 350);
+        assert_eq!(ui.model.ask.chatScroll, 400);
+        send_pointer(&mut ui, WM_LBUTTONUP, -36, -28);
+        assert!(!ui.model.ask.chatTail && ui.model.ask.chatScroll == 0);
+        assert!(ui.model.ask.chatGrab.is_none());
+    }
+
+    #[test]
+    fn ask_capture_loss_and_overlays_do_not_redirect_drag_events() {
+        for msg in [WM_CAPTURECHANGED, WM_CANCELMODE, WM_KILLFOCUS] {
+            let mut ui = scroll_fixture();
+            send_pointer(&mut ui, WM_LBUTTONDOWN, 452, 375);
+            assert!(ui.model.ask.chatGrab.is_some());
+            assert!(!ui.input(HWND::default(), msg, WPARAM(0), LPARAM(0)));
+            assert!(ui.model.ask.chatGrab.is_none() && ui.model.pointer.pressed.is_empty());
+            send_pointer(&mut ui, WM_LBUTTONUP, 452, 590);
+            assert_eq!(ui.model.ask.chatScroll, 600);
+        }
+        let mut ui = scroll_fixture();
+        send_pointer(&mut ui, WM_LBUTTONDOWN, 450, 375);
+        assert!(ui.input(
+            HWND::default(),
+            WM_KEYDOWN,
+            WPARAM(VK_ESCAPE.0 as usize),
+            LPARAM(0)
+        ));
+        assert!(ui.model.ask.chatGrab.is_none() && ui.model.ask.chatOpen);
+        for popup in ["history", "scope", "attach", "context", "tasks"] {
+            ui.model.ask.chatPop = popup.into();
+            assert!(ui.askScrollbar().is_none());
+        }
+        ui.model.ask.chatPop.clear();
+        ui.model.sheet = "settings".into();
+        assert!(ui.askScrollbar().is_none());
+        ui.model.sheet = "-".into();
+        send_pointer(&mut ui, WM_LBUTTONDOWN, 450, 375);
+        ui.model.ask.chatCid += 1;
+        send_pointer(&mut ui, WM_MOUSEMOVE, 450, 510);
+        assert!(ui.model.ask.chatGrab.is_none());
+        assert_eq!(ui.model.ask.chatScroll, 600);
     }
 
     #[test]

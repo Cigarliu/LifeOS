@@ -306,6 +306,7 @@ impl Ui {
                 .any(|h| h.id.starts_with("ask/code/")),
             "copyable code block"
         );
+        self.chatScrollScreens();
         for i in 0..15 {
             self.model.ask.chatTitles.push(ChatTitle {
                 cid: 100 + i,

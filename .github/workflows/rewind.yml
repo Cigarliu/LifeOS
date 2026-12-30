@@ -340,6 +340,31 @@ jobs:
           path: app/target/installer/*
           if-no-files-found: error
 
+  rehearsal:
+    name: Verify signed manifest against both candidate binaries
+    needs: installer
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app"
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-0.9.2-Windows-x64
+          path: portable
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-0.9.2-Installer-x64
+          path: installer
+      - name: Rehearse Python signing and Rust verification with an ephemeral key
+        run: |
+          python3 -m pip install --disable-pip-version-check "cryptography>=42"
+          python3 app/qa/rehearse-release.py portable/LifeOS.exe installer/LifeOS-0.9.2-Setup-x64.exe
+
   upgrade:
     needs: installer
     runs-on: windows-2025
@@ -387,7 +412,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [windows, windows-tests, portable, hardware, platform, runtime, core, decision, installer, upgrade]
+    needs: [windows, windows-tests, portable, hardware, platform, runtime, core, decision, installer, upgrade, rehearsal]
     runs-on: ubuntu-latest
     permissions:
       contents: write

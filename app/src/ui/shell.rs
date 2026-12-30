@@ -881,6 +881,12 @@ impl Ui {
         self.tray(false, None);
     }
     pub unsafe fn handle(&mut self, w: HWND, msg: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+        if matches!(
+            msg,
+            WM_SIZE | WM_DPICHANGED | WM_CANCELMODE | WM_KILLFOCUS | WM_CAPTURECHANGED
+        ) {
+            self.cancelAskDrag(w, msg != WM_CAPTURECHANGED);
+        }
         if msg == WM_KILLFOCUS
             && self.open
             && (self.dialogOpen
@@ -1345,6 +1351,16 @@ fn access<T>(f: impl FnOnce(&mut Ui) -> T) -> Option<T> {
         let result = catch_unwind(AssertUnwindSafe(|| {
             let out = f(ui);
             ui.drain();
+            // The host can change panels or replace the transcript without
+            // sending a mouse event. Do not leave a vanished bar captured.
+            if (ui.model.ask.chatGrab.is_some() || ui.model.pointer.pressed == ASK_SCROLLBAR)
+                && (ui.dialogOpen
+                    || !ui.open
+                    || ui.model.ask.chatGrab.is_none()
+                    || ui.askScrollbar().is_none())
+            {
+                ui.cancelAskDrag(ui.host, true);
+            }
             out
         }));
         match result {

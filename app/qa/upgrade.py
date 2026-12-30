@@ -70,6 +70,10 @@ def build_driver(source, temp):
     exe, = (Path(msg["executable"]) for msg in map(json.loads, data.splitlines())
             if msg.get("executable") and msg["target"]["name"] == "lifeos"
             and msg["profile"]["test"])
+    tests = subprocess.check_output([exe, "--ignored", "--list"], cwd=temp, text=True)
+    for name in ("seed", "transfer", "reopen"):
+        expected = f"updater::host::upgrade::{name}: test"
+        require(tests.splitlines().count(expected) == 1, f"Missing test: {name}")
     return exe
 
 

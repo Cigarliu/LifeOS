@@ -5,7 +5,34 @@ use windows::core::{IUnknown, Ref, BOOL};
 #[derive(Default)]
 pub struct RichState {
     pub visibleMarkdown: HashMap<i64, AskMarkdown>,
+    pub(super) bubbles: RefCell<VecDeque<AskBubble>>,
+    #[cfg(feature = "acceptance")]
+    counters: RichStats,
 }
+
+#[cfg(feature = "acceptance")]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct RichStats {
+    pub parses: usize,
+    pub layouts: usize,
+    pub visited: usize,
+    pub blocks: usize,
+    pub cached: usize,
+}
+
+#[cfg(feature = "acceptance")]
+impl RichState {
+    pub fn stats(&self) -> RichStats {
+        let mut stats = self.counters;
+        for reply in self.visibleMarkdown.values() {
+            stats.blocks += reply.blocks.len();
+            stats.cached += reply.cached.len();
+        }
+        stats
+    }
+}
+
+const REPLY_LAYOUTS: usize = 128;
 #[derive(Default)]
 pub struct AskMarkdown {
     source: String,
@@ -13,6 +40,42 @@ pub struct AskMarkdown {
     width: f32,
     height: f32,
     blocks: Vec<ShapedBlock>,
+    // Only track cells holding a DirectWrite layout. Eviction never walks
+    // thousands of offscreen blocks or discards their measured heights.
+    cached: VecDeque<(usize, usize)>,
+}
+impl AskMarkdown {
+    fn push(&mut self, block: ShapedBlock) {
+        let i = self.blocks.len();
+        for (j, cell) in block.cells.iter().enumerate() {
+            if cell.run.is_some() {
+                self.cached.push_back((i, j));
+            }
+        }
+        self.blocks.push(block);
+        self.trim(0..0);
+    }
+
+    fn trim(&mut self, visible: std::ops::Range<usize>) {
+        // Reclaim older offscreen entries first, then cap even unusually
+        // tall viewports. The current frame has already submitted its draws.
+        let mut protected = 0;
+        while self.cached.len() > REPLY_LAYOUTS {
+            let (i, j) = self.cached.pop_front().unwrap();
+            if visible.contains(&i) && protected < REPLY_LAYOUTS {
+                self.cached.push_back((i, j));
+                protected += 1;
+            } else {
+                self.blocks[i].cells[j].run = None;
+            }
+        }
+    }
+
+    fn viewport(&self, y: f32, top: f32, bottom: f32) -> std::ops::Range<usize> {
+        let first = self.blocks.partition_point(|b| y + b.y + b.h <= top);
+        let count = self.blocks[first..].partition_point(|b| y + b.y < bottom);
+        first..first + count
+    }
 }
 struct ShapedBlock {
     kind: Kind,
@@ -28,7 +91,50 @@ struct ShapedCell {
     spans: Vec<Span>,
     x: f32,
     w: f32,
-    run: Option<IDWriteTextLayout>,
+    h: f32,
+    run: Option<ShapedRun>,
+}
+struct ShapedRun {
+    layout: IDWriteTextLayout,
+    // Relative positions survive scrolling. Hover, selection and source
+    // labels are deliberately evaluated against the live turn at draw time.
+    decorations: Option<Vec<Decoration>>,
+}
+enum Decoration {
+    Mono(DWRITE_HIT_TEST_METRICS),
+    Source(i32, DWRITE_HIT_TEST_METRICS),
+}
+
+fn decorations(run: &IDWriteTextLayout, spans: &[Span]) -> Vec<Decoration> {
+    let mut items = Vec::new();
+    for span in spans {
+        match span.style {
+            Style::Mono => {
+                let mut boxes = [DWRITE_HIT_TEST_METRICS::default(); 16];
+                let mut n = 0;
+                if unsafe {
+                    run.HitTestTextRange(span.start, span.len, 0., 0., Some(&mut boxes), &mut n)
+                }
+                .is_ok()
+                {
+                    items.extend(boxes.into_iter().take(n as usize).map(Decoration::Mono));
+                }
+            }
+            Style::Source => {
+                let mut m = DWRITE_HIT_TEST_METRICS::default();
+                let (mut left, mut baseline) = (0., 0.);
+                if unsafe {
+                    run.HitTestTextPosition(span.start, false, &mut left, &mut baseline, &mut m)
+                }
+                .is_ok()
+                {
+                    items.push(Decoration::Source(span.source, m));
+                }
+            }
+            _ => (),
+        }
+    }
+    items
 }
 
 // Let DirectWrite reserve an indivisible advance for each verified source
@@ -91,9 +197,10 @@ pub fn renderedAskCode(t: &AskTurn, index: usize) -> String {
 impl Ui {
     pub fn clearAskMarkdown(&mut self) {
         self.surface.rich.visibleMarkdown.clear();
+        self.surface.rich.bubbles.get_mut().clear();
     }
 
-    fn mdLayout(&self, c: &mut ShapedCell, kind: Kind) -> f32 {
+    fn mdLayout(&mut self, c: &mut ShapedCell, kind: Kind) -> f32 {
         let (size, line, weight) = match kind {
             Kind::Heading => (16.5, 26., 600),
             Kind::Code => (13., 20., 400),
@@ -104,6 +211,10 @@ impl Ui {
         };
         if c.value.is_empty() {
             return line;
+        }
+        #[cfg(feature = "acceptance")]
+        {
+            self.surface.rich.counters.layouts += 1;
         }
         // Reply-specific spans and inline objects must never modify a
         // shared layout. Reuse only the font format.
@@ -166,20 +277,30 @@ impl Ui {
                 }
             }
             let h = self.textMetrics(&run).height;
-            c.run = Some(run);
+            c.run = Some(ShapedRun {
+                layout: run,
+                decorations: None,
+            });
             line.max(h)
         }
     }
 
-    fn shapeReply(&self, md: &mut AskMarkdown, t: &AskTurn, width: f32) {
+    fn shapeReply(&mut self, md: &mut AskMarkdown, t: &AskTurn, width: f32) {
         if md.source == t.answer && md.anchors == t.anchors && md.width == width {
             return;
         }
+        #[cfg(feature = "acceptance")]
+        {
+            self.surface.rich.counters.parses += 1;
+        }
         let input = t.answer.encode_utf16().collect::<Vec<_>>();
         let blocks = rich_text::parse(&input, &t.anchors);
-        let mut shaped = Vec::with_capacity(blocks.len());
-        let (mut y, mut keep) = (0., 0);
+        let widths = rich_text::table_widths(&blocks, width);
+        let mut previous = std::mem::replace(&mut md.blocks, Vec::with_capacity(blocks.len()));
+        md.cached.clear();
+        let mut y = 0.;
         for (i, b) in blocks.into_iter().enumerate() {
+            let columns: &[f32] = &widths[i];
             y += b.gap as f32;
             let label = String::from_utf16_lossy(&b.label);
             let mut indent = b.indent as f32;
@@ -194,15 +315,21 @@ impl Ui {
                 indent = 13.;
             }
             // Keep earlier shaped paragraphs when a stream extends its tail.
-            if let Some(old) = md.blocks.get_mut(i).filter(|old| {
+            if let Some(old) = previous.get_mut(i).filter(|old| {
                 md.width == width
                     && old.kind == b.kind
                     && old.key == b.key
                     && old.indent == indent
                     && old.cells.len() == b.cells.len()
+                    && (columns.is_empty()
+                        || (old.cells.len() == columns.len()
+                            && old
+                                .cells
+                                .iter()
+                                .zip(columns)
+                                .all(|(c, w)| c.w == (w - 14.).max(1.))))
             }) {
-                keep += old.cells.len();
-                shaped.push(ShapedBlock {
+                md.push(ShapedBlock {
                     kind: b.kind,
                     key: b.key,
                     label,
@@ -224,20 +351,20 @@ impl Ui {
             };
             let mut h: f32 = if b.kind == Kind::Rule { 9. } else { 0. };
             let mut cells = Vec::with_capacity(b.cells.len());
-            let cell = width / b.cells.len().max(1) as f32;
+            let mut left = 0.;
             for (j, text) in b.cells.into_iter().enumerate() {
+                let cell = columns.get(j).copied().unwrap_or(width);
                 let mut c = ShapedCell {
                     value: text.value,
                     spans: text.spans,
-                    x: j as f32 * cell + indent + pad,
+                    x: left + indent + pad,
                     w: (cell - indent - 2. * pad).max(1.),
+                    h: 0.,
                     run: None,
                 };
-                h = h.max(self.mdLayout(&mut c, b.kind));
-                keep += 1;
-                if keep > 128 {
-                    c.run = None;
-                }
+                c.h = self.mdLayout(&mut c, b.kind);
+                h = h.max(c.h);
+                left += cell;
                 cells.push(c);
             }
             h += if table {
@@ -247,7 +374,7 @@ impl Ui {
             } else {
                 0.
             };
-            shaped.push(ShapedBlock {
+            md.push(ShapedBlock {
                 kind: b.kind,
                 key: b.key,
                 label,
@@ -260,7 +387,6 @@ impl Ui {
         }
         md.width = width;
         md.height = y;
-        md.blocks = shaped;
         md.source.clone_from(&t.answer);
         md.anchors.clone_from(&t.anchors);
     }
@@ -275,35 +401,26 @@ impl Ui {
         top: f32,
         bottom: f32,
     ) {
-        if c.value.is_empty() {
-            return;
-        }
-        if c.run.is_none() {
-            self.mdLayout(c, kind);
-        }
-        let Some(p) = c.run.as_ref() else { return };
+        let Some(run) = c.run.as_mut() else { return };
+        let p = &run.layout;
+        let marks = run
+            .decorations
+            .get_or_insert_with(|| decorations(p, &c.spans));
         unsafe {
-            for span in c.spans.iter().filter(|s| s.style == Style::Mono) {
-                let mut boxes = [DWRITE_HIT_TEST_METRICS::default(); 16];
-                let mut n = 0;
-                if p.HitTestTextRange(span.start, span.len, x, y, Some(&mut boxes), &mut n)
-                    .is_ok()
-                {
-                    for m in boxes.iter().take(n as usize) {
-                        if m.top < bottom && m.top + m.height > top {
-                            self.round(
-                                rect(
-                                    m.left - 1.,
-                                    m.top + (m.height - 18.) * 0.5,
-                                    m.width + 2.,
-                                    18.,
-                                ),
-                                4.,
-                                0x466cc012,
-                                0.,
-                            );
-                        }
-                    }
+            for mark in marks.iter() {
+                let Decoration::Mono(m) = mark else { continue };
+                if y + m.top < bottom && y + m.top + m.height > top {
+                    self.round(
+                        rect(
+                            x + m.left - 1.,
+                            y + m.top + (m.height - 18.) * 0.5,
+                            m.width + 2.,
+                            18.,
+                        ),
+                        4.,
+                        0x466cc012,
+                        0.,
+                    );
                 }
             }
             let fill = match kind {
@@ -313,22 +430,18 @@ impl Ui {
             };
             self.dc()
                 .DrawTextLayout(pt(x, y), p, self.brush(fill), D2D1_DRAW_TEXT_OPTIONS_NONE);
-            for span in c.spans.iter().filter(|s| s.style == Style::Source) {
-                let Some(r) = t.refs.get(span.source as usize) else {
+            for mark in marks.iter() {
+                let &Decoration::Source(source, m) = mark else {
                     continue;
                 };
-                let mut m = DWRITE_HIT_TEST_METRICS::default();
-                let (mut left, mut baseline) = (0., 0.);
-                if p.HitTestTextPosition(span.start, false, &mut left, &mut baseline, &mut m)
-                    .is_err()
-                {
+                let Some(r) = t.refs.get(source as usize) else {
                     continue;
-                }
+                };
                 if y + m.top >= bottom || y + m.top + m.height <= top {
                     continue;
                 }
-                let id = format!("ask/ref{}", span.source);
-                let picked = span.source == t.pick
+                let id = format!("ask/ref{source}");
+                let picked = source == t.pick
                     && r.t == self.model.player.pos
                     && r.lane == self.model.player.lane;
                 let tag = rect(
@@ -351,7 +464,7 @@ impl Ui {
                     0.,
                 );
                 let label = if c.w < 78. {
-                    (span.source + 1).to_string()
+                    (source + 1).to_string()
                 } else {
                     clockLabel(r.t, true)
                 };
@@ -385,19 +498,15 @@ impl Ui {
             .remove(&t.mid)
             .unwrap_or_default();
         self.shapeReply(&mut md, t, width);
-        if !measureOnly {
-            let mut keep = 0;
-            for (i, b) in md.blocks.iter_mut().enumerate() {
+        if !measureOnly && y < bottom && y + md.height > top {
+            let visible = md.viewport(y, top, bottom);
+            #[cfg(feature = "acceptance")]
+            {
+                self.surface.rich.counters.visited += visible.len();
+            }
+            for i in visible.clone() {
+                let b = &mut md.blocks[i];
                 let a = y + b.y;
-                if a >= bottom || a + b.h <= top {
-                    for c in &mut b.cells {
-                        keep += 1;
-                        if keep > 128 {
-                            c.run = None;
-                        }
-                    }
-                    continue;
-                }
                 let table = matches!(b.kind, Kind::Head | Kind::Row);
                 match b.kind {
                     Kind::Head | Kind::Row => {
@@ -454,14 +563,52 @@ impl Ui {
                 } else {
                     0.
                 };
-                for c in &mut b.cells {
+                for (j, c) in b.cells.iter_mut().enumerate() {
+                    if c.value.is_empty() || baseline >= bottom || baseline + c.h <= top {
+                        continue;
+                    }
+                    if c.run.is_none() {
+                        self.mdLayout(c, b.kind);
+                        md.cached.push_back((i, j));
+                    }
                     self.mdCell(c, b.kind, t, x + c.x, baseline, top, bottom);
                 }
-                keep += b.cells.len();
             }
+            md.trim(visible);
         }
         let h = md.height;
         self.surface.rich.visibleMarkdown.insert(t.mid, md);
         h
+    }
+}
+
+#[test]
+fn reply_viewport_matches_clipped_blocks_across_gaps_and_scroll_boundaries() {
+    let mut reply = AskMarkdown::default();
+    assert!(reply.viewport(0., 0., 900.).is_empty());
+    for i in 0..512 {
+        let y = reply.height + [0., 4., 5., 9., 12.][i % 5];
+        let h = [9., 21., 24., 26., 48., 120., 990.][i % 7];
+        reply.push(ShapedBlock {
+            kind: Kind::Body,
+            key: vec![],
+            label: String::new(),
+            cells: vec![],
+            y,
+            h,
+            indent: 0.,
+        });
+        reply.height = y + h;
+    }
+    for b in reply.blocks.iter().step_by(17) {
+        for offset in [b.y - 0.5, b.y, b.y + b.h, b.y + b.h + 0.5] {
+            for height in [1., 384., 768., 900.] {
+                let (y, top, bottom) = (17. - offset, 17., 17. + height);
+                let visible = reply.blocks.iter().enumerate().filter_map(|(i, block)| {
+                    (y + block.y < bottom && y + block.y + block.h > top).then_some(i)
+                });
+                assert!(reply.viewport(y, top, bottom).eq(visible));
+            }
+        }
     }
 }

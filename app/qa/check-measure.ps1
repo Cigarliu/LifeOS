@@ -84,11 +84,11 @@ function Assert-LifeOSPlayback([string]$document) {
 }
 Push-Location -LiteralPath $root
 try {
-    # Run the two-minute OS counter check alongside the isolated playback tests.
-    $backgroundCheck = Start-Process -FilePath python -ArgumentList 'qa/check-background.py' -NoNewWindow -PassThru
     $env:CARGO_TARGET_DIR = Join-Path $root 'target'
     python qa/test-gate.py --release --features acceptance --bin lifeos resident::acceptance::measurement_fixture -- --exact --ignored --nocapture
     if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $history -PathType Leaf)) {throw 'Encrypted fixture generation failed'}
+    # Run the two-minute OS counter check alongside the isolated playback tests.
+    $backgroundCheck = Start-Process -FilePath python -ArgumentList 'qa/check-background.py' -NoNewWindow -PassThru
     $hash = (Get-FileHash -LiteralPath $history -Algorithm SHA256).Hash
     $options = [System.Diagnostics.ProcessStartInfo]::new()
     $options.FileName = $binary

@@ -20,7 +20,7 @@ impl Ui {
         self.askBackdrop(rect(376., 82., 688., 736.));
         self.sparkle(420., 124., 23.);
         let title = match page {
-            Service => "Jev 判断服务",
+            Service => "后台判断服务",
             Review(_) => "核对关注规则",
             Delete(_) => "删除关注规则",
             _ => "后台关注",
@@ -82,14 +82,14 @@ impl Ui {
         self.button(
             rect(896., 182., 136., 36.),
             "watch/service",
-            "Jev 服务设置  ›",
+            "d1 / Jev 设置  ›",
             false,
         );
         let w = &self.model.watch;
         let hint = if hits {
             "点击记录查看原画面，再标记正确或误报。命中记录最多保留 7 天。"
         } else if !w.ready() {
-            "后台判断已关闭。请先在「Jev 服务设置」中授权，再逐条启用规则。"
+            "后台判断已关闭。请先在「d1 / Jev 设置」中授权，再逐条启用规则。"
         } else if !self.model.prefs.ocr {
             "屏幕文字索引已关闭。请在设置中开启，后台关注才会检查新记录。"
         } else {
@@ -358,23 +358,53 @@ impl Ui {
     }
 
     fn watchConfig(&mut self) {
+        let official = self.model.cfg.provider.input[0].trim() == crate::watch::DEFAULT_ENDPOINT;
+        self.round(rect(LEFT, 175., 284., 36.), 11., 0xe5ebf8ff, 0.);
+        for (x, width, label, id, active) in [
+            (LEFT + 3., 153., "自部署 / 兼容", "watch/self", !official),
+            (LEFT + 156., 125., "Jev 官方", "watch/official", official),
+        ] {
+            let r = rect(x, 178., width, 30.);
+            if active {
+                self.round(r, 9., 0xffffffff, 0.);
+            } else if self.surface.hover == id {
+                self.round(r, 9., 0xffffff70, 0.);
+            }
+            self.hit(r, id, true);
+            self.text(
+                r,
+                label,
+                13.5,
+                if active { 600 } else { 450 },
+                if active { INDIGO } else { MUTED },
+                1,
+            );
+        }
         self.text(
-            rect(LEFT, 177., WIDTH, 26.),
-            "使用独立的 Jev 兼容服务。后台请求可能计费，密钥与 Ask LifeOS 分开保存。",
-            13.5,
+            rect(702., 176., 330., 34.),
+            if official {
+                "使用 Jev 官方接口，后台请求可能计费。"
+            } else {
+                "支持 d1-2b 等兼容服务，请核对发送地址。"
+            },
+            13.,
             450,
             MUTED,
-            0,
+            2,
         );
         for (i, label, hint) in [
-            (0, "接口地址", "填写完整的 HTTPS 判断接口地址"),
+            (
+                0,
+                "接口地址",
+                "完整的 HTTPS 判断接口地址，本机回环也可用 HTTP",
+            ),
             (
                 1,
-                "API Key",
+                "API 密钥",
                 if self.model.cfg.provider.hasKey {
                     "••••••••••••   已保存，输入以替换"
                 } else {
-                    "粘贴判断服务密钥"
+                    "与 Ask 分开保存，本机回环服务可留空"
                 },
             ),
             (2, "模型名称", "输入判断模型 ID"),
@@ -404,7 +434,7 @@ impl Ui {
         self.watchToggle(568., "watch/images", "允许额外发送画面", text, images);
         self.text(
             rect(LEFT, 605., WIDTH, 24.),
-            "文字证据不足时才附图。还需逐条授权，画面可能包含其他窗口的敏感内容。",
+            "仅当模型返回 unknown 且规则允许时才附图。需模型支持，画面可能含敏感内容。",
             13.,
             450,
             MUTED,
@@ -554,7 +584,7 @@ impl Ui {
                 if images {
                     "服务无法判断时发送整屏缩略图，可能包含其他窗口和敏感内容。"
                 } else {
-                    "默认不发送截图。可在服务设置中单独允许附图。"
+                    "默认不发送截图。可在 d1 / Jev 设置中单独允许附图。"
                 },
                 13.,
                 450,
@@ -589,7 +619,7 @@ impl Ui {
         } else if enabled {
             self.button(action, "watch/pause", "暂停关注", false);
         } else if !ready {
-            self.button(action, "watch/service", "Jev 服务设置  ›", true);
+            self.button(action, "watch/service", "d1 / Jev 设置  ›", true);
         } else {
             self.button(action, "watch/enable", "确认启用", true);
         }

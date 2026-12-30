@@ -60,6 +60,89 @@ pub struct Block {
     pub gap: u32,
     pub indent: u32,
 }
+/// Balance the columns of a whole Markdown table. Preserve generous whitespace
+/// for simple two-column tables, but give narrow indices' spare room to prose.
+/// Use a bounded estimate here. DirectWrite still performs final word wrapping.
+pub fn table_widths(blocks: &[Block], width: f32) -> Vec<Vec<f32>> {
+    let mut result = vec![Vec::new(); blocks.len()];
+    for (start, header) in blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.kind == Kind::Head)
+    {
+        let n = header.cells.len();
+        if n == 0 {
+            continue;
+        }
+        let stop = start
+            + 1
+            + blocks[start + 1..]
+                .iter()
+                .take_while(|b| b.kind == Kind::Row && b.cells.len() == n)
+                .count();
+        let equal = width / n as f32;
+        let mut floor = vec![44_f32.min(equal); n];
+        let mut want = floor.clone();
+        for row in &blocks[start..stop] {
+            for (i, cell) in row.cells.iter().enumerate() {
+                let mut size = 16.0_f32;
+                for &c in cell.value.iter().take(64) {
+                    size += match c {
+                        0xfffc => 74.,
+                        32 => 4.,
+                        0..=127 => 7.6,
+                        0xdc00..=0xdfff => 0.,
+                        _ => 13.6,
+                    };
+                }
+                if cell.value.windows(8).any(|v| {
+                    v[2] == 58
+                        && v[5] == 58
+                        && [0, 1, 3, 4, 6, 7]
+                            .into_iter()
+                            .all(|j| (48..=57).contains(&v[j]))
+                }) {
+                    floor[i] = floor[i].max(82_f32.min(equal));
+                }
+                if cell.spans.iter().any(|s| s.style == Style::Source) {
+                    floor[i] = floor[i].max(94_f32.min(equal));
+                }
+                want[i] = want[i].max(size.min(242.));
+            }
+        }
+        let sum = want.iter().sum::<f32>();
+        let mut widths = if want.iter().all(|&v| v <= equal) {
+            vec![equal; n]
+        } else if sum <= width {
+            let excess = (width - sum) / n as f32;
+            want.iter().map(|v| v + excess).collect()
+        } else {
+            let remaining = (width - floor.iter().sum::<f32>()).max(0.);
+            let weights: Vec<_> = want
+                .iter()
+                .zip(&floor)
+                .map(|(v, m)| (v - m).max(0.).sqrt())
+                .collect();
+            let total = weights.iter().sum::<f32>().max(0.001);
+            floor
+                .iter()
+                .zip(weights)
+                .map(|(m, w)| m + remaining * w / total)
+                .collect()
+        };
+        let mut right = 0.;
+        for w in &mut widths[..n - 1] {
+            *w = w.round();
+            right += *w;
+        }
+        widths[n - 1] = width - right;
+        for w in &mut result[start..stop] {
+            *w = widths.clone();
+        }
+    }
+    result
+}
+
 fn anchored(input: &[u16], anchors: &[(usize, i32)]) -> Text {
     let mut refs = anchors.to_vec();
     refs.sort_by_key(|r| r.0);
@@ -436,4 +519,18 @@ mod tests {
             "🎈\u{fffc}图"
         );
     }
+}
+
+#[test]
+fn chat_tables_share_columns_and_leave_room_for_prose_and_times() {
+    let input:Vec<_>="|序号|会话|时间|说明|\n|--|--|--|--|\n|3|项目群|09:36:39（屏 1）|当前列表显示的名称，尚不能确认是对话对象。|\n|4|**跨平台技术交流群**|14:32:43|搜索结果|\n\n正文\n\n|A|B|\n|--|--|\n|C|D|".encode_utf16().collect();
+    let blocks = parse(&input, &[]);
+    let sizes = table_widths(&blocks, 416.);
+    let row = &sizes[0];
+    assert_eq!(row, &sizes[1]);
+    assert_eq!(row, &sizes[2]);
+    assert!(row[0] <= 48. && row[2] >= 82. && row[3] > row[1] && row[1] > row[0]);
+    assert_eq!(row.iter().sum::<f32>(), 416.);
+    assert!(sizes[3].is_empty());
+    assert_eq!(sizes[4], vec![208., 208.]);
 }

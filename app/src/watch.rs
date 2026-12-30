@@ -4,6 +4,10 @@ mod evaluate;
 mod provider;
 mod service;
 #[cfg(windows)]
+pub(crate) use provider::{DEFAULT_ENDPOINT, DEFAULT_MODEL};
+#[cfg(windows)]
+pub(crate) const SELF_HOSTED_MODEL: &str = "d1-2b";
+#[cfg(windows)]
 pub(crate) use service::revoke;
 #[cfg(any(test, all(windows, feature = "acceptance")))]
 pub(crate) mod report;
