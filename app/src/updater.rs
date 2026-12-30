@@ -1,5 +1,15 @@
-//! A public GitHub release is the only source of update identity. Mirrors
-//! transport bytes only. No local history, model settings or keys enter here.
+//! Signatures authenticate release metadata. A transport never supplies trust.
+//! No capture, model settings or user data enter the public update requests.
+mod cache;
+mod transport;
+fn retry_delay(attempt: usize, retry_after: u64, download: bool) -> u64 {
+    let delays: &[u64] = if download {
+        &[60, 300, 900, 1800, 21600]
+    } else {
+        &[300, 1800, 3600]
+    };
+    delays[attempt.min(delays.len() - 1)].max(retry_after)
+}
 use lifeos::Res;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -11,6 +21,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use transport::*;
 
 #[cfg(windows)]
 mod host;
@@ -22,15 +33,35 @@ const PROJECT: &str = "https://github.com/Cigarliu/LifeOS";
 const LATEST: &str = "https://api.github.com/repos/Cigarliu/LifeOS/releases/latest";
 const MAX_BYTES: u64 = 24 * 1024 * 1024;
 const INVALID: &str = "发布信息不完整，请在 GitHub 核对版本。";
-const NETWORK: &str = "无法读取 GitHub 稳定版，请稍后重试。";
+const NETWORK: &str = "更新线路暂时不可用，请稍后重试或切换线路。";
 const CORRUPT: &str = "大小或 SHA-256 校验失败，已拒绝更新。";
 const IO_ERROR: &str = "无法写入，请检查目录权限或手动下载。";
 const MIRROR: &str = "请填写 HTTPS 镜像前缀，不能包含凭据、查询或片段。";
-#[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Preferences {
     auto: bool,
     mirror: String,
+    #[serde(default = "yes")]
+    auto_download: bool,
+    #[serde(default)]
+    idle: bool,
+    #[serde(default)]
+    route: String,
+}
+fn yes() -> bool {
+    true
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            auto: true,
+            mirror: String::new(),
+            route: "auto".into(),
+            auto_download: true,
+            idle: false,
+        }
+    }
 }
 pub(crate) fn prefix(raw: &str) -> Res<String> {
     let s = raw.trim();
@@ -64,14 +95,42 @@ pub(crate) fn prefix(raw: &str) -> Res<String> {
     Ok(url.to_string())
 }
 impl Preferences {
+    fn validated(mut self) -> Res<Self> {
+        self.mirror = prefix(&self.mirror)?;
+        // An older file had just auto and mirror. Never switch an explicit proxy to another service.
+        if self.route.is_empty() {
+            self.route = if self.mirror.is_empty() {
+                "auto"
+            } else {
+                "custom"
+            }
+            .into();
+        }
+        if !(matches!(self.route.as_str(), "direct" | "auto")
+            || (self.route == "custom" && !self.mirror.is_empty())
+            || MIRRORS.contains(&self.route.as_str()))
+        {
+            return Err(MIRROR.into());
+        }
+        self.auto_download &= self.auto;
+        self.idle &= self.auto;
+        Ok(self)
+    }
     fn load(root: &Path) -> Self {
-        let load = || -> Option<Self> {
-            let file = fs::File::open(root.join("updates.json")).ok()?;
-            let mut p: Self = serde_json::from_reader(file.take(1024)).ok()?;
-            p.mirror = prefix(&p.mirror).ok()?;
-            Some(p)
+        let closed = || Self {
+            auto: false,
+            auto_download: false,
+            ..Self::default()
         };
-        load().unwrap_or_default()
+        let file = match fs::File::open(root.join("updates.json")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => return closed(),
+        };
+        serde_json::from_reader::<_, Self>(file.take(4096))
+            .ok()
+            .and_then(|p| p.validated().ok())
+            .unwrap_or_else(closed)
     }
     fn save(&self, root: &Path) -> Res<()> {
         let (tmp, mut file) = create(root, "pref", "tmp")?;
@@ -172,7 +231,7 @@ fn release(data: &Value, installed: bool) -> Res<Option<Release>> {
         .filter(|c| {
             !c.is_control() && !matches!(*c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
         })
-        .take(140)
+        .take(600)
         .collect();
     Ok(Some(Release {
         version: v.into(),
@@ -181,60 +240,6 @@ fn release(data: &Value, installed: bool) -> Res<Option<Release>> {
         bytes,
         sha: sha.to_ascii_lowercase(),
     }))
-}
-fn client(download: bool) -> Res<reqwest::Client> {
-    use reqwest::redirect::Policy;
-    reqwest::Client::builder()
-        .no_proxy()
-        .https_only(true)
-        .user_agent(concat!("LifeOS/", env!("CARGO_PKG_VERSION")))
-        .redirect(if download {
-            Policy::custom(|a| {
-                let u = a.url();
-                if a.previous().len() >= 5
-                    || u.scheme() != "https"
-                    || !u.username().is_empty()
-                    || u.password().is_some()
-                {
-                    a.stop()
-                } else {
-                    a.follow()
-                }
-            })
-        } else {
-            Policy::none()
-        })
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(if download { 150 } else { 18 }))
-        .build()
-        .map_err(|_| NETWORK.into())
-}
-async fn check(installed: bool) -> Res<Option<Release>> {
-    let mut resp = client(false)?
-        .get(LATEST)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|_| NETWORK)?;
-    if resp.status() == reqwest::StatusCode::FORBIDDEN
-        || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-    {
-        return Err("GitHub 暂时限制了检查频率，请稍后再试。".into());
-    }
-    if resp.status() != reqwest::StatusCode::OK {
-        return Err(NETWORK.into());
-    }
-    let mut data = vec![];
-    while let Some(b) = resp.chunk().await.map_err(|_| NETWORK)? {
-        if data.len() + b.len() > 512 * 1024 {
-            return Err(INVALID.into());
-        }
-        data.extend_from_slice(&b);
-    }
-    release(
-        &serde_json::from_slice(&data).map_err(|_| INVALID)?,
-        installed,
-    )
 }
 fn verify(mut src: impl Read, r: &Release) -> Res<()> {
     let mut h = Sha256::new();
@@ -264,17 +269,10 @@ fn verify(mut src: impl Read, r: &Release) -> Res<()> {
 struct Temp(PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if self.0.file_name() != Some(std::ffi::OsStr::new("verified.exe")) {
+            let _ = fs::remove_file(&self.0);
+        }
     }
-}
-async fn download(dir: &Path, mirror: &str, r: &Release, progress: impl FnMut(u8)) -> Res<Temp> {
-    let fail = "文件下载中断，请检查网络或镜像前缀。";
-    let response = client(true)?
-        .get(format!("{}{}", prefix(mirror)?, r.url))
-        .send()
-        .await
-        .map_err(|_| fail)?;
-    persist_verified(response, dir, r, progress).await
 }
 async fn persist_verified(
     mut response: reqwest::Response,
@@ -282,7 +280,7 @@ async fn persist_verified(
     r: &Release,
     mut progress: impl FnMut(u8),
 ) -> Res<Temp> {
-    let fail = "文件下载中断，请检查网络或镜像前缀。";
+    let fail = NETWORK;
     if response.status() != reqwest::StatusCode::OK {
         return Err(fail.into());
     }
@@ -301,7 +299,7 @@ async fn persist_verified(
             return Err(CORRUPT.into());
         }
         writer.write_all(&b).map_err(|_| IO_ERROR)?;
-        let n = (count * 100 / r.bytes) as u8;
+        let n = (count * 100 / r.bytes).min(99) as u8;
         if n >= last + 3 {
             progress(n);
             last = n;

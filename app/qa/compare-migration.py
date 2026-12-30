@@ -25,6 +25,8 @@ REFERENCE_090 = "bf4092974a000131fa83282ecbec49206b3debc5eab0518feb226e44eb0a0f7
 RUN_090 = 52675757746
 WATCH = {"watch-rules", "watch-hits", "watch-service", "watch-review"}
 ABOUT = {"about", "about-update", "about-download", "about-ready", "about-error"}
+UPDATE = set("""update-routes update-custom update-checking update-progress-768 update-badge update-badge-ready
+update-retry update-confirm-portable update-confirm update-later update-ready-narrow""".split())
 TABS = {"model-capabilities", "model-privacy"}
 COMPACT = {"model-editor-768", "model-capabilities-768", "model-privacy-768"}
 RELAYOUT = {"model-editor", "model-direct", "model-visual", "model-quality", "model-list", "model-effort"}
@@ -127,6 +129,8 @@ def compare(reference, candidate, output, baseline_090=False):
         split = baseline_090 or bool(TABS & candidate_names)
         about = baseline_090 or bool(ABOUT & candidate_names)
         additions = (TABS if split else set()) | (ABOUT if about else set())
+        if UPDATE & candidate_names:
+            additions |= UPDATE
         if COMPACT & candidate_names:
             additions |= COMPACT
         if not baseline_090 and WATCH & candidate_names:

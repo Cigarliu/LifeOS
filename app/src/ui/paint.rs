@@ -2908,6 +2908,7 @@ impl Ui {
 
     fn tipLabel(id: &str) -> Option<&'static str> {
         Some(match id {
+            "about/badge" => "关于 LifeOS 与版本更新",
             "ask/toggle" => "Ask LifeOS · Ctrl + J",
             "ask/history" => "对话与跟进",
             "ask/new" => "新对话",
@@ -3138,6 +3139,7 @@ impl Ui {
             self.dc().SetTransform(&(Mat::translation(0., top) * base));
         }
         self.widget(&format!("head{}", self.model.player.lane));
+        self.updateBadge();
         self.askLaunch();
         self.searchReturn();
         self.surface.offsetY = -top;

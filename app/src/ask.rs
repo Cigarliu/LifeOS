@@ -1252,6 +1252,11 @@ fn finish_answer(
     }
     Ok(out)
 }
+static ONE: Mutex<()> = Mutex::new(());
+#[cfg(windows)]
+pub(crate) fn inactive() -> bool {
+    ONE.try_lock().is_ok()
+}
 pub fn launch(
     root: PathBuf,
     path: PathBuf,
@@ -1260,7 +1265,6 @@ pub fn launch(
     epoch: Arc<AtomicU64>,
     post: impl Fn(Value) + Send + 'static,
 ) -> Res<()> {
-    static ONE: Mutex<()> = Mutex::new(());
     let ticket = v["askRevision"].as_u64().ok_or("过期请求")?;
     // Only session::advance can supply completed turns for this request.
     // Never let caller data reach the resident's proposal receiver, even

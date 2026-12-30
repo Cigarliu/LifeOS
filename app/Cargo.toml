@@ -6,12 +6,13 @@ exclude = ["win", "vendor/qppocr-kernels"]
 [package]
 default-run = "lifeos"
 name = "lifeos"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2021"
 publish = false
 [dependencies]
 lifeos-core = { path = "core" }
 sha2 = {version="0.11",default-features=false}
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
 serde_json = "1"
 serde = {version="1",features=["derive"]}
 yoagent = { version = "=0.28.4", default-features = false }
@@ -19,7 +20,7 @@ base64 = "=0.22.1"
 async-trait = "0.1"
 tokio-util = { version = "0.7", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "time", "macros", "net"] }
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy", "stream", "json"] }
 qppocr = { version = "=0.5.0", default-features = false, features = ["std"] }
 qppocr-core = { version = "=0.5.0", default-features = false }
 qppocr-kernels = { version = "=0.5.0", default-features = false }
@@ -28,7 +29,7 @@ windows-core = "=0.62.2"
 windows-numerics = "=0.3.1"
 windows = { version = "=0.62.2", features=[
   "Win32_Graphics_Direct2D","Win32_Graphics_Direct2D_Common","Win32_Graphics_DirectComposition","Win32_Graphics_DirectWrite",
-  "Win32_System_DataExchange","Win32_UI_Input_Ime","Win32_UI_Controls",
+  "Win32_UI_Input_KeyboardAndMouse","Win32_System_SystemInformation","Win32_System_DataExchange","Win32_UI_Input_Ime","Win32_UI_Controls",
 ] }
 lifeos-win = {path="../win", features=["playback"]}
 

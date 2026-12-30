@@ -1,5 +1,4 @@
-//! Windows lifecycle for a single user. Only a local button can arm an
-//! install. The worker has no desktop, archive or agent handle.
+//! Single-user Windows update lifecycle. Network work stays off the capture owner.
 use super::*;
 use serde_json::json;
 use std::{
@@ -114,20 +113,46 @@ struct Snapshot {
     release: Option<Release>,
     file: Option<Temp>,
     progress: u8,
+    source: String,
+    later: String,
+    retry: Option<Instant>,
+    failures: usize,
 }
 impl Snapshot {
     fn busy(&self) -> bool {
         matches!(self.phase, "checking" | "downloading" | "installing")
     }
+    fn deferred(&self) -> bool {
+        self.release
+            .as_ref()
+            .is_some_and(|r| r.version == self.later)
+    }
     fn view(&self) -> Value {
         let r = self.release.as_ref();
         json!({"type":"update","update":{"auto":self.prefs.auto,"installed":self.installed,"mirror":self.prefs.mirror,
-      "status":self.phase,"message":self.note,"progress":self.progress,
-      "version":r.map_or("",|r|r.version.as_str()),"notes":r.map_or("",|r|r.notes.as_str())}})
+        "route":self.prefs.route,"routes":MIRRORS,"source":label(&self.source),"bytes":r.map_or(0,|r|r.bytes),
+        "autoDownload":self.prefs.auto_download,"idle":self.prefs.idle,"idleBlocked":self.deferred(),
+        "status":self.phase,"message":self.note,"progress":self.progress,
+        "version":r.map_or("",|r|r.version.as_str()),"notes":r.map_or("",|r|r.notes.as_str())}})
     }
     fn error(&mut self, e: String) {
         self.phase = "error";
         self.note = e;
+    }
+    fn install(&mut self) -> bool {
+        if self.phase != "ready" {
+            return false;
+        }
+        let (Some(file), Some(r)) = (self.file.take(), self.release.clone()) else {
+            return false;
+        };
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Install {
+            file,
+            r,
+            setup: self.installed,
+        });
+        self.phase = "installing";
+        true
     }
 }
 type Shared = Arc<Mutex<Snapshot>>;
@@ -140,9 +165,23 @@ pub(crate) struct Updates {
     state: Shared,
     root: PathBuf,
     next: Instant,
+    poll: Instant,
+    quiet: Option<Instant>,
     notify: Callback,
     live: bool,
-    announced: String,
+}
+fn no_input() -> bool {
+    use windows::Win32::{
+        System::SystemInformation::GetTickCount,
+        UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+    };
+    let mut last = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe {
+        GetLastInputInfo(&mut last).as_bool() && GetTickCount().wrapping_sub(last.dwTime) >= 300_000
+    }
 }
 impl Updates {
     pub fn new(root: &Path, notify: Callback) -> Self {
@@ -153,6 +192,7 @@ impl Updates {
         } else {
             Preferences::default()
         };
+        let now = Instant::now();
         Self {
             state: Arc::new(Mutex::new(Snapshot {
                 prefs,
@@ -162,44 +202,88 @@ impl Updates {
                 release: None,
                 file: None,
                 progress: 0,
+                source: String::new(),
+                later: String::new(),
+                retry: None,
+                failures: 0,
             })),
             root: root.into(),
-            next: Instant::now() + Duration::from_secs(15),
+            next: now + Duration::from_secs(15),
+            poll: now,
+            quiet: None,
             notify,
             live,
-            announced: String::new(),
         }
     }
     pub fn wait(&self, base: Duration) -> Duration {
         if self.live {
-            base.min(self.next.saturating_duration_since(Instant::now()))
+            base.min(self.poll.saturating_duration_since(Instant::now()))
         } else {
             base
         }
     }
-    // A notification emitted while the overlay was closed cannot be seen.
     pub fn on_open(&mut self) {
-        let s = lock(&self.state);
-        if s.prefs.auto && s.phase == "available" {
-            if let Some(r) = &s.release {
-                if r.version != self.announced {
-                    self.announced.clone_from(&r.version);
-                    (self.notify)(s.view());
-                }
-            }
-        }
+        self.quiet = None;
+        (self.notify)(lock(&self.state).view());
     }
-    pub fn tick(&mut self) {
-        if !self.live || Instant::now() < self.next {
+    pub fn tick(&mut self, safe: bool, quit: fn()) {
+        if !self.live {
             return;
         }
-        self.next = Instant::now() + PERIOD;
-        let s = lock(&self.state);
-        if !s.prefs.auto || s.busy() || s.file.is_some() {
+        if !safe {
+            self.quiet = None
+        }
+        let now = Instant::now();
+        if now < self.poll {
             return;
         }
-        drop(s);
-        self.start(false);
+        let mut s = lock(&self.state);
+        self.poll = now + PERIOD;
+        if !s.prefs.auto {
+            return;
+        }
+        if s.prefs.idle && safe {
+            self.quiet.get_or_insert(now);
+            self.poll = now + Duration::from_secs(5);
+        }
+        let idle = s.prefs.idle
+            && safe
+            && !s.deferred()
+            && self
+                .quiet
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(300))
+            && no_input();
+        if s.busy() {
+            self.poll = now + Duration::from_secs(2);
+            return;
+        }
+        if let Some(at) = s.retry {
+            if now < at {
+                self.poll = self.poll.min(at);
+                return;
+            }
+            if s.release.is_some() && !s.prefs.auto_download && !idle {
+                return;
+            }
+            let fetch = s.release.is_some();
+            drop(s);
+            self.start(fetch, true);
+            return;
+        }
+        if now >= self.next {
+            self.next = now + PERIOD;
+            drop(s);
+            self.start(false, true);
+            return;
+        }
+        self.poll = self.poll.min(self.next);
+        if s.phase == "available" && (s.prefs.auto_download || idle) {
+            drop(s);
+            self.start(true, true)
+        } else if idle && s.phase == "ready" && no_input() && s.install() {
+            drop(s);
+            quit()
+        }
     }
     pub fn command(&mut self, v: &Value, quit: fn()) {
         let mut s = lock(&self.state);
@@ -209,6 +293,10 @@ impl Updates {
             (self.notify)(s.view());
             return;
         }
+        let matches = s
+            .release
+            .as_ref()
+            .is_some_and(|r| v["version"] == r.version);
         match action {
             "project" => open(std::ffi::OsStr::new(PROJECT)),
             "commit" => {
@@ -223,76 +311,89 @@ impl Updates {
                 }
             }
             "check" | "download" if !s.busy() => {
+                s.failures = 0;
                 drop(s);
                 self.next = Instant::now() + PERIOD;
-                self.start(action == "download");
+                self.start(action == "download", false);
                 return;
             }
             "save" if !s.busy() => {
                 let result = (|| -> Res<Preferences> {
                     let prefs = Preferences {
                         auto: v["auto"].as_bool().ok_or(INVALID)?,
-                        mirror: prefix(v["mirror"].as_str().ok_or(MIRROR)?)?,
-                    };
+                        auto_download: v["autoDownload"].as_bool().ok_or(INVALID)?,
+                        idle: v["idle"].as_bool().ok_or(INVALID)?,
+                        route: v["route"].as_str().ok_or(MIRROR)?.to_owned(),
+                        mirror: v["mirror"].as_str().ok_or(MIRROR)?.to_owned(),
+                    }
+                    .validated()?;
                     prefs.save(&self.root)?;
                     Ok(prefs)
                 })();
                 match result {
                     Ok(p) => {
                         let enabling = p.auto && !s.prefs.auto;
+                        let changed = p.route != s.prefs.route || p.mirror != s.prefs.mirror;
                         s.prefs = p;
                         s.note = "更新设置已保存".into();
+                        s.retry = None;
+                        s.failures = 0;
+                        self.quiet = None;
+                        self.poll = Instant::now();
                         if s.phase == "error" {
-                            s.phase = "idle";
-                            s.release = None;
-                            s.file = None
+                            s.phase = if s.release.is_some() {
+                                "available"
+                            } else {
+                                "idle"
+                            }
                         }
-                        if enabling {
-                            self.next = Instant::now() + Duration::from_secs(1)
+                        if enabling || changed && s.phase != "ready" {
+                            self.next = Instant::now()
                         }
                     }
-                    Err(e) => s.error(e),
+                    Err(e) => {
+                        s.note = e;
+                        if s.file.is_none() {
+                            s.phase = "error"
+                        }
+                    }
                 }
             }
-            "install" if s.phase == "ready" => {
-                if let (Some(file), Some(r)) = (s.file.take(), s.release.clone()) {
-                    let install = Install {
-                        file,
-                        r,
-                        setup: s.installed,
-                    };
-                    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(install);
-                    s.phase = "installing";
-                    drop(s);
-                    quit();
-                    return;
-                }
+            "later" if matches => {
+                s.later = s.release.as_ref().unwrap().version.clone();
+                self.quiet = None;
+                self.poll = Instant::now();
+            }
+            "install" if matches && s.install() => {
+                drop(s);
+                quit();
+                return;
             }
             _ => {}
         }
         (self.notify)(s.view())
     }
-    fn start(&self, fetch: bool) {
+    fn start(&mut self, fetch: bool, background: bool) {
         let mut s = lock(&self.state);
         if s.busy() {
             return;
         }
-        let prepared = if fetch {
-            if s.phase != "available" {
-                (self.notify)(s.view());
-                return;
-            }
-            s.release.clone()
-        } else {
-            s.release = None;
-            None
-        };
+        if fetch && (s.release.is_none() || s.phase == "ready") {
+            (self.notify)(s.view());
+            return;
+        }
+        let prepared = if fetch { s.release.clone() } else { None };
         let setup = s.installed;
-        let mirror = s.prefs.mirror.clone();
+        let prefs = s.prefs.clone();
+        if !fetch {
+            s.release = None
+        }
         s.file = None;
         s.note.clear();
         s.progress = 0;
+        s.retry = None;
         s.phase = if fetch { "downloading" } else { "checking" };
+        self.poll = Instant::now() + Duration::from_secs(1);
         (self.notify)(s.view());
         let state = self.state.clone();
         let notify = self.notify;
@@ -300,29 +401,47 @@ impl Updates {
         if std::thread::Builder::new()
             .name("LifeOS release".into())
             .spawn(move || {
+                let mut retry_after = 0;
                 let work = || -> Res<()> {
+                    fs::create_dir_all(&dir).map_err(|_| IO_ERROR)?;
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                         .map_err(|_| NETWORK)?;
-                    if let Some(r) = prepared {
-                        let file = rt.block_on(download(&dir, &mirror, &r, |n| {
-                            let mut s = lock(&state);
-                            s.progress = n;
-                            notify(s.view());
-                        }))?;
+                    let routes = lines(&prefs, &cache::last(&dir));
+                    let report = |name: &str, n: u8| {
                         let mut s = lock(&state);
-                        s.progress = 100;
+                        s.source = name.into();
+                        s.progress = n;
+                        notify(s.view());
+                    };
+                    if let Some(r) = prepared {
+                        let (file, used) =
+                            rt.block_on(download(&dir, &routes, &r, &mut retry_after, report))?;
+                        let file = cache::keep(&dir, file)?;
+                        cache::remember(&dir, &used);
+                        let mut s = lock(&state);
                         s.file = Some(file);
+                        s.progress = 100;
                         s.phase = "ready";
                     } else {
-                        let release = rt.block_on(check(setup))?;
+                        let (release, used) =
+                            rt.block_on(check(&routes, setup, &mut retry_after, |name| {
+                                report(name, 0)
+                            }))?;
+                        cache::remember(&dir, &used);
+                        let file = release.as_ref().and_then(|r| cache::cached(&dir, r));
                         let mut s = lock(&state);
-                        s.phase = if release.is_some() {
-                            "available"
+                        if file.is_some() {
+                            s.progress = 100;
+                            s.phase = "ready"
+                        } else if release.is_some() {
+                            s.phase = "available"
                         } else {
-                            "current"
-                        };
+                            s.phase = "current";
+                            let _ = fs::remove_file(dir.join("verified.exe"));
+                        }
+                        s.file = file;
                         s.release = release;
                     }
                     Ok(())
@@ -331,7 +450,19 @@ impl Updates {
                     .unwrap_or_else(|_| Err(NETWORK.into()));
                 let mut s = lock(&state);
                 if let Err(e) = result {
-                    s.error(e)
+                    if background && e == NETWORK {
+                        let wait = retry_delay(s.failures, retry_after, fetch);
+                        s.retry = Some(Instant::now() + Duration::from_secs(wait));
+                        s.failures += 1;
+                        s.error(format!(
+                            "网络暂时不可用，{} 分钟后重试。",
+                            wait.div_ceil(60)
+                        ))
+                    } else {
+                        s.error(e)
+                    }
+                } else {
+                    s.failures = 0
                 }
                 notify(s.view());
             })
@@ -365,7 +496,13 @@ impl Install {
             release();
             Command::new(&self.file.0)
                 .current_dir(self.file.0.parent().ok_or(IO_ERROR)?)
-                .args(["/NORESTART", "/SP-"])
+                .args([
+                    "/NORESTART",
+                    "/SP-",
+                    "/LIFEOSUPDATE=1",
+                    "/VERYSILENT",
+                    "/SUPPRESSMSGBOXES",
+                ])
                 .spawn()
                 .map_err(|_| IO_ERROR)?;
         } else {

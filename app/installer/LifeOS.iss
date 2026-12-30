@@ -45,11 +45,20 @@ Source: "..\release\NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{userprograms}\LifeOS"; Filename: "{app}\LifeOS.exe"; WorkingDir: "{app}"
 
+[Run]
+Filename: "{app}\LifeOS.exe"; WorkingDir: "{app}"; Flags: nowait runascurrentuser; Check: UpdateRequested
+
 [Code]
 // Pascal Script supports constants at script scope only.
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   RunName = 'LifeOS.Rewind';
+
+// Explicit in-app update only. Ordinary quiet deployment must never start recording.
+function UpdateRequested: Boolean;
+begin
+  Result := ExpandConstant('{param:LIFEOSUPDATE|0}') = '1';
+end;
 
 // AppMutex covers setup and uninstall at startup. A portable copy might
 // also have started while the user was reading the installation wizard.

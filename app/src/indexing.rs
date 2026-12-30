@@ -264,6 +264,12 @@ pub struct Indexer {
     turn: usize,
 }
 impl Indexer {
+    #[cfg(windows)]
+    pub(crate) fn inactive(&self) -> bool {
+        self.last_manual.is_none()
+            && !self.lanes.iter().any(|l| l.busy)
+            && self.deferred.iter().all(Option::is_none)
+    }
     pub fn new(enabled: bool) -> Self {
         Self::with_events(enabled, || {}, |_, _| {})
     }

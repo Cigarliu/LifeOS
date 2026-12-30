@@ -948,7 +948,7 @@ impl Ui {
             return;
         }
         if (matches!(m.sheet.as_str(), "diag" | "text" | "line")
-            || (m.sheet == "about" && m.scrollMax > 0))
+            || (m.sheet == "about" && !m.about.choosing && m.scrollMax > 0))
             && matches!(key, VK_PRIOR | VK_NEXT | VK_UP | VK_DOWN)
         {
             let step = match key {
@@ -1450,6 +1450,7 @@ impl Ui {
         if id.is_empty() {
             if self.model.picker != "-"
                 || self.model.resultsView.appsOpen
+                || (self.model.sheet == "about" && self.model.about.choosing)
                 || matches!(self.model.sheet.as_str(), "main" | "time" | "screens")
             {
                 self.model.act("esc", 0);

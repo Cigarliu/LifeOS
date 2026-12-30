@@ -41,6 +41,10 @@ impl Drop for Watch {
     }
 }
 impl Watch {
+    #[cfg(windows)]
+    pub(crate) fn inactive(&self) -> bool {
+        self.flight.as_ref().is_none_or(|f| f.task.is_finished())
+    }
     pub(crate) fn open(db: &Archive, now: i64) -> Self {
         let mut w = Self::default();
         match Book::load(db) {

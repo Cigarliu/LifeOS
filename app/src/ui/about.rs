@@ -31,6 +31,20 @@ struct Snapshot {
     auto: bool,
     mirror: String,
     #[serde(default)]
+    autoDownload: bool,
+    #[serde(default)]
+    idle: bool,
+    #[serde(default)]
+    idleBlocked: bool,
+    #[serde(default)]
+    route: String,
+    #[serde(default)]
+    routes: Vec<String>,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    bytes: u64,
+    #[serde(default)]
     version: String,
     #[serde(default)]
     message: String,
@@ -44,14 +58,34 @@ struct Snapshot {
 pub(super) struct About {
     latest: Snapshot,
     auto: bool,
+    autoDownload: bool,
+    idle: bool,
+    route: String,
     pub mirror: String,
     saving: bool,
     pub issue: String,
+    fromSettings: bool,
+    pub choosing: bool,
+    confirm: Option<String>,
 }
 
 impl About {
+    fn sync(&mut self, s: &Snapshot) {
+        self.auto = s.auto;
+        self.autoDownload = s.autoDownload;
+        self.idle = s.idle;
+        self.route.clone_from(&s.route);
+        self.mirror.clone_from(&s.mirror);
+    }
+
+    fn sameOptions(&self, s: &Snapshot) -> bool {
+        self.auto == s.auto
+            && self.idle == s.idle
+            && self.autoDownload == s.autoDownload
+            && self.route == s.route
+    }
     fn dirty(&self) -> bool {
-        self.auto != self.latest.auto || self.mirror != self.latest.mirror
+        !self.sameOptions(&self.latest) || self.mirror != self.latest.mirror
     }
 
     fn busy(&self) -> bool {
@@ -63,75 +97,150 @@ impl About {
             )
     }
 
+    fn canInstall(&self) -> bool {
+        self.latest.status == Status::Ready
+            && !self.latest.version.is_empty()
+            && !self.saving
+            && !self.dirty()
+    }
     fn primary(&self) -> Option<(&'static str, &'static str)> {
         use Status::*;
-        let action = match self.latest.status {
+        Some(match self.latest.status {
             Idle | Current => ("about/check", "检查更新"),
-            Error => ("about/check", "重试"),
+            Error if !self.latest.version.is_empty() => ("about/download", "重试下载"),
+            Error => ("about/check", "重新检查"),
             Available if self.latest.installed => ("about/download", "下载安装包"),
             Available => ("about/download", "下载绿色版"),
-            Ready => ("about/install", "退出并更新"),
+            Ready if !self.latest.version.is_empty() => ("about/install", "安装新版本"),
             _ => return None,
-        };
-        Some(action)
+        })
     }
 
     fn request(&self, action: &str) {
-        // A project link must never submit the unsaved contents of the editor.
-        let (auto, mirror) = if action == "save" {
-            (self.auto, self.mirror.trim())
+        // Only Save may include the contents of an unsaved editor.
+        let s = &self.latest;
+        let (auto, autoDownload, idle, route, mirror) = if action == "save" {
+            (
+                self.auto,
+                self.autoDownload,
+                self.idle,
+                self.route.as_str(),
+                self.mirror.trim(),
+            )
         } else {
-            (self.latest.auto, self.latest.mirror.as_str())
+            (
+                s.auto,
+                s.autoDownload,
+                s.idle,
+                s.route.as_str(),
+                s.mirror.as_str(),
+            )
         };
-        send(json!({"cmd":"update","action":action,"auto":auto,"mirror":mirror}).to_string());
+        send(
+            json!({"cmd":"update","action":action,"auto":auto,"autoDownload":autoDownload,
+            "idle":idle,"mirror":mirror,"route":route,"version":s.version})
+            .to_string(),
+        );
+    }
+
+    fn choices(&self) -> impl Iterator<Item = &str> {
+        ["auto", "direct"]
+            .into_iter()
+            .chain(self.latest.routes.iter().map(String::as_str))
+            .chain(["custom"])
     }
 }
 
 impl Model {
     pub(super) fn editingMirror(&self) -> bool {
-        self.sheet == "about" && self.focus == "about/mirror"
+        self.sheet == "about" && self.focus == "about/mirror" && self.about.route == "custom"
     }
 
     pub(super) fn aboutMessage(&mut self, value: &Value) {
-        if self.sheet != "about" {
-            if value["auto"].boolean() && value["status"] == "available" && self.sheet == "-" {
-                self.tell("发现新版 LifeOS，请在「设置 → 关于 LifeOS」中查看");
-            }
-            return;
-        }
         let editing = self.editingMirror();
         let a = &mut self.about;
-        let next = Snapshot::deserialize(value).unwrap_or_else(|_| Snapshot {
+        let mut next = Snapshot::deserialize(value).unwrap_or_else(|_| Snapshot {
             status: Status::Error,
             message: "无法读取更新信息，请重试。".into(),
             ..a.latest.clone()
         });
-        // Background progress may arrive during editing. Failed saves also leave
-        // the draft intact so that the user can correct it without retyping.
-        let saved = a.saving
-            && next.auto == a.auto
-            && crate::updater::prefix(&a.mirror).is_ok_and(|url| url == next.mirror);
-        if (!a.dirty() && !editing) || saved {
-            a.auto = next.auto;
-            a.mirror.clone_from(&next.mirror);
+        if next.route.is_empty() {
+            next.route = if next.mirror.is_empty() {
+                "auto"
+            } else {
+                "custom"
+            }
+            .into();
         }
-        if a.latest.notes != next.notes {
-            self.scroll = 0;
-            self.scrollMax = 0;
+        // Keep the badge current even when a different panel owns keyboard
+        // focus and scrolling. Never overwrite a draft on an unrelated reply.
+        if self.sheet == "about" {
+            let saved = a.saving
+                && a.sameOptions(&next)
+                && crate::updater::prefix(&a.mirror).is_ok_and(|url| url == next.mirror);
+            if (!a.dirty() && !editing) || saved {
+                a.sync(&next);
+            }
+            if a.latest.notes != next.notes || a.latest.version != next.version {
+                self.scroll = 0;
+                self.scrollMax = 0;
+            }
+            if a.confirm.is_some()
+                && (next.status != Status::Ready
+                    || next.version != a.latest.version
+                    || next.installed != a.latest.installed)
+            {
+                a.confirm = None;
+                self.focus.clear();
+            }
         }
         a.saving = false;
         a.latest = next;
+        if a.busy() {
+            a.choosing = false;
+        }
+    }
+
+    fn leaveAbout(&mut self) {
+        let settings = self.about.fromSettings;
+        self.sheet = if settings { "settings" } else { "-" }.into();
+        if settings {
+            self.focus = "about/open".into();
+        }
+        self.about = About {
+            latest: std::mem::take(&mut self.about.latest),
+            ..Default::default()
+        };
+        self.caret = utf16_len(&self.ask.chatDraft);
+        self.scroll = 0;
+        self.scrollMax = 0;
     }
 
     pub(super) fn aboutAction(&mut self, op: &str) {
         use Status::*;
-        if self.sheet == "settings" && op == "about/open" && !self.prefs.watch && self.picker == "-"
-        {
+        let open = self.sheet == "settings" && op == "about/open";
+        let badge = self.sheet == "-" && op == "about/badge";
+        if (open || badge) && !self.prefs.watch && self.picker == "-" {
             self.sheet = "about".into();
-            self.about = About::default();
+            self.player.playing = false;
             self.scroll = 0;
             self.scrollMax = 0;
-            self.about.request("list");
+            self.selecting = false;
+            self.composition.clear();
+            self.pendingHigh = 0;
+            let latest = std::mem::take(&mut self.about.latest);
+            let mut a = About {
+                fromSettings: open,
+                ..Default::default()
+            };
+            a.sync(&latest);
+            a.latest = latest;
+            if badge && a.canInstall() {
+                a.confirm = Some(a.latest.version.clone());
+                self.focus = "about/later".into();
+            }
+            a.request("list");
+            self.about = a;
             return;
         }
         if self.sheet != "about" {
@@ -141,30 +250,86 @@ impl Model {
         self.pendingHigh = 0;
         self.composition.clear();
         let a = &mut self.about;
-        match op {
-            "esc" | "about/back" => {
-                self.sheet = "settings".into();
-                self.focus = "about/open".into();
-                self.about = About::default();
-                self.caret = utf16_len(&self.ask.chatDraft);
-                self.scroll = 0;
-                self.scrollMax = 0;
+        if a.choosing {
+            let selection = op
+                .strip_prefix("about/route/")
+                .filter(|key| a.choices().any(|v| v == *key));
+            if let Some(key) = selection {
+                a.route = key.into();
+                a.issue.clear();
+                if key != "custom" {
+                    // Keep a previously saved URL, never submit a hidden, invalid draft.
+                    a.mirror.clone_from(&a.latest.mirror);
+                }
             }
+            a.choosing = false;
+            self.focus = "about/routes".into();
+            return;
+        }
+        if let Some(version) = &a.confirm {
+            match op {
+                "esc" | "about/details" => {
+                    a.confirm = None;
+                    self.focus = "about/install".into();
+                }
+                "about/later" => {
+                    a.request("later");
+                    self.leaveAbout();
+                }
+                "about/confirm" if a.canInstall() && version == &a.latest.version => {
+                    a.confirm = None;
+                    a.latest.status = Installing;
+                    a.request("install");
+                }
+                _ => (),
+            }
+            return;
+        }
+        match op {
+            "esc" | "about/back" => self.leaveAbout(),
             "about/project" => a.request("project"),
             "about/commit" if revision().is_some() => a.request("commit"),
             "about/release" => a.request("release"),
             "about/folder" if a.latest.status == Ready => a.request("folder"),
+            "about/later"
+                if !a.dirty() && matches!(a.latest.status, Available | Downloading | Ready) =>
+            {
+                a.request("later");
+                self.leaveAbout();
+            }
             _ if a.busy() => (),
-            "about/mirror" => {
+            "about/mirror" if a.route == "custom" => {
                 self.focus = op.into();
                 self.caret = utf16_len(&a.mirror);
+            }
+            "about/routes" => {
+                a.choosing = true;
+                self.focus = format!("about/route/{}", a.route);
             }
             "about/auto" => {
                 self.focus = op.into();
                 a.auto = !a.auto;
+                if !a.auto {
+                    a.autoDownload = false;
+                    a.idle = false;
+                }
+            }
+            "about/autoDownload" if a.auto => {
+                self.focus = op.into();
+                a.autoDownload = !a.autoDownload;
+            }
+            "about/idle" if a.auto => {
+                self.focus = op.into();
+                a.idle = !a.idle;
             }
             "about/save" if a.dirty() => {
-                if let Err(message) = crate::updater::prefix(&a.mirror) {
+                if let Err(message) = crate::updater::prefix(&a.mirror).and_then(|url| {
+                    if a.route == "custom" && url.is_empty() {
+                        Err("请填写可信的 HTTPS 镜像前缀。".into())
+                    } else {
+                        Ok(url)
+                    }
+                }) {
                     a.issue = message;
                     self.focus = "about/mirror".into();
                     self.caret = utf16_len(&a.mirror);
@@ -181,6 +346,8 @@ impl Model {
                     "about/check" => {
                         a.latest.status = Checking;
                         a.latest.notes.clear();
+                        a.latest.version.clear();
+                        a.latest.source.clear();
                         self.scroll = 0;
                         self.scrollMax = 0;
                         a.request("check");
@@ -188,11 +355,12 @@ impl Model {
                     "about/download" => {
                         a.latest.status = Downloading;
                         a.latest.progress = 0;
+                        a.latest.source.clear();
                         a.request("download");
                     }
-                    "about/install" => {
-                        a.latest.status = Installing;
-                        a.request("install");
+                    "about/install" if a.canInstall() => {
+                        a.confirm = Some(a.latest.version.clone());
+                        self.focus = "about/later".into();
                     }
                     _ => (),
                 }
@@ -202,27 +370,150 @@ impl Model {
     }
 }
 
+fn routeName(route: &str) -> &str {
+    match route {
+        "auto" | "" => "自动选择",
+        "direct" => "直连 GitHub",
+        "custom" => "自定义镜像",
+        host => host,
+    }
+}
+
 impl Ui {
-    pub(super) fn aboutPanel(&mut self) {
+    pub(super) fn updateBadge(&mut self) {
         use Status::*;
+        // Search result navigation owns this same stretch of the title bar.
+        if self.model.resultsView.saved.valid {
+            return;
+        }
+        let s = &self.model.about.latest;
+        let progress = s.progress.min(99);
+        let (label, color, icon) = match s.status {
+            Available => (format!("发现新版本  v{}", s.version), INDIGO, "latest"),
+            Downloading => (format!("下载更新  {progress}%"), INDIGO, "latest"),
+            Ready => ("安装新版本".into(), 0x175dbbff, "check"),
+            Installing => ("准备安装…".into(), INDIGO, "clock"),
+            Checking => ("检查更新中…".into(), INDIGO, "retry"),
+            Error => ("更新未完成".into(), 0xa54b2eff, "retry"),
+            _ => (format!("v{}", env!("CARGO_PKG_VERSION")), 0x39547eff, ""),
+        };
+        let label = self.fitLabel(&label, 218., 13., 550);
+        let active = !icon.is_empty();
+        let w = self.measure(&label, 13., 550).ceil() + if active { 48. } else { 24. };
+        let r = rect(174., 26., w, 32.);
+        self.round(
+            r,
+            16.,
+            if self.surface.hover == "about/badge" {
+                0xfffffff8
+            } else if active {
+                0xffffffd4
+            } else {
+                0xffffff68
+            },
+            0.,
+        );
+        if active {
+            self.askIcon(194., 42., icon, color);
+        }
+        if s.status == Downloading {
+            self.progress(209., 51., w - 49., 3., progress);
+        }
+        let left = if active { 209. } else { 186. };
+        self.text(
+            rect(
+                left,
+                if s.status == Downloading { 23. } else { 26. },
+                r.right - left,
+                32.,
+            ),
+            &label,
+            13.,
+            550,
+            color,
+            0,
+        );
+        self.hit(r, "about/badge", false);
+    }
+
+    fn progress(&self, x: f32, y: f32, w: f32, h: f32, n: u8) {
+        self.round(rect(x, y, w, h), h / 2., 0xc3d5f6ff, 0.);
+        if n > 0 {
+            self.round(rect(x, y, w * n as f32 / 100., h), h / 2., 0x236ef6ff, 0.);
+        }
+    }
+
+    fn installPrompt(&mut self) {
+        let s = &self.model.about.latest;
+        let title = format!("现在安装 LifeOS v{}？", s.version);
+        let detail = if s.installed {
+            "LifeOS 将退出并启动安装程序。请先保存工作，按提示完成安装。"
+        } else {
+            "LifeOS 将退出，替换绿色版程序并重新启动。请先保存工作。"
+        };
+        self.card(
+            rect(456., 320., 528., 260.),
+            &self.fitLabel(&title, 435., 19., 620),
+            true,
+        );
+        self.text(rect(484., 384., 472., 28.), detail, 14., 450, INK, 0);
+        self.round(rect(484., 426., 472., 62.), 13., 0xffeedbff, 0.);
+        self.text(
+            rect(500., 431., 440., 26.),
+            "更新期间会中断屏幕采集",
+            14.,
+            600,
+            0x91431bff,
+            0,
+        );
+        self.text(
+            rect(500., 456., 440., 24.),
+            "恢复采集前的画面不会记录。选择“稍后”可暂缓自动安装。",
+            13.,
+            400,
+            0x85502aff,
+            0,
+        );
+        self.button(
+            rect(484., 515., 112., 38.),
+            "about/details",
+            "查看更新详情",
+            false,
+        );
+        self.button(rect(706., 515., 96., 38.), "about/later", "稍后", false);
+        self.button(
+            rect(814., 515., 142., 38.),
+            "about/confirm",
+            "退出并安装",
+            true,
+        );
+    }
+
+    pub(super) fn aboutPanel(&mut self) {
+        if self.model.about.confirm.is_some() {
+            self.installPrompt();
+            return;
+        }
         let a = &self.model.about;
         let s = &a.latest;
-        let extra = if s.notes.trim().is_empty() { 0. } else { 126. };
-        let y = 205. - extra * 0.5;
+        let extra = if s.notes.trim().is_empty() { 0. } else { 166. };
+        let custom = if a.route == "custom" { 56. } else { 0. };
+        let h = 536. + extra + custom;
+        let y = (900. - h) / 2.;
         let kind = match s.status {
-            Loading => "读取中…",
+            Status::Loading => "读取中…",
             _ if s.installed => "安装版",
             _ => "绿色版",
         };
-        self.card(rect(436., y, 568., 490. + extra), "关于 LifeOS", true);
+        self.card(rect(403., y, 634., h), "关于 LifeOS", true);
         self.button(
-            rect(810., y + 20., 124., 32.),
+            rect(841., y + 20., 124., 32.),
             "about/project",
             "GitHub 项目  ↗",
             false,
         );
         self.text(
-            rect(464., y + 67., 300., 34.),
+            rect(431., y + 60., 350., 34.),
             &format!(
                 "v{}    ·    Windows x64    ·    {kind}",
                 env!("CARGO_PKG_VERSION")
@@ -232,71 +523,94 @@ impl Ui {
             INK,
             0,
         );
-        let commit = rect(780., y + 67., 196., 34.);
+        let commit = rect(813., y + 60., 196., 34.);
         if let Some(hash) = revision() {
             self.button(commit, "about/commit", &format!("提交  {hash}  ↗"), false);
         } else {
             self.text(commit, "本地构建 · 未记录提交号", 13., 450, MUTED, 2);
         }
-        self.updatePanel(y + 116., extra);
-        self.updatePreferences(y + extra + 274.);
+        self.updatePanel(y + 110., extra);
+        self.updatePreferences(y + 266. + extra, custom);
     }
 
     fn updatePanel(&mut self, y: f32, extra: f32) {
         use Status::*;
         let a = &self.model.about;
         let s = &a.latest;
-        let title = match s.status {
+        let status = s.status;
+        let title = match status {
             Loading => "正在读取更新设置…".into(),
             Idle => "版本更新".into(),
             Checking => "正在检查更新…".into(),
             Current => "已是最新版本".into(),
             Available => format!("发现新版本 v{}", s.version),
-            Downloading => format!("正在下载 v{}    {}%", s.version, s.progress.min(100)),
-            Ready => format!("v{} 已准备就绪", s.version),
-            Installing => "正在启动更新…".into(),
+            Downloading => format!("正在下载 v{}", s.version),
+            Ready => format!("v{} 已就绪", s.version),
+            Installing => "正在准备安装…".into(),
+            Error if !s.version.is_empty() => format!("下载 v{} 失败", s.version),
             Error => "更新未完成".into(),
         };
-        let detail = if !s.message.is_empty() {
-            s.message.as_str()
+        let source = if s.source.is_empty() {
+            routeName(&s.route)
         } else {
-            match s.status {
-                Ready if s.installed => {
-                    "更新会退出 LifeOS 并启动安装程序。请先保存正在进行的工作。"
+            &s.source
+        };
+        let size = if s.bytes > 0 {
+            format!("    ·    {:.1} MiB", s.bytes as f64 / 1048576.)
+        } else {
+            String::new()
+        };
+        let detail = match status {
+            Checking => format!("正在通过{source}检查稳定版本…"),
+            Downloading => format!("下载来源    {source}{size}    ·    关闭窗口后仍会继续下载"),
+            Ready if s.idleBlocked => "本次运行已暂缓自动安装，你仍可手动安装。".into(),
+            Ready => format!("大小和 SHA-256 校验通过{size}    ·    安装期间会中断屏幕采集"),
+            Available => format!(
+                "{}更新包{size}    ·    下载后将自动校验文件",
+                if s.installed {
+                    "安装版"
+                } else {
+                    "绿色版"
                 }
-                Ready => "更新会退出 LifeOS，替换绿色版程序并重新启动。",
-                Available => "下载完成并校验通过后，可在这里确认更新。",
-                Downloading => "正在下载更新包，完成后会自动校验文件。",
-                Installing => "即将退出 LifeOS，更新期间将暂停记录。",
-                Error => "请检查网络连接和镜像地址，或打开 GitHub 发布页手动下载。",
-                _ => "从 GitHub Releases 检查适用于本机的稳定版本。",
-            }
+            ),
+            Installing => "即将退出 LifeOS，更新期间会中断屏幕采集。".into(),
+            _ if !s.message.is_empty() => s.message.clone(),
+            Error => "请检查网络连接和下载来源，或在 GitHub 发布页手动下载。".into(),
+            _ => "从 GitHub Releases 检查适用于本机的稳定版本。".into(),
         };
         let notes = s.notes.clone();
-        let progress = s.progress.min(100);
-        let downloading = s.status == Downloading;
-        let ready = s.status == Ready;
+        let progress = s.progress.min(99);
         let blocked = a.dirty() || a.saving;
         let primary = a.primary();
-        self.round(rect(464., y, 512., 141. + extra), 16., 0xe7effff0, 0.);
-        self.text(
-            rect(482., y + 13., 324., 35.),
-            &self.fitLabel(&title, 324., 16., 600),
+        let color = if status == Error { 0xa44726ff } else { INK };
+        self.round(
+            rect(431., y, 578., 141. + extra),
             16.,
+            if status == Error {
+                0xffefe8ff
+            } else {
+                0xe7effff0
+            },
+            0.,
+        );
+        self.text(
+            rect(449., y + 12., 385., 36.),
+            &self.fitLabel(&title, 385., 17., 600),
+            17.,
             600,
-            if s.status == Error { 0xac4525ff } else { INK },
+            color,
             0,
         );
         self.text(
-            rect(482., y + 52., 476., 26.),
-            &self.fitLabel(detail, 476., 13., 450),
-            13.,
+            rect(449., y + 50., 542., 26.),
+            &self.fitLabel(&detail, 542., 13.5, 450),
+            13.5,
             450,
             0x4e6283ff,
             0,
         );
         if let Some((id, label)) = primary {
-            let button = rect(818., y + 13., 140., 36.);
+            let button = rect(851., y + 13., 140., 36.);
             if blocked {
                 self.round(button, 11., 0xd7e2f7ff, 0.);
                 self.text(button, label, 13., 550, MUTED, 1);
@@ -304,121 +618,166 @@ impl Ui {
                 self.button(button, id, label, true);
             }
         }
-        if downloading {
-            self.round(rect(482., y + 82., 476., 5.), 2.5, 0xc6d6f4ff, 0.);
-            if progress > 0 {
-                self.round(
-                    rect(482., y + 82., 4.76 * progress as f32, 5.),
-                    2.5,
-                    0x236ef6ff,
-                    0.,
-                );
-            }
+        if status == Downloading {
+            self.text(
+                rect(851., y + 12., 140., 36.),
+                &format!("{progress}%"),
+                17.,
+                600,
+                INDIGO,
+                2,
+            );
+            self.progress(449., y + 81., 542., 6., progress);
         }
         if extra > 0. {
-            self.text(
-                rect(482., y + 94., 476., 23.),
-                "更新说明",
-                13.,
-                550,
-                MUTED,
-                0,
-            );
-            self.paragraph(rect(482., y + 122., 476., 90.), &notes, 13.5, true);
+            self.text(rect(449., y + 92., 542., 24.), "更新日志", 14., 600, INK, 0);
+            self.paragraph(rect(449., y + 122., 542., 126.), &notes, 14.5, true);
         }
+        let footer = y + extra + 96.;
         self.button(
-            rect(482., y + extra + 96., 142., 31.),
+            rect(449., footer, 137., 31.),
             "about/release",
             "GitHub 发布页  ↗",
             false,
         );
-        if ready {
+        if status == Ready {
             self.button(
-                rect(818., y + extra + 96., 140., 31.),
+                rect(596., footer, 121., 31.),
                 "about/folder",
                 "打开下载目录",
                 false,
             );
         }
+        if !blocked && matches!(status, Available | Downloading | Ready) {
+            self.button(rect(897., footer, 94., 31.), "about/later", "稍后", false);
+        }
     }
 
-    fn updatePreferences(&mut self, y: f32) {
+    fn updatePreferences(&mut self, y: f32, custom: f32) {
         let a = &self.model.about;
-        let on = a.auto;
         let enabled = !a.busy();
-        self.text(rect(464., y, 156., 36.), "自动检查更新", 14.5, 550, INK, 0);
-        self.text(
-            rect(595., y, 308., 36.),
-            "每 6 小时检查一次，下载前由你确认",
-            13.,
-            400,
-            MUTED,
-            0,
-        );
-        if enabled {
-            self.hit(rect(464., y, 512., 36.), "about/auto", true);
+        let auto = a.auto;
+        let download = if !a.autoDownload && a.idle {
+            "仅在满足空闲安装条件时下载"
+        } else {
+            "发现新版本后在后台下载并校验"
+        };
+        let idle = if a.idle {
+            "锁屏或暂停采集，连续 5 分钟无输入后安装"
+        } else {
+            "开启后，仅在锁屏或暂停采集且空闲 5 分钟时安装"
+        };
+        for (i, (label, hint, key, on)) in [
+            (
+                "自动检查更新",
+                "启动后检查，此后每 6 小时检查一次",
+                "about/auto",
+                auto,
+            ),
+            (
+                "自动下载更新",
+                download,
+                "about/autoDownload",
+                a.autoDownload,
+            ),
+            ("空闲时自动安装", idle, "about/idle", a.idle),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let top = y + i as f32 * 41.;
+            let canEdit = enabled && (auto || i == 0);
+            if canEdit {
+                self.hit(rect(425., top, 590., 38.), key, true);
+            }
+            self.text(
+                rect(431., top, 137., 38.),
+                label,
+                14.5,
+                550,
+                if i > 0 && !auto { MUTED } else { INK },
+                0,
+            );
+            self.text(rect(572., top, 382., 38.), hint, 13., 400, MUTED, 0);
+            self.round(
+                rect(967., top + 7., 42., 24.),
+                12.,
+                match (on, canEdit) {
+                    (true, true) => 0x2176f7ff,
+                    (true, false) => 0x80aaf2ff,
+                    (false, true) => 0xa6b6ceff,
+                    _ => 0xd0d9e8ff,
+                },
+                0.,
+            );
+            self.round(
+                rect(if on { 988. } else { 970. }, top + 10., 18., 18.),
+                9.,
+                0xffffffff,
+                0.,
+            );
         }
-        self.round(
-            rect(934., y + 6., 42., 24.),
-            12.,
-            if !enabled {
-                0xc6d1e3ff
-            } else if on {
-                0x2176f7ff
-            } else {
-                0xa6b6ceff
-            },
-            0.,
-        );
-        self.round(
-            rect(if on { 955. } else { 937. }, y + 9., 18., 18.),
-            9.,
-            0xffffffff,
-            0.,
-        );
+        self.line(431., y + 127., 1009., y + 127., 0x415f971f, 1.);
+        let top = y + 141.;
+        self.text(rect(431., top, 130., 38.), "下载来源", 14.5, 550, INK, 0);
+        let menu = rect(739., top, 270., 38.);
+        let field = self.fieldFrame(menu, "about/routes", false, enabled);
+        let a = &self.model.about;
         self.text(
-            rect(464., y + 47., 512., 24.),
-            "下载镜像前缀",
-            14.5,
-            550,
+            field,
+            &self.fitLabel(routeName(&a.route), 219., 14., 500),
+            14.,
+            500,
             INK,
             0,
         );
+        self.chevron(988., top + 19., a.choosing, MUTED);
         self.text(
-            rect(595., y + 47., 381., 24.),
-            "仅用于下载更新包。留空时直连 GitHub。",
+            rect(572., top, 161., 38.),
+            "检查版本和下载更新包",
             13.,
             400,
             MUTED,
             0,
         );
-        let active = self.model.editingMirror();
-        let field = self.fieldFrame(
-            rect(464., y + 80., 512., 41.),
-            "about/mirror",
-            active,
-            enabled,
-        );
+        if custom > 0. {
+            let active = self.model.editingMirror();
+            let field = self.fieldFrame(
+                rect(431., top + 49., 578., 41.),
+                "about/mirror",
+                active,
+                enabled,
+            );
+            self.lineContent(
+                field,
+                "HTTPS 镜像前缀，例如 https://mirror.example.com/",
+                &self.model.about.mirror,
+                active,
+                None,
+            );
+        }
         let a = &self.model.about;
-        self.lineContent(
-            field,
-            "例如 https://mirror.example.com/",
-            &a.mirror,
-            active,
-            None,
-        );
         let hint = if !a.issue.is_empty() {
             a.issue.as_str()
         } else if a.saving {
             "正在保存…"
+        } else if a.dirty() && a.idle {
+            "只在托盘后台且无任务时自动安装。安装会中断采集。"
         } else if a.dirty() {
-            "请先保存更改，按 Esc 返回并放弃更改。"
+            "保存后生效，按 Esc 放弃本次更改。"
+        } else if a.idle {
+            "只在托盘后台且无任务时自动安装。安装会中断采集。"
+        } else if a.route == "direct" {
+            "直接从 GitHub 下载更新包。"
+        } else if a.route == "auto" {
+            "自动选择直连或内置镜像。镜像会收到下载地址。"
         } else {
-            "请使用可信的 HTTPS 镜像，镜像会收到下载地址。"
+            "仅使用可信的 HTTPS 镜像。镜像会收到下载地址。"
         };
+        let footer = y + 206. + custom;
         self.text(
-            rect(464., y + 145., 384., 38.),
-            hint,
+            rect(431., footer, 449., 38.),
+            &self.fitLabel(hint, 449., 13., 450),
             13.,
             450,
             if a.issue.is_empty() {
@@ -428,11 +787,53 @@ impl Ui {
             },
             0,
         );
-        let save = rect(857., y + 145., 119., 38.);
+        let button = rect(890., footer, 119., 38.);
         if a.dirty() && enabled {
-            self.button(save, "about/save", "保存设置", true);
+            self.button(button, "about/save", "保存设置", true);
         } else {
-            self.button(save, "about/back", "返回设置", false);
+            let title = if a.fromSettings {
+                "返回设置"
+            } else {
+                "关闭"
+            };
+            self.button(button, "about/back", title, false);
+        }
+        if self.model.about.choosing {
+            self.routePopup(menu);
+        }
+    }
+
+    fn routePopup(&mut self, menu: Rect) {
+        let choices: Vec<_> = self.model.about.choices().map(str::to_owned).collect();
+        let h = choices.len() as f32 * 36. + 12.;
+        let y = menu.top - h - 6.;
+        let r = rect(menu.left, y, 270., h);
+        self.shadow(r, 15.);
+        self.round(r, 15., 0xfafcffff, 0.);
+        self.surface.hits.clear();
+        for (i, key) in choices.iter().enumerate() {
+            let row = rect(r.left + 6., y + 6. + i as f32 * 36., 258., 36.);
+            let selected = key == &self.model.about.route;
+            if selected {
+                self.round(row, 9., 0xe8efffff, 0.);
+            }
+            let label = if matches!(key.as_str(), "auto" | "direct" | "custom") {
+                routeName(key).to_owned()
+            } else {
+                format!("内置镜像    {key}")
+            };
+            self.hit(row, &format!("about/route/{key}"), true);
+            self.text(
+                rect(row.left + 12., row.top, 212., 36.),
+                &self.fitLabel(&label, 212., 13.5, 500),
+                13.5,
+                500,
+                if selected { INDIGO } else { INK },
+                0,
+            );
+            if selected {
+                self.askIcon(row.right - 18., row.top + 18., "check", INDIGO);
+            }
         }
     }
 }
@@ -454,7 +855,7 @@ mod tests {
 
     fn snapshot(m: &mut Model, status: &str, installed: bool) {
         m.update(&json!({"type":"update","update":{
-            "status":status,"installed":installed,"auto":false,"mirror":"","version":"2.0.0"
+            "status":status,"installed":installed,"auto":false,"mirror":"","version":if matches!(status,"idle"|"current"|"checking"|"error"){""}else{"2.0.0"}
         }}))
     }
 
@@ -506,8 +907,52 @@ mod tests {
             command("folder");
             m.act("about/install", 0);
             m.act("about/install", 0);
-            command("install");
+            assert!(COMMANDS.with_borrow(VecDeque::is_empty));
+            m.act("about/confirm", 0);
+            m.act("about/confirm", 0);
+            assert_eq!(command("install")["version"], "2.0.0");
         }
+    }
+
+    #[test]
+    fn badge_confirmation_binds_version_and_later_never_installs() {
+        COMMANDS.with_borrow_mut(VecDeque::clear);
+        let mut m = Model::default();
+        m.scroll = 4;
+        snapshot(&mut m, "ready", false);
+        assert_eq!(m.scroll, 4);
+        m.act("about/badge", 0);
+        command("list");
+        assert_eq!(m.focus, "about/later");
+        m.update(&json!({"type":"update","update":{
+            "status":"ready","installed":false,"auto":false,"mirror":"","version":"2.0.1"
+        }}));
+        m.act("about/confirm", 0);
+        assert!(m.about.confirm.is_none() && COMMANDS.with_borrow(VecDeque::is_empty));
+        m.act("about/install", 0);
+        m.act("about/later", 0);
+        assert_eq!(command("later")["version"], "2.0.1");
+        assert_eq!(m.sheet, "-");
+    }
+
+    #[test]
+    fn switching_sources_discards_hidden_edits_and_retries_the_package() {
+        let mut m = Model::default();
+        open(&mut m, false);
+        m.update(&json!({"type":"update","update":{
+            "status":"error","installed":false,"auto":true,"autoDownload":true,
+            "route":"auto","routes":["fastgit.cc","gh.gh-proxy.cn","wget.la"],
+            "mirror":"https://example.com/","version":"2.0.0"
+        }}));
+        m.act("about/routes", 0);
+        m.act("about/route/custom", 0);
+        assert_eq!(m.about.mirror, "https://example.com/");
+        m.about.mirror = "http://bad.example".into();
+        m.act("about/routes", 0);
+        m.act("about/route/auto", 0);
+        assert_eq!(m.about.mirror, "https://example.com/");
+        m.act("about/download", 0);
+        assert_eq!(command("download")["version"], "2.0.0");
     }
 
     #[test]
@@ -515,6 +960,8 @@ mod tests {
         let mut ui = Ui::default();
         open(&mut ui.model, false);
         ui.model.act("about/auto", 0);
+        ui.model.act("about/routes", 0);
+        ui.model.act("about/route/custom", 0);
         ui.model.act("about/mirror", 0);
         for value in [
             "http://mirror.example/",

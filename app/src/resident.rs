@@ -310,7 +310,24 @@ impl State {
     fn serve(&mut self, rx: Receiver<AppCommand>) {
         let mut next_index = Instant::now() + Duration::from_secs(3);
         loop {
-            self.updates.tick();
+            // Regular recording is never interrupted by an idle upgrade. Session
+            // lock and manual pause drain encoders on this same owner thread.
+            let safe = self.life.started
+                && (self.life.locked || self.life.paused)
+                && !self.life.shown
+                && !self.picking
+                && !self.armed
+                && !self.border.awaiting()
+                && self.record.is_none()
+                && self.pending_dir.is_none()
+                && self.report.is_none()
+                && self.idx.inactive()
+                && self.watch.inactive()
+                && crate::ask::inactive()
+                && self.error.is_empty()
+                && !cancelled();
+            self.updates
+                .tick(safe, || post_event(AppEvent::FinishUpgrade, 0));
             let ready = self.life.ready();
             if ready && self.record.is_none() {
                 self.request(false)

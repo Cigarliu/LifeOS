@@ -12,6 +12,8 @@ from PIL import Image, ImageChops
 SCENES = """single secondary dual star zoom drag enlarged calendar menu keys
 settings picker hotkey days warning search filter result text screens jump code gib
 about about-update about-download about-ready about-error
+update-routes update-custom update-checking update-progress-768 update-badge update-badge-ready
+update-retry update-confirm-portable update-confirm update-later update-ready-narrow
 conflict typed welcome compatible diag privacy gap wide portrait hover highlight highlight-open scroll diag-bottom
 ask-setup ask-empty ask-greeting ask-permission ask-answer ask-history ask-desktop ask-settings model-editor model-capabilities model-privacy model-direct model-list model-effort ask-image ask-image-permission
 ask-rich ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
@@ -114,6 +116,8 @@ def main(root):
         wanted = {"wide": (1920, 1080), "portrait": (1080, 1920)}.get(name, (1440, 900))
         if name.endswith("-768"):
             wanted = (1366, 768)
+        if name == "update-ready-narrow":
+            wanted = (1024, 768)
         try:
             with Image.open(path) as source:
                 if source.size != wanted or source.format != "PNG":
@@ -150,24 +154,57 @@ def main(root):
                         entry["horizontalBounds"]=[min(xs),max(xs)]
                 if count < (130 if name=="highlight-open" else 16):
                     local.append(f"missing OCR highlight in {box}")
-            if name.startswith("about"):
-                top = 205 if name in ("about", "about-error") else 142
-                for x, right, label in ((464, 745, "build"), (780, 976, "commit")):
-                    if foreground(image, (x, top+67, right, top+101)) < 45:
+            if name.startswith("about") or name in ("update-retry","update-later","update-checking","update-custom"):
+                top = 154 if name == "update-custom" else (182 if name in ("about", "about-error", "update-checking") else 99)
+                for x, right, label in ((431, 760, "build"), (813, 1009, "commit")):
+                    if foreground(image, (x, top+60, right, top+94)) < 45:
                         local.append(f"missing {label} information")
-                if top == 142 and foreground(image, (482, 380, 958, 470)) < 240:
+                if top == 99 and foreground(image, (449, 331, 991, 457)) < 520:
                     local.append("missing release notes")
                 if name == "about-download":
-                    # The 42% fixture should fill 200 of the 476 logical pixels.
+                    # The 42% fixture fills 228 of the 542 logical pixels.
                     def filled(x):
-                        r, g, b = image.getpixel((x, 342))
+                        r, g, b = image.getpixel((x, 293))
                         return b-r > 100 and b-g > 70
-                    length = sum(filled(x) for x in range(482, 958))
+                    length = sum(filled(x) for x in range(449, 991))
                     entry["progressPixels"] = length
-                    if not 195 <= length <= 205:
+                    if not 224 <= length <= 232:
                         local.append(f"unexpected download progress: {length} pixels")
+                if name == "about":
+                    for row, on in enumerate([True, True, False]):
+                        x, y = 967, top+273+41*row
+                        blue = sum(1 for r,g,b in image.crop((x,y,x+42,y+24)).getdata() if b-r > 120)
+                        if (blue > 350) != on:
+                            local.append(f"wrong default in update preference {row}")
+                if name == "update-custom" and foreground(image, (431,610,1009,651)) < 140:
+                    local.append("missing mirror URL")
+            if name == "update-routes":
+                for index in range(6):
+                    if foreground(image, (751,361+36*index,990,397+36*index)) < 35:
+                        local.append(f"missing route option {index}")
+            if name.startswith("update-confirm"):
+                if foreground(image,(500,431,940,480)) < 340:
+                    local.append("missing recording interruption notice")
+                if foreground(image,(814,515,956,553)) < 3000 or foreground(image,(706,515,802,553)) < 30:
+                    local.append("missing confirm or later action")
+            if name in ("update-badge","update-badge-ready"):
+                if foreground(image,(184,26,331,58)) < 60:
+                    local.append("missing interactive update badge")
+                if name == "update-badge":
+                    blue = sum(1 for r,g,b in image.crop((209,51,291,54)).getdata() if b-r > 100 and b-g > 70)
+                    entry["badgeProgressPixels"] = blue
+                    if not 55 <= blue <= 145:
+                        local.append(f"missing or inaccurate title bar progress ({blue})")
+            if name in ("update-progress-768","update-ready-narrow"):
+                scale = min(wanted[0]/1440,wanted[1]/900)
+                offset = [round((size-s*scale)/2) for size,s in zip(wanted,(1440,900))]
+                for box, minimum in (((448,220,991,297),210),((449,331,991,457),320),
+                                     ((890,737,1009,775),20),((431,531,1009,630),140)):
+                    bounds = tuple(round(offset[i%2]+n*scale) for i,n in enumerate(box))
+                    if foreground(image,bounds) < minimum:
+                        local.append(f"compact update content missing at {bounds}")
             model_pages = ("model-editor", "model-capabilities", "model-privacy")
-            if name.endswith("-768"):
+            if name.startswith("model-") and name.endswith("-768"):
                 # Design canvas is letterboxed at scale 768/900, x offset 69.
                 if foreground(image, (429, 106, 939, 144)) < 100 or foreground(image, (430, 157, 935, 551)) < 900:
                     local.append("missing compact model tabs or fields")
@@ -234,10 +271,14 @@ def main(root):
         cards.append(f'<a href="{name}.png"><img loading="lazy" src="{name}.png" alt="{name}">{name}</a>')
     changes = {}
     for a, b, rect, minimum in (
-        ("about", "about-error", (482, 333, 958, 399), 440),
-        ("about-error", "about", (464, 559, 976, 600), 100),
-        ("about-update", "about-download", (482, 268, 958, 346), 2400),
-        ("about-download", "about-ready", (818, 268, 958, 309), 2400),
+        ("about", "about-error", (449, 305, 991, 370), 440),
+        ("about-error", "about", (965, 494, 1010, 566), 200),
+        ("about-update", "about-download", (449, 221, 991, 300), 2400),
+        ("about-download", "about-ready", (851, 222, 991, 258), 2400),
+        ("update-badge", "update-badge-ready", (174, 26, 330, 58), 380),
+        ("update-confirm-portable", "update-confirm", (484,384,956,412), 260),
+        ("about-ready", "update-later", (449,259,991,285), 280),
+        ("update-retry", "about-download", (449,221,991,300), 2400),
         ("watch-rules", "watch-hits", (410, 180, 1030, 760), 1800),
         ("watch-rules", "watch-review", (410, 180, 1030, 760), 1800),
         ("watch-service", "watch-review", (410, 180, 1030, 760), 1800),
@@ -281,12 +322,12 @@ def main(root):
                 problems.append(f"{b}: no meaningful control change from {a}, {changed} pixels")
     data = {"screens": evidence, "changed_pixels": changes, "failures": problems}
     (root/"visual-checks.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
-    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.9.1 · Native QA</title>
+    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.9.2 · Native QA</title>
     <style>body{font:15px 'Segoe UI',sans-serif;margin:4%;color:#182744;background:#f5f8ff}
     main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:24px}
     a{color:inherit;text-decoration:none}img{display:block;width:100%;border-radius:12px;margin-bottom:8px}
     pre{color:#923d25;white-space:pre-wrap}</style>
-    <h1>LifeOS 0.9.1 · 原生回溯</h1>
+    <h1>LifeOS 0.9.2 · 原生回溯</h1>
     <p>使用两路 128 × 96 合成 AVC 录像，检查画面比例、双屏区分、文字对比度及控件状态变化。点击图片查看原图。</p>
     <p>这项检查不计算 SSIM。界面一致性、动态过渡与真实历史性能仍需单独验收。</p>"""
     html += "<pre>" + escape("\n".join(problems)) + "</pre><main>" + "".join(cards) + "</main>"

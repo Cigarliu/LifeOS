@@ -115,18 +115,34 @@ fn release_matches_one_uploaded_asset_for_the_current_distribution() {
 }
 
 #[test]
-fn preferences_are_opt_in_and_invalid_data_does_not_enable_background_access() {
+fn new_defaults_preserve_legacy_opt_out_and_fail_closed_on_corruption() {
     let root = Scratch::new();
     assert_eq!(Preferences::load(&root.0), Preferences::default());
     let enabled = Preferences {
         auto: true,
         mirror: "https://mirror.example/github/".into(),
+        route: "custom".into(),
+        ..Default::default()
     };
     enabled.save(&root.0).unwrap();
     assert_eq!(Preferences::load(&root.0), enabled);
     Preferences::default().save(&root.0).unwrap();
     assert_eq!(Preferences::load(&root.0), Preferences::default());
     let path = root.0.join("updates.json");
+    fs::write(
+        &path,
+        r#"{"auto":false,"mirror":"https://mirror.example/"}"#,
+    )
+    .unwrap();
+    let migrated = Preferences::load(&root.0);
+    assert!(
+        !migrated.auto && !migrated.auto_download && !migrated.idle && migrated.route == "custom"
+    );
+    assert!(
+        Preferences::default().auto
+            && Preferences::default().auto_download
+            && !Preferences::default().idle
+    );
     for payload in [
         r#"{"auto":true"#,
         r#"{"auto":true,"mirror":"http://mirror.example"}"#,
@@ -134,7 +150,7 @@ fn preferences_are_opt_in_and_invalid_data_does_not_enable_background_access() {
         r#"{"auto":"true","mirror":""}"#,
     ] {
         fs::write(&path, payload).unwrap();
-        assert_eq!(Preferences::load(&root.0), Preferences::default());
+        assert!(!Preferences::load(&root.0).auto);
     }
     assert!(enabled.save(&path).is_err());
 }

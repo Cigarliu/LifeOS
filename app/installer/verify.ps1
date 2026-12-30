@@ -82,8 +82,14 @@ Assert-NoStartup
 foreach ($path in $appDir, $shortcut, $profileDir, $userKey, $fixture) {
     if (Test-Path -LiteralPath $path) { throw "Use a clean Windows VM. Found $path" }
 }
-if (Select-String -LiteralPath "$PSScriptRoot/LifeOS.iss" -Pattern '^\s*\[(Run|UninstallRun|Registry)\]') {
+if (Select-String -LiteralPath "$PSScriptRoot/LifeOS.iss" -Pattern '^\s*\[(UninstallRun|Registry)\]') {
     throw 'Unexpected process launch or registration section.'
+}
+
+$scriptText = Get-Content "$PSScriptRoot/LifeOS.iss" -Raw
+$runs = [regex]::Matches($scriptText, '(?ims)^\[Run\]\s*(.+?)(?=^\[|\z)')
+if ($runs.Count -ne 1 -or $runs[0].Groups[1].Value.Trim() -ne 'Filename: "{app}\LifeOS.exe"; WorkingDir: "{app}"; Flags: nowait runascurrentuser; Check: UpdateRequested') {
+    throw 'Only the guarded in-app restart is allowed.'
 }
 
 $historyHash = $null

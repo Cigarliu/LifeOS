@@ -264,53 +264,87 @@ impl Ui {
         let key = |ui: &mut Self, code: VIRTUAL_KEY| {
             assert!(ui.input(ui.host, WM_KEYDOWN, WPARAM(code.0 as usize), LPARAM(0)));
         };
+        let reply = |ui: &mut Self, info: &Value| {
+            ui.configuration(json!({"type":"update","update":info}));
+        };
         self.fixtureClick("about/open");
         assert_eq!(self.model.sheet, "about");
-        let mut info = json!({"status":"idle","installed":false,"auto":false,"mirror":""});
-        self.configuration(json!({"type":"update","update":info}));
+        let mut info = json!({"status":"idle","installed":false,"auto":true,"autoDownload":true,
+            "idle":false,"route":"auto","mirror":"","routes":["fastgit.cc","gh.gh-proxy.cn","wget.la"]});
+        reply(self, &info);
         self.snap("about", false);
         for id in [
             "about/project",
             "about/check",
             "about/release",
-            "about/mirror",
+            "about/routes",
             "about/auto",
+            "about/autoDownload",
+            "about/idle",
         ] {
             assert!(self.hasHit(id), "missing {id}");
         }
         assert!(!self.hasHit("about/install") && !self.hasHit("about/download"));
         self.fixtureClick("about/auto");
+        self.native(1.);
+        assert!(
+            !self.hasHit("about/idle")
+                && !self.hasHit("about/autoDownload")
+                && !self.hasHit("about/check")
+        );
+        self.fixtureClick("about/auto");
+        self.native(1.);
+        self.fixtureClick("about/idle");
+        self.native(1.);
+        self.fixtureClick("about/routes");
+        self.snap("update-routes", false);
+        for id in ["auto", "direct", "wget.la", "custom"] {
+            assert!(self.hasHit(&format!("about/route/{id}")));
+        }
+        self.fixtureClick("about/route/custom");
+        self.native(1.);
         key(self, VK_TAB);
         assert!(self.model.editingMirror());
         self.replaceQuery("https://mirror.example.com/");
-        self.native(1.);
+        self.snap("update-custom", false);
         assert!(self.hasHit("about/save") && !self.hasHit("about/check"));
         key(self, VK_RETURN);
-        info["auto"] = json!(true);
+        info["autoDownload"] = json!(false);
+        info["idle"] = json!(true);
+        info["route"] = json!("custom");
         info["mirror"] = json!("https://mirror.example.com/");
-        self.configuration(json!({"type":"update","update":info}));
+        reply(self, &info);
+        self.native(1.);
+        self.fixtureClick("about/routes");
+        self.native(1.);
+        self.fixtureClick("about/route/auto");
+        self.native(1.);
+        self.fixtureClick("about/save");
+        info["route"] = json!("auto");
+        reply(self, &info);
         self.native(1.);
         self.fixtureClick("about/check");
-        self.native(1.);
+        self.snap("update-checking", false);
         assert!(!self.hasHit("about/check"));
         info["status"] = json!("error");
         info["message"] = json!("连接超时。请检查网络后重试。");
-        self.configuration(json!({"type":"update","update":info}));
+        reply(self, &info);
         self.snap("about-error", false);
         self.fixtureClick("about/check");
         info["status"] = json!("available");
-        info["version"] = json!("0.9.2");
+        info["version"] = json!("0.9.3");
         info["message"] = json!("");
-        info["notes"] = json!(
-            "改善回溯中的日期定位和键盘操作。
-修复双屏预览切换时偶发的短暂闪烁。
-优化长时间录制时的内存占用。
-保留已有记录、搜索索引与设置。
-
-安装前请先保存工作。
-更多说明请查看发布页。"
-        );
-        self.configuration(json!({"type":"update","update":info}));
+        info["bytes"] = json!(8388608);
+        info["notes"] = json!(concat!(
+            "•  回溯时可以用方向键逐帧定位，支持跨天查找。\n",
+            "•  修复切换双屏预览时偶尔出现的短暂闪烁。\n",
+            "•  降低长时间录制时的内存占用。\n\n",
+            "安装说明\n",
+            "已有记录、搜索索引和设置都会保留。\n",
+            "请先保存正在进行的工作，更新期间将暂停采集。\n",
+            "更多说明请查看 GitHub 发布页。"
+        ));
+        reply(self, &info);
         self.snap("about-update", false);
         assert!(self.hasHit("about/download") && self.model.scrollMax > 0);
         key(self, VK_NEXT);
@@ -318,24 +352,72 @@ impl Ui {
         key(self, VK_PRIOR);
         self.fixtureClick("about/download");
         info["status"] = json!("downloading");
+        info["source"] = json!("wget.la");
         info["progress"] = json!(42);
-        self.configuration(json!({"type":"update","update":info}));
+        reply(self, &info);
         self.snap("about-download", false);
         assert!(!self.hasHit("about/download") && !self.hasHit("about/install"));
+        self.resizeFixture(1366, 768);
+        self.snap("update-progress-768", false);
+        self.fixtureClick("about/back");
+        assert_eq!(self.model.sheet, "settings");
+        key(self, VK_ESCAPE);
+        assert_eq!(self.model.sheet, "-");
+        self.model.ask.chatOpen = false;
+        self.model.resultsView.saved.valid = false;
+        self.resizeFixture(1440, 900);
+        self.snap("update-badge", false);
+        self.fixtureClick("about/badge");
+        self.native(1.);
+        assert!(self.hasHit("about/later") && !self.hasHit("about/confirm"));
+        info["status"] = json!("error");
+        info["message"] = json!("更新包下载中断。请重试或选择其他下载来源。");
+        reply(self, &info);
+        self.snap("update-retry", false);
+        self.fixtureClick("about/download");
+        self.native(1.);
+        assert!(!self.hasHit("about/download") && !self.hasHit("about/install"));
+        key(self, VK_ESCAPE);
+        assert_eq!(self.model.sheet, "-");
         info["status"] = json!("ready");
+        info["message"] = json!("");
         info["progress"] = json!(100);
-        self.configuration(json!({"type":"update","update":info}));
+        reply(self, &info);
+        self.snap("update-badge-ready", false);
+        self.fixtureClick("about/badge");
+        self.snap("update-confirm-portable", false);
+        assert!(self.hasHit("about/confirm") && !self.hasHit("about/install"));
+        self.fixtureClick("about/details");
         self.native(1.);
         assert!(self.hasHit("about/install") && self.hasHit("about/folder"));
+        self.fixtureClick("about/install");
+        self.native(1.);
+        self.fixtureClick("about/later");
+        assert_eq!(self.model.sheet, "-");
+        info["idleBlocked"] = json!(true);
+        reply(self, &info);
+        self.native(1.);
+        self.fixtureClick("about/badge");
+        key(self, VK_ESCAPE);
+        self.snap("update-later", false);
         // A second session illustrates the installer variant.
         key(self, VK_ESCAPE);
-        assert_eq!(self.model.sheet, "settings");
+        self.model = saved.clone();
         self.native(1.);
         self.fixtureClick("about/open");
         info["installed"] = json!(true);
-        self.configuration(json!({"type":"update","update":info}));
+        info["idleBlocked"] = json!(false);
+        reply(self, &info);
         self.snap("about-ready", false);
-        assert!(self.hasHit("about/install") && self.hasHit("about/folder"));
+        self.resizeFixture(1024, 768);
+        self.snap("update-ready-narrow", false);
+        self.fixtureClick("about/install");
+        self.resizeFixture(1440, 900);
+        self.snap("update-confirm", false);
+        assert_eq!(self.model.focus, "about/later");
+        self.fixtureClick("about/confirm");
+        self.native(1.);
+        assert!(!self.hasHit("about/install") && !self.hasHit("about/confirm"));
         self.model = saved;
         self.native(1.);
     }
