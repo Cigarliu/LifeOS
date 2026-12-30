@@ -91,6 +91,7 @@ struct ReturnPoint {
 pub(super) struct Navigation {
     pub enabled: bool,
     pub paused: bool,
+    manual: bool,
     pub replay: bool,
     preview: bool,
     pub current: Option<Step>,
@@ -204,6 +205,7 @@ impl Navigation {
         }
     }
     pub fn pause(&mut self) {
+        self.manual = false;
         if self.active() {
             self.mark(Phase::Paused);
         }
@@ -355,9 +357,7 @@ impl Model {
         };
         if let Some(update) = data.meter {
             let m = update.value;
-            t.outputTokens = m.tokens;
-            t.outputEstimated = m.estimated;
-            t.tokensPerSecond = m.per_second.filter(|s| s.is_finite() && *s > 0.);
+            t.readOutput(m.tokens, m.estimated, m.per_second);
             repaint();
         }
         let Some(update) = data.camera else { return };
@@ -389,7 +389,12 @@ impl Model {
             {
                 n.observation = recorder.map(|r| (update.stamp, r, step.focus));
             }
-            self.routeFollow(step, true);
+            // A selected picture supersedes an in-flight search animation.
+            // A burst of text hits should leave the current zoom readable.
+            let immediate = camera.candidate.is_some()
+                || old.is_some()
+                || matches!(step.focus.kind, Visit::Inspect | Visit::Compare);
+            self.routeFollow(step, immediate);
         } else if old.is_some() {
             let n = &mut self.ask.nav;
             if n.current
@@ -459,7 +464,23 @@ impl Model {
     pub(super) fn pauseFollow(&mut self) {
         if self.ask.chatOpen && (self.asking() || self.ask.nav.current.is_some()) {
             self.ask.nav.pause();
+            self.ask.nav.manual = true;
         }
+    }
+    pub(super) fn canResumeFollow(&self) -> bool {
+        let n = &self.ask.nav;
+        n.paused
+            && if n.replay {
+                n.current.is_some()
+            } else {
+                n.enabled
+                    && self.cfg.historyTools
+                    && self.ask.chatState != "error"
+                    && self.turn().is_some_and(|t| {
+                        t.canFollow(self.cfg.configRevision)
+                            && (self.asking() || t.visibleStep().is_some())
+                    })
+            }
     }
     pub(super) fn followStep(&self) -> Option<Step> {
         let n = &self.ask.nav;
@@ -675,6 +696,9 @@ impl Model {
                 }
             }
             "trackResume" => {
+                if !self.canResumeFollow() {
+                    return true;
+                }
                 let n = &mut self.ask.nav;
                 if n.paused {
                     n.mark(Phase::Resumed);
@@ -916,6 +940,8 @@ impl Ui {
             n.current,
         );
         let active = n.active();
+        let resumable = self.model.canResumeFollow();
+        let manual = n.manual;
         let left = x;
         let mut edge = right;
         let mut action = |ui: &mut Ui, id: &str, title: &str, active: bool| {
@@ -946,7 +972,7 @@ impl Ui {
         });
         if failed {
             action(self, "trackRetry", "重新定位", true);
-        } else if paused && (on || replay) {
+        } else if resumable {
             action(
                 self,
                 "trackResume",
@@ -994,11 +1020,13 @@ impl Ui {
                 "拖动框选局部，发送前可核对附件"
             }
             .to_owned()
-        } else if paused && (on || replay) {
+        } else if resumable {
             if replay {
                 "回放已暂停"
-            } else {
+            } else if manual {
                 "已手动接管"
+            } else {
+                "跟随已暂停"
             }
             .to_owned()
         } else if let Some(s) = current.filter(|_| active) {
@@ -1034,6 +1062,8 @@ impl Ui {
                 dayLabel(s.focus.at),
                 clockLabel(s.focus.at, true)
             )
+        } else if on && paused && self.model.ask.chatState == "error" {
+            "下次提问时恢复跟随".to_owned()
         } else if on && self.model.cfg.historyTools && self.model.asking() {
             "检索命中后同步画面".to_string()
         } else if on && self.model.cfg.historyTools {

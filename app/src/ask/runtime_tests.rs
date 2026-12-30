@@ -642,7 +642,10 @@ fn hidden_lock_returns_pending_once_without_reviving_deleted_threads() {
         0
     ));
     let draft = session::detach_on_lock(&f.0.epoch).1.unwrap();
-    let save = || crate::chat_store::return_pending(path, &draft.thread, &draft.pending);
+    assert!(draft.current.is_empty());
+    let save = || {
+        crate::chat_store::return_interrupted(path, &draft.thread, &draft.current, &draft.pending)
+    };
     crate::chat_store::handle(
         path,
         &json!({"op":"draft","cid":1,"draft":"新输入","issued":7}),
@@ -674,4 +677,103 @@ fn restore_reads_confirmation_that_arrives_during_history_io() {
     assert_eq!(restored["state"], "confirm");
     session::reset();
     assert!(session::resume(&mut request, 9).is_none());
+}
+
+#[test]
+fn hidden_lock_recovers_adopted_follow_and_steer_once() {
+    let _guard = CONSENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    for steer in [false, true] {
+        let f = fixture();
+        let path = &f.0.path;
+        let v = json!({"id":4,"mid":4,"cid":1,"issued":1550,"lane":0,"scope":"all","q":"原问题"});
+        session::begin(&v, 0, true);
+        assert!(session::input(
+            &json!({"id":4,"cid":1,"inputId":5,"q":"追问","mode":"follow"}),
+            0
+        ));
+        let follow = session::drain(&v, 0).pop().unwrap();
+        session::advance(
+            &f.0,
+            &v,
+            follow,
+            Some(json!({"state":"done","text":"已完成"})),
+        )
+        .unwrap();
+        if steer {
+            assert!(session::input(
+                &json!({"id":4,"cid":1,"expectedMid":5,"inputId":6,"q":"更正","mode":"steer"}),
+                0
+            ));
+            let next = session::drain(&v, 0).pop().unwrap();
+            session::advance(&f.0, &v, next, None).unwrap();
+        }
+        let draft = session::detach_on_lock(&f.0.epoch).1.unwrap();
+        assert_eq!(draft.thread["mid"], 5);
+        assert!(draft.pending.is_empty());
+        let save = || {
+            crate::chat_store::return_interrupted(
+                path,
+                &draft.thread,
+                &draft.current,
+                &draft.pending,
+            )
+        };
+        save().unwrap();
+        save().unwrap();
+        let loaded = crate::chat_store::handle(path, &json!({"op":"load","cid":1})).unwrap();
+        assert_eq!(loaded["draft"], if steer { "追问\n更正" } else { "追问" });
+        assert_eq!(loaded["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(loaded["turns"][0]["q"], "原问题");
+        crate::chat_store::handle(path, &json!({"op":"clear"})).unwrap();
+        assert!(save().is_err());
+        f.close();
+    }
+}
+
+#[test]
+fn hidden_lock_filters_only_the_committed_question_and_its_supplements() {
+    let _guard = CONSENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    for committed in [false, true] {
+        let f = fixture();
+        let path = &f.0.path;
+        let mut v =
+            json!({"id":4,"mid":4,"cid":1,"issued":1550,"lane":0,"scope":"all","q":"原问题"});
+        session::begin(&v, 0, true);
+        assert!(session::input(
+            &json!({"id":4,"cid":1,"expectedMid":4,"inputId":5,"q":"更正","mode":"steer"}),
+            0
+        ));
+        let steer = session::drain(&v, 0).pop().unwrap();
+        session::advance(&f.0, &v, steer, None).unwrap();
+        assert!(session::input(
+            &json!({"id":4,"cid":1,"inputId":6,"q":"后续问题","mode":"follow"}),
+            0
+        ));
+        assert_eq!(session::drain(&v, 0).len(), 1);
+        if committed {
+            // Reproduce the exact gap in advance(): SQLite has committed but
+            // the live state has not rotated from mid 4 to mid 6 yet.
+            let active = session::resume(&mut json!({"op":"load","cid":1}), 0).unwrap();
+            session::project(&active, &mut v);
+            crate::chat_store::append(path, &v, &json!({"state":"done","text":"已完成"})).unwrap();
+        }
+        let draft = session::detach_on_lock(&f.0.epoch).1.unwrap();
+        assert_eq!(draft.current.len(), 2);
+        assert_eq!(draft.pending.len(), 1);
+        crate::chat_store::return_interrupted(path, &draft.thread, &draft.current, &draft.pending)
+            .unwrap();
+        let loaded = crate::chat_store::handle(path, &json!({"op":"load","cid":1})).unwrap();
+        assert_eq!(
+            loaded["draft"],
+            if committed {
+                "后续问题"
+            } else {
+                "原问题\n更正\n后续问题"
+            }
+        );
+        if committed {
+            assert_eq!(loaded["turns"][0]["supplements"][0]["q"], "更正");
+        }
+        f.close();
+    }
 }

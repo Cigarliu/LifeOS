@@ -146,6 +146,9 @@ def live_diagnostics(root, problems):
         if ({r["cid"] for r in rows} != {1}
                 or {r["request"] for r in rows} != {1, 2}):
             problems.append("live follow: expected two requests on the same conversation")
+        if (report["stats"]["repeated_phases"] or report["stats"]["out_of_order"]
+                or report["stats"]["resumed_presentations"] != 1):
+            problems.append("live follow: unexpected repeated or reordered UI notification")
         for turn in (1, 2):
             phases = [r["phase"] for r in rows if r["request"] == turn]
             steps = ["Started", "Preview"]

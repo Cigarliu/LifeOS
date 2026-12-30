@@ -529,6 +529,9 @@ impl Ui {
             |t| Self::compactOutput(t.outputTokens as f64, t.outputEstimated),
         );
         let speed = output.map_or_else(|| "—".into(), |t| Self::outputRate(t, true));
+        // Mean generation speed excludes waits for tools and approval.
+        // Do not suggest that the previous burst is still arriving.
+        let waiting = output.is_some_and(|t| !t.done && ms() - t.lastOutputAt > 1500.);
         for (value, unit, top) in [
             (speed.as_str(), "tok/s", y - 15.),
             (count.as_str(), "tokens", y),
@@ -538,7 +541,11 @@ impl Ui {
                 value,
                 11.5,
                 500,
-                0x52698fff,
+                if waiting && unit == "tok/s" {
+                    MUTED
+                } else {
+                    0x52698fff
+                },
                 2,
             );
             self.text(rect(x + 284., top, 37., 15.), unit, 11.5, 400, MUTED, 0);
@@ -1087,7 +1094,7 @@ impl Ui {
         };
         if let Some(t) = output {
             summary += &format!(
-                "\n本轮已接收    {}{} tokens  ·  {} tok/s",
+                "\n本轮接收 {}{} tokens  ·  生成均速 {} tok/s",
                 if t.outputEstimated { "≈" } else { "" },
                 t.outputTokens,
                 Self::outputRate(t, false)

@@ -104,16 +104,21 @@ pub(crate) fn detach_on_lock(
         {
             return None;
         }
+        // advance() moves consumed follow-ups and corrections out of sent.
+        // Recover that turn as a unit, independent of any later queued text.
+        let mut current = recover(&live.state, &json!({"state":"error"}), &[]);
         live.sent.append(&mut live.queued);
-        live.sent.retain_mut(|item| {
-            let text = string(item, "q");
-            if text.is_empty() || crate::chat_store::learning::opt_out(&text) {
-                return false;
-            }
-            *item = json!({"inputId":item["inputId"],"q":text});
-            true
-        });
-        if live.sent.is_empty() {
+        for inputs in [&mut current, &mut live.sent] {
+            inputs.retain_mut(|item| {
+                let text = string(item, "q");
+                if text.is_empty() || crate::chat_store::learning::opt_out(&text) {
+                    return false;
+                }
+                *item = json!({"inputId":item["inputId"],"q":text});
+                true
+            });
+        }
+        if current.is_empty() && live.sent.is_empty() {
             return None;
         }
         let mut thread = json!({});
@@ -122,6 +127,7 @@ pub(crate) fn detach_on_lock(
         }
         Some(Box::new(crate::events::background::LockDraft {
             thread,
+            current,
             pending: live.sent,
         }))
     });
@@ -594,6 +600,7 @@ fn locking_takes_only_current_unconsumed_inputs_and_never_private_text() {
         draft.thread,
         json!({"cid":3,"mid":5,"parentMid":4,"parentCid":2})
     );
+    assert!(draft.current.is_empty());
     assert_eq!(
         draft.pending,
         vec![
@@ -617,4 +624,14 @@ fn locking_takes_only_current_unconsumed_inputs_and_never_private_text() {
     begin(&v, 21, true);
     assert!(input(&item, 21));
     assert!(detach_on_lock(&epoch).1.is_none());
+}
+
+#[test]
+fn lock_does_not_create_a_draft_without_a_follow_up_or_correction() {
+    let _guard = super::tests::CONSENT_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let v = json!({"id":5,"mid":5,"cid":3,"q":"原问题"});
+    begin(&v, 22, true);
+    assert!(detach_on_lock(&AtomicU64::new(22)).1.is_none());
 }

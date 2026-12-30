@@ -76,6 +76,7 @@ pub struct AskTurn {
     pub outputTokens: u64,
     pub outputEstimated: bool,
     pub tokensPerSecond: Option<f64>,
+    pub(super) lastOutputAt: f64,
     pub contextReported: bool,
     pub contextNotice: String,
     pub refs: Vec<SearchResult>,
@@ -143,6 +144,7 @@ impl Default for AskTurn {
             outputTokens: 0,
             outputEstimated: false,
             tokensPerSecond: None,
+            lastOutputAt: 0.,
             contextReported: false,
             contextNotice: String::new(),
             refs: Vec::new(),
@@ -196,15 +198,23 @@ impl AskTurn {
         }
         q
     }
+    pub(super) fn readOutput(&mut self, tokens: u64, estimated: bool, rate: Option<f64>) {
+        if self.outputTokens != tokens {
+            self.lastOutputAt = ms();
+        }
+        self.outputTokens = tokens;
+        self.outputEstimated = estimated;
+        self.tokensPerSecond = rate.filter(|v| v.is_finite() && *v > 0.);
+    }
     pub fn readContext(&mut self, j: &Value) {
         // Generation counters are scoped to the current question. Retain
         // them across tool status updates, never borrow the prior turn's.
         if let Some(tokens) = j["outputTokens"].as_u64() {
-            self.outputTokens = tokens;
-            self.outputEstimated = j["outputEstimated"].as_bool().unwrap_or(true);
-            self.tokensPerSecond = j["tokensPerSecond"]
-                .as_f64()
-                .filter(|v| v.is_finite() && *v > 0.);
+            self.readOutput(
+                tokens,
+                j["outputEstimated"].as_bool().unwrap_or(true),
+                j["tokensPerSecond"].as_f64(),
+            );
         }
         let (window, tokens) = (j["contextMax"].num(0), j["contextUsed"].num(0));
         if window > 0 && tokens > 0 {

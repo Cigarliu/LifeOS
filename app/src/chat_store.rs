@@ -545,6 +545,15 @@ pub fn append(path: &Path, v: &Value, out: &Value) -> Res<()> {
 // The overlay can disappear before the native queue consumes a message.
 // Append rejected text to any newer draft without erasing what was typed.
 pub fn return_pending(path: &Path, v: &Value, input: &[Value]) -> Res<()> {
+    return_interrupted(path, v, &[], input)
+}
+
+pub(crate) fn return_interrupted(
+    path: &Path,
+    v: &Value,
+    current: &[Value],
+    pending: &[Value],
+) -> Res<()> {
     let cid = positive(n(v, "cid"))?;
     let db = writer(path)?;
     db.transaction(|| {
@@ -569,8 +578,18 @@ pub fn return_pending(path: &Path, v: &Value, input: &[Value]) -> Res<()> {
                 Ok(())
             },
         )?;
+        // A lock can detach the live state after append() committed but
+        // before advance() rotated to the next question. Recovery receipts
+        // alone don't tell us which turns were committed. Check that once
+        // under this same transaction, including the turn's supplements.
+        let committed = !current.is_empty()
+            && db.one(
+                "SELECT 1 FROM chat_path WHERE cid=? AND mid=?",
+                &[cid, positive(n(v, "mid"))?],
+            )? != 0;
+        let active = if committed { &[][..] } else { current };
         let mut changed = false;
-        for item in input {
+        for item in active.iter().chain(pending) {
             let id = positive(n(item, "inputId"))?;
             if id <= floor || s(item, "q").trim().is_empty() {
                 continue;

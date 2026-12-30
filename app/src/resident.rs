@@ -277,7 +277,12 @@ impl State {
                     && self.path.to_str() != Some(":memory:") =>
             {
                 let result = crate::ask::with_archive(|| {
-                    crate::chat_store::return_pending(&self.path, &draft.thread, &draft.pending)
+                    crate::chat_store::return_interrupted(
+                        &self.path,
+                        &draft.thread,
+                        &draft.current,
+                        &draft.pending,
+                    )
                 });
                 if result.is_err() {
                     self.diag["追问草稿"] = json!("锁屏时未能保存未完成的追问");

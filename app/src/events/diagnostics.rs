@@ -160,6 +160,8 @@ fn statistics(rows: &[Row]) -> Value {
     let mut cancelled = HashSet::new();
     let mut denied = HashSet::new();
     let mut paused = HashSet::new();
+    let mut resuming = HashSet::new();
+    let mut redisplays = 0;
     let (mut repeats, mut reordered, mut late, mut during_pause, mut after_denial) =
         (0, 0, 0, 0, 0);
     let mut starts = HashMap::new();
@@ -195,9 +197,12 @@ fn statistics(rows: &[Row]) -> Value {
             }
             Paused => {
                 paused.insert(key);
+                resuming.remove(&key);
             }
             Resumed => {
-                paused.remove(&key);
+                if paused.remove(&key) {
+                    resuming.insert(key);
+                }
             }
             _ => {}
         }
@@ -209,8 +214,15 @@ fn statistics(rows: &[Row]) -> Value {
         {
             continue;
         }
+        // A manual resume can legitimately present the same frame again.
+        // It is neither a duplicate notification nor a new latency sample.
+        let resumed = row.phase == Presented && resuming.remove(&key);
         if !seen.insert((id, row.phase)) {
-            repeats += 1;
+            if resumed {
+                redisplays += 1;
+            } else {
+                repeats += 1;
+            }
             continue;
         }
         let highest = high.entry((key, row.phase)).or_insert(0);
@@ -242,7 +254,7 @@ fn statistics(rows: &[Row]) -> Value {
             _ => {}
         }
     }
-    json!({"repeated_phases": repeats, "out_of_order":reordered, "late_after_cancel":late,
+    json!({"resumed_presentations":redisplays, "repeated_phases": repeats, "out_of_order":reordered, "late_after_cancel":late,
         "view_after_denial":after_denial, "presented_while_paused":during_pause,
         "selection_to_ui":latency(ui), "decode":latency(decode), "selection_to_presented":latency(presented)})
 }
@@ -330,6 +342,22 @@ mod tests {
         assert_eq!(stats["selection_to_presented"], json!({"samples":0}));
     }
 
+    #[test]
+    fn explicit_resume_is_one_expected_redraw_and_does_not_skew_latency() {
+        use Phase::*;
+        let recorder = Recorder::new(16);
+        for p in [
+            Preview, UiReceived, Presented, Paused, Resumed, Presented, Presented,
+        ] {
+            recorder.record(stamp(1), p);
+        }
+        let report = recorder.snapshot();
+        let stats = &report["stats"];
+        assert_eq!(stats["resumed_presentations"], 1);
+        assert_eq!(stats["repeated_phases"], 1);
+        assert_eq!(stats["selection_to_presented"]["samples"], 1);
+        assert_eq!(replay(&report, |_, _, _| {}).unwrap(), *stats);
+    }
     #[test]
     fn ordered_replay_is_redacted_isolates_turns_and_exposes_late_arrivals() {
         let recorder = Recorder::new(32);

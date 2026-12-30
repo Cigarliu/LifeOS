@@ -9,13 +9,16 @@ use tokio_util::sync::CancellationToken;
 /// A revoked turn can only return editable text to its own local draft.
 pub(crate) struct LockDraft {
     pub(crate) thread: Value,
+    // These inputs belong to a single turn that could have been committed
+    // between the in-memory snapshot and the archive worker taking over.
+    pub(crate) current: Vec<Value>,
     pub(crate) pending: Vec<Value>,
 }
 
 impl std::fmt::Debug for LockDraft {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LockDraft")
-            .field("count", &self.pending.len())
+            .field("count", &(self.current.len() + self.pending.len()))
             .finish_non_exhaustive()
     }
 }

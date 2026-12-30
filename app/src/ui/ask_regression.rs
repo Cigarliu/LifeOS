@@ -1078,3 +1078,89 @@ fn live_follow_and_generation_remain_bound_to_the_current_turn_after_history_tri
         previous = id;
     }
 }
+
+#[test]
+fn live_subscription_coalesces_text_hits_but_a_crop_preempts_the_queue() {
+    use crate::events::{diagnostics::Phase, Camera, Focus, Hub, Key};
+    let mut m = open_chat(json!([]), false, false);
+    m.setDraft("找到文件，然后放大");
+    let req = submit(&mut m);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let hub = Hub::new(
+        Key {
+            request: m.ask.chatId,
+            cid: m.ask.chatCid,
+            mid: m.turn().unwrap().mid,
+            revision: 0,
+        },
+        Default::default(),
+        move |wake| tx.send(wake).unwrap(),
+        None,
+    );
+    let at = |x| Focus::read(&json!({"kind":"text","lane":0,"at":x,"start":x})).unwrap();
+    for i in 1..=8 {
+        hub.camera(
+            Camera {
+                committed: Some(at(200 + i)),
+                confirmed_seq: i,
+                ..Camera::default()
+            },
+            Phase::Selected,
+        );
+        m.consumeSignals(rx.try_recv().unwrap());
+    }
+    assert_eq!(m.player.pos, 201);
+    assert_eq!(m.turn().unwrap().trail.len(), 8);
+    assert!(m.followDelay().is_some());
+    assert_eq!(m.ask.nav.merged, 6);
+    let f = Focus::read(
+        &json!({"kind":"inspect","lane":1,"at":350,"start":340,"bounds":[100,200,4500,6000]}),
+    )
+    .unwrap();
+    hub.camera(
+        Camera {
+            committed: Some(at(208)),
+            confirmed_seq: 8,
+            preview_seq: 1,
+            candidate: Some(f),
+        },
+        Phase::Preview,
+    );
+    m.consumeSignals(rx.try_recv().unwrap());
+    assert_eq!(m.followStep().unwrap().focus, f);
+    assert!(m.followDelay().is_none());
+    assert_eq!(m.turn().unwrap().trail.len(), 8);
+    m.act("seek", 115);
+    assert!(m.canResumeFollow());
+    hub.camera(
+        Camera {
+            committed: Some(f),
+            confirmed_seq: 9,
+            preview_seq: 1,
+            candidate: None,
+        },
+        Phase::Delivered,
+    );
+    m.consumeSignals(rx.try_recv().unwrap());
+    assert_eq!(m.player.pos, 115);
+    m.act("ask/trackResume", 0);
+    assert_eq!(m.player.pos, 350);
+    assert_eq!(m.turn().unwrap().trail.len(), 9);
+    finish_turn(&mut m, &req, "error", false);
+    assert!(!m.canResumeFollow());
+    assert!(m.followStep().is_none());
+    m.act("ask/trackResume", 0);
+    assert!(m.followStep().is_none());
+}
+
+#[test]
+fn idle_or_failed_chat_never_offers_to_resume_a_missing_target() {
+    let mut m = open_chat(json!([]), false, false);
+    m.act("ask/toggle", 0);
+    m.act("ask/toggle", 0);
+    assert!(!m.canResumeFollow());
+    m.setDraft("读取数据");
+    let req = submit(&mut m);
+    m.update(&json!({"type":"ask","id":req["id"],"cid":req["cid"],"state":"error","retryAfterMs":30000,"text":"服务繁忙"}));
+    assert!(!m.canResumeFollow() && m.followStep().is_none());
+}
