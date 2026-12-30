@@ -102,6 +102,8 @@ jobs:
         run: |
           cargo test --locked --release -- --nocapture
           if ($LASTEXITCODE) {exit 1}
+          python qa/test-gate.py --release --bin lifeos updater::host::portable_handoff -- --ignored --exact --nocapture
+          if ($LASTEXITCODE) {exit 1}
           python qa/test-gate.py --release --bin lifeos history_sizes_g08 -- --ignored --nocapture
           if ($LASTEXITCODE) {exit 1}
           python qa/test-gate.py --release --bin lifeos activity_read_latency -- --ignored --nocapture

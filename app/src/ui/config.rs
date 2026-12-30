@@ -663,6 +663,9 @@ impl Model {
     fn providerRequest(&mut self, action: &str) {
         let c = &mut self.cfg.provider;
         if !c.pending.is_empty() {
+            if action == "save" {
+                c.note("请等待当前请求完成后再保存。", false);
+            }
             return;
         }
         let (context, output) = (c.limit(3), c.limit(4));

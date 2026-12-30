@@ -283,7 +283,7 @@ impl Ui {
         let len = utf16_len(&c.input[5]);
         self.sparkle(436., 88., 24.);
         self.text(rect(460., 65., 255., 43.), "灵魂设定", 20., 620, INK, 0);
-        self.closeButton(rect(984., 70., 33., 33.), "cfg/soulBack");
+        self.closeButton(rect(984., 70., 33., 33.), "esc");
         self.round(rect(423., 119., 594., 1.), 0., 0x3e58871a, 0.);
         self.text(
             rect(423., 139., 587., 28.),
@@ -422,7 +422,7 @@ impl Ui {
     fn memoryEditor(&mut self) {
         self.sparkle(436., 88., 24.);
         self.text(rect(460., 65., 340., 43.), "记忆与上下文", 20., 620, INK, 0);
-        self.closeButton(rect(984., 70., 33., 33.), "cfg/memoBack");
+        self.closeButton(rect(984., 70., 33., 33.), "esc");
         self.round(rect(423., 119., 594., 1.), 0., 0x3e58871a, 0.);
         let c = &self.model.cfg.provider;
         for (y, id, title, desc, on, enabled) in [
@@ -1184,28 +1184,34 @@ impl Ui {
             }
         }
         self.round(rect(423., 752., 594., 1.), 0., 0x4961921e, 0.);
+        let waiting = !self.model.cfg.provider.pending.is_empty();
         self.text(
             rect(423., 776., 340., 41.),
-            "Ctrl + Enter    保存全部设置",
+            if waiting {
+                "请求完成后可保存全部设置"
+            } else {
+                "Ctrl + Enter    保存全部设置"
+            },
             13.,
             450,
             MUTED,
             0,
         );
         self.button(rect(784., 776., 105., 41.), "cfg/cancel", "取消", false);
-        let c = &self.model.cfg.provider;
-        self.button(
-            rect(900., 776., 117., 41.),
-            if !loaded { "cfg/retry" } else { "cfg/save" },
-            if !loaded {
-                "重新读取"
-            } else if c.saving {
+        let save = rect(900., 776., 117., 41.);
+        if waiting {
+            self.round(save, 11., 0xe5ebf8ff, 0.);
+            self.text(save, "保存", 13., 550, MUTED, 1);
+        } else if !loaded {
+            self.button(save, "cfg/retry", "重新读取", true);
+        } else {
+            let label = if self.model.cfg.provider.saving {
                 "保存中…"
             } else {
                 "保存"
-            },
-            true,
-        );
+            };
+            self.button(save, "cfg/save", label, true);
+        }
         self.configPopup();
     }
 }

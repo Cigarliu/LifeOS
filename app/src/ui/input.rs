@@ -1793,6 +1793,85 @@ mod tests {
     }
 
     #[test]
+    fn model_subpage_tab_reaches_done_and_close_returns_to_privacy() {
+        let mut ui = Ui::default();
+        ui.model.sheet = "model".into();
+        ui.model.cfg.provider.loaded = true;
+        ui.model.cfg.provider.page = ProviderPage::Privacy;
+        ui.model.act("cfg/soul", 0);
+        ui.replaceQuery("简短回答");
+        for id in [
+            "esc",
+            "cfg/field5",
+            "cfg/soulReset",
+            "cfg/soulBack",
+            "cfg/soulDone",
+        ] {
+            ui.hit(rect(0., 0., 10., 10.), id, false);
+        }
+        for id in ["cfg/soulReset", "cfg/soulBack", "cfg/soulDone"] {
+            assert!(ui.providerKey(VK_TAB, Keys::default()));
+            assert_eq!(ui.model.focus, id);
+        }
+        assert!(ui.providerKey(VK_RETURN, Keys::default()));
+        assert!(ui.model.cfg.provider.soulEdited && !ui.model.cfg.provider.soulPage);
+        ui.model.act("cfg/soul", 0);
+        ui.replaceQuery("草稿");
+        ui.model.act("esc", 0);
+        assert_eq!(ui.model.cfg.provider.input[5], "简短回答");
+        assert_eq!(ui.model.focus, "cfg/soul");
+        ui.model.cfg.provider.memoryPage = true;
+        ui.model.act("esc", 0);
+        assert_eq!(ui.model.focus, "cfg/memory");
+        assert_eq!(ui.model.sheet, "model");
+        assert_eq!(ui.model.cfg.provider.page, ProviderPage::Privacy);
+    }
+
+    #[test]
+    fn model_save_waits_for_connection_and_sends_only_once() {
+        let ctrl = Keys {
+            ctrl: true,
+            ..Default::default()
+        };
+        for action in ["list", "test"] {
+            let mut ui = Ui::default();
+            ui.model.sheet = "model".into();
+            ui.model.providerMessage(&json!({
+                "type":"modelConfig", "enabled":true,
+                "base":"https://example.invalid/v1", "model":"example"
+            }));
+            COMMANDS.with_borrow_mut(VecDeque::clear);
+            ui.model.providerAction(action);
+            let id = ui.model.cfg.providerId;
+            assert_eq!(ui.model.cfg.provider.pending, action);
+            assert_eq!(COMMANDS.with_borrow(VecDeque::len), 1);
+            assert!(ui.providerKey(VK_RETURN, ctrl));
+            assert!(ui.model.cfg.provider.status.contains("再保存"));
+            ui.model.act("cfg/save", 0);
+            assert_eq!(ui.model.cfg.providerId, id);
+            assert!(!ui.model.cfg.provider.saving);
+            ui.model
+                .providerMessage(&json!({"type":"modelResult","id":id,"ok":true}));
+            assert!(ui.model.cfg.provider.pending.is_empty());
+            assert_eq!(COMMANDS.with_borrow(VecDeque::len), 1);
+            assert!(ui.providerKey(VK_RETURN, ctrl));
+            ui.model.act("cfg/save", 0);
+            assert!(ui.providerKey(VK_RETURN, ctrl));
+            assert!(ui.model.cfg.provider.saving);
+            assert_eq!(ui.model.cfg.providerId, id + 1);
+            let mut commands = COMMANDS.with_borrow_mut(std::mem::take);
+            assert_eq!(commands.len(), 2);
+            let Some(Effect::Send(raw)) = commands.pop_back() else {
+                panic!("missing save")
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(&raw).unwrap()["cmd"],
+                "modelSave"
+            );
+        }
+    }
+
+    #[test]
     fn last_hit_wins_and_dialog_focus_stays_above_the_backdrop() {
         let mut ui = Ui::default();
         ui.model.ask.chatOpen = true;

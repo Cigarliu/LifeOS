@@ -1153,6 +1153,13 @@ impl Ui {
                     self.watchScreens();
                     self.modelScreens();
                     self.model.act("esc", 0);
+                    // The editor fixture restores the original text-only model.
+                    // Load a separate image-capable configuration for attachment tests.
+                    assert!(!self.model.cfg.visionEnabled);
+                    self.configuration(json!({"type":"modelConfig","enabled":true,
+                        "base":"https://example.invalid/v1","model":"example-vision",
+                        "tools":true,"vision":true,"confirmText":true}));
+                    assert!(self.model.cfg.visionEnabled && self.model.cfg.historyTools);
                     self.model.act("ask/attach", 0);
                     self.snap("ask-attachments", false);
                     assert!(

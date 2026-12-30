@@ -266,6 +266,8 @@ impl Ui {
                 }
                 Ready => "更新会退出 LifeOS，替换绿色版程序并重新启动。",
                 Available => "下载完成并校验通过后，可在这里确认更新。",
+                Downloading => "正在下载更新包，完成后会自动校验文件。",
+                Installing => "即将退出 LifeOS，更新期间将暂停记录。",
                 Error => "请检查网络连接和镜像地址，或打开 GitHub 发布页手动下载。",
                 _ => "从 GitHub Releases 检查适用于本机的稳定版本。",
             }

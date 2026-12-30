@@ -403,9 +403,14 @@ impl Install {
                     .map_err(|_| IO_ERROR)?;
                 Ok(())
             })();
-            if result.is_err() {
-                let _ = fs::rename(&backup, &current);
-                return result;
+            if let Err(problem) = result {
+                if fs::rename(&backup, &current).is_err() {
+                    return Err(
+                        "无法恢复旧版。请在原程序目录中找到 .bak 文件，改回原程序名后再打开。"
+                            .into(),
+                    );
+                }
+                return Err(problem);
             }
             let _ = fs::remove_file(&backup);
         }
@@ -416,12 +421,110 @@ impl Install {
 pub(crate) fn finish(release: fn()) -> i32 {
     let plan = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(p) = plan {
-        if p.launch(release).is_err() {
+        if let Err(problem) = p.launch(release) {
+            let message = format!("更新未完成。{problem} 历史数据未删除。");
+            let wide: Vec<u16> = message.encode_utf16().chain([0]).collect();
             unsafe {
-                let _=MessageBoxW(None,w!("更新未完成。请检查文件是否被占用，或从 GitHub 重新下载对应版本。历史数据未删除。"),w!("LifeOS"),MB_OK|MB_ICONERROR);
+                let _ = MessageBoxW(
+                    None,
+                    PCWSTR(wide.as_ptr()),
+                    w!("LifeOS"),
+                    MB_OK | MB_ICONERROR,
+                );
             }
             return 1;
         }
     }
     0
+}
+
+// Exercise the same rename and CreateProcess operations from a running copy.
+// The replacement is a tiny marker program, never a running desktop recorder.
+#[cfg(test)]
+#[test]
+#[ignore = "Windows sandbox upgrade with a disposable Rust fixture"]
+fn portable_handoff() {
+    const NAME: &str = "LifeOS-portable-test.exe";
+    let current = std::env::current_exe().unwrap();
+    let tmp = std::env::temp_dir();
+    if current.file_name().unwrap() == NAME {
+        let parent = current.parent().unwrap();
+        assert_eq!(
+            parent.parent().unwrap().canonicalize().unwrap(),
+            tmp.canonicalize().unwrap()
+        );
+        assert!(parent
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("lifeos-transfer-"));
+        let file = Temp(parent.join("candidate.exe"));
+        let bytes = fs::read(&file.0).unwrap();
+        let mut p = Install {
+            file,
+            setup: false,
+            r: Release {
+                version: "99.0.0".into(),
+                notes: String::new(),
+                url: String::new(),
+                bytes: bytes.len() as u64,
+                sha: "0".repeat(64),
+            },
+        };
+        assert!(p
+            .launch(|| panic!("must not release the singleton on failed verification"))
+            .is_err());
+        p.r.sha = Sha256::digest(bytes)
+            .iter()
+            .map(|n| format!("{n:02x}"))
+            .collect();
+        p.launch(|| {}).unwrap();
+        return;
+    }
+    let dir = tmp.join(format!("lifeos-transfer-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let test = dir.join(NAME);
+    fs::copy(current, &test).unwrap();
+    let code = dir.join("marker.rs");
+    fs::write(
+        &code,
+        r#"fn main(){std::fs::write("started", b"ok").unwrap();}"#,
+    )
+    .unwrap();
+    let fixture = dir.join("candidate.exe");
+    assert!(Command::new("rustc")
+        .arg(code)
+        .arg("-o")
+        .arg(&fixture)
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+    let expected = fs::read(&fixture).unwrap();
+    let status = Command::new(&test)
+        .args([
+            "--ignored",
+            "--exact",
+            "updater::host::portable_handoff",
+            "--nocapture",
+        ])
+        .current_dir(&dir)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    for _ in 0..200 {
+        if fs::read(dir.join("started")).unwrap_or_default() == b"ok" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(fs::read(dir.join("started")).unwrap(), b"ok");
+    assert_eq!(fs::read(test).unwrap(), expected);
+    for _ in 0..80 {
+        if fs::remove_dir_all(&dir).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("upgrade scratch directory still in use");
 }
