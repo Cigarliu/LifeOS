@@ -506,7 +506,7 @@ impl Model {
         if self.sheet != "model" || !c.memoryPage {
             if op == "remember" {
                 self.tell(if err.is_empty() {
-                    "偏好已保存在本机"
+                    "已保存到本机记忆"
                 } else {
                     err
                 });

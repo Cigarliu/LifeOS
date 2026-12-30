@@ -149,7 +149,10 @@ impl Eyes {
         ImageReserve(Arc::downgrade(&self.0))
     }
     pub(super) fn retrievals_exhausted(&self) -> bool {
-        self.s.calls.load(Ordering::Relaxed) >= self.s.discovery.calls()
+        self.s.calls.load(Ordering::Relaxed) >= self.s.allowance(false)
+    }
+    pub(super) fn can_review(&self) -> bool {
+        self.s.calls.load(Ordering::Relaxed) < self.s.allowance(true)
     }
     pub(super) fn enabled(&self) -> bool {
         self.access.load(Ordering::Acquire) != DENIED
@@ -187,11 +190,23 @@ impl Eyes {
         let (serial, text) = self.prompt.lock().ok()?.take()?;
         Some(json!({"state":"confirm","visualToken":serial,"text":text}))
     }
-    async fn permission(&self, first: &Value, ctx: &HostContext) -> Res<()> {
+    async fn permission(&self, requests: &[Value], ctx: &HostContext) -> Res<()> {
         self.s.check()?;
         let mut challenge = None;
         if self.access.load(Ordering::Acquire) == ASK {
-            let (m, t) = self.s.location(first)?;
+            let locations = requests
+                .iter()
+                .map(|row| {
+                    let (m, t) = self.s.location(row)?;
+                    Ok(format!(
+                        "{} {}{}",
+                        if m == 0 { "主屏" } else { "副屏" },
+                        Local::label(t),
+                        if row["crop"] == true { " 局部" } else { "" }
+                    ))
+                })
+                .collect::<Res<Vec<_>>>()?
+                .join("、");
             let screens = match self.s.scope.lane {
                 0 => "主屏",
                 1 => "副屏",
@@ -202,7 +217,7 @@ impl Eyes {
             } else {
                 ""
             };
-            let question=format!("模型想查看{} {} 的画面。允许后，本轮可向 {} 发送{}范围内最多 6 张历史画面或局部。{}\n{} 至 {}",if m==0{"主屏"}else{"副屏"},Local::label(t),self.origin,screens,warning,Local::label(self.s.scope.from),Local::label(self.s.scope.until-1));
+            let question=format!("模型想查看{locations} 的画面。允许后，本轮可向 {} 发送{}范围内最多 6 张历史画面或局部。{}\n{} 至 {}",self.origin,screens,warning,Local::label(self.s.scope.from),Local::label(self.s.scope.until-1));
             let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
             self.access.store(PENDING, Ordering::Release);
             *APPROVAL.lock().map_err(|_| "确认不可用")? = Some(Pending {
@@ -302,7 +317,11 @@ impl Eyes {
             }) {
                 i
             } else {
-                if refs.len() >= self.s.discovery.limit() {
+                if !discovery::can_add(
+                    &refs,
+                    self.s.discovery.limit(),
+                    &json!({"lane":lane,"start":frame.start,"appKey":key}),
+                ) {
                     return Err("已达到本轮来源上限".into());
                 }
                 refs.push(json!({"pending":true,"sampled":true,"lane":lane,"start":frame.start,"at":t,"app":foreground::label(&name),"appKey":key,"text":"","keyword":"","marks":[]}));
@@ -338,9 +357,25 @@ fn bounds(value: &Value) -> Res<[f64; 4]> {
     }
     Ok(xywh)
 }
+// OCR boxes are in ten-thousandths of the original display. Include
+// adjacent context, but never silently expand a missing box to a full screen.
+fn marked_region(mark: &Value, lane: i64) -> Res<[f64; 4]> {
+    let bad = "没有对应的文字高亮，请使用手动区域";
+    let [Some(m), Some(l), Some(t), Some(r), Some(b)] =
+        [0, 1, 2, 3, 4].map(|i: usize| mark[i].as_i64())
+    else {
+        return Err(bad.into());
+    };
+    if m != lane || l < 0 || t < 0 || r > 10000 || b > 10000 || l >= r || t >= b {
+        return Err(bad.into());
+    }
+    let pad = ((b - t) * 2).clamp(300, 1400);
+    let (x, y) = ((l - 900).max(0), (t - pad).max(0));
+    Ok([x, y, (r + 900).min(10000) - x, (b + pad).min(10000) - y].map(|n| n as f64 / 10000.0))
+}
 fn sid(id: &Value) -> Res<usize> {
     id.as_u64()
-        .filter(|n| (1..=LIMIT as u64).contains(n))
+        .filter(|n| (1..=SOURCE_IDS as u64).contains(n))
         .map(|n| n as usize)
         .ok_or_else(|| "来源 id 无效".into())
 }
@@ -363,7 +398,7 @@ impl HostTool for Inspect {
     }
     fn description(&self) -> &str {
         if self.1 {
-            "从本轮来源原图放大局部，region 是相对原图左上角的归一化 x,y,width,height（0 至 1）。"
+            "从来源原图放大局部。region 为归一化 x,y,width,height。或用 match_index 按 OCR 高亮位置自动裁剪，从 1 开始。"
         } else {
             "查看真实图像。current=true 使用提问时的回溯光标，或提供 1 至 3 个本轮 source_ids 同时比较。两者只能选其一。默认预览，可再请求 detail 或 native。"
         }
@@ -372,13 +407,34 @@ impl HostTool for Inspect {
         let resolution = json!({"type":"string","enum":["preview","detail","native"]});
         if self.1 {
             let n = json!({"type":"number","minimum":0,"maximum":1});
-            json!({"type":"object","additionalProperties":false,"properties":{"source_id":{"type":"integer","minimum":1},"region":{"type":"object","properties":{"x":n,"y":n,"width":n,"height":n},"required":["x","y","width","height"],"additionalProperties":false},"resolution":resolution},"required":["source_id","region"]})
+            json!({"type":"object","additionalProperties":false,"properties":{"source_id":{"type":"integer","minimum":1},"match_index":{"type":"integer","minimum":1,"maximum":16},"region":{"type":"object","properties":{"x":n,"y":n,"width":n,"height":n},"required":["x","y","width","height"],"additionalProperties":false},"resolution":resolution},"required":["source_id"]})
         } else {
             json!({"type":"object","additionalProperties":false,"properties":{"current":{"type":"boolean"},"screen":{"type":"integer","enum":[1,2],"description":"仅在 current=true 且正在查看双屏时可选"},"source_ids":{"type":"array","items":{"type":"integer","minimum":1},"minItems":1,"maxItems":3},"resolution":resolution}})
         }
     }
     async fn execute(&self, args: Value, ctx: HostContext) -> Result<HostResult, HostError> {
         self.read(args, ctx).await.map_err(HostError)
+    }
+}
+// A denied visual request cannot permanently consume a physical-frame
+// allowance. Other tools may have issued IDs while the dialog was open;
+// invalidate only our own pending slots and never renumber those later IDs.
+struct Reservations<'a> {
+    s: &'a Search,
+    base: usize,
+    keep: bool,
+}
+impl Drop for Reservations<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            if let Ok(mut refs) = self.s.ids.lock() {
+                for r in refs.iter_mut().skip(self.base) {
+                    if r["pending"] == true {
+                        *r = json!({"pending":true,"discarded":true});
+                    }
+                }
+            }
+        }
     }
 }
 impl Inspect {
@@ -388,7 +444,7 @@ impl Inspect {
         if o.keys().any(|k| {
             k != "resolution"
                 && if crop {
-                    !matches!(k.as_str(), "source_id" | "region")
+                    !matches!(k.as_str(), "source_id" | "region" | "match_index")
                 } else {
                     !matches!(k.as_str(), "current" | "screen" | "source_ids")
                 }
@@ -409,11 +465,32 @@ impl Inspect {
             _ => requested.unwrap_or(if crop { 1280 } else { 640 }),
         };
         if crop {
-            return Ok((
-                vec![sid(&args["source_id"])?],
-                Some(bounds(&args["region"])?),
-                edge,
-            ));
+            let id = sid(&args["source_id"])?;
+            let region = if let Some(index) = args.get("match_index") {
+                if args.get("region").is_some() {
+                    return Err("请在高亮位置和手动区域中任选一个".into());
+                }
+                let i = index
+                    .as_u64()
+                    .filter(|i| (1..=16).contains(i))
+                    .ok_or("高亮序号无效")?;
+                let r = self
+                    .0
+                    .s
+                    .ids
+                    .lock()
+                    .map_err(|_| "来源不可用")?
+                    .get(id - 1)
+                    .cloned()
+                    .ok_or("本轮来源不存在")?;
+                let db = Archive::read_snapshot(&self.0.s.path)?;
+                let (lane, _) = self.0.s.recheck(&db, &r)?;
+                db.end_snapshot()?;
+                marked_region(&r["marks"][i as usize - 1], lane)?
+            } else {
+                bounds(&args["region"])?
+            };
+            return Ok((vec![id], Some(region), edge));
         }
         let ids = if args["current"] == true && !o.contains_key("source_ids") {
             let screen = if let Some(v) = args.get("screen") {
@@ -463,6 +540,11 @@ impl Inspect {
         if !eyes.enabled() {
             return Err("本轮未授权图片，继续使用文字。".into());
         }
+        let mut reservations = Reservations {
+            s,
+            base: s.ids.lock().map_err(|_| "来源不可用")?.len(),
+            keep: false,
+        };
         let (ids, region, edge) = self.parse(&args)?;
         let refs = {
             let all = s.ids.lock().map_err(|_| "来源不可用")?;
@@ -490,7 +572,7 @@ impl Inspect {
                 }
                 cost += 128 + ow.div_ceil(24) * oh.div_ceil(24);
                 let box4 = [x, y, x + rw, y + rh].map(|p| (p * 10000.).round() as i32);
-                requests.push(json!({"id":id,"lane":m,"at":at,"start":r["start"],"app":r["app"],"appKey":r["appKey"],"edge":edge,"crop":region.is_some(),"bounds":box4}));
+                requests.push(json!({"id":id,"lane":m,"at":at,"start":r["start"],"app":r["app"],"appKey":r["appKey"],"edge":edge,"width":ow,"height":oh,"crop":region.is_some(),"bounds":box4}));
             }
             db.end_snapshot().map_err(|_| "无法核实画面")?;
         }
@@ -520,7 +602,7 @@ impl Inspect {
             }
             remaining = MAX_DATA - l.bytes;
         }
-        eyes.permission(&requests[0], &ctx).await?;
+        eyes.permission(&requests, &ctx).await?;
         let mut photos = vec![];
         let mut meta = vec![];
         for r in requests {
@@ -538,7 +620,7 @@ impl Inspect {
             remaining = remaining
                 .checked_sub(jpeg.len())
                 .ok_or("本轮图片大小已达上限")?;
-            meta.push(json!({"id":r["id"],"app":r["app"],"at":t,"time":Local::label(t),"screen":m+1,"region":region,"edge_limit":edge}));
+            meta.push(json!({"id":r["id"],"app":r["app"],"at":t,"time":Local::label(t),"screen":m+1,"region":region,"edge_limit":edge,"estimated_pixels":[r["width"],r["height"]]}));
             photos.push((r, jpeg));
         }
         let mut l = eyes.ledger.lock().map_err(|_| "无法准备图像")?;
@@ -559,8 +641,9 @@ impl Inspect {
             photos,
             tokens: cost.max(encoded_cost),
         });
+        reservations.keep = true;
         Ok(HostResult {
-            text: json!({"image_order":meta,"note":"图像只随本次工具结果交付一次；请区分画面证据和推测。"}).to_string(),
+            text: json!({"image_order":meta,"remaining_images":MAX_VIEWS.saturating_sub(l.previous+l.sent.len()+l.queued.iter().map(|b|b.photos.len()).sum::<usize>()),"note":"图像只随本次工具结果交付一次；请区分画面证据和推测。"}).to_string(),
             hits:Some(ids.len()),
         })
     }
@@ -672,4 +755,16 @@ impl Eyes {
         assert_eq!(self.ledger.lock().unwrap().previous, 1);
         assert!(self.receipts().unwrap().is_empty());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn keyword_region_clips_to_original_screen_and_rejects_missing_geometry() {
+    assert_eq!(
+        marked_region(&json!([0, 10, 80, 1100, 200]), 0).unwrap(),
+        [0., 0., 0.2, 0.05]
+    );
+    assert!(marked_region(&json!([1, 10, 80, 1100, 200]), 0).is_err());
+    assert!(marked_region(&Value::Null, 0).is_err());
+    assert!(marked_region(&json!([0, 9000, 1, 10001, 25]), 0).is_err());
 }

@@ -17,6 +17,7 @@ update-retry update-confirm-portable update-confirm update-later update-ready-na
 conflict typed welcome compatible diag privacy gap wide portrait hover highlight highlight-open scroll diag-bottom
 ask-setup ask-empty ask-review-draft ask-review-menu ask-rate-limit ask-restored-draft privacy-backup privacy-range ask-greeting ask-permission ask-answer ask-history ask-desktop ask-settings model-editor model-capabilities model-privacy model-direct model-list model-effort ask-image ask-image-permission
 ask-table ask-scroll-hover ask-scroll-drag ask-long-scroll
+ask-retry-ready ask-reference-question ask-long-trace ask-trace-detail
 ask-rich ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
 ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-review-auto watch-review-direct watch-hits watch-service watch-d1 watch-official""".split()
 
@@ -54,6 +55,10 @@ INK = {
     "ask-setup": (952, 220, 1370, 605, 420),
     "ask-restored-draft": (952,146,1370,626,440),
     "ask-rate-limit": (952,146,1370,626,320),
+    "ask-retry-ready": (952,146,1370,626,320),
+    "ask-reference-question": (950,552,1376,752,320),
+    "ask-long-trace": (950,145,1350,480,260),
+    "ask-trace-detail": (950,145,1350,606,1200),
     "ask-greeting": (952, 146, 1370, 595, 140),
     "ask-settings": (545, 174, 626, 210, 30),
     "ask-empty": (952, 220, 1370, 605, 380),
@@ -355,6 +360,9 @@ def main(root):
         ("model-privacy", "model-direct", (975, 212, 1017, 237), 300),
         ("model-capabilities", "model-effort", (756, 421, 951, 643), 1100),
         ("ask-wait", "ask-stream", (950, 185, 1350, 495), 630),
+        ("ask-long-trace", "ask-trace-detail", (950,185,1350,605), 1100),
+        ("ask-rate-limit", "ask-retry-ready", (1140,166,1370,540), 170),
+        ("ask-answer", "ask-reference-question", (950,539,1376,752), 550),
         ("ask-rich", "ask-code", (950, 150, 1350, 594), 1900),
         ("model-privacy", "model-soul", (423, 132, 1017, 640), 5000),
         ("ask-image", "ask-multiline", (950, 460, 1350, 743), 680),
@@ -379,12 +387,12 @@ def main(root):
                 problems.append(f"{b}: no meaningful control change from {a}, {changed} pixels")
     data = {"screens": evidence, "changed_pixels": changes, "failures": problems}
     (root/"visual-checks.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
-    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.9.7 · Native QA</title>
+    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.9.8 · Native QA</title>
     <style>body{font:15px 'Segoe UI',sans-serif;margin:4%;color:#182744;background:#f5f8ff}
     main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:24px}
     a{color:inherit;text-decoration:none}img{display:block;width:100%;border-radius:12px;margin-bottom:8px}
     pre{color:#923d25;white-space:pre-wrap}</style>
-    <h1>LifeOS 0.9.7 · 原生回溯</h1>
+    <h1>LifeOS 0.9.8 · 原生回溯</h1>
     <p>使用两路 128 × 96 合成 AVC 录像，检查画面比例、双屏区分、文字对比度及控件状态变化。点击图片查看原图。</p>
     <p>这项检查不计算 SSIM。界面一致性、动态过渡与真实历史性能仍需单独验收。</p>"""
     html += "<pre>" + escape("\n".join(problems)) + "</pre><main>" + "".join(cards) + "</main>"

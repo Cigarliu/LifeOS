@@ -161,7 +161,7 @@ impl Ui {
     pub fn diagnosticPanel(&mut self) {
         let (x, y, w, h) = (893., 70., 478., 740.);
         let (px, pw) = (x + 14., w - 28.);
-        self.panelShell(rect(x, y, w, h), "硬件诊断", "LifeOS  0.9.7");
+        self.panelShell(rect(x, y, w, h), "硬件诊断", "LifeOS  0.9.8");
         let mut at = y + 56.;
         self.panelAction(px, at, pw, "lab", "双屏采集对比", "A / B / C", 0x155ecbff);
         at += 40.;

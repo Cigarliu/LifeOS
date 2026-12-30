@@ -40,9 +40,27 @@ impl AgentTool for Adapter {
             return Err(ToolError::Cancelled);
         }
         let row = output.map_err(|e| ToolError::Failed(e.0))?;
+        let mut details = row.hits.map_or(Value::Null, |hits| json!({"hits":hits}));
+        if matches!(
+            self.name(),
+            "read_moment" | "search_history" | "sample_timeline"
+        ) && row.hits.is_some_and(|h| h > 0)
+        {
+            if let Ok(page) = serde_json::from_str::<Value>(&row.text) {
+                let reused = page["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| item["reused"] == true)
+                    .count();
+                if reused > 0 {
+                    details["reused"] = json!(reused);
+                }
+            }
+        }
         Ok(ToolResult {
             content: vec![Content::Text { text: row.text }],
-            details: row.hits.map_or(Value::Null, |hits| json!({"hits":hits})),
+            details,
         })
     }
 }

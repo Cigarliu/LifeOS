@@ -2,6 +2,7 @@
 //! compressed packet when opening the timeline. Keep a common time range
 //! even when a slow display has very long intervals spanning the window.
 use super::*;
+mod ask_bookmarks;
 
 // Read both physical frame keys in the same statement as the bookmark.
 // A dual bookmark requires two live pictures, even under a one-screen filter.

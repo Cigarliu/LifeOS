@@ -1,4 +1,4 @@
-"""Real Windows 0.9.1 / 0.9.2 -> 0.9.7 upgrade gate, only on a clean hosted runner.
+"""Real Windows 0.9.1 / 0.9.2 / 0.9.7 -> 0.9.8 upgrade gate, only on a clean hosted runner.
 
 Run from app/ after installer/verify.ps1. Download the two x64 artifacts of
 one pinned run to target/previous/{installer,portable} and check out
@@ -37,8 +37,14 @@ PREVIOUS = {
         "Setup": "48b4c9f8ebbb025fcd48dcd37c63b9e902f20646d456aac1c236730c19081b3c",
         "Portable": "8993aa2849c129a7edc8e78ee5bf1bf319f3af8afb23b99da0a4196b68062e82",
     },
+    "0.9.7": {
+        "version": "0.9.7", "run": 52731327585,
+        "commit": "a7f75d8fd16520dd9233afa9ccd1edb8db223e47",
+        "Setup": "34d9e790a227add3b1a0402cdd2b3a188ea48246bb363f6484cfab6ddba0da94",
+        "Portable": "a8884f8cd262c35b3c6fc1749184e128f0e1509dee8f9aa92b4d491331c21e2c",
+    },
 }
-VERSION = "0.9.7"
+VERSION = "0.9.8"
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\LifeOS.Rewind_is1"
 SILENT = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
 
@@ -74,7 +80,7 @@ def build_driver(source, temp, previous, public_key):
     with (temp / "app/src/updater/host.rs").open("ab") as f:
         f.write(b"\n" + (APP / "qa/upgrade.rs").read_bytes())
     version = previous["version"]
-    protocol = APP / f"qa/upgrade-{version.replace('.', '')}.rs"
+    protocol = APP / ("qa/upgrade-091.rs" if version == "0.9.1" else "qa/upgrade-092.rs")
     shutil.copyfile(protocol, temp / "app/src/updater/upgrade-protocol.rs")
     data = subprocess.check_output(
         ["cargo", "test", "--locked", "--bin", "lifeos", "--no-run",
@@ -447,7 +453,7 @@ def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, previous, 
                       if manifest else "loopback release metadata and payloads, bad SHA-256 rejected"),
         "installation": {
             "Setup": ("verified Setup, unattended /LIFEOSUPDATE=1" if manual else
-                      "0.9.2 source test host Install::launch unattended /LIFEOSUPDATE=1"),
+                      f"{version} source test host Install::launch unattended /LIFEOSUPDATE=1"),
             "LegacySetup": "0.9.1 source test host Install::launch interactive Setup",
             "Portable": f"{version} source test host Install::launch self-replacement",
         }[kind],
@@ -478,7 +484,7 @@ def main():
         temp = Path(tmp)
         public, manifest = "", None
         kinds = ["Setup", "Portable"]
-        if args.previous == "0.9.2":
+        if args.previous != "0.9.1":
             public, manifest = sign_fixture(temp, assets)
             report["signed_manifest_sha256"] = hashlib.sha256(manifest).hexdigest()
         else:

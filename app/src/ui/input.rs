@@ -404,6 +404,11 @@ impl Ui {
                 if !id.starts_with("ask/") && id != "prefs" {
                     continue;
                 }
+                // Inline markers and their source cards share an action.
+                // Duplicating that ID traps Tab before the follow-up button.
+                if options.contains(&id) {
+                    continue;
+                }
             }
             options.push(id);
         }
@@ -1962,6 +1967,24 @@ mod tests {
         assert_eq!(ui.model.focus, "ask/attach");
         ui.keyFocus(false);
         assert_eq!(ui.model.focus, "ask/scope");
+    }
+
+    #[test]
+    fn keyboard_can_pass_a_repeated_citation_and_continue_from_its_card() {
+        let mut ui = Ui::default();
+        ui.model.ask.chatOpen = true;
+        for id in ["ask/input", "ask/ref0", "ask/ref0", "ask/continue/0"] {
+            ui.surface.hits.push(Hit {
+                r: rect(1., 2., 10., 20.),
+                id: id.into(),
+            });
+        }
+        ui.keyFocus(false);
+        assert_eq!(ui.model.focus, "ask/ref0");
+        ui.keyFocus(false);
+        assert_eq!(ui.model.focus, "ask/continue/0");
+        ui.keyFocus(true);
+        assert_eq!(ui.model.focus, "ask/ref0");
     }
 
     fn scroll_fixture() -> Ui {

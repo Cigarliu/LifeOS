@@ -213,6 +213,9 @@ fn turn(v: &Value, out: &Value) -> Res<Value> {
         "tools":v["tools"]==true,"vision":v["vision"]==true,"textOnly":v["textOnly"]==true,
         "contextUsed":n(out,"contextUsed"),"contextMax":n(out,"contextMax"),"compacted":out["compacted"]==true,
         "image":out["image"]==true || v["image"]==true,"searches":n(out,"searches"),"searched":out["searched"]==true});
+    if v["reviewOnce"] == true {
+        row["reviewOnce"] = json!(true);
+    }
     if matches!(s(v, "scope"), "today" | "week") && v["scopeFrom"].is_i64() {
         row["scopeFrom"] = v["scopeFrom"].clone();
     }
@@ -245,10 +248,20 @@ fn turn(v: &Value, out: &Value) -> Res<Value> {
         row["contextReported"] = json!(out["contextReported"] == true);
         row["contextNotice"] = json!(s(out, "contextNotice").chars().take(60).collect::<String>());
     }
+    row["supplements"]=Value::Array(items(&v["supplements"]).take(4)
+        .filter(|a|matches!(s(a,"mode"),"steer"|"follow") && !s(a,"q").is_empty())
+        .map(|a|json!({"q":s(a,"q").chars().take(1500).collect::<String>(),"mode":s(a,"mode"),"inputId":n(a,"inputId")})).collect());
+    // A label must come from the most recent accepted user input. Search
+    // attempts can refer to an earlier input in this same turn.
+    let latest = items(&row["supplements"])
+        .last()
+        .map(|a| s(a, "q"))
+        .unwrap_or_else(|| s(v, "q"))
+        .to_owned();
     for key in ["goal", "constraint", "correction", "pending"] {
         if let Some(q) = out["working"][key]
             .as_str()
-            .filter(|q| !q.is_empty() && q.chars().count() <= 120 && s(v, "q").contains(*q))
+            .filter(|q| !q.is_empty() && q.chars().count() <= 120 && latest.contains(*q))
         {
             row["working"][key] = json!(q);
         }
@@ -266,7 +279,11 @@ fn turn(v: &Value, out: &Value) -> Res<Value> {
             let mut hint =
                 json!({"operation":op,"outcome":outcome,"partial":record["partial"]==true});
             let term = s(record, "term");
-            if !term.is_empty() && term.chars().count() <= 48 && s(v, "q").contains(term) {
+            if !term.is_empty()
+                && term.chars().count() <= 48
+                && (s(v, "q").contains(term)
+                    || items(&row["supplements"]).any(|a| s(a, "q").contains(term)))
+            {
                 hint["term"] = json!(term)
             }
             if outcome == "found" {
@@ -292,9 +309,6 @@ fn turn(v: &Value, out: &Value) -> Res<Value> {
     if matches!(s(v, "mode"), "steer" | "follow") {
         row["mode"] = v["mode"].clone();
     }
-    row["supplements"]=Value::Array(items(&v["supplements"]).take(4)
-        .filter(|a|matches!(s(a,"mode"),"steer"|"follow") && !s(a,"q").is_empty())
-        .map(|a|json!({"q":s(a,"q").chars().take(1500).collect::<String>(),"mode":s(a,"mode"),"inputId":n(a,"inputId")})).collect());
     for key in ["refs", "views"] {
         let mut links = vec![];
         for (i, r) in items(&out[key]).take(8).enumerate() {
@@ -448,11 +462,83 @@ fn ensure_thread(db: &Db, v: &Value, cid: i64, issued: i64) -> Res<()> {
     Ok(())
 }
 
+// Keep a bounded pointer to the exact original snippet, not another copy
+// of OCR. Only checked, live UI references may be hydrated. Private history
+// used to build a model prompt never receives previews.
+fn ocr_preview(db: &Db, link: &Value, source: Option<&str>) -> Option<Value> {
+    use sha2::{Digest, Sha256};
+    let lane = link["lane"].as_i64()?;
+    let start = link["start"].as_i64()?;
+    let mut result = None;
+    db.query(
+        "SELECT body FROM words WHERE m=? AND t=? AND length(body)<=1048576",
+        &[lane, start],
+        |r| {
+            let Ok(raw) = crypt(r.bytes(0), false) else {
+                return Ok(());
+            };
+            let Ok(plain) =
+                std::str::from_utf8(raw.split(|b| *b == 0xff).next().unwrap_or_default())
+            else {
+                return Ok(());
+            };
+            if let Some(excerpt) = source {
+                if let Some(offset) = plain.find(excerpt) {
+                    let text: String = excerpt.chars().take(100).collect();
+                    result = Some(json!([
+                        offset,
+                        text.len(),
+                        Sha256::digest(text.as_bytes())
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>()
+                    ]));
+                }
+            } else if let (Some(offset), Some(len)) =
+                (link["preview"][0].as_u64(), link["preview"][1].as_u64())
+            {
+                if offset <= 1048576 && len <= 400 {
+                    if let Some(text) = plain.get(offset as usize..(offset + len) as usize) {
+                        if link["preview"][2]
+                            == Sha256::digest(text.as_bytes())
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<String>()
+                        {
+                            result = Some(json!(text));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+    .ok()?;
+    result
+}
+
 pub fn append(path: &Path, v: &Value, out: &Value) -> Res<()> {
     let cid = positive(n(v, "cid"))?;
     let mid = positive(n(v, "mid"))?;
-    let body = seal("turn", mid, &turn(v, out)?)?;
+    let mut row = turn(v, out)?;
     let db = writer(path)?;
+    for (i, link) in row["refs"].as_array_mut().into_iter().flatten().enumerate() {
+        if link["appKey"].is_string() {
+            if let Some(text) = out["refs"][i]["text"].as_str().filter(|s| !s.is_empty()) {
+                let keyword = s(&out["refs"][i], "keyword");
+                let first = text.find(keyword).unwrap_or(0);
+                let begin = text[..first]
+                    .char_indices()
+                    .rev()
+                    .nth(15)
+                    .map_or(0, |x| x.0);
+                if let Some(hint) = ocr_preview(&db, link, Some(&text[begin..])) {
+                    link["preview"] = hint;
+                }
+            }
+        }
+    }
+    let body = seal("turn", mid, &row)?;
     db.transaction(|| {
         prepare_guards(&db)?;
         // Draft and mid use the UI's strictly increasing clock. The host's
@@ -696,6 +782,7 @@ fn read_turns(db: &Db, cid: i64, lower: i64, upper: i64, for_ui: bool) -> Res<Ve
     // Repeated dependencies are checked once in this read snapshot. Give
     // recent turns priority when a path exceeds the verification budget.
     let mut witnesses = Witnesses::default();
+    let mut previews = 16usize;
     db.query(
         "SELECT p.mid,p.follow,t.body FROM chat_path p
          JOIN chat_turns t ON t.mid=p.mid
@@ -708,9 +795,21 @@ fn read_turns(db: &Db, cid: i64, lower: i64, upper: i64, for_ui: bool) -> Res<Ve
             row["mid"] = json!(mid);
             row["follow"] = json!(r.n(1) != 0);
             check_sources(db, &mut row, &mut witnesses)?;
+            for link in row["refs"].as_array_mut().into_iter().flatten() {
+                if for_ui && previews > 0 && link["preview"].is_array() {
+                    previews -= 1;
+                    if let Some(text) = ocr_preview(db, link, None) {
+                        link["text"] = text;
+                    }
+                }
+                if let Some(o) = link.as_object_mut() {
+                    o.remove("preview");
+                }
+            }
             if for_ui {
                 let fields = row.as_object_mut().ok_or(BAD)?;
                 fields.remove("activityGuards");
+                fields.remove("reviewOnce");
                 fields.remove("oldCursor");
                 fields.remove("working");
                 fields.remove("grant");

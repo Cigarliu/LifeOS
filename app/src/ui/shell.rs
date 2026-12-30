@@ -735,6 +735,7 @@ impl Ui {
         if self.model.scrolling()
             || self.model.askAnimating()
             || (self.model.askPulsing() && ms() - self.lastDraw >= 50.)
+            || self.model.askRetryWake(self.lastDraw, ms()) == Some(0)
         {
             repaint()
         }
@@ -756,6 +757,7 @@ impl Ui {
         }
         self.scheduleFrames();
         self.drain();
+        let before_draw = ms();
         match catch_unwind(AssertUnwindSafe(|| self.draw())) {
             Ok(true) => (),
             Ok(false) => return,
@@ -765,6 +767,10 @@ impl Ui {
             }
         }
         self.lastDraw = ms();
+        // A cooldown can expire between painting its label and presenting it.
+        if self.model.askRetryWake(before_draw, self.lastDraw) == Some(0) {
+            repaint();
+        }
         self.queueAhead();
         if !self.entered {
             self.opening.presented = intro::elapsed();
@@ -1302,6 +1308,11 @@ impl Ui {
         }
         if self.open && !self.dialogOpen && self.coalesceUntil >= 0. {
             delay = delay.min((self.coalesceUntil - ms()).ceil() as u32)
+        }
+        if self.open && self.entered && !self.dialogOpen && self.model.timeline.timelineReady {
+            if let Some(tick) = self.model.askRetryWake(self.lastDraw, ms()) {
+                delay = delay.min(tick.max(1));
+            }
         }
         if self.graphics.standby.expiry != 0 {
             delay = delay.min(self.graphics.standby.expiry.saturating_sub(ticks()) as u32)

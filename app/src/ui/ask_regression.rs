@@ -601,3 +601,166 @@ fn stop_keeps_unfinished_question_and_newer_draft_through_close() {
         assert_eq!(last_command()["draft"], "first\nsecond");
     }
 }
+
+fn quoted_turns() -> Value {
+    json!([
+        {"mid":100,"scope":"all","q":"源头？","text":"先前结论",
+         "searched":true,"searches":2,"refs":[
+             {"lane":0,"at":155,"start":145,"app":"Editor","text":"first"},
+             {"lane":1,"at":155,"start":120,"app":"Editor","text":"private-source"}
+         ]},
+        {"mid":101,"scope":"week","q":"另一个话题","text":"最近一条"}
+    ])
+}
+
+#[test]
+fn ask_from_source_pins_the_selected_frame_without_copying_or_sending_private_text() {
+    let mut m = open_chat(quoted_turns(), false, false);
+    m.player.pos = 311;
+    m.player.lane = 0;
+    COMMANDS.with_borrow_mut(VecDeque::clear);
+    m.act("ask/at/100/continue/1", 0);
+    assert!(COMMANDS.with_borrow(VecDeque::is_empty));
+    assert!(m.ask.chatAttached && !m.ask.chatImage && m.ask.chatNearbyText);
+    assert_eq!((m.player.pos, m.player.lane), (311, 0));
+    assert_eq!((m.ask.imageAt, m.ask.imageLane), (155, 1));
+    assert!(m.ask.chatDraft.starts_with("请从这条引用"));
+    m.player.pos = 398;
+    m.timeline.thumbKeys.clear();
+    m.setDraft("后来完成了吗？");
+    let request = submit(&mut m);
+    assert_eq!(request["scope"], "week");
+    assert_eq!(request["referenceMid"], 100);
+    assert_eq!(request["referenceStart"], 120);
+    assert_eq!(request["at"], 155);
+    assert_eq!(request["cursorLane"], 1);
+    assert_eq!(request["lane"], 1);
+    assert_eq!(request["textOnly"], true);
+    assert_eq!(request["image"], false);
+    assert!(!request.to_string().contains("private-source"));
+    assert!(!request.to_string().contains("先前结论"));
+    finish_turn(&mut m, &request, "error", false);
+    let retry = ask_command(&mut m, "ask/retry");
+    for k in [
+        "referenceMid",
+        "referenceStart",
+        "at",
+        "lane",
+        "cursorLane",
+        "scope",
+        "textOnly",
+        "image",
+    ] {
+        assert_eq!(request[k], retry[k], "{k}");
+    }
+    assert_eq!(retry["cid"], 50);
+    assert_eq!(m.conversation().unwrap().len(), 3);
+}
+
+#[test]
+fn references_do_not_overwrite_drafts_or_silently_rebind_after_expiry() {
+    let mut m = open_chat(quoted_turns(), false, false);
+    m.setDraft("已有草稿");
+    m.act("ask/at/100/continue/1", 0);
+    assert_eq!(m.ask.chatDraft, "已有草稿");
+    assert!(m.ask.chatReference.is_none());
+    m.setDraft("");
+    m.act("ask/at/100/continue/99", 0);
+    assert!(m.ask.chatReference.is_none());
+    m.act("ask/at/100/continue/1", 0);
+    assert!(m.ask.chatReference.is_some());
+    m.timeline.first = 190;
+    COMMANDS.with_borrow_mut(VecDeque::clear);
+    m.act("ask/send", 0);
+    assert!(COMMANDS.with_borrow(VecDeque::is_empty));
+    assert!(!m.asking() && m.message.contains("引用"));
+    m.act("ask/detach", 0);
+    assert!(!m.ask.chatAttached && m.ask.chatReference.is_none());
+    assert!(!m.ask.chatDraft.is_empty());
+    m.setDraft("改问今天的计划");
+    let request = submit(&mut m);
+    assert!(request.get("referenceMid").is_none() && request.get("referenceStart").is_none());
+}
+
+#[test]
+fn here_source_requires_review_even_if_direct_text_is_enabled() {
+    let mut q = quoted_turns();
+    q[1]["scope"] = json!("here");
+    q[1]["at"] = json!(298);
+    q[1]["lane"] = json!(1);
+    let mut m = open_chat(q, false, false);
+    m.act("ask/at/100/continue/1", 0);
+    assert!(!m.asking());
+    assert!(m.message.contains("15 分钟"));
+    let req = submit(&mut m);
+    assert_eq!(req["scope"], "here");
+    assert_eq!(req["at"], 155);
+    assert!(m.turn().unwrap().awaitingConsent);
+    assert_eq!(req["textOnly"], true);
+    assert_eq!(req["image"], false);
+    m.cancelAsk();
+    assert!(m.ask.chatReference.is_some());
+    m.resetChat();
+    assert!(m.ask.chatReference.is_none());
+}
+
+#[test]
+fn cooldown_repeated_clicks_do_not_queue_requests_and_one_retry_preserves_thread() {
+    let mut m = open_chat(quoted_turns(), false, false);
+    m.setDraft("继续");
+    let first = submit(&mut m);
+    m.update(
+        &json!({"type":"ask","state":"error","id":first["id"],"cid":50,
+        "retryAfterMs":60_000,"text":"模型服务限流或暂时繁忙，请在 60 秒后重试。"}),
+    );
+    let until = m.turn().unwrap().retryUntil.unwrap();
+    assert_eq!(m.askRetryWake(until - 2150., until - 2110.), Some(110));
+    assert_eq!(m.askRetryWake(until - 2150., until - 1990.), Some(0));
+    assert_eq!(m.askRetryWake(until - 100., until), Some(0));
+    assert_eq!(m.askRetryWake(until, until + 5.), None);
+    assert_eq!(m.turn().unwrap().retrySeconds(until - 1.), 1);
+    m.ask.chatOpen = false;
+    assert_eq!(m.askRetryWake(until - 50., until - 10.), None);
+    m.ask.chatOpen = true;
+    COMMANDS.with_borrow_mut(VecDeque::clear);
+    for _ in 0..100 {
+        m.act("ask/retry", 0);
+    }
+    assert!(COMMANDS.with_borrow(VecDeque::is_empty));
+    assert_eq!(m.ask.chatEdit, 0);
+    assert_eq!(m.ask.chatCid, 50);
+    assert_eq!(m.conversation().unwrap().len(), 3);
+    m.turnMut().unwrap().retryUntil = Some(ms() - 1.);
+    let next = ask_command(&mut m, "ask/retry");
+    assert_eq!(next["q"], "继续");
+    assert_eq!(next["cid"], 50);
+    assert_ne!(next["id"], first["id"]);
+    assert_eq!(m.conversation().unwrap().len(), 3);
+}
+
+#[test]
+fn condensed_trace_retains_individual_times_and_never_counts_distinct_frames_from_hits() {
+    let mut m = open_chat(quoted_turns(), false, false);
+    m.setDraft("核实记录");
+    let request = submit(&mut m);
+    let steps = vec![
+        "查看时刻文字 · 14:05:00 · 屏幕 1 · 1 条 · 7 ms",
+        "查看时刻文字 · 14:05:01 · 屏幕 1 · 1 条 · 复用 1 · 3 ms",
+        "查看时刻文字 · 14:05:02 · 2 条 · 复用 1 · 10 ms",
+        "检索「复用 77」 · 2 条 · 11 ms",
+    ];
+    m.update(
+        &json!({"type":"ask","state":"working","id":request["id"],"cid":50,
+        "text":"正在核实","activity":steps}),
+    );
+    let t = m.turn().unwrap();
+    assert_eq!(
+        t.traceSummary,
+        "读取文字 3 次  ·  复用 2 条  ·  最近 14:05:02"
+    );
+    assert!(!t.expanded);
+    m.act("ask/trace", 0);
+    let t = m.turn().unwrap();
+    assert!(t.expanded);
+    assert_eq!(t.activity, steps);
+}

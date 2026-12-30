@@ -1,5 +1,5 @@
 [package]
 name = "lifeos-core"
-version = "0.9.7"
+version = "0.9.8"
 edition = "2021"
 publish = false

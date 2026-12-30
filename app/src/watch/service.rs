@@ -1,6 +1,7 @@
 //! Scheduled only by the existing capture maintenance opportunity. The
 //! recording thread never opens a connection, decrypts OCR or decodes images.
 use super::*;
+mod review;
 use std::{
     path::Path,
     sync::{

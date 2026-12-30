@@ -12,7 +12,7 @@ use std::{
 const WINDOW_MS: i64 = 8 * 60 * 60 * 1_000;
 const PAGES: usize = 48;
 const TIME: Duration = Duration::from_secs(5);
-const REPORT: &str = "LifeOS-097-Activity.html";
+const REPORT: &str = "LifeOS-098-Activity.html";
 
 #[derive(Default)]
 struct Summary {

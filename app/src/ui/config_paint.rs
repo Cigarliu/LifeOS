@@ -421,7 +421,14 @@ impl Ui {
 impl Ui {
     fn memoryEditor(&mut self) {
         self.sparkle(436., 88., 24.);
-        self.text(rect(460., 65., 340., 43.), "偏好与摘要", 20., 620, INK, 0);
+        self.text(
+            rect(460., 65., 340., 43.),
+            "偏好、项目备忘与摘要",
+            20.,
+            620,
+            INK,
+            0,
+        );
         self.closeButton(rect(984., 70., 33., 33.), "esc");
         self.round(rect(423., 119., 594., 1.), 0., 0x3e58871a, 0.);
         let c = &self.model.cfg.provider;
@@ -429,9 +436,9 @@ impl Ui {
             (
                 142.,
                 "cfg/memoToggle",
-                "允许此模型按需读取个人偏好",
+                "允许此模型按需读取偏好与项目备忘",
                 if c.tools {
-                    "模型可查阅下方偏好。新增建议需你确认，默认不共享。"
+                    "仅分享下方已保存的内容。对话中的新提案需你确认，默认不共享。"
                 } else {
                     "需先启用工具调用。"
                 },
@@ -479,7 +486,7 @@ impl Ui {
         let editing = c.memoEdit != 0;
         self.text(
             rect(423., 306., 125., 30.),
-            &format!("个人偏好  ·  {n}"),
+            &format!("本机记忆  ·  {n}"),
             15.,
             580,
             INK,
@@ -501,7 +508,7 @@ impl Ui {
                 if confirm {
                     "确认全部清空"
                 } else {
-                    "清空偏好"
+                    "清空全部记忆"
                 },
                 13.,
                 450,
@@ -510,7 +517,7 @@ impl Ui {
             );
             self.hit(clear, "cfg/memoClear", false);
         }
-        self.configField(rect(423., 352., 475., 41.), 6, "添加称呼、术语或工作习惯");
+        self.configField(rect(423., 352., 475., 41.), 6, "添加偏好、项目进展或待办");
         self.button(
             rect(910., 352., 107., 41.),
             "cfg/memoSave",
@@ -523,7 +530,7 @@ impl Ui {
                 if self.model.cfg.provider.memoryBusy {
                     "正在读取…"
                 } else {
-                    "还没有保存偏好"
+                    "还没有保存偏好或项目备忘"
                 },
                 14.,
                 450,
@@ -578,7 +585,7 @@ impl Ui {
         }
         self.text(
             rect(423., 704., 594., 25.),
-            "对话和偏好由 Windows 加密保存。清空对话会保留偏好。",
+            "偏好和项目备忘由 Windows 加密保存。清空对话会保留这些记忆。",
             13.,
             430,
             MUTED,
@@ -1137,10 +1144,10 @@ impl Ui {
 
         let c = &self.model.cfg.provider;
         let memory = match (c.memories && c.tools, c.summarize) {
-            (true, true) => "可读取偏好，允许发送较早问答生成摘要。",
-            (true, false) => "可读取偏好，较早问答仅在本地精简。",
-            (false, true) => "不共享偏好，允许发送较早问答生成摘要。",
-            (false, false) => "不共享偏好，较早问答仅在本地精简。",
+            (true, true) => "可读取偏好与项目备忘，允许发送较早问答生成摘要。",
+            (true, false) => "可读取偏好与项目备忘，较早问答仅在本地精简。",
+            (false, true) => "不共享偏好与项目备忘，允许发送较早问答生成摘要。",
+            (false, false) => "不共享偏好与项目备忘，较早问答仅在本地精简。",
         };
         let soul = if c.input[5].is_empty() {
             "为当前模型设置回复风格与回答偏好。"
@@ -1148,7 +1155,7 @@ impl Ui {
             "已设置。每次提问都会将这段文字发送给当前模型。"
         };
         for (y, id, title, hint) in [
-            (503., "cfg/memory", "偏好与摘要", memory),
+            (503., "cfg/memory", "偏好、项目备忘与摘要", memory),
             (591., "cfg/soul", "灵魂设定", soul),
         ] {
             let row = rect(423., y - 6., 594., 65.);

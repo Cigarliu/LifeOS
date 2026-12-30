@@ -1288,9 +1288,20 @@ impl Ui {
                         }
                         assert!(self.model.asking());
                         assert_eq!(self.model.ask.chatCid, cid);
-                        self.reply(json!({"state":"error","text":"模型服务限流或暂时繁忙，请在 2 秒后重试。"}));
+                        let mut err =
+                            json!({"state":"error","text":"模型服务限流或暂时繁忙，请稍后重试。"});
+                        if attempt == 3 {
+                            err["retryAfterMs"] = json!(12_000);
+                        }
+                        self.reply(err);
                     }
                     self.snap("ask-rate-limit", false);
+                    assert!(!self.hasHit("ask/retry") && self.hasHit("ask/edit"));
+                    self.model.act("ask/retry", 0);
+                    assert!(!self.model.asking() && self.model.ask.chatEdit == 0);
+                    self.model.toast.clear();
+                    self.model.turnMut().unwrap().retryUntil = Some(ms() - 1.);
+                    self.snap("ask-retry-ready", false);
                     assert!(self.hasHit("ask/retry") && self.hasHit("ask/edit"));
                     self.model.act("ask/retry", 0);
                     assert!(self.model.asking());
@@ -1348,8 +1359,22 @@ impl Ui {
                             && self.hasHit("ask/stop"),
                         "visible stream indicator follows motion preferences"
                     );
-                    self.model.act("ask/trace", 0);
-                    self.reply(json!({"state":"working","text":"正在回答","partial":"**找到了**一条记录。","activity":["检索文字   needle  ·  1 个结果  ·  36 ms","读取画面文字  ·  8 ms"]}));
+                    // Replay the production event formatter, not manually composed
+                    // labels. Expanding must reveal the individual times and costs.
+                    let trail = crate::ask::qa_moment_trace(self.model.player.pos);
+                    self.reply(json!({"state":"working","text":"正在核对时间线","partial":"","activity":trail}));
+                    self.snap("ask-long-trace", false);
+                    let progress = self.model.turn().unwrap();
+                    assert!(progress.activity.len() == 12 && !progress.expanded);
+                    assert!(
+                        progress.traceSummary.contains("12 次")
+                            && progress.traceSummary.contains("复用 9")
+                            && progress.traceSummary.contains(':')
+                    );
+                    self.fixtureClick("ask/trace");
+                    self.snap("ask-trace-detail", false);
+                    assert!(self.model.turn().unwrap().expanded);
+                    self.reply(json!({"state":"working","text":"正在回答","partial":"**找到了**一条记录。","activity":["检索文字   needle  ·  1 个结果  ·  36 ms",trail[0]]}));
                     self.snap("ask-stream", false);
                     assert!(
                         self.model.turn().unwrap().expanded
@@ -1357,7 +1382,10 @@ impl Ui {
                         "stream preserves disclosure"
                     );
                     self.model.act("ask/trace", 0);
-                    self.reply(json!({"state":"done","model":"验收样例","text":"在记事本里找到了 needle。点击下方时刻可以回到原画面。","searched":true,"searches":2,"keyword":"needle","refs":[{"lane":0,"at":self.model.player.pos,"app":"notepad","text":"验收记录 · needle"}]}));
+                    let at = self.model.player.pos;
+                    let start = self.model.frameAt(0, at);
+                    assert!(start >= 0);
+                    self.reply(json!({"state":"done","model":"验收样例","text":"在记事本里找到了 needle。点击下方时刻可以回到原画面。","searched":true,"searches":2,"keyword":"needle","refs":[{"lane":0,"at":at,"start":start,"app":"notepad","text":"验收记录 · needle"}]}));
                     assert!(
                         self.model.turn().is_some() && self.model.turn().unwrap().refs.len() == 1,
                         "Ask source"
@@ -1369,6 +1397,23 @@ impl Ui {
                             && !self.hasHit("cfg/open"),
                         "clickable source after tool use"
                     );
+                    {
+                        let prior = self.model.clone();
+                        assert!(self.hasHit("ask/continue/0"));
+                        self.fixtureClick("ask/continue/0");
+                        assert!(!self.model.asking() && !self.model.ask.chatImage);
+                        assert!(
+                            self.model.ask.chatNearbyText && self.model.ask.chatReference.is_some()
+                        );
+                        assert_eq!(self.model.ask.imageAt, at);
+                        assert_eq!(self.model.ask.imageLane, 0);
+                        assert!(self.model.ask.chatDraft.starts_with("请从这条引用"));
+                        self.model
+                            .setDraft("请从这条引用继续核实，后来有修改过这份文档吗？");
+                        self.snap("ask-reference-question", false);
+                        assert!(self.hasHit("ask/detach") && self.hasHit("ask/send"));
+                        self.model = prior;
+                    }
                     {
                         let prior = self.model.clone();
                         self.model.act("ask/new", 0);

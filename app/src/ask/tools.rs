@@ -5,6 +5,8 @@ use super::{discovery, sight, timeline, ReadMoment, Search, ShowMoment};
 use serde_json::Value;
 use std::sync::{atomic::AtomicU64, Arc};
 use tokio_util::sync::CancellationToken;
+mod review_watch;
+pub(super) use review_watch::{enable_review, wants_review};
 
 pub(super) struct HostContext {
     pub tool_call_id: String,

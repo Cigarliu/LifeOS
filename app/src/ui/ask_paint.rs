@@ -401,7 +401,9 @@ impl Ui {
         edit
     }
     pub fn askHasPin(&self) -> bool {
-        self.model.ask.chatImage || (self.model.ask.chatAttached && self.model.cfg.historyTools)
+        self.model.ask.chatImage
+            || self.model.ask.chatReference.is_some()
+            || (self.model.ask.chatAttached && self.model.cfg.historyTools)
     }
     pub fn askCarry(row: &AskTurn) -> String {
         if row.contextTurns < 0 {
@@ -546,7 +548,13 @@ impl Ui {
                     0 => "主屏",
                     _ => "副屏",
                 },
-                if a.chatImage {
+                if a.chatReference.is_some() && !self.model.cfg.historyTools {
+                    " · 引用失效 "
+                } else if a.chatReference.is_some() && a.chatNearbyText {
+                    " · 引用仅文字 "
+                } else if a.chatReference.is_some() {
+                    " · 引用 "
+                } else if a.chatImage {
                     "截图  "
                 } else if a.chatNearbyText {
                     " · 仅文字  "
@@ -591,9 +599,17 @@ impl Ui {
                 let action = if !limited {
                     "改为仅文字"
                 } else if a.chatVisualPolicy == "always" {
-                    "同范围看图 · 可直接发送"
+                    if a.chatReference.is_some() {
+                        "看图 · 可直接发送"
+                    } else {
+                        "同范围看图 · 可直接发送"
+                    }
                 } else {
-                    "同范围看图 · 每轮询问"
+                    if a.chatReference.is_some() {
+                        "看图 · 每轮询问"
+                    } else {
+                        "同范围看图 · 每轮询问"
+                    }
                 };
                 let width = self.measure(action, 12.5, 500) + 21.;
                 self.askTag(
@@ -763,7 +779,9 @@ impl Ui {
             let left = x + if self.model.asking() { 30. } else { 65. };
             if self.model.cfg.historyTools {
                 let adjustable = !self.model.asking() && !pinned;
-                let label = SCOPE_LABELS[if pinned {
+                let label = SCOPE_LABELS[if let Some(pin) = self.model.ask.chatReference {
+                    pin.scope as usize
+                } else if pinned {
                     1
                 } else {
                     self.model.ask.chatScope as usize
@@ -925,9 +943,16 @@ impl Ui {
     }
     fn askContextMenu(&mut self, x: f32, y: f32, composerTop: f32, proposal: bool) {
         let details = if proposal {
-            self.model
-                .chatTurn(self.model.ask.chatProposal)
-                .map(|t| ("保存为模型偏好？", t.proposal.clone()))
+            self.model.chatTurn(self.model.ask.chatProposal).map(|t| {
+                (
+                    if t.proposal.starts_with("【项目·") {
+                        "保存为项目备忘？"
+                    } else {
+                        "保存为模型偏好？"
+                    },
+                    t.proposal.clone(),
+                )
+            })
         } else {
             Self::askContextDetails(&self.model)
         };
@@ -991,7 +1016,11 @@ impl Ui {
             self.askTag(
                 rect(menu.right - 159., menu.bottom - 49., 140., 32.),
                 "saveProposal",
-                "保存到模型偏好",
+                if summary.starts_with("【项目·") {
+                    "保存项目备忘"
+                } else {
+                    "保存到模型偏好"
+                },
                 true,
             );
         }
@@ -1929,9 +1958,33 @@ impl Ui {
                 t.expanded,
                 MUTED,
             );
-            self.hit(rect(l - 4., a, 420., 24.), "ask/trace", false);
+            self.hit(
+                rect(
+                    l - 4.,
+                    a,
+                    420.,
+                    if !t.expanded && !t.traceSummary.is_empty() {
+                        50.
+                    } else {
+                        24.
+                    },
+                ),
+                "ask/trace",
+                false,
+            );
         }
         a += 32.;
+        if !t.expanded && !t.traceSummary.is_empty() {
+            self.text(
+                rect(l + 24., a - 7., 390., 23.),
+                &t.traceSummary,
+                12.,
+                400,
+                MUTED,
+                0,
+            );
+            a += 25.;
+        }
         if t.expanded && inspect {
             let mut item = |line: &str| {
                 let row = self.layout(line, 12.5, 400, 383., 1024., true);
@@ -2113,16 +2166,22 @@ impl Ui {
                     Some(item),
                 );
                 let app = Model::title(&item.app);
-                let s = if item.text.is_empty() {
-                    &app
-                } else {
-                    &item.text
-                };
                 let when = clockLabel(item.t, true);
                 let today = dateLabel(item.t) == dateLabel(now_ms());
+                let screen = if item.lane != 0 { "副屏" } else { "主屏" };
+                let date = if today {
+                    "今天".to_owned()
+                } else {
+                    dayLabel(item.t)
+                };
+                let title = if item.text.is_empty() {
+                    format!("{date} · {screen}画面")
+                } else {
+                    item.text.replace(['\r', '\n', '\t'], " ")
+                };
                 self.text(
                     rect(l + 99., a + 7., 222., 24.),
-                    &self.fitLabel(s, 218., 13.5, 600),
+                    &self.fitLabel(&title, 215., 13.5, 600),
                     13.5,
                     600,
                     INK,
@@ -2131,43 +2190,71 @@ impl Ui {
                 if !item.app.is_empty() {
                     self.icon(rect(l + 99., a + 36., 14., 14.), &item.app);
                 }
+                let left = if item.app.is_empty() {
+                    l + 99.
+                } else {
+                    l + 119.
+                };
+                let detail = if item.text.is_empty() {
+                    if app.is_empty() {
+                        "本机记录".into()
+                    } else {
+                        app
+                    }
+                } else {
+                    let suffix = if today {
+                        screen.into()
+                    } else {
+                        format!("{screen} · {date}")
+                    };
+                    if app.is_empty() {
+                        suffix
+                    } else {
+                        format!("{} · {suffix}", self.fitLabel(&app, 105., 12., 450))
+                    }
+                };
                 self.text(
-                    rect(l + 119., a + 32., 212., 21.),
-                    &(app
-                        + if item.lane != 0 {
-                            "  ·  副屏"
-                        } else {
-                            "  ·  主屏"
-                        }),
+                    rect(left, a + 32., 203., 21.),
+                    &self.fitLabel(&detail, 199., 12., 450),
                     12.,
                     450,
                     MUTED,
                     0,
                 );
-                if !today {
-                    self.text(
-                        rect(r - 90., a + 8., 79., 20.),
-                        &dayLabel(item.t),
-                        11.5,
-                        400,
-                        MUTED,
-                        2,
-                    );
-                }
+                let canAsk =
+                    t.referenceAvailable(i) && self.model.cfg.historyTools && !self.model.asking();
                 self.text(
                     rect(
-                        r - 91.,
-                        a + if today { 0. } else { 27. },
+                        r - 92.,
+                        a + if canAsk { 5. } else { 0. },
                         79.,
-                        if today { 60. } else { 23. },
+                        if canAsk { 24. } else { 60. },
                     ),
                     &when,
                     12.5,
                     450,
-                    INDIGO,
+                    if canAsk { MUTED } else { INDIGO },
                     2,
                 );
+                // Hit testing runs in reverse. The nested action wins over
+                // the card without creating duplicate keyboard targets.
                 self.hit(card, &id, false);
+                if canAsk {
+                    let action = format!("ask/continue/{i}");
+                    let link = rect(r - 90., a + 29., 85., 26.);
+                    if self.surface.hover == action {
+                        self.round(link, 8., 0xe9f0ffff, 0.);
+                    }
+                    self.text(
+                        rect(link.left, link.top, 77., 26.),
+                        "从这里追问",
+                        12.5,
+                        500,
+                        INDIGO,
+                        2,
+                    );
+                    self.hit(link, &action, false);
+                }
             }
             a += 66.;
         }
@@ -2200,9 +2287,10 @@ impl Ui {
         for input in &t.supplements {
             a = self.askBubble(r, a, &input.q, &input.mode, false, y, end);
         }
-        if t.image {
+        if t.image || t.reference.is_some() {
             let label = format!(
-                "附图 · {}   {}  {}",
+                "{} · {}   {}  {}",
+                if t.image { "附图" } else { "引用" },
                 if t.lane != 0 { "副屏" } else { "主屏" },
                 dayLabel(t.at),
                 clockLabel(t.at, true)
@@ -2212,8 +2300,9 @@ impl Ui {
         }
         let live = latest && self.model.ask.chatState == "working";
         if !confirm && (live || t.searched || !t.activity.is_empty()) {
-            if !t.expanded && (a >= end || a + 32. <= y) {
-                a += 32.;
+            let collapsed = if t.traceSummary.is_empty() { 32. } else { 57. };
+            if !t.expanded && (a >= end || a + collapsed <= y) {
+                a += collapsed;
             } else {
                 a = self.askActivity(t, l, a, y, end, live);
             }
@@ -2295,7 +2384,9 @@ impl Ui {
             );
             a += 33.;
             // Provider names, permission prompts and errors are plain text.
-            let noteText = if confirm && !t.provider.is_empty() {
+            let noteText = if !confirm && t.retryUntil.is_some() {
+                "模型服务限流或暂时繁忙。可以稍后重试，或编辑问题。".into()
+            } else if confirm && !t.provider.is_empty() {
                 let scope = if self.model.cfg.historyTools && t.visualToken == 0 {
                     format!(
                         "可查范围  ·  {}  ·  {}\n",
@@ -2390,8 +2481,25 @@ impl Ui {
             }
             self.askButton(l + 10., a + 17., "copy");
             if !self.model.asking() {
-                self.askButton(l + 42., a + 17., "retry");
-                self.askButton(l + 74., a + 17., "edit");
+                if t.retryUntil.is_some() && !t.done {
+                    self.askButton(l + 42., a + 17., "edit");
+                    let seconds = t.retrySeconds(ms());
+                    if seconds == 0 {
+                        self.askTag(rect(r - 94., a + 2., 94., 30.), "retry", "重新尝试", true);
+                    } else {
+                        self.text(
+                            rect(r - 177., a + 2., 175., 30.),
+                            &format!("{seconds} 秒后可重试"),
+                            12.5,
+                            450,
+                            MUTED,
+                            2,
+                        );
+                    }
+                } else {
+                    self.askButton(l + 42., a + 17., "retry");
+                    self.askButton(l + 74., a + 17., "edit");
+                }
             }
             if t.issued > 0 {
                 self.text(
@@ -2407,7 +2515,11 @@ impl Ui {
                 self.askTag(
                     rect(r - 176., a + 3., 84., 28.),
                     "proposal",
-                    "记住偏好",
+                    if t.proposal.starts_with("【项目·") {
+                        "项目备忘"
+                    } else {
+                        "记住偏好"
+                    },
                     false,
                 );
             }

@@ -12,6 +12,7 @@ struct Frame {
     start: i64,
     stop: i64,
     app: i64,
+    reason: &'static str,
 }
 impl Frame {
     fn distance(self, at: i64) -> u64 {
@@ -87,6 +88,7 @@ impl Probe<'_> {
                             start,
                             stop,
                             app,
+                            reason: "record",
                         });
                     }
                     matched += 1;
@@ -112,9 +114,66 @@ impl Probe<'_> {
         Ok(())
     }
 
+    fn changes(&mut self, count: usize) -> Res<Vec<Frame>> {
+        let mut ranked = vec![];
+        for lane in 0..=1 {
+            if self.lane >= 0 && self.lane != lane {
+                continue;
+            }
+            let mut per_screen = vec![];
+            let before =
+                self.db
+                    .ask_changes(lane, self.lo..self.hi, self.cancel, |r, reason| {
+                        // At most one unclassified fallback. A long static run
+                        // must not fill the other change candidate slots.
+                        if self.apps.contains(&r.app)
+                            && (reason != "record" || per_screen.is_empty())
+                            && per_screen.len() <= count
+                        {
+                            per_screen.push(Frame {
+                                lane,
+                                t: r.start,
+                                start: r.start.max(self.lo),
+                                stop: r.stop,
+                                app: r.app,
+                                reason,
+                            });
+                        }
+                    })?;
+            if let Some(until) = before {
+                self.partial = true;
+                self.resume.push(json!({"screen":lane+1,"until":until}));
+            }
+            // Prefer app and index transitions over captures whose index is
+            // unchanged or missing. When only metadata exists keep a recent
+            // frame as a fallback without claiming anything about its pixels.
+            per_screen.sort_by_key(|row| row.reason == "record");
+            for (rank, row) in per_screen.into_iter().take(count).enumerate() {
+                ranked.push((rank, row));
+            }
+        }
+        ranked.sort_by_key(|(rank, r)| {
+            (
+                r.reason == "record",
+                *rank,
+                std::cmp::Reverse(r.start),
+                r.lane,
+            )
+        });
+        let mut picked = ranked
+            .into_iter()
+            .take(count)
+            .map(|(_, r)| r)
+            .collect::<Vec<_>>();
+        picked.sort_by_key(|r| (r.start, r.lane));
+        Ok(picked)
+    }
     fn choose(&mut self, strategy: &str, at: i64, count: usize) -> Res<Vec<Frame>> {
         // Identical scan limits for unknown apps and names that exist
         // only on an unauthorized screen or date.
+        if strategy == "changes" {
+            return self.changes(count);
+        }
         if strategy == "around" {
             self.seek(at, true, count, true)?;
             self.seek(at + 1, false, count, true)?;
@@ -195,7 +254,7 @@ impl SampleTimeline {
         if fields.iter().any(|(key, v)| match key.as_str() {
             "strategy" => !matches!(
                 v.as_str(),
-                Some("around" | "earliest" | "latest" | "uniform" | "diverse")
+                Some("around" | "earliest" | "latest" | "uniform" | "diverse" | "changes")
             ),
             "app" => v.as_str().is_none_or(|s| s.chars().count() > 96),
             "screen" => !matches!(v.as_i64(), Some(1 | 2)),
@@ -263,6 +322,11 @@ impl SampleTimeline {
                 .filter(|t| (row.start..row.stop).contains(t))
                 .unwrap_or(row.start);
             let title = foreground::label(db.ask_app(row.app).unwrap_or_default());
+            let source = json!({"start":row.t,"at":at,"lane":row.lane,"app":title,"appKey":key,
+                    "sampled":true,"text":"","keyword":"","marks":[]});
+            let reused = refs
+                .iter()
+                .any(|r| r["pending"] != true && discovery::same_frame(r, &source));
             let id = if let Some(i) = refs.iter().position(|r| {
                 r["pending"] != true
                     && r["at"] == at
@@ -272,11 +336,8 @@ impl SampleTimeline {
                     && r["appKey"] == key
             }) {
                 i + 1
-            } else if refs.len() < limit {
-                refs.push(
-                    json!({"start":row.t,"at":at,"lane":row.lane,"app":title,"appKey":key,
-                    "sampled":true,"text":"","keyword":"","marks":[]}),
-                );
+            } else if discovery::can_add(&refs, limit, &source) {
+                refs.push(source);
                 refs.len()
             } else {
                 probe.partial = true;
@@ -284,12 +345,17 @@ impl SampleTimeline {
             };
             let mut item = json!({"id":id,"screen":row.lane+1,"at":at,"time":Local::label(at),
                 "from":row.start,"until":row.stop,"app":title,"product":db.product_title(row.app).map(foreground::label)});
+            item["reused"] = json!(reused);
+            if strategy == "changes" {
+                item["candidate"] = json!(row.reason);
+            }
             if let Some(target) = center {
                 item["coversAt"] = json!(at == target);
             }
             items.push(item);
         }
-        if items.is_empty() && refs.len() >= limit {
+        let remaining = limit.saturating_sub(discovery::used(&refs));
+        if items.is_empty() && remaining == 0 && probe.partial {
             return Err("来源已满，请使用现有来源".into());
         }
         search.completed.fetch_add(1, Ordering::Relaxed);
@@ -297,7 +363,7 @@ impl SampleTimeline {
             json!({"strategy":strategy,"from":lo,"until":hi,"items":items,
             "evidence":"foreground_sample","coverage":search.scope.coverage(lo,hi,args,&items),
             "note":"仅抽样，不是完整前台记录。没抽到不能判定未打开，请用 list_apps 核对时段。",
-            "remaining":limit-refs.len(),"partial":probe.partial,"resume":probe.resume}),
+            "remaining":remaining,"partial":probe.partial,"resume":probe.resume}),
         )
     }
 }
@@ -311,11 +377,11 @@ impl HostTool for SampleTimeline {
         "探索时间轴"
     }
     fn description(&self) -> &str {
-        "无需 OCR，按时间探索已记录的画面。仅返回来源 id、应用、屏幕、有效区间 [from,until)，时间均为 Unix 毫秒。app 为子串。默认均匀抽取 3 帧，diverse 优先不同应用和屏幕，不比较像素。around 取 at 或当前选中时刻附近，coversAt 标明是否正好覆盖该点。向前查用 latest 且 until 设为上一帧的 from，向后用 earliest 且 from 设为上一帧的 until。partial 表示触及扫描或来源上限，可按 resume 缩小范围。抽样不能证明首次出现或完整覆盖。"
+        "无需 OCR，按时间探索已记录的画面。仅返回来源 id、应用、屏幕、有效区间 [from,until)，时间均为 Unix 毫秒。app 为子串。默认均匀抽取 3 帧，diverse 优先不同应用和屏幕。changes 优先最近的应用、文字索引、索引覆盖和间断后变化候选，record 仅为画面记录，均未比较像素。around 取 at 或当前选中时刻附近，coversAt 标明是否正好覆盖该点。向前查用 latest 且 until 设为上一帧的 from，向后用 earliest 且 from 设为上一帧的 until。partial 表示触及扫描或来源上限，可按 resume 缩小范围。抽样不能证明首次出现或完整覆盖。"
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","properties":{
-            "strategy":{"type":"string","enum":["uniform","diverse","earliest","latest","around"]},
+            "strategy":{"type":"string","enum":["uniform","diverse","earliest","latest","around","changes"]},
             "count":{"type":"integer","minimum":1,"maximum":8},
             "app":{"type":"string","maxLength":96},"screen":{"type":"integer","enum":[1,2]},
             "at":{"type":"integer"},"from":{"type":"integer"},"until":{"type":"integer"}
@@ -581,8 +647,71 @@ mod tests {
             assert!(row.is_ok());
         }
         let refs = tool.0.ids.lock().unwrap();
-        assert!(refs.len() <= tool.0.discovery.limit());
+        assert!(discovery::used(&refs) <= tool.0.discovery.limit());
+        assert!(refs.len() <= SOURCE_IDS);
+        assert_eq!(discovery::used(&refs), 4);
+        for at in 401..401 + tool.0.discovery.limit() as i64 {
+            assert!(refs.iter().any(|r| r["at"] == at && r["start"] == 400));
+        }
         assert_eq!(refs[0]["keyword"], "private-ocr");
+    }
+
+    #[test]
+    fn changes_prioritize_transitions_not_pixels_or_hidden_metadata() {
+        let f = fixture(0);
+        let rows = f
+            .tool
+            .sample(&json!({"strategy":"changes","count":8}), || false)
+            .unwrap();
+        let items = rows["items"].as_array().unwrap();
+        assert!(items
+            .iter()
+            .all(|row| row["screen"] == 1 && row["at"].as_i64().unwrap() >= 100));
+        assert!(items
+            .iter()
+            .any(|row| row["candidate"] == "app" && row["at"] == 940));
+        assert!(items
+            .iter()
+            .any(|row| row["candidate"] == "after_gap" && row["at"] == 400));
+        assert!(!rows.to_string().contains("private-ocr"));
+        let one = f
+            .tool
+            .sample(&json!({"strategy":"changes","count":1}), || false)
+            .unwrap();
+        assert_eq!(one["items"][0]["at"], 940);
+        assert_eq!(one["items"][0]["reused"], true);
+    }
+
+    #[test]
+    fn changes_use_index_transitions_and_do_not_fill_with_static_repeats() {
+        let f = fixture(0);
+        let db = Archive::open(&f.tool.0.path).unwrap();
+        for (at, text) in [
+            (400, "test 1"),
+            (450, "test 1"),
+            (500, "test 2"),
+            (580, "test 2"),
+            (651, "test 2"),
+        ] {
+            db.annotate(0, at, text).unwrap();
+        }
+        let args = json!({"strategy":"changes","from":400,"until":780,"count":8});
+        let changed = f.tool.sample(&args, || false).unwrap();
+        let items = changed["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["candidate"], "text_index");
+        assert_eq!(items[0]["at"], 500);
+        assert_eq!(items[1]["candidate"], "record");
+        assert!(!changed.to_string().contains("test 2"));
+        let still = f
+            .tool
+            .sample(
+                &json!({"strategy":"changes","from":500,"until":780,"count":8}),
+                || false,
+            )
+            .unwrap();
+        assert_eq!(still["items"].as_array().unwrap().len(), 1);
+        assert_eq!(still["items"][0]["candidate"], "record");
     }
 
     #[test]

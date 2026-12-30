@@ -85,10 +85,10 @@ mod upgrade {
         ));
         let setup = kind != "Portable";
         let (file, r) = verified(transport, &base, setup, &dir).await;
-        assert_eq!(r.version, "0.9.7");
+        assert_eq!(r.version, "0.9.8");
         assert_eq!(r.sha, std::env::var("UPGRADE_SHA256").unwrap());
         if kind == "Setup" && env!("UPGRADE_VERSION") == "0.9.1" {
-            // Separate contract for 0.9.7's unattended update flag.
+            // Separate contract for 0.9.8's unattended update flag.
             fs::copy(&file.0, "verified-setup.exe").unwrap();
         } else {
             let current = std::env::current_exe().unwrap();

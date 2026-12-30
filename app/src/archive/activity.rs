@@ -19,7 +19,7 @@ pub(crate) struct Page {
     witnesses: Vec<integrity::Witness>,
 }
 
-fn activity_sql(db: &crate::db::Db) -> Res<String> {
+pub(super) fn activity_sql(db: &crate::db::Db) -> Res<String> {
     let indexed = memory::guarded(db)? && db.one("SELECT 1 FROM memory_key WHERE id=1", &[])? == 1;
     Ok(query(indexed))
 }
@@ -52,7 +52,7 @@ struct Filters {
     last: Vec<u8>,
     ordinal: u64,
 }
-fn evidence(row: &crate::db::Row) -> &[u8] {
+pub(super) fn evidence(row: &crate::db::Row) -> &[u8] {
     let bits = row.bytes(4);
     if bits.iter().all(|&b| b == 0) || bits.iter().all(|&b| b == 255) {
         &[]

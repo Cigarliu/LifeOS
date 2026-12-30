@@ -1296,3 +1296,252 @@ fn review_cites_only_rechecked_frames_and_invalidates_on_deleted_uncited_evidenc
     assert!(history(&v, &profile, &f.0.scope)[0].answer.is_empty());
     f.close();
 }
+
+#[test]
+fn a_held_frame_spends_one_slot_but_anchors_stay_distinct_and_revocable() {
+    let mut f = fixture();
+    f.0.discovery = discovery::Access::new(8192, None);
+    f.0.scope.from = 2050;
+    f.0.scope.until = 3001;
+    for i in 0..12i64 {
+        let at = 2100 + 20 * i;
+        let p = f.0.read_moments(&json!({"at":at}), || false).unwrap();
+        let item = &p["items"][0];
+        assert_eq!(item["id"], i + 1);
+        assert_eq!(item["at"], at);
+        assert_eq!(item["from"], 2050);
+        assert_eq!(item["until"], 3001);
+        assert_eq!(item["reused"], i != 0);
+        assert_eq!(p["remaining"], 5);
+    }
+    let repeat = f.0.read_moments(&json!({"at":2100}), || false).unwrap();
+    assert_eq!(repeat["items"][0]["id"], 1);
+    let two =
+        f.0.verified("甲【来源:1】乙【来源:12】", "local", None)
+            .unwrap();
+    assert_eq!(two["refs"][0]["at"], 2100);
+    assert_eq!(two["refs"][1]["at"], 2320);
+    f.1.test_break(2200, 2220).unwrap();
+    let after = f.0.read_moments(&json!({"id":1}), || false).unwrap();
+    assert_eq!(after["items"][0]["until"], 2200);
+    assert!(f.0.read_moments(&json!({"id":12}), || false).is_err());
+    assert!(f.0.verified("旧【来源:12】", "local", None).is_err());
+    f.close();
+}
+
+#[tokio::test]
+async fn full_timeline_can_drill_down_without_minting_new_frames() {
+    let mut f = fixture();
+    f.0.discovery = discovery::Access::new(8192, None);
+    for i in 0..7 {
+        add_discovery_frame(&mut f, 0, 3300 + i * 80, "Target", &format!("步骤{i}"));
+    }
+    let ep = Endpoint::new("http://127.0.0.1:1/v1".into(), "mock".into(), String::new()).unwrap();
+    let eyes = sight::Eyes::new(&f.0, &ep, &json!({}));
+    let t = tools::catalog(&f.0, Default::default(), &eyes);
+    let ctx = || HostContext {
+        tool_call_id: "drill".into(),
+        cancel: Default::default(),
+    };
+    let first = t[2]
+        .execute(json!({"from":3300,"count":6,"strategy":"earliest"}), ctx())
+        .await
+        .unwrap();
+    let first: Value = serde_json::from_str(&first.text).unwrap();
+    assert_eq!(first["remaining"], 0);
+    let second = t[1].execute(json!({"id":1}), ctx()).await.unwrap();
+    let second: Value = serde_json::from_str(&second.text).unwrap();
+    assert_eq!(second["remaining"], 0);
+    assert_eq!(second["items"][0]["ocr"], "步骤0");
+    assert_eq!(second["items"][0]["reused"], true);
+    assert_eq!(f.0.calls.load(Ordering::Relaxed), 2);
+    let third = f.0.read_moments(&json!({"at":3300}), || false).unwrap();
+    assert_eq!(third["items"][0]["id"], second["items"][0]["id"]);
+    assert!(f.0.read_moments(&json!({"at":3780}), || false).is_err());
+    assert_eq!(discovery::used(&f.0.ids.lock().unwrap()), 6);
+    f.1.annotate(0, 3300, "已替换").unwrap();
+    assert!(f.0.verified("文字【来源:7】", "local", None).is_err());
+    assert!(f.0.verified("抽样【来源:1】", "local", None).is_ok());
+    f.close()
+}
+
+#[test]
+fn read_around_literal_and_continue_by_unicode_offset_then_recheck_visible_page() {
+    let mut f = fixture();
+    let before = "屏".repeat(450);
+    let after = "票".repeat(510);
+    let text = format!("{before}\n订单号 7733\n实际到账金额 135\n{after}\n结尾");
+    add_discovery_frame(&mut f, 0, 3450, "Orders", &text);
+    let hit =
+        f.0.discover(&json!({"keyword":"订单号"}), || false)
+            .unwrap();
+    assert_eq!(hit["items"][0]["ocr"], "订单号 7733");
+    let expanded = f.0.read_moments(&json!({"id":1}), || false).unwrap();
+    let line = &expanded["items"][0];
+    assert!(line["ocr"].as_str().unwrap().contains("实际到账金额 135"));
+    assert!(line["offset"].as_u64().unwrap() > 300);
+    let next =
+        f.0.read_moments(
+            &json!({"id":line["id"],"offset":line["next_offset"]}),
+            || false,
+        )
+        .unwrap();
+    assert!(next["items"][0]["ocr"].as_str().unwrap().ends_with("结尾"));
+    assert!(next["items"][0].get("next_offset").is_none());
+    assert!(f.0.verified("金额【来源:2】", "mock", None).is_ok());
+    f.1.annotate(0, 3450, &text.replace("135", "999")).unwrap();
+    assert!(f.0.verified("旧金额【来源:2】", "mock", None).is_err());
+    assert!(f.0.read_moments(&json!({"id":2}), || false).is_err());
+    for bad in [
+        json!({"id":1,"at":3460}),
+        json!({"id":1,"screen":2}),
+        json!({"id":0}),
+        json!({"at":3450,"offset":1}),
+        json!({"id":1,"offset":99999}),
+    ] {
+        assert!(f.0.read_moments(&bad, || false).is_err(), "{bad}");
+    }
+    f.close()
+}
+
+#[test]
+fn batch_checks_both_screens_and_separates_gaps_missing_and_broken_ocr() {
+    let mut f = fixture();
+    add_discovery_frame(&mut f, 0, 3300, "Common", "same");
+    add_discovery_frame(&mut f, 1, 3300, "Common", "same");
+    add_discovery_frame(&mut f, 0, 3380, "Common", "");
+    add_discovery_frame(&mut f, 1, 3380, "Common", "new");
+    f.1.test_corrupt_ocr(1, 3380).unwrap();
+    let batch = json!({"ats":[3310,3360,3390]});
+    let one = f.0.read_moments(&batch, || false).unwrap();
+    assert_eq!(one["items"].as_array().unwrap().len(), 2);
+    assert_eq!(one["gaps"].as_array().unwrap().len(), 1);
+    assert_eq!(one["items"][1]["ocr_status"], "unindexed");
+    for bad in [
+        json!({"ats":[]}),
+        json!({"at":3300,"ats":[3300]}),
+        json!({"ats":[3300,3340,3380,3390]}),
+        json!({"ats":[3300,4100]}),
+        json!({"ats":[3300],"screen":2}),
+    ] {
+        assert!(f.0.read_moments(&bad, || false).is_err());
+    }
+    f.0.scope.lane = -1;
+    let dual = f.0.read_moments(&batch, || false).unwrap();
+    assert_eq!(dual["items"].as_array().unwrap().len(), 4);
+    assert_eq!(dual["gaps"].as_array().unwrap().len(), 2);
+    assert_eq!(dual["items"][0]["reused"], true);
+    assert_eq!(dual["items"][1]["reused"], false);
+    assert_eq!(dual["items"][3]["ocr_status"], "unavailable");
+    f.close()
+}
+
+#[test]
+fn literal_page_continuations_keep_displaced_words_ties_and_authority() {
+    let mut f = fixture();
+    f.0.scope.lane = -1;
+    f.0.discovery = discovery::Access::new(128_000, None);
+    let mut expected = std::collections::HashSet::new();
+    for m in 0..2i64 {
+        for i in 0..10 {
+            let t = 3300 + i * 60;
+            let term = if i % 2 == 0 { "alpha" } else { "beta" };
+            add_discovery_frame(&mut f, m, t, "Build", &format!("{term} {i}"));
+            expected.insert((m + 1, t));
+        }
+    }
+    let query = json!({"keywords":["alpha","beta"],"from":3300});
+    for args in [
+        json!({"keywords":["alpha","beta"],"screen":1,"from":3300}),
+        query.clone(),
+    ] {
+        let mut next = args.clone();
+        let mut found = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let p = f.0.discover(&next, || false).unwrap();
+            if next.get("cursor").is_some() {
+                assert!(f.0.discover(&next, || false).is_err());
+            }
+            for row in p["items"].as_array().unwrap() {
+                assert!(
+                    found.insert((row["screen"].as_i64().unwrap(), row["at"].as_i64().unwrap()))
+                );
+            }
+            if p["partial"] == false {
+                break;
+            }
+            next = p["resume"][0].clone();
+            assert!(next["cursor"].as_u64().is_some());
+            assert!(f
+                .0
+                .discover(&json!({"cursor":next["cursor"],"keyword":"other"}), || {
+                    false
+                })
+                .is_err());
+        }
+        let truth = expected
+            .iter()
+            .copied()
+            .filter(|(m, _)| args["screen"].is_null() || args["screen"] == *m)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(found, truth);
+    }
+    let p = f.0.discover(&query, || false).unwrap();
+    f.0.discovery.next_question("新问题");
+    assert!(f.0.discover(&p["resume"][0], || false).is_err());
+    let p = f.0.discover(&query, || false).unwrap();
+    f.0.scope.lane = 0;
+    assert!(f.0.discover(&p["resume"][0], || false).is_err());
+    f.0.scope.lane = -1;
+    let p = f.0.discover(&query, || false).unwrap();
+    f.1.test_break(3800, 4000).unwrap();
+    assert!(f.0.discover(&p["resume"][0], || false).is_err());
+    f.close()
+}
+
+#[test]
+fn grouped_candidates_clip_to_grant_and_do_not_reveal_frame_starts() {
+    let mut f = fixture();
+    for i in 0..4 {
+        add_discovery_frame(&mut f, 0, 3210 + 50 * i, "Build", "失败 同一构建");
+    }
+    f.0.scope.from = 3220;
+    let rows = f.0.lookup(&json!({"keyword":"失败"}), || false).unwrap();
+    assert_eq!(rows[0]["oldest"], 3220);
+    assert_eq!(rows[0]["count"], 4);
+    assert_eq!(rows[0]["at"], 3360);
+    assert!(!rows.to_string().contains("3210"));
+    let again = f.0.read_moments(&json!({"at":3220}), || false).unwrap();
+    assert_eq!(again["items"][0]["from"], 3220);
+    f.close()
+}
+
+#[test]
+fn bookmark_anchors_are_distinct_live_and_do_not_expand_authority() {
+    let mut f = fixture();
+    for i in 0..8 {
+        f.1.star(2, 2100 + i * 50, true).unwrap();
+    }
+    let args = json!({"bookmarks":true,"keyword":"ZX42"});
+    let hidden = f.0.discover(&args, || false).unwrap();
+    assert_eq!(hidden["items"], json!([]));
+    assert!(hidden.get("foreground").is_none());
+    f.0.scope.lane = -1;
+    let mut next = args;
+    let mut results = vec![];
+    for _ in 0..4 {
+        let p = f.0.discover(&next, || false).unwrap();
+        results.extend(p["items"].as_array().unwrap().iter().cloned());
+        if p["partial"] == false {
+            break;
+        }
+        next = p["resume"][0].clone();
+    }
+    assert_eq!(results.len(), 16);
+    assert_eq!(discovery::used(&f.0.ids.lock().unwrap()), 2);
+    assert!(f.0.verified("收藏【来源:1】", "mock", None).is_ok());
+    f.1.star(2, 2450, false).unwrap();
+    assert!(f.0.read_moments(&json!({"id":1}), || false).is_err());
+    assert!(f.0.verified("收藏【来源:1】", "mock", None).is_err());
+    f.close()
+}

@@ -4,6 +4,7 @@ use super::evidence::{Cursor, Scope};
 use super::window::{Breaks, BOOKMARKS};
 use super::*;
 use lifeos_core::search::{Hit as SearchHit, Page, Query};
+mod detail;
 
 // No app-leading index is required in a legacy archive. Bound the total
 // examined frames even when a filter never matches the authorized history.
@@ -58,7 +59,7 @@ impl Archive {
             out = Some(json!({
                 "id":format!("{m}:{at}"),"m":m,"t":at,"stop":stop,
                 "app":self.app_name(r.n(2)),"product":self.product_title(r.n(2)),
-                "text":text.unwrap_or_default(),"ocr_unavailable":unavailable,
+                "text":text.unwrap_or_default(),"ocr_unavailable":unavailable,"ocr_indexed":r.n(4)!=0,
                 "marks":[],"count":1,"oldest":at
             }));
             Ok(())

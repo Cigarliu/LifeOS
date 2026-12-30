@@ -109,6 +109,8 @@ impl StreamView {
     pub(super) fn start(&mut self, id: String, tool: &str, args: &Value) {
         self.reset_text();
         let mut label = match tool {
+            "search_history" if args["cursor"].is_number() => "继续检索".to_owned(),
+            "search_history" if args["bookmarks"] == true => "查找收藏".to_owned(),
             "search_history" => {
                 let clip = |k: &str| cut(&string(args, k), 18).replace(char::is_control, " ");
                 let keyword = clip("keyword");
@@ -125,7 +127,25 @@ impl StreamView {
                 }
                 name
             }
-            "read_moment" => "查看时刻文字".to_owned(),
+            "read_moment" => {
+                let mut title = "查看时刻文字".to_owned();
+                if let Some(at) = args["at"]
+                    .as_i64()
+                    .filter(|&t| (1..=253402300799999).contains(&t))
+                {
+                    let label = Local::label(at);
+                    title.push_str(&format!(
+                        " · {}",
+                        label.rsplit_once(' ').map_or(label.as_str(), |v| v.1)
+                    ));
+                } else if let Some(id) = args["id"].as_u64() {
+                    title.push_str(&format!(" · 来源 {id}"));
+                } else if let Some(ats) = args["ats"].as_array() {
+                    title.push_str(&format!(" · {} 个时刻", ats.len()));
+                }
+                title
+            }
+            "review_watch" => "复核关注命中".to_owned(),
             "conversation_memory" => "回看本段对话".to_owned(),
             "list_activities" if args["review"] == true => "汇总活动与覆盖时长".to_owned(),
             "list_activities" => "查看活动片段".to_owned(),
@@ -158,10 +178,15 @@ impl StreamView {
             });
         }
     }
+    #[cfg(test)]
     pub(super) fn finish(&mut self, id: &str, error: bool, hits: Option<u64>) {
+        self.finish_read(id, error, hits, 0)
+    }
+    pub(super) fn finish_read(&mut self, id: &str, error: bool, hits: Option<u64>, reused: u64) {
         if let Some(a) = self.actions.iter_mut().find(|a| a.running && a.id == id) {
             let result = match (error, hits) {
                 (true, _) => "未完成".into(),
+                (false, Some(n)) if reused > 0 => format!("{n} 条 · 复用 {reused}"),
                 (false, Some(n)) => format!("{n} 条"),
                 _ => "完成".into(),
             };
@@ -216,7 +241,7 @@ fn limited(ms: u64) -> String {
         format!("{RATE_NOTICE}，请在 {} 秒后重试。", ms.div_ceil(1000))
     }
 }
-fn remaining(grant: &str) -> Option<u64> {
+pub(super) fn remaining(grant: &str) -> Option<u64> {
     let mut pending = RETRY_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
     let (key, end) = pending.as_ref()?;
     let duration = end.saturating_duration_since(Instant::now());
@@ -269,8 +294,19 @@ async fn agent_run(
     } else {
         2
     };
-    context.system_prompt_tokens =
-        (if ep.tools { 2800 } else { 256 }).min(context.max_context_tokens / 2);
+    // Match the actual granted tool set. Keep the small-window compatibility
+    // reserve so a short question can still run on 4K profiles.
+    let schemas = tools
+        .iter()
+        .map(|t| {
+            json!({"type":"function","function":{
+                "name":t.name(),"description":t.description(),"parameters":t.parameters_schema()
+            }})
+        })
+        .collect::<Vec<_>>();
+    let overhead = yoagent::context::estimate_tokens(&instructions)
+        + yoagent::context::estimate_tokens(&Value::Array(schemas).to_string());
+    context.system_prompt_tokens = overhead.min(context.max_context_tokens / 2);
     let prompt = AgentMessage::Llm(message);
     let prompt_tokens = yoagent::context::message_tokens(&prompt);
     const NO_ROOM: &str =
@@ -395,7 +431,7 @@ async fn agent_run(
                     if !is_error {
                         control.progress();
                     }
-                    view.finish(&tool_call_id,is_error,result.details["hits"].as_u64());
+                    view.finish_read(&tool_call_id,is_error,result.details["hits"].as_u64(),result.details["reused"].as_u64().unwrap_or(0));
                     view.publish(&progress);
                 }
                 Some(AgentEvent::MessageEnd{message:AgentMessage::Llm(Message::User{content,timestamp})})=>{

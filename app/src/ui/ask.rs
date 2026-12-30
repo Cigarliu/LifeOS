@@ -16,6 +16,15 @@ pub struct AskInput {
     pub q: String,
     pub mode: String,
 }
+// The host resolves this against a persisted, still readable source.
+// Never use the thumbnail cache (evictable) or the current playhead as identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReferencePin {
+    mid: i64,
+    start: i64,
+    pub scope: i32,
+}
+
 #[derive(Clone, Debug)]
 pub struct AskTurn {
     pub visualToken: i64,
@@ -33,6 +42,10 @@ pub struct AskTurn {
     pub status: String,
     pub proposal: String,
     pub activity: Vec<String>,
+    pub(super) traceSummary: String,
+    pub(super) retryUntil: Option<f64>,
+    pub(super) reference: Option<ReferencePin>,
+    pub(super) refStarts: Vec<i64>,
     pub anchors: Vec<(usize, i32)>,
     pub started: f64,
     pub scope: i32,
@@ -81,6 +94,10 @@ impl Default for AskTurn {
             status: String::new(),
             proposal: String::new(),
             activity: Vec::new(),
+            traceSummary: String::new(),
+            retryUntil: None,
+            reference: None,
+            refStarts: Vec::new(),
             anchors: Vec::new(),
             started: 0.,
             scope: 0,
@@ -114,6 +131,29 @@ impl Default for AskTurn {
     }
 }
 impl AskTurn {
+    pub(super) fn retrySeconds(&self, now: f64) -> u64 {
+        self.retryUntil
+            .map_or(0, |until| ((until - now).max(0.) / 1000.).ceil() as u64)
+    }
+
+    pub(super) fn referenceAvailable(&self, i: usize) -> bool {
+        self.committed()
+            && self.mid > 0
+            && self.refs.get(i).is_some_and(|r| {
+                self.refStarts
+                    .get(i)
+                    .is_some_and(|start| (1..=r.t).contains(start))
+            })
+    }
+
+    fn updateTrace(&mut self, j: &Value) {
+        let lines = activity(j);
+        if lines != self.activity {
+            self.traceSummary = traceSummary(&lines);
+            self.activity = lines;
+        }
+    }
+
     fn committed(&self) -> bool {
         self.done && !self.unsaved
     }
@@ -215,6 +255,7 @@ pub struct AskState {
     pub chatImage: bool,
     pub chatOpen: bool,
     pub chatAttached: bool,
+    pub(super) chatReference: Option<ReferencePin>,
     pub chatVisualPolicy: String,
     pub chatMenuScroll: i32,
     pub chatMenuLimit: i32,
@@ -277,6 +318,7 @@ impl Default for AskState {
             chatImage: false,
             chatOpen: false,
             chatAttached: false,
+            chatReference: None,
             chatVisualPolicy: String::new(),
             chatMenuScroll: 0,
             chatMenuLimit: 0,
@@ -518,6 +560,20 @@ impl Model {
     pub fn asking(&self) -> bool {
         matches!(self.ask.chatState.as_str(), "working" | "confirm")
     }
+    // Only repaint at visible second boundaries. A pending cooldown must not
+    // turn an otherwise idle or closed overlay into a continuous animation.
+    pub(super) fn askRetryWake(&self, last_draw: f64, now: f64) -> Option<u32> {
+        if !self.chatEditing() || self.ask.chatState != "error" || self.ask.chatNewer {
+            return None;
+        }
+        let t = self.turn()?;
+        let left = t.retrySeconds(last_draw);
+        if left == 0 {
+            return None;
+        }
+        let next = t.retryUntil? - ((left - 1) as f64 * 1000.);
+        Some((next - now).max(0.).ceil() as u32)
+    }
     pub fn needsModel(&self) -> bool {
         self.cfg.providerLoaded && self.cfg.configuredModel.is_empty()
     }
@@ -629,6 +685,57 @@ fn activity(j: &Value) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
+
+// Only summarize the canonical, display-safe task log. It may be a tail
+// window, so never advertise its item count as exhaustive or as frame count.
+fn traceSummary(steps: &[String]) -> String {
+    if steps.len() < 3 {
+        return String::new();
+    }
+    let mut reads = 0;
+    let mut reused = 0;
+    let mut last_time = None;
+    for line in steps {
+        let mut fields = line.split('·').map(str::trim);
+        if fields.next() != Some("查看时刻文字") {
+            continue;
+        }
+        reads += 1;
+        for value in fields {
+            if value.len() == 8
+                && value.as_bytes()[2] == b':'
+                && value.as_bytes()[5] == b':'
+                && value
+                    .bytes()
+                    .enumerate()
+                    .all(|(i, b)| i == 2 || i == 5 || b.is_ascii_digit())
+            {
+                last_time = Some(value);
+            }
+            if let Some(n) = value
+                .strip_prefix("复用 ")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                reused = usize::saturating_add(reused, n);
+            }
+        }
+    }
+    if reads < 3 {
+        return String::new();
+    }
+    let mut label = if steps.len() >= 32 {
+        format!("最近读取 {reads} 次")
+    } else {
+        format!("读取文字 {reads} 次")
+    };
+    if reused > 0 {
+        label += &format!("  ·  复用 {reused} 条");
+    }
+    if let Some(time) = last_time {
+        label += &format!("  ·  最近 {time}");
+    }
+    label
+}
 // Only committed rows have a position in chat_path. Failure bubbles and
 // unsaved answers must never become parents of a persisted draft or retry.
 fn branchParent(before: &[AskTurn]) -> i64 {
@@ -739,6 +846,7 @@ impl Model {
         a.chatDebounce = false;
         a.chatImage = false;
         a.chatAttached = false;
+        a.chatReference = None;
         a.chatNewer = false;
         a.restoreScopeAtTail = false;
         a.chatMore = false;
@@ -885,7 +993,7 @@ impl Model {
             t.done = true;
             t.answer = row["text"].str();
             t.provider = row["model"].str();
-            t.activity = activity(row);
+            t.updateTrace(row);
             self.readEvidence(&mut t, row);
         }
         t
@@ -993,6 +1101,7 @@ impl Model {
             let a = &mut self.ask;
             a.chatScope = scope;
             a.chatAttached = false;
+            a.chatReference = None;
             a.chatNearbyText = false;
             if !a.chatNewer
                 && scope == 1
@@ -1096,6 +1205,7 @@ impl Model {
             .then_some((
                 a.chatScope,
                 a.chatAttached,
+                a.chatReference,
                 a.chatImage,
                 a.imageLane,
                 a.imageAt,
@@ -1173,6 +1283,7 @@ impl Model {
                     (
                         a.chatScope,
                         a.chatAttached,
+                        a.chatReference,
                         a.chatImage,
                         a.imageLane,
                         a.imageAt,
@@ -1209,6 +1320,7 @@ impl Model {
                 a.chatState = "working".into();
                 a.chatScope = t.scope;
                 a.chatAttached = false;
+                a.chatReference = None;
                 a.chatImage = false;
                 a.chatNearbyText = false;
                 if t.scope == 1 && (self.timeline.first..=self.timeline.last).contains(&t.at) {
@@ -1264,6 +1376,61 @@ impl Model {
             return;
         }
         self.setDraft("回顾所选时段的工作。按时间梳理主要进展，附上可核对的出处。多屏时长去重，标明记录缺口和待确认事项。");
+    }
+
+    fn referenceKnownMissing(&self, lane: i32, at: i64, start: i64) -> bool {
+        !(self.timeline.first..=self.timeline.last).contains(&at)
+            || (self.timeline.timelineReady && !self.outside(at) && self.frameAt(lane, at) != start)
+    }
+
+    fn askFromReference(&mut self, mid: i64, index: usize) {
+        if self.asking() || self.restoringChat() || !self.cfg.historyTools || self.needsModel() {
+            self.tell("请先结束当前操作，并确保已启用历史检索");
+            return;
+        }
+        if self.ask.chatNewer {
+            self.tell("请先返回最新消息，核对查询范围后再追问");
+            return;
+        }
+        if self.ask.chatEdit != 0
+            || !self.ask.chatDraft.is_empty()
+            || !self.composition.is_empty()
+            || self.ask.chatImage
+        {
+            self.tell("请先处理当前草稿或附图");
+            return;
+        }
+        let Some(t) = self.chatTurn(mid).filter(|t| t.referenceAvailable(index)) else {
+            self.tell("原引用不可用，请重新检索");
+            return;
+        };
+        let item = &t.refs[index];
+        let (lane, at, start) = (item.lane, item.t, t.refStarts[index]);
+        if self.referenceKnownMissing(lane, at, start) {
+            self.tell("原引用已失效，请重新检索");
+            return;
+        }
+        // Never copy the old answer or OCR into the question. At send time
+        // the host will revalidate this source under the selected scope.
+        let a = &mut self.ask;
+        let scope = a
+            .chatReference
+            .map_or(if a.chatAttached { 1 } else { a.chatScope }, |r| r.scope);
+        a.chatReference = Some(ReferencePin { mid, start, scope });
+        a.imageAt = at;
+        a.imageLane = lane;
+        a.chatAttached = true;
+        a.chatNearbyText = true;
+        a.chatImage = false;
+        a.chatTail = true;
+        a.chatSeek = 0;
+        a.chatGlide = -999.;
+        a.chatRetryMid = 0;
+        a.restoreScopeAtTail = false;
+        self.setDraft("请从这条引用继续核实，原来的结论有依据吗？");
+        if scope == 1 {
+            self.tell("发送前请确认以这条引用为中心的前后 15 分钟");
+        }
     }
     pub fn restoreAskInput(&mut self, value: &str) {
         if value.is_empty() {
@@ -1386,10 +1553,21 @@ impl Model {
             ..AskTurn::default()
         };
         let a = &self.ask;
+        if let Some(pin) = a.chatReference {
+            if !a.chatAttached
+                || a.chatImage
+                || !self.cfg.historyTools
+                || self.referenceKnownMissing(a.imageLane, a.imageAt, pin.start)
+            {
+                self.tell("原引用已失效或检索已关闭，请移除引用后重试");
+                return;
+            }
+        }
         if a.chatAttached && self.cfg.historyTools {
             entry.lane = a.imageLane;
             entry.at = a.imageAt;
-            entry.scope = 1;
+            entry.reference = a.chatReference;
+            entry.scope = a.chatReference.map_or(1, |r| r.scope);
             entry.textOnly = a.chatNearbyText;
         }
         if a.chatImage && self.cfg.visionEnabled {
@@ -1405,6 +1583,10 @@ impl Model {
                 self.turn()
             };
             let Some(prior) = prior else { return };
+            if prior.retrySeconds(ms()) > 0 {
+                self.tell("模型服务仍在限流，请等倒计时结束");
+                return;
+            }
             if !a.chatDraft.is_empty() {
                 self.tell("已保留正在编辑的问题，请先处理草稿。");
                 return;
@@ -1413,8 +1595,9 @@ impl Model {
                 && prior.revision == entry.revision
                 && prior.scope == entry.scope
                 && prior.lane == entry.lane
+                && prior.reference == entry.reference
                 && prior.textOnly == entry.textOnly
-                && (entry.scope != 1 || prior.at == entry.at)
+                && ((entry.scope != 1 && entry.reference.is_none()) || prior.at == entry.at)
                 && (!matches!(entry.scope, 0 | 2)
                     || dateLabel(prior.issued) == dateLabel(entry.issued))
                 && prior.image == entry.image;
@@ -1515,7 +1698,10 @@ impl Model {
         a.chatLoad = 0;
         a.chatSeek = 0;
         a.chatLoaded = true;
-        entry.awaitingConsent = !self.cfg.directTextEnabled || entry.image || a.chatReviewDraft;
+        entry.awaitingConsent = !self.cfg.directTextEnabled
+            || entry.image
+            || a.chatReviewDraft
+            || (entry.reference.is_some() && entry.scope == 1);
         entry.mid = a.chatId;
         entry.issued = a.chatId;
         let cursor = if a.chatAttached || entry.image {
@@ -1539,6 +1725,12 @@ impl Model {
         );
         if a.chatReviewDraft {
             a.chatPayload.push_str(r#","reviewDraft":true"#);
+        }
+        if let Some(pin) = entry.reference {
+            a.chatPayload += &format!(
+                r#","referenceMid":{},"referenceStart":{}"#,
+                pin.mid, pin.start
+            );
         }
         a.chats[a.chatIndex as usize].push(entry);
         self.trimChat();
@@ -1669,7 +1861,13 @@ impl Model {
         }
         self.ask.chatState = state.into();
         if j.get("activity").is_some() {
-            t.activity = activity(j);
+            t.updateTrace(j);
+        }
+        if state == "error" {
+            t.retryUntil = j["retryAfterMs"]
+                .as_u64()
+                .or_else(|| (j["text"] == "模型服务限流或暂时繁忙，请稍后重试。").then_some(0))
+                .map(|delay| ms() + delay as f64);
         }
         if matches!(state, "working" | "confirm") {
             t.readContext(j);
@@ -1819,6 +2017,7 @@ impl Model {
                 }
             }
             slots.push(t.refs.len() as i32);
+            t.refStarts.push(r["start"].num(-1));
             t.refs.push(item);
         }
         let answer: Vec<u16> = t.answer.encode_utf16().collect();
@@ -2069,6 +2268,7 @@ impl Model {
             "local" => self.act("search", 0),
             "detach" => {
                 self.ask.restoreScopeAtTail = false;
+                self.ask.chatReference = None;
                 if self.ask.chatAttached && self.ask.chatScope == 1 {
                     self.ask.chatScope = 0;
                 }
@@ -2091,6 +2291,7 @@ impl Model {
                 let a = &mut self.ask;
                 a.imageLane = self.player.lane;
                 a.imageAt = self.player.pos;
+                a.chatReference = None;
                 a.chatImage = false;
                 a.chatAttached = true;
                 a.chatNearbyText = true;
@@ -2126,6 +2327,7 @@ impl Model {
                 }
                 self.ask.imageLane = m;
                 self.ask.imageAt = self.player.pos;
+                self.ask.chatReference = None;
                 self.ask.chatImage = true;
                 self.ask.chatAttached = false;
                 self.player.playing = false;
@@ -2155,6 +2357,7 @@ impl Model {
                 }
                 self.ask.imageAt = self.player.pos;
                 self.ask.imageLane = m;
+                self.ask.chatReference = None;
                 self.ask.chatImage = false;
                 self.ask.chatAttached = true;
                 self.ask.chatNearbyText = false;
@@ -2276,6 +2479,7 @@ impl Model {
                 self.setDraft(q);
                 self.ask.chatImage = false;
                 self.ask.chatAttached = false;
+                self.ask.chatReference = None;
             }
             "editCancel" => {
                 if self.ask.chatEditCid != 0 {
@@ -2326,6 +2530,13 @@ impl Model {
             }
             "send" => self.sendAsk(false),
             "retry" if !self.asking() && mid.is_some() => {
+                if mid
+                    .and_then(|id| self.chatTurn(id))
+                    .is_some_and(|t| t.retrySeconds(ms()) > 0)
+                {
+                    self.tell("模型服务仍在限流，请等倒计时结束");
+                    return;
+                }
                 if !self.ask.chatDraft.is_empty() || self.ask.chatEditCid != 0 {
                     self.tell("请先处理正在编辑的草稿");
                     return;
@@ -2335,6 +2546,14 @@ impl Model {
                     return;
                 }
                 if !self.composition.is_empty() {
+                    return;
+                }
+                if self.ask.chatReference.is_some()
+                    && mid
+                        .and_then(|id| self.chatTurn(id))
+                        .is_some_and(|t| t.reference != self.ask.chatReference)
+                {
+                    self.tell("请先移除当前引用，再重试其他问题");
                     return;
                 }
                 self.ask.chatEdit = mid.unwrap_or_default();
@@ -2362,6 +2581,14 @@ impl Model {
     fn askRowAction(&mut self, mid: i64, op: &str) {
         let Some(t) = self.chatTurn(mid) else { return };
         match op {
+            _ if op.starts_with("continue/") => {
+                if let Some(i) = op
+                    .strip_prefix("continue/")
+                    .and_then(|v| v.parse::<usize>().ok())
+                {
+                    self.askFromReference(mid, i);
+                }
+            }
             _ if op.starts_with("code/") => {
                 let i = itemIndex(op, 5);
                 if i >= 0 {
@@ -2429,6 +2656,12 @@ impl Model {
                 let Some(r) = t.refs.get(i as usize) else {
                     return;
                 };
+                if let Some(&start) = t.refStarts.get(i as usize).filter(|&&start| start > 0) {
+                    if self.referenceKnownMissing(r.lane, r.t, start) {
+                        self.tell("原引用已失效，请重新检索");
+                        return;
+                    }
+                }
                 let (lane, at, marks) = (r.lane, r.t, r.marks.clone());
                 self.player.lane = lane;
                 self.moveTo(at);

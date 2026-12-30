@@ -11,8 +11,71 @@ pub(super) struct Notebook {
 impl Notebook {
     pub fn question(&self, text: &str) {
         if let Ok(mut value) = self.latest.lock() {
-            text.clone_into(&mut value)
+            text.clone_into(&mut value);
+            // A correction supersedes proposed focus labels, never the original
+            // question, evidence or search attempts that led to it.
+            if let Ok(mut turn) = self.turn.lock() {
+                if let Some(fields) = turn.as_object_mut() {
+                    for tag in ["goal", "constraint", "correction", "pending"] {
+                        fields.remove(tag);
+                    }
+                }
+            }
         }
+    }
+    // A project checkpoint is quoted from this user's message. A tool
+    // result, a screenshot or an old response cannot author a new status.
+    pub(super) fn project_quote(&self, name: &str, progress: &str, pending: &str) -> bool {
+        let Ok(q) = self.latest.lock() else {
+            return false;
+        };
+        if name.is_empty() || !q.contains(name) || progress.is_empty() {
+            return false;
+        }
+        let intent = q.to_lowercase();
+        if ![
+            "记住",
+            "记一下",
+            "记下来",
+            "记下",
+            "保存",
+            "记入",
+            "备忘",
+            "remember",
+            "save",
+            "note down",
+        ]
+        .iter()
+        .any(|p| intent.contains(p))
+            || [
+                "别记",
+                "不要记",
+                "不记",
+                "不用记",
+                "别保存",
+                "不要保存",
+                "不用保存",
+                "do not",
+                "don't",
+                "don’t",
+            ]
+            .iter()
+            .any(|p| intent.contains(p))
+        {
+            return false;
+        }
+        // Avoid lifting e.g. "已完成" from "并非已完成". A complete clause is
+        // enough and doesn't force a particular template on the user.
+        let clause = |part: &str| {
+            q.match_indices(part).any(|(i, _)| {
+                let boundary = |c: char| {
+                    c.is_whitespace() || "，。；、：,:;.!?！？（）()「」“”【】[]-".contains(c)
+                };
+                q[..i].chars().next_back().is_none_or(boundary)
+                    && q[i + part.len()..].chars().next().is_none_or(boundary)
+            })
+        };
+        clause(progress) && (pending.is_empty() || clause(pending))
     }
     // Keep tiny, structured discovery hints, never the tool transcript, raw
     // failure reason, or screen text. A failed search is not proof of absence.
@@ -92,6 +155,7 @@ pub(super) fn mount(
     prior: &[runtime::Exchange],
     tools: &mut Vec<Box<dyn HostTool>>,
 ) {
+    s.discovery.notebook.question(&string(v, "q"));
     if v["cid"].as_i64().unwrap_or_default() <= 0 {
         return;
     }
@@ -103,9 +167,10 @@ pub(super) fn mount(
                 return json!({"back":i+1,"question":cut(&pair.question,400),
                 "supplements":pair.supplements.iter().map(|x|cut(x,160)).collect::<Vec<_>>(),"question_only":true});
             }
+            let latest=pair.supplements.last().unwrap_or(&pair.question);
             let mut focus=json!({});
             for key in ["goal","constraint","correction","pending"]{
-                if let Some(text)=row["working"][key].as_str().filter(|q|!q.is_empty()&&pair.question.contains(q)){
+                if let Some(text)=row["working"][key].as_str().filter(|q|!q.is_empty()&&latest.contains(q)){
                     focus[key]=json!(cut(text,120));
                 }
             }
@@ -115,7 +180,6 @@ pub(super) fn mount(
                 "attempts":row["working"]["attempts"],
                 "moments":row["refs"].as_array().into_iter().flatten().filter_map(|r|s.location(r).ok().map(|(m,t)|json!({"at":t,"screen":m+1}))).take(3).collect::<Vec<_>>()})
         }).collect();
-    s.discovery.notebook.question(&string(v, "q"));
     tools.push(Box::new(Conversation {
         index,
         reads: AtomicU64::new(0),
