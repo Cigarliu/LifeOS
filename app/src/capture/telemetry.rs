@@ -135,6 +135,6 @@ impl<M: Capture + Telemetry> Session<M> {
             "committed":self.counts().0,"peakCpu":self.budget.p95().map(|_|self.budget.peak),
             "bytes":bytes,"peaks":self.peak,"copy":M::copy_peak(&self.device),"lanes":lanes,
             "p95":pct(&self.latencies),"age":(!self.ages.is_empty()).then(||pct(&self.ages)),
-            "lag":self.lag,"skew":self.skew,"watts":(n>0).then(||watts/n as f64)})
+            "pairExtensions":self.pair_extensions,"lag":self.lag,"skew":self.skew,"watts":(n>0).then(||watts/n as f64)})
     }
 }

@@ -18,6 +18,7 @@ mod activities;
 mod discovery;
 mod foreground;
 mod proposals;
+mod review;
 mod tools;
 mod work;
 mod yo_context;

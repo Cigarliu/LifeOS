@@ -176,6 +176,19 @@ struct Usage {
     dedup: u64,
     saved_ms: Vec<u32>,
 }
+#[cfg(any(test, feature = "acceptance"))]
+pub(crate) fn pause_restored(db: &Archive) -> Res<()> {
+    if db.watch_read()?.is_some() {
+        let mut book = Book::load(db)?;
+        book.service = Settings::default();
+        for p in &mut book.policies {
+            p.pause();
+        }
+        book.store(db)?;
+    }
+    Ok(())
+}
+
 impl Book {
     fn load(db: &Archive) -> Res<Self> {
         let Some(body) = db.watch_read()? else {

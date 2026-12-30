@@ -76,19 +76,29 @@ impl Key {
             Ok(std::array::from_fn(|n| (code >> (n * 16)) as u16))
         }
     }
-    fn codes(&self, text: &str) -> Res<Vec<[u16; 3]>> {
-        let mut out = vec![];
+    fn tokens(text: &str) -> impl Iterator<Item = (u32, u32)> + '_ {
         let mut last = None;
-        for c in text.chars() {
-            if let Some(a) = last {
-                out.push(self.hash(a, c as u32)?);
-            }
-            if !c.is_ascii() {
-                out.push(self.hash(c as u32, u32::MAX)?);
-            }
-            last = Some(c as u32);
+        text.chars().flat_map(move |c| {
+            let b = c as u32;
+            last.replace(b)
+                .map(|a| (a, b))
+                .into_iter()
+                .chain((!c.is_ascii()).then_some((b, u32::MAX)))
+        })
+    }
+    fn codes(&self, text: &str) -> Res<Vec<[u16; 3]>> {
+        Self::tokens(text).map(|(a, b)| self.hash(a, b)).collect()
+    }
+    fn distinct_codes(&self, text: &str) -> Res<Vec<[u16; 3]>> {
+        // A screen full of repeated labels otherwise calls CNG for every
+        // occurrence. Keep no cross-frame cache of plaintext tokens.
+        if text.len() < 128 {
+            return self.codes(text);
         }
-        Ok(out)
+        let mut tokens = Self::tokens(text).collect::<Vec<_>>();
+        tokens.sort_unstable();
+        tokens.dedup();
+        tokens.into_iter().map(|(a, b)| self.hash(a, b)).collect()
     }
     fn build(&self, plain: &[u8]) -> Res<Vec<u8>> {
         let text = std::str::from_utf8(plain.split(|v| *v == 255).next().unwrap_or_default())
@@ -96,7 +106,8 @@ impl Key {
         if text.len() > 32_768 {
             return Ok(vec![0]);
         }
-        let mut codes = self.codes(&text.to_lowercase())?;
+        let mut codes = self.distinct_codes(&text.to_lowercase())?;
+        // Keep the format's original code-level deduplication and sizing.
         codes.sort_unstable();
         codes.dedup();
         let len = codes.len().next_power_of_two().clamp(32, 1024);
@@ -278,5 +289,51 @@ impl Archive {
             .as_ref()
             .and_then(|k| k.codes(q).ok())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_tokens_build_the_same_bits_as_092() {
+        let key = Key::new().unwrap();
+        for input in [
+            String::new(),
+            "A".repeat(127),
+            "A".repeat(128),
+            "AA bb Z0\n中文 🛰️ İΣ".repeat(120),
+            "12041,构建 0005,测试 0001,测试 report\n".repeat(256),
+            "aBcDE123  ".repeat(3199),
+        ] {
+            let text = input.to_lowercase();
+            let mut old = Vec::new();
+            let mut last = None;
+            for c in text.chars() {
+                if let Some(a) = last {
+                    old.push(key.hash(a, c as u32).unwrap());
+                }
+                if !c.is_ascii() {
+                    old.push(key.hash(c as u32, u32::MAX).unwrap());
+                }
+                last = Some(c as u32);
+            }
+            assert_eq!(old, key.codes(&text).unwrap());
+            if text.len() >= 128 {
+                assert!(key.distinct_codes(&text).unwrap().len() < old.len());
+            }
+            old.sort_unstable();
+            old.dedup();
+            let n = old.len().next_power_of_two().clamp(32, 1024);
+            let mut expected = vec![0u8; n];
+            for v in old.iter().flatten() {
+                expected[(*v >> 3) as usize & (n - 1)] |= 1 << (*v & 7);
+            }
+            let mut bytes = input.into_bytes();
+            bytes.extend_from_slice(b"\xffLO1");
+            assert_eq!(key.build(&bytes).unwrap(), expected);
+        }
+        assert_eq!(key.build(&vec![b'X'; 32769]).unwrap(), [0]);
     }
 }

@@ -43,6 +43,11 @@ impl State {
                 self.db.set_option(8, level)?;
                 post(json!({"type":"transparency","value":level}));
             }
+            Action::StorageEstimate if self.life.shown && !self.life.locked => {
+                let text = storage::estimate(&self.db, now())
+                    .unwrap_or_else(|_| "暂时无法估算视频用量".into());
+                post(json!({"type":"storageEstimate","text":text}));
+            }
             Action::Retention => {
                 let r = Retention::new(
                     v["days"].as_i64().unwrap_or(0),
@@ -66,18 +71,33 @@ impl State {
                     && self.path.to_str() != Some(":memory:") =>
             {
                 let dir = PathBuf::from(v["dir"].as_str().ok_or("无效目录")?);
-                post(json!({"type":"target","path":dir.join("history.db").to_string_lossy()}));
-                self.pending_dir = Some(dir);
+                let backup = v["backup"] == true;
+                post(
+                    json!({"type":"target","path":dir.join("history.db").to_string_lossy(),"backup":backup}),
+                );
+                self.pending_dir = Some((dir, backup));
             }
             Action::MoveCancel => self.pending_dir = None,
             Action::MoveApproved if self.life.shown && !self.life.locked => {
                 // Only the native picker supplies a target. A UI action can confirm
                 // that choice once, never provide its own filesystem path.
-                let dir = self.pending_dir.take().ok_or("请重新选择存储目录")?;
+                let (dir, backup) = self.pending_dir.take().ok_or("请重新选择存储目录")?;
+                if backup != (v["backup"] == true) {
+                    return Err("请选择并确认正确的目录".into());
+                }
                 self.replay = None;
                 self.idx.collect(&self.db)?;
                 self.idx.reset();
                 post(json!({"type":"move","busy":true}));
+                if backup {
+                    let copy = crate::ask::with_archive(|| storage::backup(&self.db, &dir));
+                    let note = match copy {
+                        Ok(()) => "已验证备份，原库继续使用".to_owned(),
+                        Err(e) => format!("备份未完成，原库未切换 · {e}"),
+                    };
+                    post(json!({"type":"move","busy":false,"message":note}));
+                    return self.timeline();
+                }
                 let result = crate::ask::with_archive(|| {
                     storage::relocate(&self.root, &mut self.path, &mut self.db, &dir)
                 });
@@ -118,7 +138,15 @@ impl State {
                 let all = v["all"].as_bool().ok_or("缺少删除范围")?;
                 self.replay = None;
                 self.idx.reset();
-                let cut = if all { 0 } else { now() - 900000 };
+                let cut = match (all, v.get("from")) {
+                    (true, None) => 0,
+                    (false, None) => now() - 900000,
+                    (false, Some(t)) if self.life.shown && !self.life.locked => t
+                        .as_i64()
+                        .filter(|t| *t > 0 && *t <= now())
+                        .ok_or("删除起点无效")?,
+                    _ => return Err("无法确认删除范围".into()),
+                };
                 let cleared = self.watch.forget(&self.db, cut);
                 crate::ask::with_archive(|| self.db.erase(cut))?;
                 cleared?;

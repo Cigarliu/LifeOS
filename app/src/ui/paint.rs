@@ -1550,6 +1550,9 @@ impl Ui {
         let mut t = a.value.clone();
         let id = a.id.as_str();
         let (mut fill, mut align, mut sz) = (a.fill, 0, a.font);
+        if matches!(name, "welcome" | "compatible") && t.starts_with("本机加密保存。") {
+            align = 1;
+        }
         match id {
             "time" => t = clockLabel(m.player.pos, true),
             "day" => {

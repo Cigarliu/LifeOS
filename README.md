@@ -19,11 +19,11 @@
   <sub>交互原型 · 拖动时间轴，切换双屏，搜索「山脊」回到 15:42:52</sub>
 </p>
 
-## 0.9.2 · Rust 原生预览
+## 0.9.7 · Rust 原生预览
 
-上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-092) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
+上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-097) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
 
-**选择安装方式。** [分支构建](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-092) 提供 Windows x64 绿色包和当前用户安装包。进入「设置 → 关于 LifeOS」可核对版本和提交、查看更新内容和切换下载线路。默认检查并下载正式版，安装前请确认，也可单独开启空闲安装。模型设置分为连接、能力与上下文、隐私与偏好。
+**选择安装方式。** [分支构建](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-097) 提供 Windows x64 绿色包和当前用户安装包。进入「设置 → 关于 LifeOS」可核对版本和提交、查看更新内容和切换下载线路。默认检查并下载正式版，安装前请确认，也可单独开启空闲安装。模型设置分为连接、能力与上下文、隐私与偏好。
 
 **后台关注，先静默试用。** 告诉 Ask 想持续关注什么，它可以起草规则。在「设置 → 后台关注 → d1 / Jev 设置」单独授权并启用规则后，后台才会检查新记录。逐条选择仅文字、按需附图或每次附图，命中可人工核对。每次附图另需服务授权，旧规则不会自动启用。本版不会主动打扰你。正常聊天始终直接使用完整 Agent。[了解数据发送范围](app/README.md)
 

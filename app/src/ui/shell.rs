@@ -376,7 +376,9 @@ impl Ui {
                         self.host,
                         r,
                         ticks(),
-                        Some(if moving {
+                        Some(if req["backup"] == true {
+                            "正在校验历史备份…"
+                        } else if moving {
                             "正在迁移本地历史…"
                         } else {
                             "正在更新本地历史…"
@@ -386,7 +388,12 @@ impl Ui {
                     self.resetMonitor();
                     self.model = Model {
                         textId: self.model.textId + 1,
-                        sheet: if moving { "settings" } else { "privacy" }.into(),
+                        sheet: if moving && req["backup"] != true {
+                            "settings"
+                        } else {
+                            "privacy"
+                        }
+                        .into(),
                         prefs: PreferencesState {
                             startup: self.model.prefs.startup,
                             login: self.model.prefs.login,
@@ -1332,7 +1339,7 @@ impl Modal {
                 match folder {
                     Some(Ok(Some(path))) => {
                         if let Some(selection) = ui.selected {
-                            selection(&path)
+                            selection(&path, ui.model.sheet == "privacy")
                         }
                     }
                     Some(Err(_)) => ui

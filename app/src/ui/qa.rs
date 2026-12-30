@@ -347,10 +347,13 @@ impl Ui {
         let after = self.surface.rich.stats();
         assert_eq!(before.parses, after.parses);
         assert_eq!(before.layouts, after.layouts);
+        assert!(before.panelBuilds > 0);
+        assert_eq!(before.panelBuilds, after.panelBuilds);
         assert!(after.cached <= 128);
         assert!((1..32 * 40).contains(&(after.visited - before.visited)));
         let mut report = json!({"frames":32,"blocks":after.blocks,"cachedLayouts":after.cached,
             "visited":after.visited-before.visited,"newLayouts":after.layouts-before.layouts,
+            "newPanelBrushes":after.panelBuilds-before.panelBuilds,
             "reparses":after.parses-before.parses,"nativeDrawP50us":samples[15],"nativeDrawP95us":samples[30],
             "unit":"wall time around native draw submission, excluding display presentation","sortedUs":samples});
         self.scrollAsk(-420);
@@ -383,11 +386,15 @@ impl Ui {
         self.model.ask.advanceChatScroll(start + 200., true);
         self.native(1.);
         assert!(self.model.ask.chatScroll < self.model.ask.chatLimit);
+        let before = self.surface.rich.stats();
         let times = loop_frames(self);
+        let after = self.surface.rich.stats();
+        assert_eq!(before.panelBuilds, after.panelBuilds);
         assert!(self.surface.rich.visibleMarkdown.len() < 10);
         assert_eq!(self.model.ask.chatDraft, "这段对话的结论是什么？");
-        report["conversation"] =
-            json!({"turns":48,"frames":32,"nativeDrawP50us":times[15],"nativeDrawP95us":times[30]});
+        report["conversation"] = json!({"turns":48,"frames":32,"nativeDrawP50us":times[15],"nativeDrawP95us":times[30],
+                "newPanelBrushes":after.panelBuilds-before.panelBuilds,
+                "newLayouts":after.layouts-before.layouts,"reparses":after.parses-before.parses});
         std::fs::write(
             "target/evidence/ask-scroll.json",
             serde_json::to_vec_pretty(&report).unwrap(),
@@ -1105,7 +1112,13 @@ impl Ui {
                 }
                 self.fixtureAct("esc", 0);
                 self.fixtureAct("privacy", 0);
+                self.model.update(&json!({"type":"storageEstimate","text":"近 7 天视频 1.4 GiB，按此估算 30 天约 6.0 GiB。"}));
                 self.snap("privacy", false);
+                assert!(self.hasHit("backup"));
+                assert!(self.hasHit("eraseCursor"));
+                self.fixtureAct("eraseCursor", 0);
+                self.snap("privacy-range", false);
+                self.fixtureAct("esc", 0);
                 self.fixtureAct("esc", 0);
                 self.fixtureAct("prefs", 0);
                 self.snap("settings", false);
@@ -1226,8 +1239,17 @@ impl Ui {
                             && !self.hasHit("ask/image1"),
                         "text profile has no image actions"
                     );
-                    self.model.act("ask/dismiss", 0);
+                    assert!(self.hasHit("ask/review"));
+                    let scope = self.model.ask.chatScope;
+                    self.model.act("ask/review", 0);
+                    assert_eq!(scope, self.model.ask.chatScope);
+                    assert!(self.model.ask.chatDraft.contains("多屏时长去重"));
+                    assert!(!self.model.asking() && !self.model.ask.chatImage);
+                    self.snap("ask-review-draft", false);
                     self.model.setDraft("你好");
+                    self.model.act("ask/review", 0);
+                    assert_eq!(self.model.ask.chatDraft, "你好");
+                    self.model.toast.clear();
                     self.model.act("ask/send", 0);
                     self.reply(json!({"state":"done","model":"验收样例","text":"你好！今天想聊点什么？","searched":false,"searches":0,"image":false}));
                     self.snap("ask-greeting", false);

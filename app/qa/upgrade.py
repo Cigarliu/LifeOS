@@ -1,8 +1,8 @@
-"""Real Windows 0.9.1 -> 0.9.2 upgrade gate, only on a clean hosted runner.
+"""Real Windows 0.9.1 / 0.9.2 -> 0.9.7 upgrade gate, only on a clean hosted runner.
 
 Run from app/ after installer/verify.ps1. Download the two x64 artifacts of
-run 52688212283 to target/previous/{installer,portable} and check out its
-commit separately. The checkout is never modified. Only the isolated test
+one pinned run to target/previous/{installer,portable} and check out
+its commit separately. The checkout is never modified. Only the isolated test
 copy has access to the local simulated release, never the production app.
 """
 import argparse
@@ -24,10 +24,21 @@ import time
 
 APP = Path(__file__).resolve().parents[1]
 TARGET = APP / "target"
-BASE = "9d1c023405713f087d50f48b0be5d3d47ed98787"
-OLD_SETUP = "d16663b5b2cc6ab916adc2b56dd865e4c6686dc2a96246d84ddadaec7c17850b"
-OLD_EXE = "22654bb191913eefe9a64ce564770b2496a7eb51e76a03cdf42c22056e187cdb"
-VERSION = "0.9.2"
+PREVIOUS = {
+    "0.9.1": {
+        "version": "0.9.1", "run": 52688212283,
+        "commit": "9d1c023405713f087d50f48b0be5d3d47ed98787",
+        "Setup": "d16663b5b2cc6ab916adc2b56dd865e4c6686dc2a96246d84ddadaec7c17850b",
+        "Portable": "22654bb191913eefe9a64ce564770b2496a7eb51e76a03cdf42c22056e187cdb",
+    },
+    "0.9.2": {
+        "version": "0.9.2", "run": 52708399373,
+        "commit": "23266b4e957c631ea81ada8a46703b3022f5cd68",
+        "Setup": "48b4c9f8ebbb025fcd48dcd37c63b9e902f20646d456aac1c236730c19081b3c",
+        "Portable": "8993aa2849c129a7edc8e78ee5bf1bf319f3af8afb23b99da0a4196b68062e82",
+    },
+}
+VERSION = "0.9.7"
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\LifeOS.Rewind_is1"
 SILENT = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
 
@@ -41,32 +52,35 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def artifact(path, commit, pin=None):
+def artifact(path, commit, pin=None, version=VERSION):
     sidecar = path.with_name("SHA256SUMS").read_text("ascii").split()
     actual = digest(path)
     require(path.with_name("COMMIT").read_text("ascii").strip() == commit, f"Wrong commit: {path}")
     require(sidecar == [actual, path.name] and (not pin or actual == pin), f"Wrong SHA256: {path}")
     if path.name == "LifeOS.exe":
-        version = "0.9.1" if pin else VERSION
         marker = f"{version} · {commit[:8]}".encode()
         require(marker in path.read_bytes(), f"Missing diagnostic build ID {marker!r}: {path}")
     return actual
 
 
-def build_driver(source, temp):
+def build_driver(source, temp, previous, public_key):
     # Export only tracked files at the exact CI commit, excluding any local edits.
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
-    require(commit == BASE, "Unexpected previous-source commit")
+    require(commit == previous["commit"], "Unexpected previous-source commit")
     archive = temp / "source.zip"
-    subprocess.run(["git", "archive", "--format=zip", "-o", archive, BASE, "app", "win"],
+    subprocess.run(["git", "archive", "--format=zip", "-o", archive, commit, "app", "win"],
                    cwd=source, check=True)
     shutil.unpack_archive(archive, temp)
     with (temp / "app/src/updater/host.rs").open("ab") as f:
         f.write(b"\n" + (APP / "qa/upgrade.rs").read_bytes())
+    version = previous["version"]
+    protocol = APP / f"qa/upgrade-{version.replace('.', '')}.rs"
+    shutil.copyfile(protocol, temp / "app/src/updater/upgrade-protocol.rs")
     data = subprocess.check_output(
         ["cargo", "test", "--locked", "--bin", "lifeos", "--no-run",
          "--message-format=json-render-diagnostics"],
-        cwd=temp / "app", env=dict(os.environ, GITHUB_SHA=BASE), timeout=1000)
+        cwd=temp / "app", env=dict(os.environ, GITHUB_SHA=commit, UPGRADE_VERSION=version,
+                                    LIFEOS_UPDATE_PUBLIC_KEY=public_key), timeout=1000)
     exe, = (Path(msg["executable"]) for msg in map(json.loads, data.splitlines())
             if msg.get("executable") and msg["target"]["name"] == "lifeos"
             and msg["profile"]["test"])
@@ -88,19 +102,48 @@ def driver(exe, name, folder, env):
             raise
 
 
-@contextlib.contextmanager
-def local_release(assets):
-    bodies = {}
-    meta = {"draft": False, "prerelease": False, "tag_name": f"v{VERSION}", "assets": []}
+def sign_fixture(temp, assets):
+    # One ephemeral key per disposable runner. Pin only its public half at
+    # compile time. Neither the app nor the published artifacts are modified.
+    sys.path.insert(0, str(APP / "installer"))
+    from manifest import create, Ed25519PrivateKey, b64
+
+    key = Ed25519PrivateKey.generate()
+    public = b64(key.public_key().public_bytes_raw())
+    folder = temp / "signed"
+    folder.mkdir()
     for kind, path in assets.items():
-        name = f"LifeOS-{VERSION}-{kind}-x64.exe"
-        bodies["/" + name] = path.read_bytes()
-        meta["assets"].append({
-            "name": name, "size": path.stat().st_size, "state": "uploaded",
-            "digest": "sha256:" + digest(path),
-            "browser_download_url": f"https://github.com/Cigarliu/LifeOS/releases/download/v{VERSION}/{name}",
-        })
-    bodies["/latest"] = json.dumps(meta).encode()
+        shutil.copyfile(path, folder / f"LifeOS-{VERSION}-{kind}-x64.exe")
+    create(folder, VERSION, (APP / "installer/notes.md").read_text("utf8"), key, public)
+    return public, (folder / "latest.json").read_bytes()
+
+
+@contextlib.contextmanager
+def local_release(assets, manifest):
+    if manifest:
+        prefix = "/https://github.com/Cigarliu/LifeOS/releases/"
+        location = prefix + "latest/download/latest.json"
+        bodies = {"/valid" + location: manifest}
+        tampered = json.loads(manifest)
+        tampered["payload"] += " "
+        bodies["/corrupt" + location] = json.dumps(tampered).encode()
+        for kind, path in assets.items():
+            location = prefix + f"download/v{VERSION}/LifeOS-{VERSION}-{kind}-x64.exe"
+            content = path.read_bytes()
+            bodies["/valid" + location] = content
+            bodies["/corrupt" + location] = content[:-1] + bytes([content[-1] ^ 1])
+    else:
+        bodies = {}
+        meta = {"draft": False, "prerelease": False, "tag_name": f"v{VERSION}", "assets": []}
+        for kind, path in assets.items():
+            name = f"LifeOS-{VERSION}-{kind}-x64.exe"
+            bodies["/" + name] = path.read_bytes()
+            meta["assets"].append({
+                "name": name, "size": path.stat().st_size, "state": "uploaded",
+                "digest": "sha256:" + digest(path),
+                "browser_download_url": f"https://github.com/Cigarliu/LifeOS/releases/download/v{VERSION}/{name}",
+            })
+        bodies["/latest"] = json.dumps(meta).encode()
 
     class Fixture(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -109,7 +152,7 @@ def local_release(assets):
                 return
             body = bodies[self.path]
             self.send_response(200)
-            self.send_header("Content-Type", "application/json" if self.path == "/latest"
+            self.send_header("Content-Type", "application/json" if self.path.endswith(("/latest", "/latest.json"))
                              else "application/octet-stream")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -194,12 +237,12 @@ def registration():
     import winreg
 
     try:
-        entry = winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY)
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY) as entry:
+            return (winreg.QueryValueEx(entry, "DisplayVersion")[0],
+                    Path(winreg.QueryValueEx(entry, "InstallLocation")[0]))
     except FileNotFoundError:
+        # The silent installer may still be populating the two values.
         return None
-    with entry:
-        return (winreg.QueryValueEx(entry, "DisplayVersion")[0],
-                Path(winreg.QueryValueEx(entry, "InstallLocation")[0]))
 
 
 def inno_processes(parent, image):
@@ -322,7 +365,10 @@ def run_wizard(loader, wizard):
     return steps
 
 
-def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, prior=None):
+def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, previous, manifest, prior=None):
+    version = previous["version"]
+    old_hash = previous["Portable"]
+    manual = kind == "Setup" and version == "0.9.1"
     legacy = kind == "LegacySetup"
     setup = kind != "Portable"
     work = temp / kind
@@ -348,24 +394,24 @@ def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, prior=None
     if setup:
         require(not folder.exists() and registration() is None, "Existing installation")
         subprocess.run([old_setup, *SILENT, "/SP-"], timeout=90, check=True)
-        require(registration() == ("0.9.1", folder), "Wrong initial install registration")
+        require(registration() == (version, folder), "Wrong initial install registration")
     else:
         folder.mkdir()
         shutil.copyfile(old_exe, exe)
-    require(digest(exe) == OLD_EXE, "Old installation does not match pinned release")
+    require(digest(exe) == old_hash, "Old installation does not match pinned release")
     require(not (root / "history.db-wal").exists(), "Unexpected initial WAL")
-    previous = subprocess.Popen([exe], cwd=folder, env=env)
-    before = observe(exe, root, OLD_EXE, previous)
+    launched = subprocess.Popen([exe], cwd=folder, env=env)
+    before = observe(exe, root, old_hash, launched)
     require(snapshot(root) == original, "Legacy app changed the synthetic records")
     require(not (root / "history.db-wal").exists(), "Legacy database still in use")
 
-    if legacy or not setup:
-        # The released binary contacts the fixed GitHub endpoint only. Run the
-        # old source test host at its exact path for the actual in-use swap.
+    if not manual:
+        # The original app cannot discover an unpublished target. Exercise
+        # Install::launch from its exact path in the pinned source test host.
         shutil.copyfile(harness, exe)
     expected = hashes["Setup" if setup else "Portable"]
-    with local_release(assets) as port:
-        parent = driver(harness if kind == "Setup" else exe, "transfer", work, dict(
+    with local_release(assets, manifest) as port:
+        parent = driver(harness if manual else exe, "transfer", work, dict(
             env, UPGRADE_KIND=kind, UPGRADE_PORT=port, UPGRADE_SHA256=expected))
     extra = {}
     if legacy:
@@ -376,16 +422,17 @@ def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, prior=None
         launcher, wizard = inno_processes(parent, image)
         require(digest(exe) == digest(harness), "Installed test host changed unexpectedly")
         shutil.copyfile(old_exe, exe)
-        require(digest(exe) == OLD_EXE, "Failed to restore genuine old payload before Install")
+        require(digest(exe) == old_hash, "Failed to restore genuine old payload before Install")
         steps = run_wizard(launcher, wizard)
         extra = {"updater_pid": parent, "launcher_pid": launcher, "wizard_pid": wizard, "wizard_steps": steps,
                  "arguments": ["/NORESTART", "/SP-"]}
-    elif setup:
+    elif manual:
         verified = work / "verified-setup.exe"
         require(digest(verified) == hashes[kind], "Wrong verified Setup payload")
         subprocess.run([verified, *SILENT, "/SP-", "/LIFEOSUPDATE=1"], timeout=90, check=True)
     if setup:
-        require(registration() == (VERSION, folder), "Setup did not upgrade in place")
+        # 0.9.2 hands off to the real silent installer asynchronously.
+        wait_for(lambda: registration() == (VERSION, folder), "Setup did not upgrade in place", 90)
     # No manual fallback launch. Only [Run] or Install::launch can pass this step.
     after = observe(exe, root, hashes["Portable"])
     require(snapshot(root) == original, "Upgrade changed the synthetic records")
@@ -396,10 +443,14 @@ def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, prior=None
     driver(harness, "reopen", work, env)
     return {
         "legacy_pid": before, "restarted_pid": after, "automatic_restart": True,
-        "transport": "loopback release metadata and payloads, bad SHA-256 rejected",
-        "installation": {"Setup": "verified Setup, unattended /LIFEOSUPDATE=1",
-                         "LegacySetup": "0.9.1 source test host Install::launch interactive Setup",
-                         "Portable": "0.9.1 source test host Install::launch self-replacement"}[kind],
+        "transport": ("loopback mirror, pinned Ed25519, invalid signature and bad SHA-256 rejected, cache reopened"
+                      if manifest else "loopback release metadata and payloads, bad SHA-256 rejected"),
+        "installation": {
+            "Setup": ("verified Setup, unattended /LIFEOSUPDATE=1" if manual else
+                      "0.9.2 source test host Install::launch unattended /LIFEOSUPDATE=1"),
+            "LegacySetup": "0.9.1 source test host Install::launch interactive Setup",
+            "Portable": f"{version} source test host Install::launch self-replacement",
+        }[kind],
         "retained": original, "dpapi_readback": True, "paused": True, "updates_opt_out": True,
         **extra,
     }
@@ -408,27 +459,35 @@ def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, prior=None
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
+    parser.add_argument("--previous", choices=PREVIOUS, default="0.9.1")
     args = parser.parse_args()
     require(sys.platform == "win32" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
             "This test requires a clean disposable GitHub-hosted Windows runner")
-    old_setup = TARGET / "previous/installer/LifeOS-0.9.1-Setup-x64.exe"
+    previous = PREVIOUS[args.previous]
+    old_setup = TARGET / f"previous/installer/LifeOS-{args.previous}-Setup-x64.exe"
     old_exe = TARGET / "previous/portable/LifeOS.exe"
-    artifact(old_setup, BASE, OLD_SETUP)
-    artifact(old_exe, BASE, OLD_EXE)
+    artifact(old_setup, previous["commit"], previous["Setup"], args.previous)
+    artifact(old_exe, previous["commit"], previous["Portable"], args.previous)
     assets = {"Setup": TARGET / f"installer/LifeOS-{VERSION}-Setup-x64.exe",
               "Portable": APP / "release/LifeOS.exe"}
     commit = os.environ["GITHUB_SHA"]
     hashes = {kind: artifact(path, commit) for kind, path in assets.items()}
-    require(hashes["Portable"] != OLD_EXE and hashes["Setup"] != OLD_SETUP, "Stale payload")
-    report = {"previous": {"version": "0.9.1", "run": 52688212283, "commit": BASE,
-                           "Setup": OLD_SETUP, "Portable": OLD_EXE},
-              "target": {"version": VERSION, "commit": commit, **hashes}}
+    require(all(hashes[k] != previous[k] for k in assets), "Stale payload")
+    report = {"previous": previous, "target": {"version": VERSION, "commit": commit, **hashes}}
     with tempfile.TemporaryDirectory(prefix="upgrade-") as tmp:
         temp = Path(tmp)
-        harness = build_driver(args.source.resolve(), temp)
-        for kind in ("Setup", "Portable", "LegacySetup"):
+        public, manifest = "", None
+        kinds = ["Setup", "Portable"]
+        if args.previous == "0.9.2":
+            public, manifest = sign_fixture(temp, assets)
+            report["signed_manifest_sha256"] = hashlib.sha256(manifest).hexdigest()
+        else:
+            kinds.append("LegacySetup")
+        harness = build_driver(args.source.resolve(), temp, previous, public)
+        for kind in kinds:
             prior = report.get("Setup", {}).get("retained")
-            report[kind] = exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, prior)
+            report[kind] = exercise(kind, harness, temp, old_setup, old_exe, assets, hashes,
+                                    previous, manifest, prior)
             print(f"{kind} passed", report[kind], flush=True)
     (TARGET / "upgrade.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
 

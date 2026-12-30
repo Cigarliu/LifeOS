@@ -4,6 +4,11 @@ use windows::core::{IUnknown, Ref, BOOL};
 
 #[derive(Default)]
 pub struct RichState {
+    // Owned by this Surface only. Contains no text, pixels or user data.
+    pub(super) panel: RefCell<Option<ID2D1LinearGradientBrush>>,
+    #[cfg(feature = "acceptance")]
+    pub(super) panelBuilds: Cell<usize>,
+    thread: Option<(i64, u32)>,
     pub visibleMarkdown: HashMap<i64, AskMarkdown>,
     pub(super) bubbles: RefCell<VecDeque<AskBubble>>,
     #[cfg(feature = "acceptance")]
@@ -13,6 +18,7 @@ pub struct RichState {
 #[cfg(feature = "acceptance")]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct RichStats {
+    pub panelBuilds: usize,
     pub parses: usize,
     pub layouts: usize,
     pub visited: usize,
@@ -24,11 +30,45 @@ pub struct RichStats {
 impl RichState {
     pub fn stats(&self) -> RichStats {
         let mut stats = self.counters;
+        stats.panelBuilds = self.panelBuilds.get();
         for reply in self.visibleMarkdown.values() {
             stats.blocks += reply.blocks.len();
             stats.cached += reply.cached.len();
         }
         stats
+    }
+}
+
+impl RichState {
+    pub(super) fn beginRows(&mut self, cid: i64, scale: f32) {
+        let key = (cid, scale.to_bits());
+        if self.thread != Some(key) {
+            self.visibleMarkdown.clear();
+            self.bubbles.get_mut().clear();
+            self.thread = Some(key);
+        }
+    }
+
+    // Only a single short reply either side of the visible window may
+    // survive a scroll reversal. Never retain an offscreen long answer,
+    // stale content, an in-flight reply, or a row absent from this thread.
+    pub(super) fn retainRows(&mut self, rows: &[AskTurn], visible: std::ops::Range<usize>) {
+        let first = visible.start.saturating_sub(1);
+        let last = (visible.end + 1).min(rows.len());
+        self.visibleMarkdown.retain(|id, md| {
+            !visible.is_empty()
+                && rows[first..last].iter().enumerate().any(|(offset, row)| {
+                    row.mid == *id
+                        && (visible.contains(&(offset + first))
+                            || (row.done
+                                && !row.remeasure
+                                && md.blocks.len() <= 6
+                                && md.cached.len() <= 12
+                                && md.source.len() <= 2048
+                                && md.source == row.answer
+                                && md.anchors == row.anchors))
+                })
+        });
     }
 }
 
@@ -196,6 +236,7 @@ pub fn renderedAskCode(t: &AskTurn, index: usize) -> String {
 
 impl Ui {
     pub fn clearAskMarkdown(&mut self) {
+        self.surface.rich.thread = None;
         self.surface.rich.visibleMarkdown.clear();
         self.surface.rich.bubbles.get_mut().clear();
     }
@@ -611,4 +652,52 @@ fn reply_viewport_matches_clipped_blocks_across_gaps_and_scroll_boundaries() {
             }
         }
     }
+}
+
+#[test]
+fn short_neighbours_are_bounded_and_cleared_on_context_changes() {
+    let mut state = RichState::default();
+    state.beginRows(5, 1.);
+    let mut rows: Vec<AskTurn> = (0..8)
+        .map(|mid| AskTurn {
+            mid,
+            done: true,
+            remeasure: false,
+            answer: format!("row-{mid}"),
+            ..Default::default()
+        })
+        .collect();
+    let fill = |rich: &mut RichState, rows: &[AskTurn]| {
+        for r in rows {
+            rich.visibleMarkdown.insert(
+                r.mid,
+                AskMarkdown {
+                    source: r.answer.clone(),
+                    anchors: r.anchors.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+    };
+    fill(&mut state, &rows);
+    state.retainRows(&rows, 3..5);
+    assert_eq!(state.visibleMarkdown.len(), 4);
+    assert!((2..=5).all(|mid| state.visibleMarkdown.contains_key(&mid)));
+    rows[2].answer.push('!');
+    rows[5].anchors.push((3, 0));
+    state.retainRows(&rows, 3..5);
+    assert_eq!(state.visibleMarkdown.len(), 2);
+    rows[2].answer = "x".repeat(2049);
+    rows[5].done = false;
+    fill(&mut state, &rows);
+    state.retainRows(&rows, 3..5);
+    assert_eq!(state.visibleMarkdown.len(), 2);
+    state.beginRows(5, 1.25);
+    assert!(state.visibleMarkdown.is_empty());
+    fill(&mut state, &rows);
+    state.beginRows(6, 1.25);
+    assert!(state.visibleMarkdown.is_empty());
+    fill(&mut state, &rows);
+    state.retainRows(&[], 0..0);
+    assert!(state.visibleMarkdown.is_empty());
 }

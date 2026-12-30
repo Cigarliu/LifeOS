@@ -21,6 +21,7 @@ extern "C" {
         end: *mut *const c_char,
     ) -> i32;
     fn sqlite3_step(s: P) -> i32;
+    fn sqlite3_reset(s: P) -> i32;
     fn sqlite3_finalize(s: P) -> i32;
     fn sqlite3_bind_int64(s: P, i: i32, v: i64) -> i32;
     fn sqlite3_bind_blob(s: P, i: i32, p: *const u8, len: i32, dtor: P) -> i32;
@@ -91,13 +92,7 @@ impl Db {
             .to_string_lossy()
             .into_owned())
     }
-    fn run(
-        &self,
-        sql: &str,
-        args: &[i64],
-        blob: Option<&[u8]>,
-        mut cb: impl FnMut(&Row) -> Res<()>,
-    ) -> Res<()> {
+    fn prepare(&self, sql: &str) -> Res<Row> {
         let mut p = null_mut();
         unsafe {
             self.check(sqlite3_prepare_v2(
@@ -110,7 +105,28 @@ impl Db {
             if p.is_null() {
                 return Err("无效的索引请求".into());
             }
-            let row = Row(p);
+            Ok(Row(p))
+        }
+    }
+    /// Retain a prepared lookup for this search only, never on the connection.
+    /// Both integer parameters are overwritten on every call. Blob bindings
+    /// with borrowed lifetimes remain exclusive to the one-shot path.
+    pub fn lookup_pair(&self, sql: &str) -> Res<PairLookup<'_>> {
+        Ok(PairLookup {
+            db: self,
+            row: self.prepare(sql)?,
+        })
+    }
+    fn run(
+        &self,
+        sql: &str,
+        args: &[i64],
+        blob: Option<&[u8]>,
+        cb: impl FnMut(&Row) -> Res<()>,
+    ) -> Res<()> {
+        let row = self.prepare(sql)?;
+        let p = row.0;
+        unsafe {
             for (i, v) in args.iter().enumerate() {
                 self.check(sqlite3_bind_int64(p, i as i32 + 1, *v))?
             }
@@ -124,12 +140,15 @@ impl Db {
                     null_mut(),
                 ))?
             }
-            loop {
-                match sqlite3_step(p) {
-                    100 => cb(&row)?,
-                    101 => return Ok(()),
-                    s => return self.check(s),
-                }
+        }
+        self.step(&row, cb)
+    }
+    fn step(&self, row: &Row, mut cb: impl FnMut(&Row) -> Res<()>) -> Res<()> {
+        loop {
+            match unsafe { sqlite3_step(row.0) } {
+                100 => cb(row)?,
+                101 => return Ok(()),
+                s => return self.check(s),
             }
         }
     }
@@ -157,5 +176,50 @@ impl Db {
             let _ = self.exec("ROLLBACK", &[]);
         }
         result
+    }
+}
+
+pub struct PairLookup<'db> {
+    db: &'db Db,
+    row: Row,
+}
+
+impl PairLookup<'_> {
+    pub fn query(&mut self, lane: i64, at: i64, cb: impl FnMut(&Row) -> Res<()>) -> Res<()> {
+        let p = self.row.0;
+        unsafe {
+            self.db.check(sqlite3_bind_int64(p, 1, lane))?;
+            self.db.check(sqlite3_bind_int64(p, 2, at))?;
+            let result = self.db.step(&self.row, cb);
+            // Release the SQLite cursor even if the consumer rejected a row.
+            let reset = sqlite3_reset(p);
+            result.and_then(|_| self.db.check(reset))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_lookup_resets_after_rejected_row_and_rebinds_both_slots() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.exec("CREATE TABLE x(m,t)", &[]).unwrap();
+        db.exec("INSERT INTO x VALUES (0,1),(1,2)", &[]).unwrap();
+        let mut find = db.lookup_pair("SELECT t FROM x WHERE m=? AND t=?").unwrap();
+        assert_eq!(
+            find.query(0, 1, |_| Err("stop".into())).unwrap_err(),
+            "stop"
+        );
+        find.query(1, 1, |_| panic!("stale bindings")).unwrap();
+        let mut out = 0;
+        find.query(1, 2, |r| {
+            out = r.n(0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out, 2);
+        db.exec("DELETE FROM x", &[]).unwrap();
+        find.query(1, 2, |_| panic!("stale result")).unwrap();
     }
 }

@@ -163,10 +163,8 @@ impl<M: Capture> Lane<M> {
             }
             if let Some(s) = self.stored.pending.back_mut() {
                 s.until = t + PERIOD
-            } else if let Some(p) = self.stored.previous {
-                db.extend(i as _, p, t + PERIOD)?;
-                self.stored.covered = t + PERIOD;
             }
+            // Committed tails are extended by the session after both ticks.
             return Ok(false);
         }
         if self.idle_drained {
@@ -296,6 +294,7 @@ pub struct Session<M: Capture + Telemetry> {
     processors: usize,
     previous: i64,
     reused: u64,
+    pair_extensions: u64,
     submitted: u64,
     latencies: VecDeque<f64>,
     peak: [f64; 6],
@@ -417,6 +416,7 @@ impl<M: Capture + Telemetry> Session<M> {
             last_poll: start,
             previous: 0,
             reused: 0,
+            pair_extensions: 0,
             submitted: 0,
             latencies: VecDeque::new(),
             peak: [-1.; 6],
@@ -466,16 +466,14 @@ impl<M: Capture + Telemetry> Session<M> {
         if M::pump_budget(&self.desktop).is_some() {
             return Duration::ZERO;
         }
-        let d = self.next.saturating_duration_since(M::instant()).min(
-            Duration::from_secs(1)
-                .saturating_sub(M::instant().saturating_duration_since(self.cpu_at)),
-        );
+        let now = M::instant();
+        let until_sample = self.next.saturating_duration_since(now);
+        let d = until_sample
+            .min(Duration::from_secs(1).saturating_sub(now.saturating_duration_since(self.cpu_at)));
         if self.streams.iter().any(|s| !s.stored.pending.is_empty()) {
             // The first check usually reaps the submitted packet. Bound the
             // polling cost of delayed drivers without scheduling video late.
-            let poll = if self.next.saturating_duration_since(M::instant())
-                > Duration::from_millis(1750)
-            {
+            let poll = if until_sample > Duration::from_millis(1750) {
                 60
             } else {
                 200
@@ -531,7 +529,7 @@ impl<M: Capture + Telemetry> Session<M> {
         }
         let capture = self.due() && (!lab || self.samples < 30);
         let before = M::instant();
-        let cpu0 = crate::budget::thread_ms();
+        let cpu0 = capture.then(crate::budget::thread_ms).flatten();
         let mut frames = [(false, None); 2];
         let mut foreground = [None, None];
         if capture {
@@ -540,13 +538,24 @@ impl<M: Capture + Telemetry> Session<M> {
                 Some(value) => value,
                 None => guard_state::<M>()?,
             };
+            // Keep potentially slow window/process lookups out of the gap
+            // between the two snapshots. Both labels stay inside the guard.
+            let first = M::instant();
             let taken = self.streams.iter().enumerate().try_for_each(|(i, s)| {
-                frames[i] = M::take(&self.desktop, i, s.tex.clone())?;
-                if frames[i].0 || s.idr_request == 0 {
-                    foreground[i] = Some(M::foreground(i));
+                if i == 1 {
+                    let delta = M::instant().saturating_duration_since(first);
+                    self.skew = self.skew.max(delta.as_secs_f64() * 1000.);
                 }
+                frames[i] = M::take(&self.desktop, i, s.tex.clone())?;
                 Ok::<(), String>(())
             });
+            if taken.is_ok() && !M::cancelled() {
+                for (i, s) in self.streams.iter().enumerate() {
+                    if frames[i].0 || s.idr_request == 0 {
+                        foreground[i] = Some(M::foreground(i));
+                    }
+                }
+            }
             verify_state(identity, guard_state::<M>())?;
             self.guarded = true;
             taken?;
@@ -559,17 +568,23 @@ impl<M: Capture + Telemetry> Session<M> {
         if capture && !health::contiguous(self.previous, t) {
             return Err("采样时钟中断，重新连接".into());
         }
+        let mut result = Ok(());
         if M::instant().saturating_duration_since(self.last_poll) >= Duration::from_millis(60)
             || capture
         {
             self.last_poll = M::instant();
             for (lane, s) in self.streams.iter_mut().enumerate() {
                 if !s.stored.pending.is_empty() {
-                    s.pump(db, false)?;
-                    // Let the due sample satisfy a one-more-input encoder. The next
-                    // non-capture poll still enforces the per-lane deadline.
+                    if let Err(e) = s.pump(db, false) {
+                        // This FIFO has lost an output. Still service the peer
+                        // and preserve the first fault for session recovery.
+                        result = result.and(Err(e));
+                        continue;
+                    }
+                    // A due sample can unblock a look-ahead encoder.
                     if !capture && s.stored.watch.stalled(M::instant()) {
-                        return Err(format!("屏幕 {} 编码输出停滞超过 6 秒", lane + 1));
+                        result =
+                            result.and(Err(format!("屏幕 {} 编码输出停滞超过 6 秒", lane + 1)));
                     }
                 }
             }
@@ -582,25 +597,45 @@ impl<M: Capture + Telemetry> Session<M> {
                 diag["上次文字索引异常"] = json!(e);
             }
         }
-        if !capture {
-            return Ok(());
-        }
-        if M::cancelled() {
-            return Ok(());
+        if !capture || M::cancelled() {
+            return result;
         }
         self.previous = t;
         self.lag = self
             .lag
             .max(before.saturating_duration_since(self.next).as_secs_f64() * 1000.);
-        self.next = before + Duration::from_millis(PERIOD as u64);
+        // Absorb normal timer jitter without accumulating drift. After a
+        // significant delay restart the cadence; never synthesize catch-up frames.
+        if before.saturating_duration_since(self.next) > Duration::from_millis(100) {
+            self.next = before;
+        }
+        self.next += Duration::from_millis(PERIOD as u64);
         let mut changed = [false; 2];
+        let mut tails = [None, None];
         for (i, s) in self.streams.iter_mut().enumerate() {
+            if s.stored.failed {
+                continue;
+            }
             let device = if i == 1 {
                 self.second.as_ref().unwrap_or(&self.device)
             } else {
                 &self.device
             };
-            changed[i] = s.tick(device, frames[i], foreground[i].take(), db, i, t)?;
+            // Both snapshots are authorized. A lane-local encoder or write
+            // failure must not discard the other lane's approved frame.
+            match s.tick(device, frames[i], foreground[i].take(), db, i, t) {
+                Ok(active) => changed[i] = active,
+                Err(e) => {
+                    // A new image was not accepted. Bound the previous image
+                    // even if an early tick overlaps its provisional end.
+                    s.stored.covered = s.stored.covered.min(t);
+                    if let Some(pending) = s.stored.pending.back_mut().filter(|p| p.t < t) {
+                        pending.until = pending.until.min(t);
+                    }
+                    result = result.and(Err(e));
+                    continue;
+                }
+            }
             let age = M::stats(&self.desktop, i)[9];
             if age > 0 {
                 self.ages.push_back((age - 1) as f64);
@@ -608,17 +643,31 @@ impl<M: Capture + Telemetry> Session<M> {
                     self.ages.pop_front();
                 }
             }
-            if i == 0 && M::sizes(&self.desktop).len() == 2 {
-                self.skew = self
-                    .skew
-                    .max(M::instant().saturating_duration_since(before).as_secs_f64() * 1000.)
-            }
             if changed[i] {
-                self.submitted += 1
+                self.submitted += 1;
             } else {
-                self.reused += 1
+                self.reused += 1;
+                if s.stored.pending.is_empty() {
+                    tails[i] = s.stored.previous;
+                }
             }
         }
+        let end = t + PERIOD;
+        let write = match tails {
+            [Some(a), Some(b)] => db.extend_pair(a, b, end),
+            [Some(a), None] => db.extend(0, a, end),
+            [None, Some(b)] => db.extend(1, b, end),
+            [None, None] => Ok(()),
+        };
+        if write.is_ok() {
+            for (s, tail) in self.streams.iter_mut().zip(tails) {
+                if tail.is_some() {
+                    s.stored.covered = end;
+                }
+            }
+            self.pair_extensions += u64::from(tails.iter().all(Option::is_some));
+        }
+        result.and(write)?;
         self.samples += 1;
         self.latencies
             .push_back(M::instant().saturating_duration_since(before).as_secs_f64() * 1000.);

@@ -15,7 +15,7 @@ about about-update about-download about-ready about-error
 update-routes update-custom update-checking update-progress-768 update-badge update-badge-ready
 update-retry update-confirm-portable update-confirm update-later update-ready-narrow
 conflict typed welcome compatible diag privacy gap wide portrait hover highlight highlight-open scroll diag-bottom
-ask-setup ask-empty ask-greeting ask-permission ask-answer ask-history ask-desktop ask-settings model-editor model-capabilities model-privacy model-direct model-list model-effort ask-image ask-image-permission
+ask-setup ask-empty ask-review-draft privacy-range ask-greeting ask-permission ask-answer ask-history ask-desktop ask-settings model-editor model-capabilities model-privacy model-direct model-list model-effort ask-image ask-image-permission
 ask-table ask-scroll-hover ask-scroll-drag ask-long-scroll
 ask-rich ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
 ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-review-auto watch-review-direct watch-hits watch-service watch-d1 watch-official""".split()
@@ -68,6 +68,8 @@ INK = {
     "text": (513, 243, 798, 290, 120),
     "screens": (1090, 80, 1297, 230, 180),
     "diag": (905, 79, 1289, 130, 100),
+    "privacy-range": (485,320,949,590,250),
+    "ask-review-draft": (949,580,1377,802,300),
     "privacy": (1002, 79, 1350, 129, 90),
     "gap": (367, 354, 1073, 445, 100),
 }
@@ -373,12 +375,12 @@ def main(root):
                 problems.append(f"{b}: no meaningful control change from {a}, {changed} pixels")
     data = {"screens": evidence, "changed_pixels": changes, "failures": problems}
     (root/"visual-checks.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
-    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.9.2 · Native QA</title>
+    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.9.7 · Native QA</title>
     <style>body{font:15px 'Segoe UI',sans-serif;margin:4%;color:#182744;background:#f5f8ff}
     main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:24px}
     a{color:inherit;text-decoration:none}img{display:block;width:100%;border-radius:12px;margin-bottom:8px}
     pre{color:#923d25;white-space:pre-wrap}</style>
-    <h1>LifeOS 0.9.2 · 原生回溯</h1>
+    <h1>LifeOS 0.9.7 · 原生回溯</h1>
     <p>使用两路 128 × 96 合成 AVC 录像，检查画面比例、双屏区分、文字对比度及控件状态变化。点击图片查看原图。</p>
     <p>这项检查不计算 SSIM。界面一致性、动态过渡与真实历史性能仍需单独验收。</p>"""
     html += "<pre>" + escape("\n".join(problems)) + "</pre><main>" + "".join(cards) + "</main>"

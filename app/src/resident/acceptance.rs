@@ -20,7 +20,7 @@ fn native_ui_roundtrip() {
         assert!(!s.armed);
         let approve = json!({"cmd":"moveApproved","dir":"C:/forged"});
         assert!(s.control(&approve).is_err());
-        s.pending_dir = Some("pending".into());
+        s.pending_dir = Some(("pending".into(), false));
         s.control(&json!({"cmd":"moveCancel"})).unwrap();
         assert!(s.control(&approve).is_err());
         s.replay = Some(Replay::new().unwrap());

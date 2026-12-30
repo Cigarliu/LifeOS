@@ -6,7 +6,7 @@ exclude = ["win", "vendor/qppocr-kernels"]
 [package]
 default-run = "lifeos"
 name = "lifeos"
-version = "0.9.2"
+version = "0.9.7"
 edition = "2021"
 publish = false
 [dependencies]

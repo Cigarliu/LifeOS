@@ -231,20 +231,27 @@ impl<'a> Frame<'a> {
             .chunks_exact(stride)
             .map(move |s| &s[rect.l * channels..rect.r * channels])
     }
+    fn rgb_row(mut sig: u64, row: &[u8]) -> u64 {
+        let (pairs, tail) = row.as_chunks::<6>();
+        for p in pairs {
+            // Overlapping loads never read past the final pixel.
+            let lo = u32::from_be_bytes(p[..4].try_into().unwrap()) >> 8;
+            let hi = u32::from_be_bytes(p[2..].try_into().unwrap()) & 0x00ff_ffff;
+            let pair = u64::from(lo) | (u64::from(hi) << 32);
+            sig = (sig.rotate_left(17) ^ pair).wrapping_mul(0x9e3779b185ebca87);
+        }
+        if let &[r, g, b] = tail {
+            sig = sig.rotate_left(17) ^ u64::from(u32::from_le_bytes([b, g, r, 0]));
+        }
+        sig
+    }
     fn signature(&self, tile: Rect) -> u64 {
         let mut sig = 0x9e3779b97f4a7c15u64;
         for row in self.rows(tile) {
             // The same fingerprint as the original BGRA path, including
             // the final unpaired pixel in odd-width tiles and text boxes.
             if self.channels() == 3 {
-                let mut pairs = row.chunks_exact(6);
-                for p in &mut pairs {
-                    let pair = u64::from_le_bytes([p[2], p[1], p[0], 0, p[5], p[4], p[3], 0]);
-                    sig = (sig.rotate_left(17) ^ pair).wrapping_mul(0x9e3779b185ebca87);
-                }
-                if let &[r, g, b] = pairs.remainder() {
-                    sig = sig.rotate_left(17) ^ u64::from(u32::from_le_bytes([b, g, r, 0]));
-                }
+                sig = Self::rgb_row(sig, row);
                 continue;
             }
             // Two BGR pixels at once. Some desktops vary only the alpha byte.
@@ -261,7 +268,25 @@ impl<'a> Frame<'a> {
         sig
     }
     fn tiles(&self, old: &[u64]) -> (Vec<u64>, Rect) {
-        let mut hashes = Vec::with_capacity(self.all.r.div_ceil(TILE) * self.all.b.div_ceil(TILE));
+        let columns = self.all.r.div_ceil(TILE);
+        let mut hashes = vec![0x9e3779b97f4a7c15u64; columns * self.all.b.div_ceil(TILE)];
+        // Stream automatic readbacks row by row instead of revisiting each
+        // scanline for every adjacent tile. Byte order and fingerprints stay
+        // identical, including odd dimensions and partial edge tiles.
+        if let Pixels::Rgb(image) = &self.pixels {
+            let stride = self.all.r * 3;
+            for (strip, slots) in image
+                .data
+                .chunks(TILE * stride)
+                .zip(hashes.chunks_exact_mut(columns))
+            {
+                for row in strip.chunks_exact(stride) {
+                    for (pixels, sig) in row.chunks(TILE * 3).zip(slots.iter_mut()) {
+                        *sig = Self::rgb_row(*sig, pixels);
+                    }
+                }
+            }
+        }
         let mut dirty = Rect::default();
         for y in (0..self.all.b).step_by(TILE) {
             for x in (0..self.all.r).step_by(TILE) {
@@ -271,11 +296,13 @@ impl<'a> Frame<'a> {
                     r: (x + TILE).min(self.all.r),
                     b: (y + TILE).min(self.all.b),
                 };
-                let sig = self.signature(tile);
-                if old.get(hashes.len()) != Some(&sig) {
+                let i = y / TILE * columns + x / TILE;
+                if matches!(self.pixels, Pixels::Bgra(_)) {
+                    hashes[i] = self.signature(tile);
+                }
+                if old.get(i) != Some(&hashes[i]) {
                     dirty = dirty.union(tile)
                 }
-                hashes.push(sig);
             }
         }
         (hashes, dirty)
@@ -670,6 +697,52 @@ pub fn verify(gray: &[u8], expected: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_fingerprints_match_092_for_tails_edits_and_non_aligned_crops() {
+        let (w, h) = (149usize, 101usize);
+        let mut rgb = (0..w * h * 3)
+            .map(|i| ((i * 137) ^ (i >> 9)) as u8)
+            .collect::<Vec<_>>();
+        let base = Frame::rgb((w as i32, h as i32), rgb.clone()).unwrap();
+        for l in 0..8 {
+            for width in 1..=w - l {
+                let area = Rect {
+                    l,
+                    t: 5,
+                    r: l + width,
+                    b: h,
+                };
+                let mut old = 0x9e3779b97f4a7c15u64;
+                for row in base.rows(area) {
+                    let mut pairs = row.chunks_exact(6);
+                    for p in &mut pairs {
+                        let v = u64::from_le_bytes([p[2], p[1], p[0], 0, p[5], p[4], p[3], 0]);
+                        old = (old.rotate_left(17) ^ v).wrapping_mul(0x9e3779b185ebca87);
+                    }
+                    if let &[r, g, b] = pairs.remainder() {
+                        old = old.rotate_left(17) ^ u64::from(u32::from_le_bytes([b, g, r, 0]));
+                    }
+                }
+                assert_eq!(base.signature(area), old);
+            }
+        }
+        let hashes = base.tiles(&[]).0;
+        for offset in [0, 1, 2, 3, 4, 5, rgb.len() - 1] {
+            rgb[offset] ^= 1;
+            let edited = Frame::rgb((w as i32, h as i32), rgb.clone()).unwrap();
+            let x = offset / 3 % w / TILE * TILE;
+            let y = offset / 3 / w / TILE * TILE;
+            let changed = Rect {
+                l: x,
+                t: y,
+                r: (x + TILE).min(w),
+                b: (y + TILE).min(h),
+            };
+            assert_eq!(edited.tiles(&hashes).1, changed);
+            rgb[offset] ^= 1;
+        }
+    }
+
     #[test]
     fn packed_rgb_covers_the_same_pixels_and_uses_its_input_buffer() {
         let rgb = (0..97 * 83 * 3)

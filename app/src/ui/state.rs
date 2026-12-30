@@ -11,6 +11,7 @@ pub struct Model {
     pub(super) ask: AskState,
     pub(super) cfg: ConfigState,
     pub(super) watch: WatchState,
+    pub(super) estimate: String,
     pub(super) option: i32,
     pub(super) scroll: i32,
     pub(super) scrollMax: i32,
@@ -46,6 +47,7 @@ impl Default for Model {
             ask: Default::default(),
             cfg: Default::default(),
             watch: Default::default(),
+            estimate: String::new(),
             option: 0,
             scroll: 0,
             scrollMax: 0,
@@ -811,7 +813,11 @@ impl Model {
                     _ => (),
                 }
             }
+            "storageEstimate" if self.sheet=="privacy" => self.estimate=j["text"].str(),
             "move" => self.prefs.busy = j["busy"].boolean(),
+            "target" if j["backup"] == true => self.ask(
+                format!("备份历史、对话和关注设置到以下位置？原库保留。仅供当前 Windows 账户恢复，请勿保存到共享目录。\n{}",j["path"].str()),
+                "backupApproved"),
             "target" => self.ask(
                 format!(
                     "迁移本地历史、文字索引和收藏，校验通过后移除原库。请使用个人本地目录。\n{}",
@@ -1606,12 +1612,14 @@ impl Model {
             let action = std::mem::take(&mut self.confirmAction);
             self.sheet = self.previousSheet.clone();
             if op == "confirm" {
-                if action == "moveApproved" {
+                if action == "backupApproved" {
+                    send(json!({"cmd":"moveApproved","backup":true}).to_string());
+                } else if action == "moveApproved" {
                     send(modelCommand(&action, ""));
                 } else {
                     send(action);
                 }
-            } else if action == "moveApproved" {
+            } else if matches!(action.as_str(), "moveApproved" | "backupApproved") {
                 send(modelCommand("moveCancel", ""));
             }
             return;
@@ -1798,6 +1806,10 @@ impl Model {
                     _ => op,
                 }
                 .into();
+                if op == "privacy" {
+                    self.estimate.clear();
+                    send(modelCommand("storageEstimate", ""));
+                }
                 if op == "prefs" {
                     self.prefs.days = self.prefs.originalDays;
                     self.prefs.gib = self.prefs.originalGib;
@@ -1827,6 +1839,7 @@ impl Model {
                 }
                 send(json!({"cmd":"startup","enable":!self.prefs.login}).to_string());
             }
+            "backup" if self.sheet == "privacy" && !self.prefs.busy => send("chooseFolder"),
             "choose" | "folder" if !self.prefs.busy => send("chooseFolder"),
             "access" | "requestBorder" | "keepBorder" => {
                 if self.prefs.backend == 3 {
@@ -1857,10 +1870,20 @@ impl Model {
                     send(command);
                 }
             }
+            "eraseCursor" if self.sheet == "privacy" => {
+                let cut = self.player.pos;
+                if cut <= 0 || cut < self.timeline.first || cut > self.timeline.last {
+                    self.tell("请先定位到要清理的起点");
+                    return;
+                }
+                let d = clockParts(cut);
+                self.ask(&format!("永久删除从 {} 年{} {} 起至今的双屏画面、文字和收藏？已有对话与偏好保留。无法撤销。",d.year,dayLabel(cut),clockLabel(cut,true)),
+                    json!({"cmd":"erase","all":false,"from":cut}).to_string());
+            }
             "eraseAll" | "eraseRecent" => {
                 let all = op == "eraseAll";
                 self.ask(if all{"永久删除全部画面、文字、收藏和对话？已保存的个人偏好仍会保留。此操作无法撤销。"}
-                    else{"永久删除最近 15 分钟的画面、文字及对应收藏？此操作无法撤销。"},
+                    else{"永久删除最近 15 分钟的双屏画面、文字和收藏？已有对话和偏好保留。无法撤销。"},
                     json!({"cmd":"erase","all":all}).to_string());
             }
             "lab" | "labRun" => {

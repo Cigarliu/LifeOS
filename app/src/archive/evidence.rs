@@ -115,6 +115,10 @@ impl Archive {
             }
         }
         sql.push_str(" ORDER BY 2 DESC,1 DESC LIMIT 1024");
+        let mut candidate = self.db.lookup_pair(
+            "SELECT f.app,f.stop,w.body FROM frames f INDEXED BY moments
+             JOIN words w ON f.m=w.m AND f.t=w.t WHERE f.m=? AND f.t=?",
+        )?;
         let mut breaks = Breaks::default();
         loop {
             if cancel() {
@@ -147,19 +151,14 @@ impl Archive {
                     return Ok(());
                 }
                 let mut source = None;
-                self.db.query(
-                    "SELECT f.app,f.stop,w.body FROM frames f INDEXED BY moments
-                 JOIN words w ON f.m=w.m AND f.t=w.t WHERE f.m=? AND f.t=?",
-                    &[key.lane, key.at],
-                    |row| {
-                        let app = row.n(0);
-                        let stop = breaks.stop(&self.db, key.at, row.n(1))?;
-                        if apps.contains_key(&app) && stop > key.at && stop > scope.from {
-                            source = Some((app, stop, crypt(row.bytes(2), false)?));
-                        }
-                        Ok(())
-                    },
-                )?;
+                candidate.query(key.lane, key.at, |row| {
+                    let app = row.n(0);
+                    let stop = breaks.stop(&self.db, key.at, row.n(1))?;
+                    if apps.contains_key(&app) && stop > key.at && stop > scope.from {
+                        source = Some((app, stop, crypt(row.bytes(2), false)?));
+                    }
+                    Ok(())
+                })?;
                 let Some((app, stop, decoded)) = source else {
                     return Ok(());
                 };

@@ -1154,3 +1154,145 @@ fn restored_sources_keep_the_verified_identity_without_exposing_keys() {
     assert!(prior[..3].iter().all(|p| p.answer.is_empty()));
     f.close();
 }
+
+#[test]
+fn review_scopes_clips_and_unions_foreground_with_and_without_ocr() {
+    let mut f = fixture();
+    add_discovery_frame(&mut f, 0, 3300, "Board", "private-ocr");
+    add_discovery_frame(&mut f, 1, 3325, "Board", "");
+    add_discovery_frame(&mut f, 1, 3600, "SecondOnly", "restricted");
+    f.1.test_break(2500, 2900).unwrap();
+    for bad in [
+        json!({"review":true,"screen":2}),
+        json!({"review":"true"}),
+        json!({"review":true,"app":""}),
+        json!({"review":true,"from":4000}),
+        json!({"review":true,"keyword":"X"}),
+        json!({"review":false,"app":"x"}),
+    ] {
+        assert!(f.0.activities(&bad, || false).is_err());
+    }
+    let read = f.0.activities(&json!({"review":true}), || false).unwrap();
+    assert_eq!(read["screens"].as_array().unwrap().len(), 1);
+    assert!(!read.to_string().contains("SecondOnly"));
+    assert!(read["both_screens_ms"].is_null());
+    assert_eq!(read["any_screen"]["recorded_ms"], 550);
+    f.0.scope.lane = -1;
+    let both =
+        f.0.activities(&json!({"from":2250,"until":4100,"review":true}), || false)
+            .unwrap();
+    assert_eq!(both["coverage"]["clipped"], true);
+    assert_eq!(both["partial"], false);
+    assert_eq!(both["both_screens_ms"], 275);
+    assert_eq!(
+        both["any_screen"],
+        json!({"recorded_ms":375,"uncovered_ms":1375,
+        "coverage_pct":21.42,"largest_gap":{"from":2500,"until":3300}})
+    );
+    assert_eq!(both["items"][0]["app"], "Editor");
+    assert_eq!(both["items"][0]["visible_ms"], 250);
+    assert_eq!(
+        both["items"][1]["longest"],
+        json!({"from":3300,"until":3375,"ms":75})
+    );
+    assert_eq!(both["items"][1]["same_app_overlap_ms"], 25);
+    assert_eq!(both["items"][1]["screen"], 1);
+    assert_eq!(both["items"][1]["at"], 3300);
+    assert_eq!(both["items"][2]["app"], "SecondOnly");
+    assert!(!both.to_string().contains("private-ocr"));
+    let filtered =
+        f.0.activities(&json!({"review":true,"app":"oArD"}), || false)
+            .unwrap();
+    assert_eq!(filtered["items"], json!([both["items"][1]]));
+    assert!(!filtered.to_string().contains("SecondOnly"));
+    assert!(f.0.ids.lock().unwrap().is_empty());
+    let gap =
+        f.0.activities(&json!({"review":true,"from":2550,"until":3100}), || false)
+            .unwrap();
+    assert_eq!(gap["items"], json!([]));
+    assert_eq!(gap["any_screen"]["uncovered_ms"], 550);
+    assert!(f.0.activities(&json!({"review":true}), || true).is_err());
+    f.close();
+}
+
+#[test]
+fn review_pages_continue_on_a_shared_edge_and_keep_holes_separate_from_unscanned_time() {
+    let mut f = fixture();
+    f.0.scope.until = 12000;
+    f.0.scope.now = 11999;
+    f.0.scope.lane = -1;
+    let app = f.1.label("Board".into(), String::new).unwrap();
+    f.1.test_dense_frames(8000, 11498, app).unwrap();
+    add_discovery_frame(&mut f, 1, 9000, "Board", "");
+    f.1.extend(1, 9000, 12000).unwrap();
+    let args = json!({"from":8000,"until":12000,"review":true,"app":"board"});
+    let p =
+        f.0.review_pages(&args, (8000, 12000, -1), "board", || false, 1)
+            .unwrap();
+    assert_eq!(p["partial"], true);
+    assert_eq!(p["any_screen"]["uncovered_ms"], 0);
+    assert_eq!(p["resume"]["review"], true);
+    assert_eq!(p["resume"]["app"], "board");
+    let next = f.0.activities(&p["resume"], || false).unwrap();
+    let all = f.0.activities(&args, || false).unwrap();
+    assert_eq!(all["partial"], false);
+    assert_eq!(all["any_screen"]["coverage_pct"], 100.0);
+    assert_eq!(all["both_screens_ms"], 2500);
+    assert_eq!(all["items"][0]["visible_ms"], 4000);
+    assert_eq!(all["items"][0]["runs"], 1);
+    assert_eq!(
+        p["items"][0]["visible_ms"].as_i64().unwrap()
+            + next["items"][0]["visible_ms"].as_i64().unwrap(),
+        4000
+    );
+    f.close();
+}
+
+#[test]
+fn review_cites_only_rechecked_frames_and_invalidates_on_deleted_uncited_evidence() {
+    let mut f = fixture();
+    add_discovery_frame(&mut f, 0, 3300, "Board", "Private");
+    add_discovery_frame(&mut f, 1, 3300, "SecretApp", "");
+    let (ep, server) = provider(
+        true,
+        vec![
+            call("review", "list_activities", json!({"review":true})),
+            call("read", "read_moment", json!({"at":2000,"screen":1})),
+            reply("看到了编辑器【来源:1】"),
+        ],
+    );
+    let mut v = json!({"cid":48,"mid":49,"q":"回顾这段时间","lane":0,"scope":"all","consent":true});
+    f.0.scope = Scope::new(&v, 3999).unwrap();
+    let profile = Endpoint::new(
+        ep.profile.base.clone(),
+        ep.profile.model.clone(),
+        String::new(),
+    )
+    .unwrap()
+    .profile;
+    prepare(&mut f.0, &mut v, &profile).unwrap();
+    let out = run(&f.0, Some(ep), &v, |_| {}).unwrap();
+    let requests = server.join().unwrap();
+    let wire = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(wire.contains("visible_ms") && wire.contains("Board"));
+    for forbidden in ["Private", "SecretApp", "ZX42", "activityGuards", "appKey"] {
+        assert!(!wire.contains(forbidden));
+    }
+    assert_eq!(out["refs"].as_array().unwrap().len(), 1);
+    assert_eq!(out["refs"][0]["at"], 2000);
+    assert_eq!(out["activityGuards"].as_array().unwrap().len(), 3);
+    crate::chat_store::append(&f.0.path, &v, &out).unwrap();
+    v["mid"] = json!(50);
+    prepare(&mut f.0, &mut v, &profile).unwrap();
+    assert_ne!(v["context"][0]["expired"], true);
+    f.1.erase(3300).unwrap();
+    prepare(&mut f.0, &mut v, &profile).unwrap();
+    assert_eq!(v["context"][0]["expired"], true);
+    assert!(history(&v, &profile, &f.0.scope)[0].answer.is_empty());
+    f.close();
+}

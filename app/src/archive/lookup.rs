@@ -345,25 +345,39 @@ impl Archive {
         let mut current = before.unwrap_or([until, 3]);
         let mut next = None;
         let mut last = [i64::MAX; 2];
-        let matched = |m: i64, t: i64, app: i64| -> Res<Option<(String, Vec<Mark>, String)>> {
+        // A query that also matches an application or bookmark previously
+        // opened every unrelated OCR payload. Consult the same candidate bits
+        // as literal search, but keep the exact mixed ordering and pagination.
+        let codes = self.codes(&q);
+        let floors = self.floors()?;
+        let mut source = self
+            .db
+            .lookup_pair(if self.memory.is_some() && !codes.is_empty() {
+                "SELECT w.body,x.bits FROM words w LEFT JOIN memory_v1 x
+             ON x.m=w.m AND x.t=w.t WHERE w.m=? AND w.t=?"
+            } else {
+                "SELECT body,NULL FROM words WHERE m=? AND t=?"
+            })?;
+        let mut matched = |m: i64, t: i64, app: i64| -> Res<Option<(String, Vec<Mark>, String)>> {
             match candidates.get(&app) {
                 None => Ok(None),
                 Some(true) => Ok(Some((String::new(), vec![], String::new()))),
                 Some(false) => {
                     let mut row = None;
-                    self.db
-                        .query("SELECT body FROM words WHERE m=? AND t=?", &[m, t], |r| {
-                            let plain = crypt(r.bytes(0), false)?;
-                            row = locate(&plain, m, &q, fold).map(|(text, marks)| {
-                                (
-                                    text,
-                                    marks,
-                                    super::evidence::unique_line(&plain, &q, fold)
-                                        .unwrap_or_default(),
-                                )
-                            });
-                            Ok(())
-                        })?;
+                    source.query(m, t, |r| {
+                        if t >= floors[m as usize] && !memory::possible(r.bytes(1), &codes) {
+                            return Ok(());
+                        }
+                        let plain = crypt(r.bytes(0), false)?;
+                        row = locate(&plain, m, &q, fold).map(|(text, marks)| {
+                            (
+                                text,
+                                marks,
+                                super::evidence::unique_line(&plain, &q, fold).unwrap_or_default(),
+                            )
+                        });
+                        Ok(())
+                    })?;
                     Ok(row)
                 }
             }

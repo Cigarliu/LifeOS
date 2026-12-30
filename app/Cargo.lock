@@ -706,7 +706,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "lifeos"
-version = "0.9.2"
+version = "0.9.7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -730,11 +730,11 @@ dependencies = [
 
 [[package]]
 name = "lifeos-core"
-version = "0.9.2"
+version = "0.9.7"
 
 [[package]]
 name = "lifeos-win"
-version = "0.9.2"
+version = "0.9.7"
 dependencies = [
  "windows",
  "windows-future",

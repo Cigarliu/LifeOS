@@ -49,6 +49,23 @@ impl Archive {
         }
         Ok(())
     }
+    // One commit for a quiet desktop. The last real frames may be
+    // minutes apart. Seek the exact key of each lane, never a shared time.
+    pub fn extend_pair(&self, first: i64, second: i64, end: i64) -> Res<()> {
+        if end <= first.max(second) {
+            return Err("异常双屏时间索引".into());
+        }
+        self.db.transaction(|| {
+            self.db.exec(
+                "UPDATE frames SET stop=?3 WHERE (m=0 AND t=?1) OR (m=1 AND t=?2)",
+                &[first, second, end],
+            )?;
+            if self.db.one("SELECT changes()", &[])? != 2 {
+                return Err("双屏续写缺少对应画面".into());
+            }
+            Ok(())
+        })
+    }
     // stop may have been provisionally written for the full 2s period.
     // Cut only this session's frame. In particular, never extend a short tail.
     pub fn truncate_sample(&self, m: i64, t: i64, at: i64) -> Res<()> {

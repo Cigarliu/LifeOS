@@ -328,31 +328,42 @@ impl Ui {
                 4.,
             );
         }
-        let stops = [(0., 0xfffffff9), (0.5, 0xfafafffa), (1., 0xeff2fffa)].map(|(position, c)| {
-            D2D1_GRADIENT_STOP {
-                position,
-                color: color(c),
-            }
-        });
         unsafe {
             let target: &ID2D1RenderTarget = self.dc();
-            let collection = target
-                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-                .unwrap();
-            let spec = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: pt(bounds.left, bounds.top),
-                endPoint: pt(bounds.right, bounds.bottom),
-            };
-            let brush = target
-                .CreateLinearGradientBrush(&spec, None, &collection)
-                .unwrap();
+            let mut panel = self.surface.rich.panel.borrow_mut();
+            let brush = panel.get_or_insert_with(|| {
+                let stops =
+                    [(0., 0xfffffff9), (0.5, 0xfafafffa), (1., 0xeff2fffa)].map(|(position, c)| {
+                        D2D1_GRADIENT_STOP {
+                            position,
+                            color: color(c),
+                        }
+                    });
+                let collection = target
+                    .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                    .unwrap();
+                let spec = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: pt(bounds.left, bounds.top),
+                    endPoint: pt(bounds.right, bounds.bottom),
+                };
+                #[cfg(feature = "acceptance")]
+                {
+                    let n = &self.surface.rich.panelBuilds;
+                    n.set(n.get() + 1);
+                }
+                target
+                    .CreateLinearGradientBrush(&spec, None, &collection)
+                    .unwrap()
+            });
+            brush.SetStartPoint(pt(bounds.left, bounds.top));
+            brush.SetEndPoint(pt(bounds.right, bounds.bottom));
             target.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: bounds,
                     radiusX: 22.,
                     radiusY: 22.,
                 },
-                &brush,
+                &*brush,
             );
         }
         self.round(bounds, 22., 0xffffffdb, 1.);
@@ -950,7 +961,7 @@ impl Ui {
         } else {
             1
         };
-        let count = i32::from(self.model.cfg.historyTools)
+        let count = 2 * i32::from(self.model.cfg.historyTools)
             + if self.model.cfg.visionEnabled {
                 screens
             } else {
@@ -998,6 +1009,14 @@ impl Ui {
                 row += 37.;
             };
         if self.model.cfg.historyTools {
+            item(
+                self,
+                "ask/review",
+                "clock",
+                "工作回顾",
+                "当前范围",
+                !self.model.asking(),
+            );
             item(self, "ask/pin", "scan", "附近的文字", "前后 15 分钟", true);
         }
         if self.model.cfg.visionEnabled {
@@ -1535,6 +1554,7 @@ impl Ui {
         if a.chatGlide >= 0. {
             a.advanceChatScroll(ms(), intro::motion());
         }
+        self.surface.rich.beginRows(a.chatCid, self.surface.scale);
         let visible = ((end - y - 23.) as i32).max(1);
         let height = |row: &AskTurn| {
             if row.height != 0. {
@@ -1605,21 +1625,19 @@ impl Ui {
             right: x + 457.,
             bottom: end,
         });
-        let mut visibleRows = HashSet::new();
+        let mut visibleRows = current.len()..current.len();
         for (i, row) in current.iter_mut().enumerate() {
             if rowTop >= end {
                 break;
             }
             if rowTop + height(row) as f32 > y {
-                visibleRows.insert(row.mid);
+                visibleRows.start = visibleRows.start.min(i);
+                visibleRows.end = i + 1;
                 self.askRow(x, y, end, rowTop, row, false, i == last);
             }
             rowTop += height(row) as f32;
         }
-        self.surface
-            .rich
-            .visibleMarkdown
-            .retain(|id, _| visibleRows.contains(id));
+        self.surface.rich.retainRows(current, visibleRows);
         self.unclip();
         let mut i = 0;
         self.surface.hits.retain_mut(|h| {

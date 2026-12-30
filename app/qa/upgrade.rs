@@ -1,4 +1,4 @@
-// Appended only to a temporary copy of 0.9.1's updater/host.rs by upgrade.py.
+// Appended only to a temporary copy of the prior release's updater/host.rs by upgrade.py.
 // Exercise its private production entry points. No production endpoint, policy,
 // or executable is patched. The HTTP fixture replaces only the GitHub transport.
 #[cfg(test)]
@@ -7,8 +7,10 @@ mod upgrade {
     use crate::archive::{Archive, Sample};
     use crate::native::integration::idr;
 
+    include!("upgrade-protocol.rs");
+
     fn profile() -> PathBuf {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.9.1");
+        assert_eq!(env!("CARGO_PKG_VERSION"), env!("UPGRADE_VERSION"));
         let profile =
             PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("LifeOS/Rewind");
         assert!(profile.is_absolute() && profile.join("upgrade-fixture").is_file());
@@ -37,12 +39,7 @@ mod upgrade {
         db.store(&sample, t, None, &idr(73)).unwrap();
         db.annotate(0, t, "Synthetic upgrade bookmark").unwrap();
         db.star(0, t, true).unwrap();
-        Preferences {
-            auto: false,
-            mirror: "https://mirror.invalid/qa/".into(),
-        }
-        .save(&root)
-        .unwrap();
+        preferences().save(&root).unwrap();
     }
 
     #[test]
@@ -63,8 +60,7 @@ mod upgrade {
         })
         .unwrap();
         let prefs = Preferences::load(&root);
-        assert!(!prefs.auto);
-        assert_eq!(prefs.mirror, "https://mirror.invalid/qa/");
+        assert_eq!(prefs, preferences());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -82,36 +78,23 @@ mod upgrade {
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap();
-        let get = |name: &str| transport.get(format!("{base}/{name}")).send();
-        let meta: Value = get("latest").await.unwrap().json().await.unwrap();
         let kind = std::env::var("UPGRADE_KIND").unwrap();
         assert!(matches!(
             kind.as_str(),
             "Setup" | "LegacySetup" | "Portable"
         ));
         let setup = kind != "Portable";
-        let r = release(&meta, setup).unwrap().unwrap();
-        assert_eq!(r.version, "0.9.2");
+        let (file, r) = verified(transport, &base, setup, &dir).await;
+        assert_eq!(r.version, "0.9.7");
         assert_eq!(r.sha, std::env::var("UPGRADE_SHA256").unwrap());
-        let name = r.url.rsplit('/').next().unwrap();
-        let mut bad = r.clone();
-        bad.sha = "0".repeat(64);
-        assert!(matches!(
-            persist_verified(get(name).await.unwrap(), &dir, &bad, |_| {}).await,
-            Err(e) if e == CORRUPT
-        ));
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-        let file = persist_verified(get(name).await.unwrap(), &dir, &r, |_| {})
-            .await
-            .unwrap();
-        if kind == "Setup" {
-            // Separate contract for 0.9.2's unattended update flag.
+        if kind == "Setup" && env!("UPGRADE_VERSION") == "0.9.1" {
+            // Separate contract for 0.9.7's unattended update flag.
             fs::copy(&file.0, "verified-setup.exe").unwrap();
         } else {
             let current = std::env::current_exe().unwrap();
             assert_eq!(current.file_name().unwrap(), "LifeOS.exe");
             assert_eq!(installed(&current), setup);
-            if setup {
+            if kind == "LegacySetup" {
                 // Identify the exact child started below. The old launcher
                 // itself supplies /NORESTART /SP-, without /LIFEOSUPDATE.
                 fs::write("legacy-image.txt", file.0.to_str().unwrap()).unwrap();

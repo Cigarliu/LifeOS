@@ -93,7 +93,136 @@ fn locate(root: &Path, read: impl Fn(&Path) -> Res<Db>) -> Res<PathBuf> {
     Ok(active.unwrap_or_else(|| root.join("history.db")))
 }
 
-pub fn relocate(root: &Path, current: &mut PathBuf, db: &mut Archive, dir: &Path) -> Res<bool> {
+/// Copy only the archive. Do not redirect the profile or delete the live DB.
+/// The current Windows user must keep access to the same DPAPI keys.
+pub fn backup(db: &Archive, dir: &Path) -> Res<()> {
+    let seal = dir.join("LifeOS.snapshot");
+    if seal.try_exists().map_err(io)? {
+        return Err("目录中已有历史备份".into());
+    }
+    let snapshot = checked_copy(db, dir)?;
+    // A receipt belongs to the closed file, not to its transient WAL.
+    snapshot.db.exec("PRAGMA wal_checkpoint(TRUNCATE)", &[])?;
+    drop(snapshot);
+    let digest = file_digest(&dir.join("history.db"))?;
+    let protected = super::crypt(&digest, true)?;
+    use std::io::Write;
+    let mut out = fs::File::create_new(seal).map_err(io)?;
+    out.write_all(&protected).map_err(io)?;
+    out.sync_all().map_err(io)
+}
+
+/// Only invoked from the history panel. Limit the scan to a week of
+/// packet sizes. No frame decoding or OCR reads, no background timer.
+pub fn estimate(db: &Archive, now: i64) -> Res<String> {
+    const DAY: i64 = 86400000;
+    let from = now.saturating_sub(7 * DAY);
+    let mut bytes = 0i64;
+    let mut first = 0i64;
+    db.db.query("SELECT COALESCE(SUM(n),0), COALESCE(MIN(g),0) FROM frames INDEXED BY groups_idx WHERE m IN (0,1) AND g>=? AND g<=?", &[from,now],|r|{
+        bytes=r.n(0);
+        first=r.n(1);
+        Ok(())
+    })?;
+    if bytes <= 0 {
+        return Ok("近 7 天暂无视频记录".into());
+    }
+    let size = bytes as f64 / 1073741824.;
+    if first > from + DAY {
+        return Ok(format!(
+            "近 7 天视频 {:.1} MiB，记录不足一周。",
+            size * 1024.
+        ));
+    }
+    Ok(format!(
+        "近 7 天视频 {size:.1} GiB，按此估算 30 天约 {:.1} GiB。",
+        size * 30. / 7.
+    ))
+}
+
+fn file_digest(path: &Path) -> Res<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(io)?;
+    let mut buf = vec![0; 256 * 1024];
+    let mut digest = Sha256::new();
+    loop {
+        let n = file.read(&mut buf).map_err(io)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buf[..n]);
+    }
+    Ok(digest.finalize().to_vec())
+}
+
+/// A restore always uses a fresh directory. Never execute an input database
+/// or change location.db before checking the local account seal and SQLite.
+#[cfg(any(test, feature = "acceptance"))]
+pub fn restore(root: &Path, from: &Path, target: &Path) -> Res<()> {
+    if !root.is_absolute() || !from.is_absolute() || !target.is_absolute() {
+        return Err("恢复路径无效".into());
+    }
+    local(from)?;
+    local(target.parent().ok_or("缺少恢复目录")?)?;
+    let seal = from.join("LifeOS.snapshot");
+    if fs::metadata(&seal).map_err(io)?.len() > 4096 {
+        return Err("备份凭据错误".into());
+    }
+    let digest = super::crypt(&fs::read(seal).map_err(io)?, false)?;
+    if digest.len() != 32 {
+        return Err("无法验证备份".into());
+    }
+    fs::create_dir(target).map_err(io)?;
+    let dest = target.join("history.db");
+    let result = (|| -> Res<()> {
+        let mut input = fs::File::open(from.join("history.db")).map_err(io)?;
+        let mut out = fs::File::create_new(&dest).map_err(io)?;
+        std::io::copy(&mut input, &mut out).map_err(io)?;
+        out.sync_all().map_err(io)?;
+        drop(out);
+        if file_digest(&dest)? != digest {
+            return Err("备份内容不一致".into());
+        }
+        let copy = Archive::open(&dest)?;
+        let mut ok = false;
+        copy.db.query("PRAGMA integrity_check", &[], |r| {
+            if r.bytes(0) != b"ok" {
+                return Err("历史库损坏".into());
+            }
+            ok = true;
+            Ok(())
+        })?;
+        if !ok {
+            return Err("未能验证恢复结果".into());
+        }
+        // Do not reactivate recording, an old endpoint or its grants.
+        copy.set_option(1, 1)?;
+        crate::watch::pause_restored(&copy)?;
+        copy.db.exec("PRAGMA wal_checkpoint(TRUNCATE)", &[])?;
+        drop(copy);
+        config(root)?.put(
+            "INSERT OR REPLACE INTO location(id,path) VALUES(1,?)",
+            &[],
+            target.to_str().ok_or("无效的恢复目录")?.as_bytes(),
+        )
+    })();
+    if result.is_err() {
+        // Only the files this invocation created, never an existing folder.
+        for name in [
+            "history.db",
+            "history.db-wal",
+            "history.db-shm",
+            "history.db-journal",
+        ] {
+            let _ = fs::remove_file(target.join(name));
+        }
+        let _ = fs::remove_dir(target);
+    }
+    result
+}
+
+fn checked_copy(db: &Archive, dir: &Path) -> Res<Archive> {
     if !dir.is_absolute() || !dir.is_dir() {
         return Err("无效的本地目录".into());
     }
@@ -148,25 +277,32 @@ pub fn relocate(root: &Path, current: &mut PathBuf, db: &mut Archive, dir: &Path
             return Err("关注设置迁移验证失败".into());
         }
         crate::chat_store::verify_copy(&db.db, &copy.db)?;
-        // One synchronous transaction selects the new archive on next startup.
-        config(root)?.put(
+        Ok(copy)
+    })();
+    if staged.is_err() {
+        let _ = fs::remove_file(&dest);
+    }
+    staged
+}
+pub fn relocate(root: &Path, current: &mut PathBuf, db: &mut Archive, dir: &Path) -> Res<bool> {
+    let copy = checked_copy(db, dir)?;
+    let dest = dir.join("history.db");
+    // Only relocation commits a new pointer. Backup never enters this path.
+    let switch = config(root).and_then(|cfg| {
+        cfg.put(
             "INSERT OR REPLACE INTO location(id,path) VALUES(1,?)",
             &[],
             dir.to_str().ok_or("无效的目录")?.as_bytes(),
-        )?;
-        Ok(copy)
-    })();
-    match staged {
-        Ok(copy) => {
-            *db = copy;
-            let previous = std::mem::replace(current, dest);
-            Ok(fs::remove_file(previous).is_ok())
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&dest);
-            Err(e)
-        }
+        )
+    });
+    if let Err(e) = switch {
+        drop(copy);
+        let _ = fs::remove_file(&dest);
+        return Err(e);
     }
+    *db = copy;
+    let previous = std::mem::replace(current, dest);
+    Ok(fs::remove_file(previous).is_ok())
 }
 
 #[cfg(test)]
@@ -201,6 +337,37 @@ mod tests {
         assert!(a.clip(0, 200).is_ok());
         a.prune(4 * 86400000, 3, 8).unwrap();
         assert!(a.clip(0, 200).is_err());
+    }
+    #[test]
+    fn sealed_restore_never_overwrites_the_old_profile() {
+        let root = std::env::temp_dir().join(format!("lifeos-sealed-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let orig = root.join("history.db");
+        let from = root.join("备份");
+        let target = root.join("恢复");
+        fs::create_dir(&from).unwrap();
+        let a = Archive::open(&orig).unwrap();
+        a.set_option(1, 0).unwrap();
+        a.set_option(5, 30).unwrap();
+        backup(&a, &from).unwrap();
+        drop(a);
+        assert!(restore(&root, &from, &root).is_err());
+        let source = from.join("history.db");
+        let bytes = fs::read(&source).unwrap();
+        fs::write(&source, b"truncated").unwrap();
+        assert!(restore(&root, &from, &target).is_err());
+        assert!(!target.exists());
+        assert_eq!(resolve(&root).unwrap(), orig);
+        fs::write(&source, &bytes).unwrap();
+        restore(&root, &from, &target).unwrap();
+        assert_eq!(resolve(&root).unwrap(), target.join("history.db"));
+        assert!(orig.is_file());
+        let copy = Archive::reader(&target.join("history.db")).unwrap();
+        assert_eq!(copy.option(1, 0).unwrap(), 1);
+        assert_eq!(copy.option(5, 0).unwrap(), 30);
+        assert_eq!(fs::read(source).unwrap(), bytes);
+        drop(copy);
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn migrate_wal_unicode_nonoverwrite_rollback_and_restart() {
@@ -241,6 +408,19 @@ mod tests {
         fs::write(&target, b"existing").unwrap();
         assert!(relocate(&root, &mut path, &mut a, &out).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"existing");
+        fs::remove_file(&target).unwrap();
+        assert!(estimate(&a, 2000).unwrap().contains("不足"));
+        assert!(estimate(&a, 7 * 86400000).unwrap().contains("30 天"));
+        assert!(estimate(&a, 9 * 86400000).unwrap().contains("暂无"));
+        backup(&a, &out).unwrap();
+        assert!(backup(&a, &out).is_err());
+        assert_eq!(resolve(&root).unwrap(), path);
+        assert!(a.clip(0, 500).is_ok());
+        let restored = Archive::open(&target).unwrap();
+        assert_eq!(restored.stars().unwrap(), vec![(0, 140)]);
+        assert!(restored.clip(0, 500).is_ok());
+        assert_eq!(chat_store::recall(&target, "").unwrap(), ["偏好"]);
+        drop(restored);
         fs::remove_file(&target).unwrap();
         let invalid = root.join("missing");
         assert!(relocate(&invalid, &mut path, &mut a, &out).is_err());

@@ -9,7 +9,7 @@ use lifeos_win::{intro, playback, shortcuts, telemetry};
 use serde_json::{json, Value};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::OnceLock,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -248,7 +248,7 @@ impl Default for OpenTiming {
 }
 type Callback = fn(AppCommand);
 type Complete = fn(u32, i32);
-type Picked = fn(&[u16]);
+type Picked = fn(&[u16], bool);
 #[derive(Default)]
 struct Ui {
     host: HWND,

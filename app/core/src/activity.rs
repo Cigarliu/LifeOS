@@ -1,6 +1,7 @@
 //! Local, page-scoped evidence about what was visible. A segment describes
 //! recorded foreground coverage, never a launch, user action or intent.
 use std::cmp::Reverse;
+pub mod review;
 
 /// Total page budget. The archive shares it equally across selected displays.
 pub const MAX_OBSERVATIONS: usize = 4096;

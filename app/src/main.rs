@@ -59,6 +59,36 @@ use resident::{cancelled, now};
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
+    #[cfg(all(windows, feature = "acceptance"))]
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--recover-archive")) {
+        let (Some(dir), Some(local)) = (args.next(), std::env::var_os("LOCALAPPDATA")) else {
+            std::process::exit(2)
+        };
+        let root = std::path::PathBuf::from(local).join("LifeOS/Rewind");
+        if unsafe { ui::shell::measurement_guard() } != 1 {
+            std::process::exit(4)
+        }
+        if !root.is_dir() || args.next().is_some() {
+            std::process::exit(3)
+        }
+        let target = root.join(format!("Recovered-{}", now()));
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let title = windows::core::w!("LifeOS · 恢复备份");
+        let question=windows::core::w!("确认恢复你信任的本机备份？将切换至新建的历史副本，当前记录和备份原件都会保留。恢复后暂停录制并关闭后台关注，需重新授权。");
+        if unsafe {
+            MessageBoxW(
+                None,
+                question,
+                title,
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            )
+        } != IDYES
+        {
+            std::process::exit(6)
+        }
+        let result = storage::restore(&root, std::path::Path::new(&dir), &target);
+        std::process::exit(if result.is_ok() { 0 } else { 7 })
+    }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--verify-ocr")) {
         let sample = args.next().and_then(|p| {
             let mut gray = vec![0u8; 512 * 384];

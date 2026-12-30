@@ -345,6 +345,87 @@ fn indexed_and_legacy_paths_have_identical_pages() {
     assert_eq!(indexed, collect(&a));
 }
 
+#[test]
+fn mixed_app_ocr_and_bookmark_pages_match_unfiltered_originals() {
+    let mut a = db();
+    let terminal = a.label("Terminal".into(), String::new).unwrap();
+    for n in 1..=110 {
+        let t = n * 2000;
+        for m in 0..2 {
+            frame(&mut a, m, t, t, None);
+            if (m + n) % 4 == 0 {
+                a.db.exec(
+                    "UPDATE frames SET app=? WHERE m=? AND t=?",
+                    &[terminal, m, t],
+                )
+                .unwrap();
+            }
+            if (m + n) % 7 != 0 {
+                let text = match (m + n) % 3 {
+                    0 => "Terminal 构建完成",
+                    1 => "终端已退出",
+                    _ => "参数确认",
+                };
+                a.annotate_ocr(m, t, &recognized(text, vec![[20, 20, 1200, 300]]), true)
+                    .unwrap();
+            }
+        }
+        a.star(2, t + 10, true).unwrap();
+    }
+    let collect = |a: &Archive| {
+        let mut pages = vec![];
+        for filter in ["all", "0", "star", "star1", "textstar0"] {
+            for q in ["terminal", "终端", "无匹配"] {
+                let mut cursor = None;
+                loop {
+                    let result = a
+                        .find_page(
+                            q,
+                            filter,
+                            &json!(["Terminal"]),
+                            "",
+                            2500,
+                            216_001,
+                            cursor,
+                            || false,
+                        )
+                        .unwrap();
+                    cursor = serde_json::from_value(result["next"].clone()).unwrap();
+                    pages.push(result);
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+        pages
+    };
+    let expected = collect(&a);
+    assert!(expected[0]["next"].is_array());
+    // Null/invalid entries and entries below the backfill floor must fall
+    // back to live OCR. A saturated filter must not admit an unrelated line.
+    a.db.exec("UPDATE memory_v1 SET bits=NULL WHERE (t/2000)%5=0", &[])
+        .unwrap();
+    a.db.exec("UPDATE memory_v1 SET bits=x'00' WHERE (t/2000)%5=1", &[])
+        .unwrap();
+    a.db.put(
+        "UPDATE memory_v1 SET bits=? WHERE (t/2000)%5=2",
+        &[],
+        &[255; 32],
+    )
+    .unwrap();
+    a.db.exec("UPDATE memory_key SET floor0=120000", &[])
+        .unwrap();
+    a.db.exec(
+        "UPDATE memory_v1 SET bits=zeroblob(32) WHERE m=0 AND t<120000",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(expected, collect(&a));
+    a.memory = None;
+    assert_eq!(expected, collect(&a));
+}
+
 // G08 preflight isolates the storage layer. Measure UI debounce, thumbnails,
 // real desktop OCR density and time to first openable frame on Windows.
 #[test]

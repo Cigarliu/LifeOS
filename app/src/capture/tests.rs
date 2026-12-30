@@ -17,6 +17,11 @@ struct Rig {
     fail_hevc: bool,
     fail_both: bool,
     take_error: bool,
+    single: bool,
+    take_ms: [u64; 2],
+    lookup_ms: [u64; 2],
+    take_start: [u64; 2],
+    pause_after_take: bool,
     cancelled: bool,
     active: [bool; 2],
     delayed: [bool; 2],
@@ -27,6 +32,7 @@ struct Rig {
     restarts: [usize; 2],
     submits: [usize; 2],
     labels: usize,
+    label_error: Option<usize>,
     live: usize,
     push: bool,
     pumps: Vec<Duration>,
@@ -69,6 +75,11 @@ impl Media for Fake {
         assert_eq!(Rc::strong_count(&dst), 2);
         dst.set(lane);
         rig(|r| {
+            r.take_start[lane] = r.elapsed;
+            r.elapsed += r.take_ms[lane];
+            if r.pause_after_take && lane == 1 {
+                r.cancelled = true;
+            }
             if r.take_error && lane == 1 {
                 return Err("take".into());
             }
@@ -155,7 +166,11 @@ impl Capture for Fake {
     }
     fn recheck(_: &(), _: &mut ()) {}
     fn sizes(d: &Self::Display) -> &[Size] {
-        d
+        if rig(|r| r.single) {
+            &d[..1]
+        } else {
+            d
+        }
     }
     fn pump_budget(_: &Self::Display) -> Option<Duration> {
         rig(|r| r.push.then_some(Duration::from_millis(35)))
@@ -171,9 +186,13 @@ impl Capture for Fake {
         rig(|r| r.cancelled)
     }
     fn foreground(lane: usize) -> usize {
+        rig(|r| r.elapsed += r.lookup_ms[lane]);
         lane
     }
     fn save_app(db: &mut Archive, lane: usize) -> Res<i64> {
+        if rig(|r| r.label_error == Some(lane)) {
+            return Err("label".into());
+        }
         rig(|r| r.labels += 1);
         db.label(format!("fake-{lane}"), String::new)
     }
@@ -514,4 +533,163 @@ fn guard_rejects_mutation_or_unknown_identity() {
     assert!(verify_state(42, Ok(42)).is_ok());
     assert!(verify_state(42, Ok(43)).is_err());
     assert!(verify_state(42, Err("unavailable".into())).is_err());
+}
+
+#[test]
+fn slow_window_lookup_never_splits_the_pair_or_backdates_capture() {
+    let mut run = Run::open(Rig {
+        active: [true; 2],
+        take_ms: [2, 4],
+        lookup_ms: [40, 55],
+        ..Default::default()
+    })
+    .unwrap();
+    run.cycle(0).unwrap();
+    assert_eq!(rig(|r| r.take_start), [0, 2]);
+    assert_eq!(run.session.metrics()["skew"], 2.);
+    assert_eq!(run.session.metrics()["p95"], 101.);
+    for m in 0..2 {
+        assert!(run.db.clip(m, 1100).is_err());
+        assert_eq!(run.db.clip(m, 1101).unwrap().t, 1101);
+    }
+    rig(|r| r.pause_after_take = true);
+    run.cycle(2000).unwrap();
+    assert_eq!(rig(|r| (r.labels, r.submits)), (2, [1, 1]));
+    assert_eq!(run.session.samples, 1);
+    run.finish(2010).unwrap();
+}
+
+#[test]
+fn jitter_does_not_accumulate_or_synthesize_late_samples() {
+    let mut run = Run::open(Rig {
+        active: [true; 2],
+        ..Default::default()
+    })
+    .unwrap();
+    run.cycle(0).unwrap();
+    run.cycle(2007).unwrap();
+    run.cycle(4000).unwrap();
+    assert_eq!(run.session.samples, 3);
+    assert_eq!(run.db.clip(0, 3007).unwrap().t, 3007);
+    assert_eq!(run.db.clip(1, 5000).unwrap().t, 5000);
+    run.cycle(6400).unwrap();
+    run.cycle(8000).unwrap();
+    assert_eq!(run.session.samples, 4);
+    run.cycle(8400).unwrap();
+    assert_eq!(run.session.samples, 5);
+    assert_eq!(run.session.metrics()["lag"], 400.);
+    run.finish(8600).unwrap();
+    assert_eq!(run.db.dual_trial_rows().unwrap(), 10);
+}
+
+#[test]
+fn quiet_pair_extends_distinct_frames_atomically_and_preserves_single_screen() {
+    for single in [true, false] {
+        let mut run = Run::open(Rig {
+            single,
+            ..Default::default()
+        })
+        .unwrap();
+        run.cycle(0).unwrap();
+        rig(|r| r.active[0] = true);
+        run.cycle(2000).unwrap();
+        rig(|r| r.active[0] = false);
+        run.cycle(4000).unwrap();
+        assert_eq!(run.db.clip(0, 2999).unwrap().t, 1000);
+        assert_eq!(run.db.clip(0, 6999).unwrap().t, 3000);
+        assert_eq!(run.session.pair_extensions, u64::from(!single));
+        if single {
+            assert!(run.db.clip(1, 6999).is_err());
+            run.finish(5500).unwrap();
+            assert!(run.db.clip(0, 6500).is_err());
+            continue;
+        }
+        assert_eq!(run.db.clip(1, 6999).unwrap().t, 1000);
+        assert_eq!(run.db.dual_trial_rows().unwrap(), 3);
+        run.db
+            .db
+            .exec(
+                "CREATE TRIGGER fail_extend BEFORE UPDATE OF stop ON frames WHEN NEW.m=1
+              BEGIN SELECT RAISE(ABORT, 'injected extension failure'); END",
+                &[],
+            )
+            .unwrap();
+        assert!(run
+            .cycle(6000)
+            .unwrap_err()
+            .contains("injected extension failure"));
+        for m in 0..2 {
+            assert!(run.db.clip(m, 7000).is_err());
+            assert_eq!(run.session.streams[m as usize].stored.covered, 7000);
+        }
+        assert_eq!(run.session.pair_extensions, 1);
+    }
+}
+
+#[test]
+fn approved_pair_keeps_the_healthy_screen_on_a_sibling_failure() {
+    for failed in 0..2 {
+        for phase in ["submit", "poll", "write"] {
+            let mut run = Run::open(Rig {
+                active: [true; 2],
+                delayed: [
+                    failed == 0 && phase == "poll",
+                    failed == 1 && phase == "poll",
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+            run.cycle(0).unwrap();
+            match phase {
+                "submit" => rig(|r| r.submit_error = Some(failed)),
+                "poll" => rig(|r| r.poll_error = Some(failed)),
+                _ => run.db.db.exec(&format!(
+                    "CREATE TRIGGER fail_lane BEFORE INSERT ON frames WHEN NEW.m={failed} AND NEW.t=3000
+                    BEGIN SELECT RAISE(ABORT, 'write'); END"), &[]).unwrap(),
+            }
+            assert!(run.cycle(2000).unwrap_err().contains(phase));
+            assert!(run.finish(2400).is_err());
+            let other = (1 - failed) as i64;
+            assert!(run.db.clip(failed as i64, 3000).is_err());
+            let good = run.db.clip(other, 3399).unwrap();
+            assert_eq!(good.t, 3000);
+            run.db
+                .packets(other, &good, |p, last| {
+                    assert!(last);
+                    assert_eq!(&p[4..], &[other as u8, 2]);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(run.db.clip(other, 3400).is_err());
+        }
+    }
+}
+
+#[test]
+fn pending_tail_cannot_cover_a_failed_new_image_after_jitter() {
+    let mut run = Run::open(Rig {
+        active: [true; 2],
+        delayed: [true, false],
+        ..Default::default()
+    })
+    .unwrap();
+    run.cycle(16).unwrap();
+    rig(|r| r.label_error = Some(0));
+    assert_eq!(run.cycle(2000).unwrap_err(), "label");
+    // The previous packet is only written now, after the failed sample.
+    assert!(run.finish(2050).is_err());
+    assert_eq!(run.db.clip(0, 2999).unwrap().t, 1016);
+    assert!(run.db.clip(0, 3000).is_err());
+    assert_eq!(run.db.clip(1, 3000).unwrap().t, 3000);
+}
+
+#[test]
+fn missing_tail_fails_quiet_pair_without_advancing_other_lane() {
+    let mut run = Run::open(Rig::default()).unwrap();
+    run.cycle(0).unwrap();
+    run.db.db.exec("DELETE FROM frames WHERE m=1", &[]).unwrap();
+    assert!(run.cycle(2000).unwrap_err().contains("缺少对应画面"));
+    assert_eq!(run.session.streams[0].stored.covered, 3000);
+    assert_eq!(run.session.pair_extensions, 0);
+    assert!(run.db.clip(0, 3000).is_err());
 }

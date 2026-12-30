@@ -1184,8 +1184,21 @@ impl Model {
         if let Some(app) = self.timeline.apps.first() {
             items.push(format!("我在 {app} 看过什么？"));
         }
-        items.push("找一下今天的待办".into());
+        items.push("回顾这段时间的工作".into());
         items
+    }
+    // Preparing a review never changes the chosen scope, enables vision,
+    // overwrites a draft or generates a network call.
+    fn prepareReview(&mut self) {
+        if !self.cfg.historyTools || self.needsModel() || self.restoringChat() || self.asking() {
+            return;
+        }
+        if !self.ask.chatDraft.is_empty() || !self.composition.is_empty() || self.ask.chatEdit != 0
+        {
+            self.tell("请先处理当前草稿，再开始回顾");
+            return;
+        }
+        self.setDraft("回顾所选时段的工作。按时间梳理主要进展，附上可核对的出处。多屏时长去重，标明记录缺口和待确认事项。");
     }
     pub fn restoreAskInput(&mut self, value: &str) {
         if value.is_empty() {
@@ -1841,7 +1854,7 @@ impl Model {
             return;
         }
         if self.restoringChat()
-            && (matches!(op, "attach" | "scope")
+            && (matches!(op, "attach" | "scope" | "review")
                 || op.starts_with("image")
                 || op.starts_with("here")
                 || op.starts_with("setScope"))
@@ -2199,9 +2212,16 @@ impl Model {
                 self.ask.chatEdit = mid.unwrap_or_default();
                 self.sendAsk(true);
             }
+            "review" => self.prepareReview(),
             _ if op.starts_with("suggest") => {
                 if let Some(q) = self.suggestions().get(itemIndex(op, 7) as usize) {
-                    self.setDraft(q.clone());
+                    if q == "回顾这段时间的工作" {
+                        self.prepareReview();
+                    } else if self.ask.chatDraft.is_empty() && self.composition.is_empty() {
+                        self.setDraft(q.clone());
+                    } else {
+                        self.tell("请先处理当前草稿");
+                    }
                 }
             }
             _ => {

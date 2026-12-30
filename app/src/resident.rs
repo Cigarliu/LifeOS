@@ -82,12 +82,15 @@ fn report_consent(serial: u32, status: i32) {
         ));
     }
 }
-fn folder_selected(p: &[u16]) {
+fn folder_selected(p: &[u16], backup: bool) {
     if p.is_empty() || p.len() > 32767 {
         return;
     }
     if let (Some(tx), Ok(dir)) = (TX.get(), String::from_utf16(p)) {
-        let _ = tx.send(AppCommand::Control(Action::Folder, json!({"dir":dir})));
+        let _ = tx.send(AppCommand::Control(
+            Action::Folder,
+            json!({"dir":dir,"backup":backup}),
+        ));
     }
 }
 struct State {
@@ -101,7 +104,7 @@ struct State {
     db: Archive,
     root: PathBuf,
     path: PathBuf,
-    pending_dir: Option<PathBuf>,
+    pending_dir: Option<(PathBuf, bool)>,
     retention: Retention,
     life: Lifecycle,
     opening: Option<Value>,
@@ -249,6 +252,7 @@ impl State {
             | Action::Startup
             | Action::Transparency
             | Action::Retention
+            | Action::StorageEstimate
             | Action::Folder
             | Action::MoveCancel
             | Action::MoveApproved

@@ -161,7 +161,7 @@ impl Ui {
     pub fn diagnosticPanel(&mut self) {
         let (x, y, w, h) = (893., 70., 478., 740.);
         let (px, pw) = (x + 14., w - 28.);
-        self.panelShell(rect(x, y, w, h), "硬件诊断", "LifeOS  0.9.2");
+        self.panelShell(rect(x, y, w, h), "硬件诊断", "LifeOS  0.9.7");
         let mut at = y + 56.;
         self.panelAction(px, at, pw, "lab", "双屏采集对比", "A / B / C", 0x155ecbff);
         at += 40.;
@@ -249,36 +249,84 @@ impl Ui {
     }
 
     pub fn privacyPanel(&mut self) {
-        self.panelShell(rect(993., 70., 378., 258.), "本机历史", "Windows DPAPI");
+        let pos = self.model.player.pos;
+        let cursor = pos > 0 && pos >= self.model.timeline.first && pos <= self.model.timeline.last;
+        let extent = if cursor { 39. } else { 0. };
+        self.panelShell(
+            rect(993., 70., 378., 366. + extent),
+            "本机历史",
+            "Windows DPAPI",
+        );
         self.text(
-            rect(1017., 126., 320., 22.),
+            rect(1017., 124., 328., 22.),
             &self.model.prefs.history,
             13.,
-            500,
+            550,
             0x192338ff,
             0,
         );
-        self.paragraph(rect(1017.,156.,330.,63.),&format!(
-            "保留最近 {} 天，目标上限 {} GiB。自动清理会保留收藏所在的视频段。手动删除也会移除范围内的收藏。",
-            self.model.prefs.days,self.model.prefs.gib),12.5,false);
-        self.round(rect(1017., 224., 330., 1.), 0., 0x354b741f, 0.);
+        self.text(
+            rect(1017., 149., 330., 23.),
+            &self.model.estimate,
+            12.,
+            450,
+            0x526783ff,
+            0,
+        );
+        self.paragraph(
+            rect(1017., 179., 330., 46.),
+            &format!(
+                "保留 {} 天，目标 {} GiB。先到上限时自动清理，收藏所在的视频段会保留。",
+                self.model.prefs.days, self.model.prefs.gib
+            ),
+            12.5,
+            false,
+        );
         self.panelAction(
             1005.,
-            232.,
+            230.,
+            354.,
+            "backup",
+            "备份并校验历史",
+            "保留原库",
+            0x155ecbff,
+        );
+        self.round(rect(1017., 274., 330., 1.), 0., 0x354b741f, 0.);
+        self.panelAction(
+            1005.,
+            282.,
             354.,
             "eraseRecent",
             "删除最近 15 分钟",
             "",
             0x253853ff,
         );
+        if cursor {
+            self.panelAction(
+                1005.,
+                321.,
+                354.,
+                "eraseCursor",
+                "从播放位置删除至今",
+                &clockLabel(pos, true),
+                0x253853ff,
+            );
+        }
         self.panelAction(
             1005.,
-            272.,
+            321. + extent,
             354.,
             "eraseAll",
-            "清空所有记录",
+            "清空历史及对话",
             "",
             0xbb432fff,
+        );
+        self.round(rect(1017., 366. + extent, 330., 1.), 0., 0x354b741f, 0.);
+        self.paragraph(
+            rect(1017., 375. + extent, 330., 48.),
+            "手动删除会移除范围内的收藏。局部清理后，已有对话和个人偏好中的文字仍会保留。",
+            12.5,
+            false,
         );
     }
 }
