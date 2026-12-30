@@ -1127,7 +1127,9 @@ impl Ui {
 impl Ui {
     fn updateCursor(&self) -> bool {
         let hover = self.surface.hover.as_str();
-        let cursor = if self.model.ask.chatGrab.is_some() || hover == ASK_SCROLLBAR {
+        let cursor = if self.model.ask.region.armed && hover.starts_with("video") {
+            IDC_CROSS
+        } else if self.model.ask.chatGrab.is_some() || hover == ASK_SCROLLBAR {
             IDC_ARROW
         } else if self.model.pointer.dragging {
             IDC_SIZEWE
@@ -1404,6 +1406,7 @@ impl Ui {
             }
         }
         if inRail {
+            m.pauseFollow();
             m.player.gliding = false;
             m.pointer.dragging = true;
             m.pointer.dragMoved = false;
@@ -1556,6 +1559,9 @@ impl Ui {
         let point = mousePoint(lp);
         let p = self.surface.point(point.x, point.y);
         let (x, y, rail) = (p.X, p.Y, 820. - self.surface.top);
+        if self.regionPointer(w, msg, x, y) {
+            return;
+        }
         if self.model.ask.chatGrab.is_some() {
             if matches!(msg, WM_MOUSEMOVE | WM_LBUTTONUP) {
                 self.dragAskScrollbar(w, msg, x, y);
@@ -1656,6 +1662,12 @@ impl Ui {
                 return self.queryIME(w, msg, lp);
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if self.model.ask.region.armed {
+                    self.cancelRegion(w, true);
+                    if wp.0 == VK_ESCAPE.0 as usize {
+                        return true;
+                    }
+                }
                 if self.model.ask.chatGrab.is_some() {
                     self.cancelAskDrag(w, true);
                     if wp.0 == VK_ESCAPE.0 as usize {
@@ -1678,6 +1690,9 @@ impl Ui {
                 }
             }
             WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS => {
+                if self.model.ask.region.armed {
+                    self.cancelRegion(w, msg != WM_CAPTURECHANGED);
+                }
                 self.cancelAskDrag(w, msg != WM_CAPTURECHANGED);
                 self.model.resultsView.slidingBar = false;
                 self.model.pointer.dragging = false;
@@ -1703,7 +1718,11 @@ impl Ui {
                 self.surface.hover.clear();
                 repaint();
             }
-            WM_MOUSEWHEEL | WM_MOUSEHWHEEL if self.model.ask.chatGrab.is_some() => (),
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+                if self.model.ask.chatGrab.is_some() || self.model.ask.region.armed =>
+            {
+                ()
+            }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 self.wheelInput(w, msg, wp, lp);
                 repaint();

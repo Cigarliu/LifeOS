@@ -20,20 +20,35 @@ impl Ui {
         self.askBackdrop(rect(376., 82., 688., 736.));
         self.sparkle(420., 124., 23.);
         let title = match page {
-            Service => "后台判断服务",
+            Service => "决策模型",
             Review(_) => "核对关注规则",
             Delete(_) => "删除关注规则",
             _ => "后台关注",
         };
         self.text(rect(445., 101., 220., 44.), title, 20., 620, INK, 0);
-        self.text(
-            rect(692., 105., 288., 36.),
-            "仅记录命中，不发送通知",
-            13.,
-            450,
-            MUTED,
-            2,
-        );
+        if page == Service {
+            self.button(
+                rect(744., 106., 106., 36.),
+                "watch/probe",
+                "文字测试",
+                false,
+            );
+            self.button(
+                rect(861., 106., 106., 36.),
+                "watch/probeImage",
+                "图片测试",
+                false,
+            );
+        } else {
+            self.text(
+                rect(692., 105., 288., 36.),
+                "仅记录命中，不发送通知",
+                13.,
+                450,
+                MUTED,
+                2,
+            );
+        }
         self.closeButton(rect(999., 107., 33., 33.), "esc");
         self.round(rect(LEFT, 163., WIDTH, 1.), 0., RULE, 0.);
         self.round(rect(LEFT, 730., WIDTH, 1.), 0., RULE, 0.);
@@ -423,43 +438,108 @@ impl Ui {
             self.hit(remove, "watch/remove", true);
             self.text(remove, "移除密钥", 12.5, 500, INDIGO, 2);
         }
-        self.round(rect(LEFT, 477., WIDTH, 1.), 0., RULE, 0.);
         let w = &self.model.watch;
-        let (text, images, direct) = (w.allowText, w.allowImages, w.allowDirect);
-        self.watchToggle(484., "watch/text", "允许后台发送文字", true, text);
-        self.text(
-            rect(LEFT, 516., WIDTH, 24.),
-            "发送规则问题、前台应用信息和屏幕文字摘录（OCR），仅用于已启用的规则。",
-            13.,
-            450,
-            MUTED,
-            0,
+        let (chat, text, images, direct, ask, with_images, memory) = (
+            w.chat_tab,
+            w.allowText,
+            w.allowImages,
+            w.allowDirect,
+            w.allowAsk,
+            w.allowAskImages,
+            w.allowMemory,
         );
-        self.watchToggle(548., "watch/images", "允许规则附图", text, images);
+        for (x, label, id, active) in [
+            (LEFT, "对话与记忆", "watch/chatAccess", chat),
+            (LEFT + 117., "后台规则", "watch/ruleAccess", !chat),
+        ] {
+            let r = rect(x, 466., 100., 35.);
+            self.text(
+                r,
+                label,
+                14.,
+                if active { 600 } else { 440 },
+                if active { INDIGO } else { MUTED },
+                1,
+            );
+            self.hit(r, id, true);
+            if active {
+                self.round(rect(x + 11., 501., 78., 2.), 1., INDIGO, 0.);
+            }
+        }
+        self.round(rect(LEFT, 503., WIDTH, 1.), 0., RULE, 0.);
+        let rows = if chat {
+            [
+                (
+                    "watch/ask",
+                    "允许 Ask 调用判断工具",
+                    "发送问题、来源应用名及相关文字摘录，可同时核对多项证据。",
+                    true,
+                    ask,
+                ),
+                (
+                    "watch/askImage",
+                    "允许 Ask 附图判断",
+                    "仅限本轮授权范围内的历史画面，图片可能含敏感内容。",
+                    ask,
+                    with_images,
+                ),
+                (
+                    "watch/memory",
+                    "辅助筛选记忆",
+                    "开启模型记忆后，可发送脱敏后的提问片段。不会发送截图。",
+                    true,
+                    memory,
+                ),
+            ]
+        } else {
+            [
+                (
+                    "watch/text",
+                    "允许后台发送文字",
+                    "已启用的规则可发送问题、前台应用信息和屏幕文字摘录。",
+                    true,
+                    text,
+                ),
+                (
+                    "watch/images",
+                    "允许规则按需附图",
+                    "文字不足时可发送整屏缩略图，可能含敏感内容。",
+                    text,
+                    images,
+                ),
+                (
+                    "watch/direct",
+                    "允许规则每次附图",
+                    "单条规则选择「每次附图」后生效，可能增加费用。",
+                    images,
+                    direct,
+                ),
+            ]
+        };
+        for (i, (id, title, hint, enabled, on)) in rows.into_iter().enumerate() {
+            let y = 509. + i as f32 * 56.;
+            self.watchToggle(y, id, title, enabled, on);
+            self.text(rect(LEFT, y + 30., WIDTH, 24.), hint, 13., 430, MUTED, 0);
+        }
+        let w = &self.model.watch;
+        let (label, color) = if w.probe_result.is_empty() {
+            (
+                "测试只发送示例文字或合成图。更换服务后请重新授权。".to_string(),
+                MUTED,
+            )
+        } else {
+            (
+                w.probe_result.clone(),
+                if w.probe_failed { WARNING } else { INDIGO },
+            )
+        };
+        self.round(rect(LEFT, 689., WIDTH, 38.), 10., 0xe7edf998, 0.);
         self.text(
-            rect(LEFT, 580., WIDTH, 24.),
-            "开启后可逐条选择按需附图。文字无法判断时发送整屏缩略图，可能含敏感内容。",
+            rect(421., 689., 596., 38.),
+            &self.fitLabel(&label, 596., 13., 460),
             13.,
-            450,
-            MUTED,
-            0,
-        );
-        self.watchToggle(612., "watch/direct", "允许规则每次附图", images, direct);
-        self.text(
-            rect(LEFT, 644., WIDTH, 24.),
-            "需在规则中另选「每次附图」。首次判断就会发送画面，可能增加费用。",
-            13.,
-            450,
-            MUTED,
-            0,
-        );
-        self.round(rect(LEFT, 681., WIDTH, 36.), 11., 0xfff3e5ab, 0.);
-        self.text(
-            rect(424., 681., 592., 36.),
-            "更改接口、模型、密钥或权限会暂停已启用的规则，需逐条重新确认。",
-            13.,
-            500,
-            WARNING,
+            460,
+            color,
             0,
         );
         let c = &self.model.cfg.provider;

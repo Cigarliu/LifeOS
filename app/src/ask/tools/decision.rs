@@ -1,0 +1,269 @@
+//! Optional Ask second opinions. The runner cannot supply evidence, paths,
+//! image bytes, transport configuration, grants or new source identifiers.
+use super::*;
+use crate::archive::Archive;
+use crate::watch;
+use crate::watch::DecisionService;
+use crate::watch::Judgment;
+use serde_json::json;
+use std::time::Duration;
+
+mod input;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Mode {
+    Evaluate,
+    Rank,
+    Locate,
+}
+
+struct Tool(Mode, Arc<Session>);
+struct Session {
+    search: Search,
+    service: DecisionService,
+    // Bound all three tools together, including concurrent calls.
+    budget: tokio::sync::Mutex<Budget>,
+    decoder: fn(&std::path::Path, i64, i64, i64) -> Result<Vec<u8>, String>,
+}
+#[derive(Default)]
+struct Budget {
+    requests: usize,
+    images: usize,
+}
+
+pub(in crate::ask) fn enable_decisions(
+    s: &Search,
+    tools: &mut Vec<Box<dyn HostTool>>,
+    service: &DecisionService,
+    v: &Value,
+) {
+    // This host-owned bit also fails closed when a revocation failed to
+    // persist and the on-disk projection still describes the old grant.
+    if v["decisionAllowed"] != true {
+        return;
+    }
+    let mut service = service.clone();
+    service.images &= DecisionService::image_turn(v);
+    let session = Arc::new(Session {
+        search: s.clone(),
+        service,
+        budget: Default::default(),
+        decoder: decode,
+    });
+    for mode in [Mode::Evaluate, Mode::Rank, Mode::Locate] {
+        if mode != Mode::Locate || session.service.images {
+            tools.push(Box::new(Tool(mode, session.clone())));
+        }
+    }
+}
+
+fn decode(path: &std::path::Path, lane: i64, at: i64, start: i64) -> Result<Vec<u8>, String> {
+    #[cfg(windows)]
+    return crate::vision::inspect_source(path, lane, at, start, 960, None);
+    #[cfg(not(windows))]
+    {
+        #[cfg(test)]
+        if std::env::var("LIFEOS_EVAL_FFMPEG").as_deref() == Ok("1") {
+            return crate::ask::field::software_frame(path, lane, at, start, 960, None);
+        }
+        let _ = (path, lane, at, start);
+        Err("此平台无图像解码器".into())
+    }
+}
+
+const STALE: &str = "决策授权或来源已失效，请用本轮仍有效的来源。";
+const CANCEL: &str = "已取消辅助判断。";
+const LIMIT: &str = "本轮辅助判断已达上限，请使用已有来源。";
+const UNAVAILABLE: &str = "辅助判断不可用，请直接核对来源，不要重试。";
+
+fn unavailable() -> HostResult {
+    HostResult::rows(json!({"status":"unavailable","items":[],"note":UNAVAILABLE}))
+}
+
+#[async_trait::async_trait]
+impl HostTool for Tool {
+    fn name(&self) -> &str {
+        match self.0 {
+            Mode::Evaluate => "evaluate_evidence",
+            Mode::Rank => "rank_evidence",
+            Mode::Locate => "locate_visual",
+        }
+    }
+    fn label(&self) -> &str {
+        match self.0 {
+            Mode::Evaluate => "辅助判断来源",
+            Mode::Rank => "筛选候选来源",
+            Mode::Locate => "查找画面线索",
+        }
+    }
+    fn description(&self) -> &str {
+        match self.0 {
+            Mode::Evaluate => "用本轮单个来源 id 的文字摘录同时判断 1–10 个短命题。只作线索，按问题顺序返回，不足为 unknown。禁止传入原文、指令、密钥或其他资料。",
+            Mode::Rank => "对本轮多个来源 ids 分别判断同一短命题，按支持、未知、反对分组。仅作筛选，请核对来源。命题不得含其他资料或凭据。",
+            Mode::Locate => "在本轮已取得的 1–3 个来源 ids 中逐张看图，按问题顺序查找视觉线索。只返回候选，不会跳转或向主模型返回图片。请复核，勿传其他资料。",
+        }
+    }
+    fn parameters_schema(&self) -> Value {
+        self.schema()
+    }
+    async fn execute(&self, args: Value, ctx: HostContext) -> Result<HostResult, HostError> {
+        let session = &self.1;
+        let request = self.parse(&args)?;
+        let stop = async {
+            while !session.search.expired() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => Err(HostError(CANCEL.into())),
+            _ = stop => Err(HostError(CANCEL.into())),
+            result = tokio::time::timeout(Duration::from_secs(8),self.run(request, &ctx.cancel)) => result.unwrap_or_else(|_| Ok(unavailable())),
+        };
+        if ctx.cancel.is_cancelled() || session.search.expired() {
+            return Err(HostError(CANCEL.into()));
+        }
+        result
+    }
+}
+
+fn stale() -> HostError {
+    HostError(STALE.into())
+}
+
+impl Session {
+    // No SQLite handles or archive locks survive an await. Validate the entire
+    // selection before the first send and each source again after decoding.
+    fn verify(&self, rows: &[Value], images: bool) -> Result<(), HostError> {
+        let s = &self.search;
+        let db = Archive::read_snapshot(&s.path).map_err(|_| stale())?;
+        let live = watch::decision_service(&db)
+            .map_err(|_| stale())?
+            .ok_or_else(stale)?;
+        if !live.client.same_target(&self.service.client)
+            || images && !(self.service.images && live.images)
+        {
+            return Err(stale());
+        }
+        for row in rows {
+            s.recheck(&db, row).map_err(|_| stale())?;
+        }
+        db.end_snapshot().map_err(|_| stale())
+    }
+}
+
+impl Tool {
+    async fn run(
+        &self,
+        request: input::Request<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<HostResult, HostError> {
+        let session = &self.1;
+        let s = &session.search;
+        let mut budget = session.budget.lock().await;
+        let count = request.ids.len();
+        if budget.requests + count > 12 || request.image && budget.images + count > 6 {
+            return Err(HostError(LIMIT.into()));
+        }
+        let rows: Vec<Value> = {
+            let refs = s.ids.lock().map_err(|_| stale())?;
+            request
+                .ids
+                .iter()
+                .map(|id| {
+                    refs.get(*id - 1)
+                        .filter(|r| r["pending"] != true && r["discarded"] != true)
+                        .cloned()
+                        .ok_or_else(stale)
+                })
+                .collect::<Result<_, _>>()?
+        };
+        session.verify(&rows, request.image)?;
+        if !request.image
+            && rows.iter().any(|r| {
+                r["sampled"] == true || r["text"].as_str().is_none_or(|t| t.trim().is_empty())
+            })
+        {
+            return Err(HostError(
+                "缺少文字摘录，请先用 read_moment 核对该来源。".into(),
+            ));
+        }
+        s.take_read(true).map_err(discovery::failure)?;
+        budget.requests += count;
+        if request.image {
+            budget.images += count;
+        }
+        let mut items = Vec::with_capacity(count);
+        for (id, row) in request.ids.iter().zip(&rows) {
+            let app = row["app"].as_str().ok_or_else(stale)?;
+            let jpeg = if request.image {
+                let path = s.path.clone();
+                let (lane, at) = s.location(row).map_err(|_| stale())?;
+                let start = row["start"].as_i64().ok_or_else(stale)?;
+                let decoder = session.decoder;
+                let Ok(Ok(bytes)) =
+                    tokio::task::spawn_blocking(move || decoder(&path, lane, at, start)).await
+                else {
+                    return Ok(unavailable());
+                };
+                Some(bytes)
+            } else {
+                None
+            };
+            session.verify(std::slice::from_ref(row), request.image)?;
+            if s.expired() || cancel.is_cancelled() {
+                return Err(HostError(CANCEL.into()));
+            }
+            let text = if self.0 == Mode::Locate {
+                None
+            } else {
+                row["text"].as_str().filter(|t| !t.is_empty())
+            };
+            let result = session
+                .service
+                .client
+                .classify_frame(app, text, jpeg.as_deref(), &request.questions, cancel)
+                .await;
+            drop(jpeg);
+            let Ok(answers) = result else {
+                return Ok(unavailable());
+            };
+            if request.image {
+                s.discovery.observe(
+                    &json!({"lane":row["lane"],"at":row["at"],"start":row["start"],
+                    "bounds":[0,0,10000,10000],"crop":false,"kind":"inspect"}),
+                );
+            }
+            s.idle.progress();
+            let rank = match answers[0].choice {
+                Some(true) => 0,
+                None => 1,
+                Some(false) => 2,
+            };
+            let mapped: Vec<_> = answers.into_iter().map(answer).collect();
+            items.push((rank, json!({"id":id,"answers":mapped})));
+        }
+        session.verify(&rows, request.image)?;
+        if self.0 == Mode::Rank {
+            // Preserve original order for ties, including conflicting scores.
+            items.sort_by_key(|(rank, _)| *rank);
+        }
+        let items: Vec<_> = items.into_iter().map(|(_, row)| row).collect();
+        Ok(HostResult::rows(
+            json!({"status":"ok","evidence":"model_estimate_only","items":items,
+            "note":"仅供核对，按问题顺序作答。unknown 表示证据不足。置信度含义依服务而异，不代表事实，请引用原始来源。"}),
+        ))
+    }
+}
+
+fn answer(j: Judgment) -> Value {
+    let choice = match j.choice {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    json!({"choice":choice,"confidence":j.confidence,"confidence_meaning":j.meaning})
+}
+
+#[cfg(test)]
+mod tests;

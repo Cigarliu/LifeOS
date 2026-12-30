@@ -184,6 +184,9 @@ impl Search {
         let mut items = vec![];
         for (r, mut item) in pending {
             if let Some((id, reused)) = issue(&mut refs, self.discovery.limit(), r) {
+                let mut focus = refs[id - 1].clone();
+                focus["kind"] = json!("text");
+                self.discovery.observe(&focus);
                 item["id"] = json!(id);
                 item["reused"] = json!(reused);
                 items.push(item);

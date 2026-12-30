@@ -1,0 +1,143 @@
+//! Public events from successful, scoped reads. No model-generated coordinates,
+//! task arguments, OCR text or pixels enter the follow stream.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Trace {
+    steps: Vec<Value>,
+    stages: Vec<String>,
+    serial: u64,
+}
+impl Trace {
+    pub(super) fn observe(&mut self, r: &Value) {
+        if !matches!(r["lane"].as_i64(), Some(0 | 1)) || !r["start"].is_i64() || !r["at"].is_i64() {
+            return;
+        }
+        let kind = match r["kind"].as_str() {
+            Some("text") => "text",
+            Some("compare") => "compare",
+            _ => "inspect",
+        };
+        let mut step = json!({"kind":kind, "lane":r["lane"], "at":r["at"],"start":r["start"],"crop":r["crop"]==true,"bounds":[0,0,10000,10000]});
+        if r["crop"] == true {
+            if region(r).is_err() {
+                return;
+            }
+            step["bounds"] = r["bounds"].clone();
+        }
+        if self.steps.last() == Some(&step) {
+            return;
+        }
+        if self.steps.len() == 32 {
+            self.steps.remove(0);
+        }
+        self.steps.push(step);
+        self.serial = self.serial.wrapping_add(1);
+    }
+    pub(super) fn render(&self, out: &mut Value, done: bool) {
+        if !self.stages.is_empty() {
+            out["stages"] = json!(self.stages);
+        }
+        if done {
+            if !self.steps.is_empty() {
+                out["trail"] = json!(self.steps);
+            }
+        } else if let Some(last) = self.steps.last() {
+            out["focus"] = last.clone();
+        }
+    }
+}
+impl sight::Eyes {
+    pub(super) fn public_stage(&self, raw: &str) {
+        let clean = extract_links(raw, 0, true).0;
+        let line: String = clean
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(360)
+            .collect();
+        if line.is_empty() {
+            return;
+        }
+        if let Ok(mut t) = self.s.discovery.trace.lock() {
+            if t.stages.last() == Some(&line) {
+                return;
+            }
+            if t.stages.len() >= 12 {
+                t.stages.remove(0);
+            }
+            t.stages.push(line);
+            t.serial = t.serial.wrapping_add(1);
+        }
+    }
+    pub(super) fn revision(&self) -> u64 {
+        self.s
+            .discovery
+            .trace
+            .lock()
+            .map(|t| t.serial)
+            .unwrap_or_default()
+    }
+}
+
+fn region(r: &Value) -> Res<[f64; 4]> {
+    let bad = "选区已失效，请重新框选";
+    if r["bounds"].as_array().map(Vec::len) != Some(4) {
+        return Err(bad.into());
+    }
+    let [Some(x), Some(y), Some(u), Some(v)] = [0usize, 1, 2, 3].map(|i| r["bounds"][i].as_i64())
+    else {
+        return Err(bad.into());
+    };
+    if x < 0 || y < 0 || u > 10000 || v > 10000 || u <= x || v <= y {
+        return Err(bad.into());
+    }
+    Ok([x, y, u - x, v - y].map(|n| n as f64 / 10000.0))
+}
+pub(super) fn selection(r: &Value, lane: i64, t: i64, start: i64) -> Res<Option<[f64; 4]>> {
+    if r.is_null() {
+        return Ok(None);
+    }
+    if r["lane"] != lane || r["at"] != t || r["start"] != start {
+        return Err("所选画面已变化，请重新框选".into());
+    }
+    region(r).map(Some)
+}
+
+pub(super) fn hints(out: &mut Value, v: &Value) {
+    if v["memoryEnabled"] == true {
+        let hints: Vec<_> = ["recalled", "summary"]
+            .into_iter()
+            .flat_map(|k| v["memoryContext"][k].as_array().into_iter().flatten())
+            .take(6)
+            .collect();
+        if !hints.is_empty() {
+            out["memoryUsed"] = json!(hints.len());
+            out["memoryHints"] = json!(hints);
+        }
+    }
+    if v["decisionAccess"]["images"] == true
+        && out["trail"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|t| t["kind"] != "text")
+    {
+        out["decisionImage"] = json!(true);
+    }
+}
+
+#[test]
+fn selection_is_bound_to_one_visible_frame() {
+    let mut r = json!({"lane":1,"at":32,"start":18,"bounds":[2500,0,10000,5000]});
+    assert_eq!(
+        selection(&r, 1, 32, 18).unwrap(),
+        Some([0.25, 0.0, 0.75, 0.5])
+    );
+    assert!(selection(&r, 0, 32, 18).is_err());
+    assert!(selection(&r, 1, 31, 18).is_err());
+    assert!(selection(&r, 1, 32, 19).is_err());
+    r["bounds"] = json!([0, 4, 11000, 400]);
+    assert!(selection(&r, 1, 32, 18).is_err());
+}

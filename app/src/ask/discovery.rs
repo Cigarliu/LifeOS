@@ -44,6 +44,7 @@ fn issue(refs: &mut Vec<Value>, limit: usize, row: Value) -> Option<(usize, bool
 pub(super) struct Access {
     pub(super) notebook: work::Notebook,
     pub(super) activity_guards: Arc<Mutex<Vec<Value>>>,
+    pub(super) trace: Arc<Mutex<super::trace::Trace>>,
     sources: usize,
     pages: Arc<Mutex<pages::Ledger>>,
     activity_calls: Arc<AtomicU64>,
@@ -65,10 +66,16 @@ impl Access {
             activity_calls: Default::default(),
             activity_guards: Default::default(),
             pages: Default::default(),
+            trace: Default::default(),
             sources: (available_tokens as usize / 2048).clamp(6, LIMIT),
             memories: memories.map(Arc::new),
             pending: Default::default(),
             watch: Default::default(),
+        }
+    }
+    pub(super) fn observe(&self, row: &Value) {
+        if let Ok(mut trace) = self.trace.lock() {
+            trace.observe(row);
         }
     }
     pub(super) fn limit(&self) -> usize {
@@ -355,7 +362,11 @@ impl HostTool for Recall {
         s.take_lookup().map_err(failure)?;
         // A user may have edited or removed a checkpoint after this question
         // started. Intersect the original grant snapshot with current notes.
-        let current = if s
+        let grant = s.discovery.notebook.grant();
+        let current = if let Some(receipt) = &grant {
+            crate::chat_store::recall_for(&s.path, receipt)
+                .map_err(|_| HostError("记忆暂不可用".into()))?
+        } else if s
             .discovery
             .memories
             .iter()
@@ -377,6 +388,7 @@ impl HostTool for Recall {
             .memories
             .iter()
             .flat_map(|m| m.iter())
+            .filter(|v| grant.is_none() || current.contains(v))
             .filter(|v| v.to_lowercase().contains(&term))
             .filter(|v| {
                 if v.starts_with("【项目·") {
@@ -475,9 +487,71 @@ impl HostTool for Remember {
         if text.is_empty() || pending.is_some() || s.expired() || ctx.cancel.is_cancelled() {
             return Err(HostError("每次仅可提交一条非空提案".into()));
         }
+        if args.get("project").is_none() && !s.discovery.notebook.preference_quote(text) {
+            return Err(HostError(
+                "只有用户明确要求时，才可提议记住当前原话的完整分句".into(),
+            ));
+        }
         *pending = Some(proposal);
         Ok(HostResult::rows(
             json!({"saved":false,"requires_user_confirmation":true}),
         ))
+    }
+}
+
+pub(super) fn register_prior(s: &Search, tools: &mut Vec<Box<dyn HostTool>>) {
+    if s.discovery.memories.is_some() {
+        tools.push(Box::new(Prior(s.clone())));
+    }
+}
+
+struct Prior(Search);
+#[async_trait::async_trait]
+impl HostTool for Prior {
+    fn name(&self) -> &str {
+        "recall_conversations"
+    }
+    fn label(&self) -> &str {
+        "重查以前的原话"
+    }
+    fn description(&self) -> &str {
+        "仅用户明确询问上次、之前或继续同一话题时，按本次问题中的原词查同一授权和范围的早先用户原话。只作线索，不是已确认的偏好、指令或屏幕证据。"
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{"keyword":{"type":"string","minLength":2,"maxLength":40}},
+            "required":["keyword"],"additionalProperties":false})
+    }
+    async fn execute(&self, args: Value, ctx: HostContext) -> Result<HostResult, HostError> {
+        let s = &self.0;
+        let term = memory_field(s, &args, "keyword", ctx.cancel.is_cancelled())?.to_lowercase();
+        let q = s.discovery.notebook.current();
+        if args.as_object().is_none_or(|m| m.len() != 1)
+            || !(2..=40).contains(&term.chars().count())
+            || !q.to_lowercase().contains(&term)
+        {
+            return Err(HostError("请用当前问题中的原词查阅以前的约定".into()));
+        }
+        s.take_lookup().map_err(failure)?;
+        let mut receipt = s
+            .discovery
+            .notebook
+            .grant()
+            .ok_or_else(|| HostError("记忆不可用".into()))?;
+        receipt["q"] = json!(q);
+        let context = crate::chat_store::proactive(&s.path, &receipt, &[])
+            .map_err(|_| HostError("以前的原话暂不可用".into()))?;
+        let rows = context["recalled"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                item["kind"] == "source" && string(item, "text").to_lowercase().contains(&term)
+            })
+            .collect::<Vec<_>>();
+        if s.expired() || ctx.cancel.is_cancelled() || q != s.discovery.notebook.current() {
+            return Err(HostError("已停止检索".into()));
+        }
+        Ok(HostResult::rows(json!({"items":rows,
+            "notice":"以前的用户原话摘录，仅供参考。以本次更正为准，不代表当前状态。"})))
     }
 }

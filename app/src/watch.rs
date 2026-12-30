@@ -14,7 +14,8 @@ pub(crate) mod report;
 mod tests;
 use crate::archive::Archive;
 use lifeos::Res;
-use provider::{DecisionProvider, Jev};
+use provider::DecisionProvider;
+pub(crate) use provider::{Jev, Judgment};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 pub(crate) use service::Watch;
@@ -79,6 +80,13 @@ struct Settings {
     images: bool,
     #[serde(default)]
     direct: bool,
+    // These grants are independent of the background scheduler and its rules.
+    #[serde(default)]
+    ask: bool,
+    #[serde(default)]
+    ask_images: bool,
+    #[serde(default)]
+    memory_remote: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -89,6 +97,9 @@ impl Default for Settings {
             text: false,
             images: false,
             direct: false,
+            ask: false,
+            ask_images: false,
+            memory_remote: false,
         }
     }
 }
@@ -204,7 +215,7 @@ impl Book {
         {
             return Err("关注数据验证失败".into());
         }
-        if book.service.text {
+        if book.service.text || book.service.ask || book.service.memory_remote {
             book.service.provider()?;
         }
         Ok(book)
@@ -255,21 +266,14 @@ impl Book {
         let verb = v["action"].as_str().ok_or("缺少操作类型")?;
         match verb {
             "save" => {
-                let base = v["base"]
-                    .as_str()
-                    .ok_or("请设置服务地址")?
-                    .trim()
-                    .to_owned();
-                let model = v["model"].as_str().ok_or("请填写模型")?.trim().to_owned();
+                let old = &self.service;
+                let (base, model, key) = old.credentials(v)?;
+                let changed = base != old.base || model != old.model || key != old.key;
+                let clear = changed && (old.ask || old.ask_images || old.memory_remote);
                 let text = v["allowText"].as_bool().ok_or("请确认文字权限")?;
                 let images = text && v["allowImages"] == true;
                 let direct = images && v["allowDirect"] == true;
-                let mut key = v["key"].as_str().unwrap_or("").to_owned();
-                if v["clearKey"] == true {
-                    key.clear();
-                } else if key.is_empty() && base == self.service.base {
-                    key.clone_from(&self.service.key);
-                }
+                let ask = !clear && v["allowAsk"] == true;
                 let s = Settings {
                     base,
                     model,
@@ -277,8 +281,11 @@ impl Book {
                     text,
                     images,
                     direct,
+                    ask,
+                    ask_images: ask && v["allowAskImages"] == true,
+                    memory_remote: !clear && v["allowMemory"] == true,
                 };
-                if s.text || !s.key.is_empty() {
+                if s.text || s.ask || s.memory_remote || !s.key.is_empty() {
                     s.provider()?;
                 } else if s.base.len() > 1024
                     || s.model.len() > 128
@@ -286,14 +293,23 @@ impl Book {
                 {
                     return Err("地址或模型无效".into());
                 }
-                if s != self.service {
-                    self.service = s;
+                if &s == old {
+                    return Ok("服务设置未变更");
+                }
+                let pause = changed || (text, images, direct) != (old.text, old.images, old.direct);
+                self.service = s;
+                if pause {
                     for p in &mut self.policies {
                         p.pause();
                     }
-                    return Ok("服务已保存，原有规则需重新确认");
                 }
-                Ok("服务设置未变更")
+                Ok(if clear {
+                    "服务已更换，请重新确认聊天判断、记忆分类和关注规则的授权"
+                } else if pause && !self.policies.is_empty() {
+                    "服务已保存，原有规则需重新确认"
+                } else {
+                    "服务已保存"
+                })
             }
             "enable" | "pause" | "delete" => {
                 let pos = self
@@ -367,12 +383,50 @@ impl Book {
        "app":h.app,"reason":if h.visual {"画面判断命中"}else{"文字与应用命中"},"feedback":h.feedback}))
     }).collect();
         json!({"base":self.service.base,"model":self.service.model,"hasKey":!self.service.key.is_empty(),
+       "allowAsk":self.service.ask,"allowAskImages":self.service.ask && self.service.ask_images,"allowMemory":self.service.memory_remote,
        "allowText":self.service.text,"allowImages":self.service.images,"allowDirect":self.service.direct,"policies":policies,"hits":hits,
        "status":status,"checks":self.checks,"unknown":self.unknown})
     }
 }
 impl Settings {
+    fn credentials(&self, v: &Value) -> Res<(String, String, String)> {
+        let base = v["base"].as_str().ok_or("请设置服务地址")?.trim();
+        let model = v["model"].as_str().ok_or("请填写模型")?.trim();
+        let mut key = v["key"].as_str().unwrap_or("");
+        if v["clearKey"] == true {
+            key = "";
+        } else if key.is_empty() && base == self.base {
+            key = &self.key;
+        }
+        Ok((base.into(), model.into(), key.into()))
+    }
     fn provider(&self) -> Res<Jev> {
         Jev::new(&self.base, &self.model, &self.key)
     }
+}
+
+// This projection deliberately contains no background evidence or rule state.
+// Re-read it at the send boundary to detect revocation or credential rotation.
+#[derive(Clone)]
+pub(crate) struct DecisionService {
+    pub client: std::sync::Arc<Jev>,
+    pub images: bool,
+}
+impl DecisionService {
+    pub(crate) fn image_turn(v: &Value) -> bool {
+        v["selection"].is_null()
+            && ["textOnly", "image"]
+                .iter()
+                .all(|field| v.get(field).is_none_or(|value| value == false))
+    }
+}
+pub(crate) fn decision_service(db: &Archive) -> Res<Option<DecisionService>> {
+    let s = Book::load(db)?.service;
+    if !s.ask {
+        return Ok(None);
+    }
+    Ok(Some(DecisionService {
+        client: std::sync::Arc::new(s.provider()?),
+        images: s.ask_images,
+    }))
 }

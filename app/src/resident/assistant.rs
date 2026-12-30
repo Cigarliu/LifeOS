@@ -1,6 +1,60 @@
 //! Handle assistant actions on the serial owner.
 use super::*;
 impl State {
+    // No model traffic on the recorder or native window threads.
+    pub(super) fn test_decision(&self, v: &Value) {
+        static PROBE: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>> =
+            std::sync::Mutex::new(None);
+        let page = PAGE.load(Ordering::Acquire) as u32;
+        let Some(id) = v["probeId"].as_u64().filter(|v| *v != 0) else {
+            return;
+        };
+        let report = move |res: Res<String>| {
+            let error = res.is_err();
+            let message = res.unwrap_or_else(|e| e);
+            post_to(
+                json!({"type":"watch","probeId":id,"error":error,"message":message}),
+                page,
+            );
+        };
+        if self.path.to_str() == Some(":memory:") {
+            return report(Err("体验数据不连接外部服务".into()));
+        }
+        let client = match self.watch.probe_client(v) {
+            Ok(c) => c,
+            Err(e) => return report(Err(e)),
+        };
+        let images = v["images"] == true;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        if let Some(prior) = PROBE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replace(cancel.clone())
+        {
+            prior.cancel()
+        }
+        if std::thread::Builder::new()
+            .name("decision-test".into())
+            .spawn(move || {
+                let start = std::time::Instant::now();
+                let checked = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| String::from("无法启动测试，请稍后重试"))
+                    .and_then(|rt| {
+                        let out = rt.block_on(client.probe(images, &cancel));
+                        rt.shutdown_timeout(std::time::Duration::from_millis(100));
+                        out
+                    });
+                if !cancel.is_cancelled() {
+                    report(checked.map(|s| format!("{} · {} ms", s, start.elapsed().as_millis())));
+                }
+            })
+            .is_err()
+        {
+            report(Err("无法启动测试，请稍后重试".into()))
+        }
+    }
     pub(super) fn assistant_action(&mut self, cmd: Action, v: &Value) -> Res<()> {
         let id = v["id"].as_i64().unwrap_or_default();
         match cmd {
@@ -21,10 +75,14 @@ impl State {
                 }
                 let ticket = v["askRevision"].as_u64().unwrap_or_default();
                 let seen = std::sync::Mutex::new(Vec::<Value>::new());
+                let mut request = v.clone();
+                request["decisionAllowed"] = json!(self.watch.ask_allowed());
+                request["decisionAccess"] = self.watch.ask_access(v);
+                request["memoryService"] = json!(self.watch.memory_id());
                 if let Err(e) = crate::ask::launch(
                     self.root.clone(),
                     self.path.clone(),
-                    v.clone(),
+                    request,
                     now(),
                     ask_epoch().clone(),
                     move |mut out| {

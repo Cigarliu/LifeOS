@@ -38,6 +38,7 @@ pub struct Config {
     pub enabled: bool,
     pub confirm_text: bool,
     pub memories: bool,
+    pub auto_preferences: bool,
     pub summarize: bool,
 }
 
@@ -59,6 +60,7 @@ impl Default for Config {
             enabled: false,
             confirm_text: true,
             memories: false,
+            auto_preferences: false,
             summarize: false,
         }
     }
@@ -102,7 +104,7 @@ impl Config {
         json!({"base":self.base,"model":self.model,"soul":self.soul,"tools":self.tools,"vision":self.vision,
             "visual":self.visual,"quality":self.quality,
             "thinking":self.thinking,"effort":self.effort,"context":self.context,
-            "output":self.output,"enabled":self.enabled,"confirmText":self.confirm_text,"memories":self.memories,"summarize":self.summarize})
+            "output":self.output,"enabled":self.enabled,"confirmText":self.confirm_text,"memories":self.memories,"autoPreferences":self.auto_preferences,"summarize":self.summarize})
     }
     fn view(&self, kind: &str, env: bool) -> Value {
         let mut v = self.fields();
@@ -234,6 +236,7 @@ impl Config {
             soul,
             enabled,
             confirm_text: flag("confirmText", true)?,
+            auto_preferences: !probe && flag("autoPreferences", false)?,
             memories: !probe && flag("memories", false)?,
             summarize: !probe && flag("summarize", false)?,
             effort,
@@ -406,6 +409,7 @@ pub(crate) fn revoke_on_restore(root: &Path, db: &Db) -> Res<()> {
         let mut c = read(root)?;
         c.confirm_text = true;
         c.memories = false;
+        c.auto_preferences = false;
         c.summarize = false;
         if c.visual == "always" {
             c.visual = "ask".into();
@@ -557,11 +561,14 @@ fn update_profile(root: &Path, v: &Value) -> Res<Config> {
         && v["clearKey"] != true
         && v["key"].as_str().unwrap_or("").is_empty();
     let unchanged_grant = !prior.confirm_text && unchanged_target;
+    let trusted_auto = prior.auto_preferences;
     let trusted_memory = prior.memories && unchanged_target;
     let trusted_summary = prior.summarize && unchanged_target;
     let trusted_visual = prior.visual == "always" && unchanged_target;
     let mut c = Config::parse(v, prior, false, false)?;
     c.memories &= c.tools && (trusted_memory || v["memoryChosen"] == true);
+    c.auto_preferences &=
+        c.memories && ((trusted_memory && trusted_auto) || v["autoChosen"] == true);
     c.summarize &= trusted_summary || v["summaryChosen"] == true;
     if !unchanged_grant && v["directTextChosen"] != true {
         c.confirm_text = true;
@@ -1027,6 +1034,7 @@ mod tests {
             enabled: true,
             confirm_text: true,
             memories: false,
+            auto_preferences: false,
             summarize: false,
             tools: false,
             vision: true,

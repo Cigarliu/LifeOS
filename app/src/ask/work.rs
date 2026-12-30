@@ -7,6 +7,7 @@ use super::*;
 pub(super) struct Notebook {
     turn: Arc<Mutex<Value>>,
     latest: Arc<Mutex<String>>,
+    grant: Arc<Mutex<Option<Value>>>,
 }
 impl Notebook {
     pub fn question(&self, text: &str) {
@@ -23,13 +24,67 @@ impl Notebook {
             }
         }
     }
+    pub(super) fn grant(&self) -> Option<Value> {
+        self.grant.lock().ok()?.clone()
+    }
+    pub(super) fn current(&self) -> String {
+        self.latest.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+    pub(super) fn preference_quote(&self, text: &str) -> bool {
+        let q = self.current();
+        if !crate::chat_store::learning::safe(&q) || !crate::chat_store::learning::safe(text) {
+            return false;
+        }
+        let lower = q.to_lowercase();
+        [
+            "请记住",
+            "记住",
+            "记一下",
+            "记下来",
+            "记下",
+            "保存",
+            "备忘",
+            "remember",
+            "save",
+            "note down",
+        ]
+        .iter()
+        .any(|intent| {
+            let Some((_, rest)) = lower.split_once(intent) else {
+                return false;
+            };
+            let rest = rest
+                .trim_start_matches([' ', '：', ':', '，', ','])
+                .trim_end_matches(['。', '.']);
+            let text = text.trim_end_matches(['。', '.']).to_lowercase();
+            if text.is_empty() {
+                return false;
+            }
+            let full = rest
+                .split(['，', ',', '。', '；', ';'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            full == text
+                || rest == text
+                || lower.trim_end_matches(['。', '.']) == text
+                || text.strip_prefix("默认使用").is_some_and(|unit| {
+                    !unit.is_empty()
+                        && (full == format!("这里用{unit}") || full == format!("用{unit}"))
+                })
+        })
+    }
     // A project checkpoint is quoted from this user's message. A tool
     // result, a screenshot or an old response cannot author a new status.
     pub(super) fn project_quote(&self, name: &str, progress: &str, pending: &str) -> bool {
         let Ok(q) = self.latest.lock() else {
             return false;
         };
-        if name.is_empty() || !q.contains(name) || progress.is_empty() {
+        if name.is_empty()
+            || !q.contains(name)
+            || progress.is_empty()
+            || !crate::chat_store::learning::safe(&q)
+        {
             return false;
         }
         let intent = q.to_lowercase();
@@ -159,6 +214,29 @@ pub(super) fn mount(
     if v["cid"].as_i64().unwrap_or_default() <= 0 {
         return;
     }
+    if v["memoryEnabled"] == true && v["grant"].is_string() {
+        let mut receipt = json!({});
+        for k in [
+            "cid",
+            "issued",
+            "grant",
+            "memoryEnabled",
+            "memoryAuto",
+            "scope",
+            "scopeFrom",
+            "lane",
+            "tools",
+            "parentCid",
+            "parentMid",
+            "beforeMid",
+        ] {
+            receipt[k] = v[k].clone();
+        }
+        if let Ok(mut grant) = s.discovery.notebook.grant.lock() {
+            *grant = Some(receipt);
+        }
+        discovery::register_prior(s, tools);
+    }
     // Starting from the same tail as history() deliberately stops at the
     // first account boundary. Never let a model select a branch or a file.
     let index=prior.iter().rev().zip(v["context"].as_array().into_iter().flatten().rev()).enumerate()
@@ -272,3 +350,6 @@ impl HostTool for Conversation {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests;

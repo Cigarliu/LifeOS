@@ -801,3 +801,105 @@ fn supplements_wait_for_the_host_even_after_approving_a_one_shot_request() {
         assert_eq!(m.ask.chatDraft, "别漏掉这条");
     }
 }
+
+#[test]
+fn local_navigation_is_opt_in_and_playhead_input_wins_until_resume() {
+    let mut m = open_chat(json!([]), false, false);
+    m.setDraft("两块屏幕上分别显示了什么？");
+    let request = submit(&mut m);
+    let a = json!({"lane":1,"at":350,"start":340,"kind":"inspect","bounds":[1400,1200,4600,5300],"crop":true});
+    let b = json!({"lane":0,"at":220,"start":220,"kind":"text"});
+    let working = |focus: &Value| json!({"type":"ask","id":request["id"],"cid":50,"state":"working","focus":focus,"stages":["我先对比两块屏幕。"]});
+    m.update(&working(&a));
+    m.update(&working(&a));
+    assert_eq!(m.turn().unwrap().trail.len(), 1);
+    assert_eq!(m.player.pos, 140);
+    m.act("ask/track", 0);
+    assert_eq!((m.player.lane, m.player.pos), (1, 350));
+    m.act("seek", 174);
+    m.update(&working(&b));
+    assert_eq!(m.player.pos, 174);
+    assert!(m.ask.nav.paused && m.followDelay().is_none());
+    m.act("ask/trackResume", 0);
+    assert_eq!((m.player.lane, m.player.pos), (0, 220));
+    m.act("ask/trackReturn", 0);
+    assert_eq!((m.player.lane, m.player.pos), (0, 140));
+    m.update(&json!({"type":"ask","state":"done","id":request["id"],"cid":50,"searched":true,
+        "trail":[a,b],"text":"已核对。","memoryUsed":1,"memoryHints":[{"text":"先看主屏","kind":"preference"}]}));
+    assert_eq!(m.player.pos, 140);
+    assert_eq!(m.turn().unwrap().stages, ["我先对比两块屏幕。"]);
+    assert_eq!(m.turn().unwrap().memoryHints, ["偏好\n先看主屏"]);
+    m.act("ask/usedMemory", 0);
+    assert_eq!(m.ask.chatPop, "memory");
+    m.act("ask/dismiss", 0);
+    COMMANDS.with_borrow_mut(VecDeque::clear);
+    m.act("ask/replay", 0);
+    assert_eq!((m.player.lane, m.player.pos), (1, 350));
+    assert!(COMMANDS.with_borrow(VecDeque::is_empty));
+}
+
+#[test]
+fn reopened_trail_rejects_invalid_geometry_and_reused_timestamps() {
+    let mark = json!({"lane":1,"at":220,"start":200,"bounds":[100,200,3000,4000],"crop":true,"kind":"inspect"});
+    let mut m = open_chat(
+        json!([{"mid":10,"q":"q","text":"answer","searched":true,
+        "trail":[{"lane":2,"at":220,"start":200},{"lane":0,"at":220,"start":0},
+            {"lane":0,"at":220,"start":200,"bounds":[-1,2,3,4]},mark],
+        "views":vec![mark.clone();25],"stages":["去核对。","去核对。","已经定位。"]}]),
+        false,
+        false,
+    );
+    let t = m.turn().unwrap();
+    assert_eq!(t.stages, ["去核对。", "已经定位。"]);
+    assert_eq!((t.views.len(), t.trail.len()), (24, 1));
+    m.timeline.timelineReady = true;
+    m.timeline.runs[1] = vec![Segment {
+        a: 10,
+        b: 500,
+        app: "sample".into(),
+    }];
+    m.timeline.times[1] = vec![10, 210];
+    m.act("ask/replay", 0);
+    assert_eq!(m.player.pos, 140);
+    assert!(m.ask.nav.paused);
+}
+
+#[test]
+fn crop_consent_is_bound_to_the_selected_frame_and_steering_only_appends_text() {
+    let crop = follow::Focus {
+        lane: 0,
+        at: 140,
+        start: 130,
+        bounds: [800, 2000, 4400, 6000],
+        kind: follow::Visit::Inspect,
+    };
+    let mut m = open_chat(json!([]), false, false);
+    m.setDraft("现有草稿");
+    m.applyRegion(crop, false);
+    assert_eq!(m.ask.chatDraft, "现有草稿");
+    let request = submit(&mut m);
+    assert_eq!(request["selection"], crop.selection());
+    assert_eq!(request["image"], true);
+    assert_eq!(request["consent"], false);
+    m.update(
+        &json!({"type":"ask","state":"confirm","id":request["id"],"cid":50,"text":"核对圈选范围"}),
+    );
+    let allowed = ask_command(&mut m, "ask/allow");
+    assert_eq!(allowed["selection"], request["selection"]);
+    assert_eq!(allowed["consent"], true);
+
+    let mut steer = open_chat(json!([]), false, false);
+    steer.setDraft("问题");
+    let q = submit(&mut steer);
+    steer.update(&json!({"type":"ask","state":"working","liveInput":true,"id":q["id"],"cid":50}));
+    steer.setDraft("只看标题");
+    COMMANDS.with_borrow_mut(VecDeque::clear);
+    steer.applyRegion(crop, true);
+    assert!(COMMANDS.with_borrow(VecDeque::is_empty));
+    assert!(!steer.ask.chatImage && steer.ask.chatDraft.starts_with("只看标题\n"));
+    steer.act("ask/steer", 0);
+    let input = last_command();
+    assert_eq!(input["mode"], "steer");
+    assert!(input.get("image").is_none() && input.get("selection").is_none());
+    assert!(input["q"].str().contains("8.0%"));
+}

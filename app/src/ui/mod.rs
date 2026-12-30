@@ -27,11 +27,13 @@ use windows::{
 mod about;
 mod ask;
 mod ask_paint;
+mod ask_region;
 #[cfg(test)]
 mod ask_regression;
 mod config;
 mod config_paint;
 mod diagnosis;
+mod follow;
 mod graphics;
 mod icon;
 mod input;
@@ -60,6 +62,8 @@ mod gestures;
 mod parity;
 #[cfg(feature = "acceptance")]
 mod qa;
+#[cfg(feature = "acceptance")]
+mod qa_follow;
 const W: f32 = 1440.;
 const H: f32 = 900.;
 const TRAY: u32 = WM_APP + 1;

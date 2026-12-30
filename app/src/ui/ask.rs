@@ -32,6 +32,11 @@ pub struct AskTurn {
     pub mode: String,
     pub supplements: Vec<AskInput>,
     pub views: Vec<ViewedFrame>,
+    pub(super) trail: Vec<follow::Focus>,
+    pub(super) stages: Vec<String>,
+    pub(super) memoryUsed: usize,
+    pub(super) memoryHints: Vec<String>,
+    pub(super) selection: Option<follow::Focus>,
     pub textOnly: bool,
     pub awaitingConsent: bool,
     pub(super) liveInput: bool,
@@ -85,6 +90,11 @@ impl Default for AskTurn {
             mode: String::new(),
             supplements: Vec::new(),
             views: Vec::new(),
+            trail: Vec::new(),
+            stages: Vec::new(),
+            memoryUsed: 0,
+            memoryHints: Vec::new(),
+            selection: None,
             textOnly: false,
             awaitingConsent: false,
             liveInput: false,
@@ -233,6 +243,8 @@ impl ChatParent {
 // Durable text, tool permissions and provider history stay on the host.
 #[derive(Clone)]
 pub struct AskState {
+    pub(super) nav: follow::Navigation,
+    pub(super) region: ask_region::Region,
     pub chats: Vec<Conversation>,
     pub chatPending: Vec<AskInput>,
     pub chatTitles: Vec<ChatTitle>,
@@ -251,6 +263,7 @@ pub struct AskState {
     pub chatRemove: i64,
     pub chatEdit: i64,
     pub chatProposal: i64,
+    pub(super) memoryMid: i64,
     pub imageLane: i32,
     pub imageAt: i64,
     pub chatNearbyText: bool,
@@ -296,6 +309,8 @@ pub struct AskState {
 impl Default for AskState {
     fn default() -> Self {
         Self {
+            nav: follow::Navigation::default(),
+            region: ask_region::Region::default(),
             chats: Vec::new(),
             chatPending: Vec::new(),
             chatTitles: Vec::new(),
@@ -314,6 +329,7 @@ impl Default for AskState {
             chatRemove: 0,
             chatEdit: 0,
             chatProposal: 0,
+            memoryMid: 0,
             imageLane: 0,
             imageAt: 0,
             chatNearbyText: false,
@@ -530,6 +546,7 @@ impl Model {
     }
     pub fn askAnimating(&self) -> bool {
         self.askRevealing()
+            || self.followAnimating()
             || (self.ask.chatOpen
                 && self.ask.chatGlide >= 0.
                 && self.sheet == "-"
@@ -835,6 +852,8 @@ impl Model {
     }
     pub fn resetChat(&mut self) {
         let a = &mut self.ask;
+        a.nav.reset();
+        a.region = Default::default();
         a.chats.clear();
         a.chatPending.clear();
         a.chatIndex = -1;
@@ -848,6 +867,7 @@ impl Model {
         a.chatLoadCid = 0;
         a.chatRestoreRequest = 0;
         a.chatProposal = 0;
+        a.memoryMid = 0;
         a.chatParent = None;
         a.chatState.clear();
         a.chatPayload.clear();
@@ -1003,6 +1023,8 @@ impl Model {
             t.answer = row["text"].str();
             t.provider = row["model"].str();
             t.updateTrace(row);
+            t.readStages(row);
+            t.readTrail(row);
             self.readEvidence(&mut t, row);
         }
         t
@@ -1216,6 +1238,7 @@ impl Model {
                 a.chatAttached,
                 a.chatReference,
                 a.chatImage,
+                a.region.crop,
                 a.imageLane,
                 a.imageAt,
                 a.chatNearbyText,
@@ -1294,6 +1317,7 @@ impl Model {
                         a.chatAttached,
                         a.chatReference,
                         a.chatImage,
+                        a.region.crop,
                         a.imageLane,
                         a.imageAt,
                         a.chatNearbyText,
@@ -1387,7 +1411,7 @@ impl Model {
         self.setDraft("回顾所选时段的工作。按时间梳理主要进展，附上可核对的出处。多屏时长去重，标明记录缺口和待确认事项。");
     }
 
-    fn referenceKnownMissing(&self, lane: i32, at: i64, start: i64) -> bool {
+    pub(super) fn referenceKnownMissing(&self, lane: i32, at: i64, start: i64) -> bool {
         !(self.timeline.first..=self.timeline.last).contains(&at)
             || (self.timeline.timelineReady && !self.outside(at) && self.frameAt(lane, at) != start)
     }
@@ -1510,6 +1534,7 @@ impl Model {
             "cancelAsk",
             &format!("\"id\":{}", self.ask.chatId),
         ));
+        self.ask.nav.pause();
         self.ask.chatId = self.nextChatKey();
         self.ask.chatState.clear();
         self.ask.chatPayload.clear();
@@ -1579,7 +1604,21 @@ impl Model {
             entry.scope = a.chatReference.map_or(1, |r| r.scope);
             entry.textOnly = a.chatNearbyText;
         }
+        if a.chatImage && a.region.crop.is_some() && !self.cfg.visionEnabled {
+            self.tell("图片输入已关闭，请移除圈选附件");
+            return;
+        }
         if a.chatImage && self.cfg.visionEnabled {
+            if let Some(crop) = a.region.crop {
+                if crop.lane != a.imageLane
+                    || crop.at != a.imageAt
+                    || self.referenceKnownMissing(crop.lane, crop.at, crop.start)
+                {
+                    self.tell("圈选的原画面已不可用，请重新选择");
+                    return;
+                }
+                entry.selection = Some(crop);
+            }
             entry.image = true;
             entry.lane = a.imageLane;
             entry.at = a.imageAt;
@@ -1609,7 +1648,8 @@ impl Model {
                 && ((entry.scope != 1 && entry.reference.is_none()) || prior.at == entry.at)
                 && (!matches!(entry.scope, 0 | 2)
                     || dateLabel(prior.issued) == dateLabel(entry.issued))
-                && prior.image == entry.image;
+                && prior.image == entry.image
+                && prior.selection == entry.selection;
             entry.replayOfSaved =
                 prior.committed() || (prior.replayOfSaved && prior.supplements.is_empty());
             let text = prior.questionText();
@@ -1702,6 +1742,7 @@ impl Model {
             a.chatIndex = 0;
             a.chats.push(Vec::new());
         }
+        a.nav.reset();
         a.chatPending.clear();
         a.chatRetryMid = 0;
         a.chatLoad = 0;
@@ -1735,6 +1776,9 @@ impl Model {
         if a.chatReviewDraft {
             a.chatPayload.push_str(r#","reviewDraft":true"#);
         }
+        if let Some(region) = entry.selection {
+            a.chatPayload += &format!(r#","selection":{}"#, region.selection());
+        }
         if let Some(pin) = entry.reference {
             a.chatPayload += &format!(
                 r#","referenceMid":{},"referenceStart":{}"#,
@@ -1744,6 +1788,7 @@ impl Model {
         a.chats[a.chatIndex as usize].push(entry);
         self.trimChat();
         self.ask.chatImage = false;
+        self.ask.region = Default::default();
         self.setDraft("");
         self.ask.chatLoadedDraft.clear();
         self.ask.chatPop.clear();
@@ -1874,6 +1919,15 @@ impl Model {
             return;
         }
         self.ask.chatState = state.into();
+        t.readStages(j);
+        let focus = t.readTrail(j);
+        if state == "working" || state == "done" {
+            if let Some(step) = focus.filter(|_| t.revision == self.cfg.configRevision) {
+                self.offerFollow(step);
+            }
+        } else if state == "error" {
+            self.ask.nav.pause();
+        }
         if j.get("activity").is_some() {
             t.updateTrace(j);
         }
@@ -1950,6 +2004,9 @@ impl Model {
             && !self.player.large
             && !self.player.playing
             && !self.player.gliding
+            && !self.ask.nav.paused
+            && self.ask.nav.current.is_none()
+            && t.trail.is_empty()
             && self.player.pos == t.startPosition
             && self.player.lane == t.startLane
             && t.revision == self.cfg.configRevision
@@ -1966,11 +2023,41 @@ impl Model {
         t.readContext(j);
         if t.done {
             t.proposal = j["proposal"].str();
+            t.memoryUsed = j["memoryUsed"].num(0).max(0) as usize;
+            t.memoryHints = j["memoryHints"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(24)
+                .filter_map(|entry| {
+                    let text = entry["text"].as_str()?.trim();
+                    if text.is_empty() {
+                        return None;
+                    }
+                    let kind = match entry["kind"].as_str() {
+                        Some("preference") => "偏好",
+                        Some("project") => "项目备忘",
+                        Some("summary") => "对话摘要",
+                        Some("question" | "quote") => "历史提问",
+                        _ => "记忆",
+                    };
+                    let at = entry["at"].num(0);
+                    let date = if at > 0 && at <= 253402300799999 {
+                        format!("  ·  {}", dateLabel(at))
+                    } else {
+                        String::new()
+                    };
+                    let excerpt: String = text.chars().take(512).collect();
+                    Some(format!("{kind}{date}\n{excerpt}"))
+                })
+                .collect();
+            t.memoryUsed = t.memoryUsed.max(t.memoryHints.len());
         }
         t.searched = t.done && j["searched"].boolean();
         if !t.searched {
             return;
         }
+        t.fallbackTrail(j);
         t.searches = j["searches"].num(0).clamp(0, i32::MAX as i64) as i32;
         t.keyword = j["keyword"].str();
         for image in j["views"].as_array().into_iter().flatten() {
@@ -1978,7 +2065,7 @@ impl Model {
             let at = image["at"].num(-1);
             if !(0..=1).contains(&m)
                 || !(self.timeline.first..=self.timeline.last).contains(&at)
-                || t.views.len() >= 6
+                || t.views.len() >= 24
             {
                 continue;
             }
@@ -2112,6 +2199,8 @@ impl Model {
         self.player.playing = false;
         self.composition.clear();
         if !self.ask.chatOpen {
+            self.ask.region = Default::default();
+            self.ask.nav.pause();
             self.saveDraft(false);
             self.ask.chatImage = false;
         } else {
@@ -2260,6 +2349,9 @@ impl Model {
         } else {
             (op, self.turn().map(|t| t.mid))
         };
+        if self.followAction(op, mid) {
+            return;
+        }
         match op {
             "latest" => {
                 if self.ask.chatNewer && !self.asking() {
@@ -2276,7 +2368,9 @@ impl Model {
             }
             "stop" => self.cancelAsk(),
             "local" => self.act("search", 0),
+            "region" => self.toggleRegion(),
             "detach" => {
+                self.ask.region = Default::default();
                 self.ask.restoreScopeAtTail = false;
                 self.ask.chatReference = None;
                 if self.ask.chatAttached && self.ask.chatScope == 1 {
@@ -2335,6 +2429,7 @@ impl Model {
                     self.tell("此刻没有可附加的画面");
                     return;
                 }
+                self.ask.region = Default::default();
                 self.ask.imageLane = m;
                 self.ask.imageAt = self.player.pos;
                 self.ask.chatReference = None;
@@ -2507,6 +2602,18 @@ impl Model {
                 self.ask.chatLoadedDraft.clear();
                 self.setDraft("");
             }
+            "usedMemory" => {
+                let Some(t) = mid
+                    .and_then(|id| self.chatTurn(id))
+                    .filter(|t| t.done && t.memoryUsed > 0)
+                else {
+                    return;
+                };
+                self.ask.memoryMid = t.mid;
+                self.ask.chatMenuScroll = 0;
+                self.ask.chatMenuLimit = 0;
+                self.ask.chatPop = "memory".into();
+            }
             "proposal" => {
                 let Some(t) = mid
                     .and_then(|id| self.chatTurn(id))
@@ -2609,7 +2716,14 @@ impl Model {
                 }
             }
             "copy" => {
-                let mut value = t.answer.clone();
+                let mut value = String::new();
+                for line in &t.stages {
+                    if line.trim() != t.answer.trim() {
+                        value += line;
+                        value += "\r\n\r\n";
+                    }
+                }
+                value += &t.answer;
                 for r in &t.refs {
                     value += &format!(
                         "\r\n{} {}  {} · {}",

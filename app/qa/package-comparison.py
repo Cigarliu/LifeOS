@@ -7,9 +7,9 @@ import stat
 import zipfile
 from pathlib import Path
 
-BASELINE = "23266b4e957c631ea81ada8a46703b3022f5cd68"
-# Original 0.9.2 Hardware-QA SHA256SUMS.txt, including CRLF.
-BASELINE_MANIFEST = "03c2afbe5d682ddba8dbbad22650b2fa9a0bf6b0408082e7d7486cf9991ffc2d"
+BASELINE = "25604a899e06e196488df2642064a986f74a4565"
+# Original 0.9.8 Hardware-QA SHA256SUMS.txt, including CRLF.
+BASELINE_MANIFEST = "1d0e87cd93ad2f103fde31bf1fe565a2d8a17f9d11ab0ee225763776c42cc11c"
 COMMON = set("""
 ACTIVITY.cmd AGENT.cmd BACKGROUND.cmd COVERAGE.cmd DECISIONS.cmd EVALUATE.cmd
 HEVC.cmd OFFICE.cmd QUICK.cmd RUN.cmd STRESS.cmd WATCH.cmd
@@ -26,8 +26,8 @@ def digest(data):
 
 def check_build(files, version, commit):
     manifest = files["SHA256SUMS.txt"]
-    if version == "0.9.2" and digest(manifest) != BASELINE_MANIFEST:
-        raise ValueError("Unexpected 0.9.2 Hardware-QA manifest")
+    if version == "0.9.8" and digest(manifest) != BASELINE_MANIFEST:
+        raise ValueError("Unexpected 0.9.8 Hardware-QA manifest")
     if files["COMMIT"].decode("ascii").rstrip("\r\n") != commit:
         raise ValueError(f"{version} COMMIT mismatch")
     pending = set(files) - {"SHA256SUMS.txt"}
@@ -57,7 +57,7 @@ def check_build(files, version, commit):
 
 
 def read_build(path, version, commit):
-    expected = COMMON | (RECOVERY if version == "0.9.8" else set())
+    expected = COMMON | RECOVERY
     if not path.is_file() or path.stat().st_size > MAX_BYTES:
         raise ValueError(f"{version} expected a bounded ZIP file")
     with zipfile.ZipFile(path) as archive:
@@ -82,8 +82,8 @@ def read_build(path, version, commit):
 
 def guide(commit):
     text = rf"""LifeOS 双屏对比测试  |  Windows 11 24H2 或更新版本（26100+，x64）
-0.9.2  {BASELINE}
-0.9.8  {commit}
+0.9.8  {BASELINE}
+0.9.9  {commit}
 
 开始前
 需可用的 Media Foundation 和支持 D3D11 视频处理的显卡。实录面向 SDR，宽高均须为偶数。
@@ -93,7 +93,7 @@ def guide(commit):
 3. 实录需两块未旋转的显示器，Windows 设置为“扩展这些显示器”。关闭隐私排除的应用、
    敏感窗口和通知，不必更改排除规则。测试时请勿切屏、锁屏、改分辨率或遮挡数字卡。
 4. 双击根目录 START.cmd，输入菜单编号再按回车。无须安装 Python、额外工具或另一版 LifeOS。
-   每项默认先跑 0.9.2，再跑 0.9.8。菜单直接回车退出，测试中按 Esc 取消。
+   每项默认先跑 0.9.8，再跑 0.9.9。菜单直接回车退出，测试中按 Esc 取消。
 5. 选 1、2、4 时，每版实录开始前都会询问一次。两次都要点击“确定”，直接回车会取消。
    请留在电脑前，第一版完成后等待第二次提示。结束后请自行重新启动日常使用的 LifeOS。
 
@@ -115,7 +115,7 @@ def guide(commit):
 复测和退出
 出错或取消时请查看窗口内提示，未完成的目录不能用作完整对比。确认托盘已退出、两屏就绪、
 电源模式及分辨率一致、后台负载稳定后重跑。每次会创建新目录，不复用旧报告。
-在解压目录打开命令提示符，输入 START.cmd --full --reverse 可按 0.9.8 → 0.9.2 复测。
+在解压目录打开命令提示符，输入 START.cmd --full --reverse 可按 0.9.9 → 0.9.8 复测。
 可把 --full 换成 --quick、--stress 或 --all。测试后请自行启动平时使用的 LifeOS。
 
 隐私和范围
@@ -130,7 +130,7 @@ baseline 和 candidate 是原始验收工具目录。其他脚本不属于自动
 
 def package(baseline, candidate, output, commit):
     if not re.fullmatch("[a-f0-9]{40}", commit) or commit == BASELINE:
-        raise ValueError("Pass the exact 40-character 0.9.8 CI commit")
+        raise ValueError("Pass the exact 40-character 0.9.9 CI commit")
     if output.suffix.lower() != ".zip":
         raise ValueError("Expected an output .zip path")
     root = Path(__file__).resolve().parent
@@ -145,8 +145,8 @@ def package(baseline, candidate, output, commit):
     launcher = files["START.cmd"].decode("ascii").replace("\r\n", "\n")
     files["START.cmd"] = launcher.replace("\n", "\r\n").encode("ascii")
     for folder, path, version, sha in (
-        ("baseline", baseline, "0.9.2", BASELINE),
-        ("candidate", candidate, "0.9.8", commit),
+        ("baseline", baseline, "0.9.8", BASELINE),
+        ("candidate", candidate, "0.9.9", commit),
     ):
         for name, data in read_build(path, version, sha).items():
             files[f"{folder}/{name}"] = data
@@ -173,10 +173,10 @@ def package(baseline, candidate, output, commit):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("baseline", type=Path, help="0.9.2 Hardware-QA ZIP")
-    parser.add_argument("candidate", type=Path, help="0.9.8 Hardware-QA ZIP")
+    parser.add_argument("baseline", type=Path, help="0.9.8 Hardware-QA ZIP")
+    parser.add_argument("candidate", type=Path, help="0.9.9 Hardware-QA ZIP")
     parser.add_argument("output", type=Path, help="new output ZIP path")
-    parser.add_argument("--commit", required=True, help="full 0.9.8 commit from the CI run")
+    parser.add_argument("--commit", required=True, help="full 0.9.9 commit from the CI run")
     args = parser.parse_args()
     try:
         package(args.baseline, args.candidate, args.output, args.commit)

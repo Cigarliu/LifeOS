@@ -305,3 +305,91 @@ fn direct_is_a_new_grant_and_never_inherited_from_a_hint_or_old_record() {
     book.edit(&revoke, 1700 + LEASE).unwrap();
     assert!(!book.can_run(1800 + LEASE) && !book.policies[0].direct);
 }
+
+#[test]
+fn decision_permissions_are_separate_and_do_not_follow_a_changed_account() {
+    let db = Archive::open(Path::new(":memory:")).unwrap();
+    let old = setup();
+    let mut legacy = json!(&old);
+    for key in ["ask", "ask_images", "memory_remote"] {
+        legacy["service"].as_object_mut().unwrap().remove(key);
+    }
+    db.watch_write(&serde_json::to_vec(&legacy).unwrap())
+        .unwrap();
+    assert!(decision_service(&db).unwrap().is_none());
+    let mut watch = Watch::open(&db, 1100);
+    assert!(watch.memory_service().is_none());
+    let mut request = json!({"action":"save","base":old.service.base,"model":old.service.model,"allowText":true,"allowImages":true,
+        "allowAsk":true,"allowAskImages":true,"allowMemory":true});
+    let out = watch.command(&db, &request, 1150);
+    assert_eq!(out["watch"]["policies"][0]["state"], "enabled");
+    assert!(decision_service(&db).unwrap().unwrap().images);
+    let visible = watch.ask_access(&json!({"textOnly":false,"image":false}));
+    assert_eq!(
+        visible,
+        json!({"origin":"http://127.0.0.1:8000","model":"local","text":true,"images":true})
+    );
+    for turn in [
+        json!({"textOnly":true}),
+        json!({"image":true}),
+        json!({"selection":{}}),
+    ] {
+        assert_eq!(watch.ask_access(&turn)["images"], false);
+    }
+    let signature = watch.memory_id().unwrap();
+    assert_eq!(Watch::open(&db, 1160).memory_id().unwrap(), signature);
+    request["allowText"] = json!(false);
+    let saved = watch.command(&db, &request, 1170);
+    assert_eq!(saved["watch"]["allowText"], false);
+    assert_eq!(saved["watch"]["allowImages"], false);
+    assert!(decision_service(&db).unwrap().unwrap().images);
+    request["allowAsk"] = json!(false);
+    let saved = watch.command(&db, &request, 1180);
+    assert_eq!(saved["watch"]["allowAskImages"], false);
+    assert!(decision_service(&db).unwrap().is_none());
+    assert!(watch.memory_service().is_some());
+    request["allowAsk"] = json!(true);
+    for (field, value) in [
+        ("model", "d1-2b"),
+        ("key", "private-decision-account"),
+        ("base", "http://127.0.0.1:1234/test"),
+    ] {
+        request[field] = json!(value);
+        let saved = watch.command(&db, &request, 1190);
+        assert_ne!(saved["error"], true);
+        assert!(!saved.to_string().contains("private-decision-account"));
+        assert!(decision_service(&db).unwrap().is_none());
+        assert!(watch.memory_id().is_none());
+        if field == "key" {
+            request["key"] = json!("");
+        }
+        let saved = watch.command(&db, &request, 1191);
+        assert_eq!(saved["watch"]["allowAskImages"], true);
+        assert!(decision_service(&db).unwrap().unwrap().images);
+        assert_ne!(watch.memory_id().unwrap(), signature);
+    }
+    pause_restored(&db).unwrap();
+    assert!(decision_service(&db).unwrap().is_none());
+    assert!(Watch::open(&db, 1200).memory_service().is_none());
+}
+
+#[test]
+fn draft_probe_uses_the_saved_key_only_for_the_same_destination_and_never_saves() {
+    let db = Archive::open(Path::new(":memory:")).unwrap();
+    let mut w = Watch::open(&db, 0);
+    let mut cfg = json!({"action":"save","base":"https://example.invalid/decide","model":"jev-1.16.0",
+        "key":"unpublished-test-key","allowText":false});
+    assert_ne!(w.command(&db, &cfg, 1)["error"], true);
+    let original = db.watch_read().unwrap();
+    cfg["key"] = json!("");
+    let original_client = w.probe_client(&cfg).unwrap();
+    assert!(original_client.same_target(&w.probe_client(&cfg).unwrap()));
+    cfg["clearKey"] = json!(true);
+    assert!(w.probe_client(&cfg).is_err());
+    cfg["clearKey"] = json!(false);
+    cfg["base"] = json!("https://other.invalid/decide");
+    assert!(w.probe_client(&cfg).is_err());
+    cfg["key"] = json!("new-test-key");
+    assert!(!original_client.same_target(&w.probe_client(&cfg).unwrap()));
+    assert_eq!(db.watch_read().unwrap(), original);
+}

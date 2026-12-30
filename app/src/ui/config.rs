@@ -32,6 +32,9 @@ impl ProviderPage {
 pub struct ProviderEdit {
     pub page: ProviderPage,
     pub input: [String; 7],
+    pub candidates: Vec<Value>,
+    pub autoPreferences: bool,
+    pub autoChosen: bool,
     pub memories: bool,
     pub summarize: bool,
     pub memoryPage: bool,
@@ -78,6 +81,9 @@ impl Default for ProviderEdit {
         Self {
             page: ProviderPage::Connection,
             input: ["", "", "", "32768", "2048", "", ""].map(String::from),
+            candidates: vec![],
+            autoPreferences: false,
+            autoChosen: false,
             memories: false,
             summarize: false,
             memoryPage: false,
@@ -164,6 +170,8 @@ impl ProviderEdit {
             self.visual = 1;
         }
         self.alwaysChosen = false;
+        self.autoPreferences = false;
+        self.autoChosen = false;
         self.memories = false;
         self.summarize = false;
         self.memoryChosen = false;
@@ -421,6 +429,8 @@ impl Model {
             c.enabled = enabled;
             c.confirmText = j["confirmText"].as_bool().unwrap_or(true);
             c.memories = j["memories"].boolean();
+            c.autoPreferences = c.memories && j["autoPreferences"].boolean();
+            c.autoChosen = false;
             c.summarize = j["summarize"].boolean();
             c.env = j["env"].boolean();
             c.tools = j["tools"].as_bool().unwrap_or(true);
@@ -498,7 +508,15 @@ impl Model {
     }
     pub fn memoryMessage(&mut self, j: &Value) -> bool {
         let op = j["op"].as_str().unwrap_or_default();
-        if !matches!(op, "memories" | "forget" | "remember" | "clearMemories") {
+        if !matches!(
+            op,
+            "memories"
+                | "forget"
+                | "remember"
+                | "clearMemories"
+                | "acceptCandidate"
+                | "dismissCandidate"
+        ) {
             return false;
         }
         let err = j["error"].as_str().unwrap_or_default();
@@ -519,6 +537,7 @@ impl Model {
             repaint();
             return true;
         }
+        c.candidates = j["candidates"].as_array().cloned().unwrap_or_default();
         c.notes = j["memories"]
             .as_array()
             .into_iter()
@@ -531,7 +550,7 @@ impl Model {
             c.memoEdit = 0;
             c.memoPage = 0;
             c.note(
-                if op == "remember" {
+                if matches!(op, "remember" | "acceptCandidate") {
                     "已保存到本机"
                 } else {
                     "已从本机移除"
@@ -539,7 +558,9 @@ impl Model {
                 false,
             );
         }
-        c.memoPage = c.memoPage.min(c.notes.len().saturating_sub(1) / 5);
+        c.memoPage = c
+            .memoPage
+            .min((c.notes.len() + c.candidates.len()).saturating_sub(1) / 4);
         repaint();
         true
     }
@@ -554,6 +575,7 @@ impl Model {
                 self.selecting = false;
                 self.pendingHigh = 0;
                 c.notes.clear();
+                c.candidates.clear();
                 c.memoEdit = 0;
                 c.input[6].clear();
                 self.focus = "cfg/memory".into();
@@ -563,6 +585,15 @@ impl Model {
             "memoToggle" if c.tools => {
                 c.memories = !c.memories;
                 c.memoryChosen = c.memories;
+                if !c.memories {
+                    c.autoPreferences = false;
+                    c.autoChosen = false;
+                }
+                return;
+            }
+            "memoAuto" if c.tools && c.memories => {
+                c.autoPreferences = !c.autoPreferences;
+                c.autoChosen = c.autoPreferences;
                 return;
             }
             "memoSummary" => {
@@ -599,10 +630,30 @@ impl Model {
         self.composition.clear();
         match action {
             "memoPrev" if c.memoPage > 0 => c.memoPage -= 1,
-            "memoNext" if (c.memoPage + 1) * 5 < c.notes.len() => c.memoPage += 1,
+            "memoNext" if (c.memoPage + 1) * 4 < c.notes.len() + c.candidates.len() => {
+                c.memoPage += 1
+            }
             "memoReset" => {
                 c.input[6].clear();
                 c.memoEdit = 0;
+            }
+            _ if action.starts_with("memoKeep") || action.starts_with("memoSkip") => {
+                let Some(row) = c.candidates.get(itemIndex(action, 8) as usize) else {
+                    return;
+                };
+                let id = row["id"].num(0);
+                if id <= 0 {
+                    return;
+                }
+                c.memoryBusy = true;
+                chatStore(
+                    if action.starts_with("memoKeep") {
+                        "acceptCandidate"
+                    } else {
+                        "dismissCandidate"
+                    },
+                    &format!(r#""id":{id}"#),
+                );
             }
             "memoClear" => {
                 if confirm != -1 {
@@ -710,9 +761,11 @@ impl Model {
         );
         if save {
             args += &format!(
-                r#","memories":{},"memoryChosen":{},"summarize":{},"summaryChosen":{},"visual":{},"quality":{}"#,
+                r#","memories":{},"memoryChosen":{},"autoPreferences":{},"autoChosen":{},"summarize":{},"summaryChosen":{},"visual":{},"quality":{}"#,
                 c.memories,
                 c.memoryChosen,
+                c.autoPreferences,
+                c.autoChosen,
                 c.summarize,
                 c.summaryChosen,
                 quote(VISUAL_MODES[c.visual as usize]),

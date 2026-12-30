@@ -244,7 +244,7 @@ impl Ui {
     fn configuration(&mut self, j: Value) {
         self.model.update(&j)
     }
-    fn fixtureClick(&mut self, id: &str) {
+    pub(super) fn fixtureClick(&mut self, id: &str) {
         let r = self.bounds(id);
         let s = &self.surface;
         let x = (((r.left + r.right) / 2. - s.left) * s.scale).round() as isize;
@@ -684,6 +684,12 @@ impl Ui {
                 && !self.hasHit("cfg/test"),
             "preferences editor and independently removable notes"
         );
+        let mem_original = self.model.clone();
+        self.configuration(json!({"type":"chatStore","op":"memories","memories":[{"id":1,"text":"默认使用简体中文，先给结论。"}],"candidates":[{"id":22,"cid":6,"mid":66,"kind":"preference","text":"每周报告优先列出风险和待决事项。","at":self.model.player.pos,"count":2}]}));
+        self.snap("memory-candidates", false);
+        assert!(self.hasHit("cfg/memoSkip0") && self.hasHit("cfg/memoKeep0"));
+        self.model = mem_original;
+        self.native(1.);
         self.fixtureClick("cfg/memoItem0");
         assert!(
             self.model.cfg.provider.field == 6 && self.model.caret > 0,
@@ -899,7 +905,18 @@ impl Ui {
         self.configuration(json!({"type":"watch","watch":self.model.watch.data}));
         self.native(1.);
         self.fixtureClick("watch/service");
+        self.snap("watch-chat-access", false);
+        assert!(
+            self.hasHit("watch/ask")
+                && self.hasHit("watch/memory")
+                && self.hasHit("watch/probeImage")
+        );
+        self.fixtureClick("watch/ruleAccess");
         self.snap("watch-service", false);
+        self.model.watch.probe_result = "已识别测试图中的红色 · 427 ms".into();
+        self.snap("watch-test-image", false);
+        self.model.watch.probe_result.clear();
+        self.native(1.);
         assert!(
             self.hasHit("cfg/field1")
                 && self.hasHit("watch/text")
@@ -970,7 +987,7 @@ impl Ui {
         assert_eq!(self.model.sheet, "settings");
         self.model = saved;
     }
-    fn reply(&mut self, mut j: Value) {
+    pub(super) fn reply(&mut self, mut j: Value) {
         j["type"] = "ask".into();
         j["id"] = self.model.ask.chatId.into();
         self.configuration(j)
@@ -1630,7 +1647,7 @@ impl Ui {
                     self.model.setDraft("这里是什么？");
                     self.model.act("ask/send", 0);
                     let shot = self.model.turn().unwrap().at;
-                    self.reply(json!({"state":"confirm","model":"example-vision","visualToken":44,"text":format!("模型想查看主屏 {} {} 的画面。允许后，本轮可向 https://example.invalid 发送双屏范围内最多 6 张历史画面或局部。",dayLabel(shot),clockLabel(shot,true))}));
+                    self.reply(json!({"state":"confirm","model":"example-vision","visualToken":44,"text":format!("模型想查看主屏 {} {} 的画面。允许后，本轮可向 https://example.invalid 发送双屏范围内最多 24 张历史画面或局部。",dayLabel(shot),clockLabel(shot,true))}));
                     self.snap("ask-visual-permission", false);
                     assert!(
                         self.hasHit("ask/see")

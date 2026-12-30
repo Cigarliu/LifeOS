@@ -21,6 +21,13 @@ pub(super) struct WatchState {
     pub locating: Option<u64>,
     pub fromHits: bool,
     pub returnAt: Option<(i32, i64)>,
+    pub probe_result: String,
+    pub probe_id: u64,
+    pub probe_failed: bool,
+    pub chat_tab: bool,
+    pub allowAsk: bool,
+    pub allowAskImages: bool,
+    pub allowMemory: bool,
     pub allowText: bool,
     pub allowImages: bool,
     pub allowDirect: bool,
@@ -58,6 +65,12 @@ impl WatchState {
                 .all(|k| self.data[k].as_str().is_some_and(|s| !s.is_empty()))
     }
     pub(super) fn clearGrants(&mut self) {
+        self.probe_id = 0;
+        self.probe_result.clear();
+        self.probe_failed = false;
+        self.allowAsk = false;
+        self.allowAskImages = false;
+        self.allowMemory = false;
         self.allowText = false;
         self.allowImages = false;
         self.allowDirect = false;
@@ -92,6 +105,14 @@ impl Model {
 
     pub(super) fn watchMessage(&mut self, j: &Value) {
         if self.sheet != "watch" || self.watch.locating.is_some() {
+            return;
+        }
+        if let Some(id) = j["probeId"].as_u64() {
+            if id != 0 && self.watchService() && self.watch.probe_id == id {
+                self.watch.probe_id = 0;
+                self.watch.probe_failed = j["error"].boolean();
+                self.watch.probe_result = j["message"].str();
+            }
             return;
         }
         let saving = self.cfg.provider.saving;
@@ -219,6 +240,26 @@ impl Model {
                 self.caret = 0;
                 w.clearGrants();
             }
+            "watch/probe" | "watch/probeImage" if w.probe_id == 0 && !c.saving => {
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                w.probe_id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                w.probe_failed = false;
+                w.probe_result = if op == "watch/probeImage" {
+                    "正在核对测试文字和合成图片…"
+                } else {
+                    "正在核对两道文字判断题…"
+                }
+                .into();
+                send(json!({"cmd":"watch","action":"probe","probeId":w.probe_id,"base":c.input[0].trim(),"model":c.input[2].trim(),"key":c.input[1].trim(),"clearKey":c.clearKey,"images":op=="watch/probeImage"}).to_string());
+            }
+            "watch/ruleAccess" => w.chat_tab = false,
+            "watch/chatAccess" => w.chat_tab = true,
+            "watch/ask" => {
+                w.allowAsk = !w.allowAsk;
+                w.allowAskImages = false;
+            }
+            "watch/askImage" if w.allowAsk => w.allowAskImages = !w.allowAskImages,
+            "watch/memory" => w.allowMemory = !w.allowMemory,
             "watch/text" => {
                 w.allowText = !w.allowText;
                 w.allowImages = false;
@@ -236,13 +277,16 @@ impl Model {
                 w.clearGrants();
             }
             "cfg/save" => {
-                if w.allowText && (c.input[0].trim().is_empty() || c.input[2].trim().is_empty()) {
+                if (w.allowText || w.allowAsk || w.allowMemory)
+                    && (c.input[0].trim().is_empty() || c.input[2].trim().is_empty())
+                {
                     c.note("请先填写接口地址和模型名称。", true);
                     return;
                 }
                 c.saving = true;
                 w.submit(json!({"action":"save","base":c.input[0].trim(),
                     "key":c.input[1].trim(),"clearKey":c.clearKey,"model":c.input[2].trim(),
+                    "allowAsk":w.allowAsk,"allowAskImages":w.allowAsk && w.allowAskImages,"allowMemory":w.allowMemory,
                     "allowText":w.allowText,"allowImages":w.allowText && w.allowImages,
                     "allowDirect":w.allowText && w.allowImages && w.allowDirect}));
             }
@@ -312,6 +356,10 @@ impl Model {
             w.fromHits = w.page == Hits;
             w.page = Service;
             w.clearGrants();
+            w.chat_tab = true;
+            w.allowAsk = w.data["allowAsk"] == true;
+            w.allowAskImages = w.allowAsk && w.data["allowAskImages"] == true;
+            w.allowMemory = w.data["allowMemory"] == true;
             w.allowText = w.data["allowText"].as_bool() == Some(true);
             w.allowImages = w.allowText && w.data["allowImages"].as_bool() == Some(true);
             w.allowDirect = w.allowImages && w.data["allowDirect"].as_bool() == Some(true);

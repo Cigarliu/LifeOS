@@ -170,7 +170,7 @@ def compare(reference, candidate, output, baseline_090=False):
             name = PurePosixPath(p).stem
             exclude = None
             if name=="privacy" and "privacy-range" in candidate_names:
-                # 0.9.8 expands the history flyout. Keep the rest of the UI
+                # 0.9.9 expands the history flyout. Keep the rest of the UI
                 # pixel-gated and verify the hierarchy inside the new panel.
                 exclude = (968,120,1396,501)
                 def color(y1,y2):
@@ -189,7 +189,7 @@ def compare(reference, candidate, output, baseline_090=False):
                 # The expanded retention footer moves down 33 logical pixels.
                 exclude = (834, 696, 951, 763)
             if "privacy-backup" in candidate_names:
-                # The 0.9.8 fixture selects WGC limited instead of WGC full.
+                # The 0.9.9 fixture selects WGC limited instead of WGC full.
                 # Gate the selected and unselected options independently.
                 def amount(box, blue=False):
                     x,y,r,b=box

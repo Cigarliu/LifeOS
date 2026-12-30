@@ -129,6 +129,8 @@ pub(super) fn snapshot(ticket: u64, msg: &mut Value) {
     for key in [
         "state",
         "status",
+        "stages",
+        "focus",
         "partial",
         "text",
         "activity",
@@ -342,6 +344,8 @@ pub(super) fn advance(s: &Search, v: &Value, item: Value, mut done: Option<Value
         state["mid"] = id;
         state["mode"] = item["mode"].clone();
         state["supplements"] = json!([]);
+        state["stages"] = json!([]);
+        state["focus"] = Value::Null;
         state["partial"] = json!("");
         state["activity"] = json!([]);
     } else {

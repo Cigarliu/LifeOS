@@ -426,6 +426,7 @@ impl Model {
         .into()
     }
     pub fn glide(&mut self, target: i64, animated: bool) {
+        self.pauseFollow();
         self.player.pinned.clear();
         let bounded = target.clamp(self.timeline.first, self.timeline.last);
         if !animated
@@ -443,6 +444,10 @@ impl Model {
         self.player.glideAt = ms();
     }
     pub fn moveTo(&mut self, t: i64) {
+        self.pauseFollow();
+        self.seekWithoutInput(t);
+    }
+    pub(super) fn seekWithoutInput(&mut self, t: i64) {
         self.player.pinned.clear();
         self.player.gliding = false;
         self.player.playing = false;
@@ -1667,6 +1672,29 @@ impl Model {
                 self.picker = "-".into();
             }
             return;
+        }
+        if matches!(
+            op,
+            "tab"
+                | "backtab"
+                | "screens"
+                | "view"
+                | "play"
+                | "space"
+                | "in"
+                | "out"
+                | "wheel"
+                | "scale"
+                | "fit"
+                | "dbl"
+                | "when"
+                | "search"
+                | "ocrtext"
+                | "more"
+                | "status"
+        ) || op.starts_with('@')
+        {
+            self.pauseFollow();
         }
         match op {
             "closeView" => send("close"),

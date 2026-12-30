@@ -14,9 +14,13 @@ use serde_json::json;
 use std::{
     fmt,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use tokio_util::sync::CancellationToken;
+mod interactive;
+
+const RATE_LIMIT: &str = "判断请求过于频繁或额度不足。";
 pub const DEFAULT_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
 pub const DEFAULT_MODEL: &str = "jev-1.16.0";
 const IDS: [&str; 10] = ["q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10"];
@@ -52,10 +56,25 @@ pub(super) trait DecisionProvider: Send + Sync {
     ) -> Result<Vec<Option<bool>>, String>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Judgment {
+    pub choice: Option<bool>,
+    pub confidence: Option<f64>,
+    pub meaning: &'static str,
+}
+
 pub struct Jev {
     endpoint: Url,
     model: String,
     auth: Option<HeaderValue>,
+    cooldown: std::sync::Mutex<Option<Instant>>,
+}
+
+fn is_loopback(host: &str) -> bool {
+    matches!(host, "localhost" | "[::1]")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 impl Jev {
@@ -78,10 +97,7 @@ impl Jev {
         }
         let url = Url::parse(endpoint).map_err(|_| invalid)?;
         let host = url.host_str().ok_or(invalid)?;
-        let local = matches!(host, "localhost" | "[::1]")
-            || host
-                .parse::<std::net::Ipv4Addr>()
-                .is_ok_and(|ip| ip.is_loopback());
+        let local = is_loopback(host);
         if !(url.scheme() == "https" || local && url.scheme() == "http")
             || url.query().is_some()
             || url.fragment().is_some()
@@ -115,7 +131,36 @@ impl Jev {
             endpoint: url,
             model: model.into(),
             auth,
+            cooldown: Default::default(),
         })
+    }
+
+    pub(super) fn origin(&self) -> String {
+        self.endpoint.origin().ascii_serialization()
+    }
+
+    fn d1(&self) -> bool {
+        self.model
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(super::SELF_HOSTED_MODEL))
+    }
+
+    fn confidence_meaning(&self) -> &'static str {
+        if self.d1() {
+            "selected_probability"
+        } else if self.endpoint.host_str() == Some("api.typesafe.ai")
+            && self
+                .model
+                .rsplit('/')
+                .next()
+                .is_some_and(|m| m.starts_with("jev-"))
+        {
+            "distribution_shape"
+        } else {
+            // A compatible endpoint may alias an unrelated model to Jev.
+            "unspecified"
+        }
     }
 
     fn body(
@@ -168,11 +213,7 @@ impl Jev {
         let mut payload = json!({"model":self.model,"state":{"前台应用":evidence.app,"帧":frames},"questions":{}});
         // Explicit model ID, not host or credentials. A compatible service
         // with an unknown ID keeps the Jev protocol and the user's full rule.
-        let d1 = self
-            .model
-            .rsplit('/')
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case(super::SELF_HOSTED_MODEL));
+        let d1 = self.d1();
         for (id, q) in IDS.iter().zip(questions) {
             let question = q.text;
             // The OCR-only classifier can abstain, but never starts a second call.
@@ -230,13 +271,26 @@ impl Jev {
         body: Vec<u8>,
         visual: bool,
         count: usize,
-    ) -> Result<Vec<Option<bool>>, String> {
+    ) -> Result<Vec<Judgment>, String> {
         let mut builder = Client::builder()
             .no_proxy()
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20));
+        // The opt-in Linux integration fixture may need a managed HTTPS proxy.
+        // Never change production, Windows, or local fixture routing.
+        #[cfg(all(test, not(windows)))]
+        if self.endpoint.scheme() == "https" && !self.endpoint.host_str().is_some_and(is_loopback) {
+            if let Ok(proxy) = std::env::var("LIFEOS_TEST_PROXY") {
+                let pem =
+                    std::fs::read("/etc/ssl/certs/ca-certificates.crt").map_err(|_| NETWORK)?;
+                let roots = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| NETWORK)?;
+                builder = builder
+                    .proxy(reqwest::Proxy::https(proxy).map_err(|_| NETWORK)?)
+                    .tls_certs_merge(roots);
+            }
+        }
         // Do not let host-file or DNS overrides send cleartext off this device.
         if self.endpoint.host_str() == Some("localhost") {
             builder = builder.resolve_to_addrs(
@@ -265,7 +319,11 @@ impl Jev {
             200 => {}
             300..=399 => return Err("为保护密钥，已拒绝判断接口重定向。".into()),
             401 | 403 => return Err("判断服务认证失败，请检查密钥与授权。".into()),
-            429 => return Err("判断请求过于频繁或额度不足。".into()),
+            429 => {
+                *self.cooldown.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Instant::now() + Duration::from_secs(30));
+                return Err(RATE_LIMIT.into());
+            }
             code => return Err(format!("判断服务返回 HTTP {code}。")),
         }
         if response
@@ -281,7 +339,7 @@ impl Jev {
             }
             bytes.extend_from_slice(&chunk);
         }
-        parse(&bytes, count)
+        parse_judgments(&bytes, count, self.confidence_meaning())
     }
 }
 
@@ -317,7 +375,7 @@ impl DecisionProvider for Jev {
         if cancel.load(Ordering::Acquire) {
             Err(CANCELLED.into())
         } else {
-            result
+            result.map(choices)
         }
     }
 }
@@ -325,7 +383,7 @@ impl DecisionProvider for Jev {
 #[derive(Deserialize)]
 struct Reply {
     #[serde(deserialize_with = "answers")]
-    answers: Vec<Option<bool>>,
+    answers: Vec<Judgment>,
 }
 
 // Serde's derived struct decoder also accepts positional arrays. Restrict both
@@ -351,18 +409,19 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 // exactly the requested IDs and one typed choice per ID, in any wire order.
 // d1-2b's confidence is the selected option's probability. Jev's describes
 // distribution shape. Neither confidence nor probabilities decides a hit,
-// an abstention or permission to request pixels. Only the choice crosses
-// this boundary.
-fn answers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Option<bool>>, D::Error> {
+// an abstention or permission to request pixels. Only the choice enters
+// the rule engine. Ask can also show a separately labelled optional score.
+fn answers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Judgment>, D::Error> {
     #[derive(Deserialize)]
     struct Answer {
         #[serde(rename = "type")]
         kind: String,
         choice: String,
+        confidence: Option<serde_json::Value>,
     }
     struct Answers;
     impl<'de> Visitor<'de> for Answers {
-        type Value = Vec<Option<bool>>;
+        type Value = Vec<Judgment>;
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("a map of unique choice answers")
         }
@@ -377,11 +436,20 @@ fn answers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Option<bool>>, D::Erro
                 if slots[i].is_some() || answer.kind != "choice" {
                     return Err(A::Error::custom(INVALID));
                 }
-                slots[i] = Some(match answer.choice.as_str() {
+                let choice = match answer.choice.as_str() {
                     "yes" => Some(true),
                     "no" => Some(false),
                     "unknown" => None,
                     _ => return Err(A::Error::custom(INVALID)),
+                };
+                let confidence = answer
+                    .confidence
+                    .and_then(|v| v.as_f64())
+                    .filter(|x| (0.0..=1.0).contains(x));
+                slots[i] = Some(Judgment {
+                    choice,
+                    confidence,
+                    meaning: "unspecified",
                 });
                 count += 1;
             }
@@ -395,10 +463,26 @@ fn answers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Option<bool>>, D::Erro
     d.deserialize_map(Answers)
 }
 
+fn choices(judgments: Vec<Judgment>) -> Vec<Option<bool>> {
+    judgments.into_iter().map(|j| j.choice).collect()
+}
+
+#[cfg(test)]
 fn parse(bytes: &[u8], count: usize) -> Result<Vec<Option<bool>>, String> {
-    let Object(reply): Object<Reply> = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+    parse_judgments(bytes, count, "unspecified").map(choices)
+}
+
+fn parse_judgments(
+    bytes: &[u8],
+    count: usize,
+    meaning: &'static str,
+) -> Result<Vec<Judgment>, String> {
+    let Object(mut reply): Object<Reply> = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
     if reply.answers.len() != count {
         return Err(INVALID.into());
+    }
+    for answer in &mut reply.answers {
+        answer.meaning = meaning;
     }
     Ok(reply.answers)
 }
@@ -452,7 +536,7 @@ pub(super) mod tests {
         }
     }
 
-    fn server(
+    pub(super) fn server(
         respond: impl FnOnce(&mut TcpStream) + Send + 'static,
     ) -> (Jev, thread::JoinHandle<(String, Value)>) {
         let (url, handle) = capture(true, respond);

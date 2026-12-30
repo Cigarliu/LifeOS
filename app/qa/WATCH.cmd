@@ -6,14 +6,14 @@ if not exist ".\LifeOS-QA.exe" goto missing
 echo Read local watch statistics in a read-only snapshot.
 echo Only aggregate counts and worker timings are saved in this folder.
 echo No app names, timestamps, OCR text or images are exported. No network calls.
-echo This will replace any existing LifeOS-098-Watch.html in this folder.
+echo This will replace any existing LifeOS-099-Watch.html in this folder.
 "%SystemRoot%\System32\choice.exe" /C YN /N /M "Run the local watch check? [Y/N] "
 if errorlevel 2 goto declined
 if not errorlevel 1 goto declined
 rem Only open a newly written report, even when Windows cannot start the EXE.
-if exist ".\LifeOS-098-Watch.html\" goto blocked
-if exist ".\LifeOS-098-Watch.html" del /q ".\LifeOS-098-Watch.html"
-if exist ".\LifeOS-098-Watch.html" goto blocked
+if exist ".\LifeOS-099-Watch.html\" goto blocked
+if exist ".\LifeOS-099-Watch.html" del /q ".\LifeOS-099-Watch.html"
+if exist ".\LifeOS-099-Watch.html" goto blocked
 start "" /wait ".\LifeOS-QA.exe" --watch-check
 set "result=%ERRORLEVEL%"
 if "%result%"=="0" goto report
@@ -25,10 +25,10 @@ pause
 goto done
 
 :report
-if not exist ".\LifeOS-098-Watch.html" goto missingReport
+if not exist ".\LifeOS-099-Watch.html" goto missingReport
 if "%result%"=="5" echo No successful evaluations have been recorded.
-echo Saved LifeOS-098-Watch.html
-start "" ".\LifeOS-098-Watch.html"
+echo Saved LifeOS-099-Watch.html
+start "" ".\LifeOS-099-Watch.html"
 goto done
 
 :missing

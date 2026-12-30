@@ -6,6 +6,7 @@ mod acceptance;
 mod assistant;
 mod history;
 mod inbox;
+mod memory;
 mod recording;
 mod session;
 mod settings;
@@ -94,6 +95,7 @@ fn folder_selected(p: &[u16], backup: bool) {
     }
 }
 struct State {
+    memory: memory::Idle,
     updates: crate::updater::Updates,
     watch: crate::watch::Watch,
     border: Border,
@@ -150,6 +152,7 @@ impl State {
             diag["上次采集中断标记异常"] = json!(e);
         }
         Ok(Self {
+            memory: memory::Idle::default(),
             watch: crate::watch::Watch::open(&db, now()),
             updates: crate::updater::Updates::new(&root, post),
             border: Border::new(package, pref),
@@ -238,6 +241,7 @@ impl State {
             Action::Update => self
                 .updates
                 .command(v, || post_event(AppEvent::FinishUpgrade, 0)),
+            Action::Watch if v["action"] == "probe" => self.test_decision(v),
             Action::Watch => post(self.watch.command(&self.db, v, now())),
             Action::ModelConfig
             | Action::ModelSave
@@ -329,6 +333,7 @@ impl State {
                 && self.pending_dir.is_none()
                 && self.idx.inactive()
                 && self.watch.inactive()
+                && self.memory.inactive()
                 && crate::ask::inactive()
                 && self.error.is_empty();
             self.updates.tick(safe, |confirm| {

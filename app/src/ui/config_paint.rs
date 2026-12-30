@@ -434,11 +434,11 @@ impl Ui {
         let c = &self.model.cfg.provider;
         for (y, id, title, desc, on, enabled) in [
             (
-                142.,
+                128.,
                 "cfg/memoToggle",
-                "允许此模型按需读取偏好与项目备忘",
+                "使用跨对话记忆",
                 if c.tools {
-                    "仅分享下方已保存的内容。对话中的新提案需你确认，默认不共享。"
+                    "整理本机对话，按需向此模型提供相关摘要、原话和已保存偏好。"
                 } else {
                     "需先启用工具调用。"
                 },
@@ -446,7 +446,15 @@ impl Ui {
                 c.tools,
             ),
             (
-                213.,
+                188.,
+                "cfg/memoAuto",
+                "自动保存重复出现的低风险偏好",
+                "仅保存多次表达的稳定偏好，其他建议由你确认。可随时移除。",
+                c.autoPreferences,
+                c.tools && c.memories,
+            ),
+            (
+                248.,
                 "cfg/memoSummary",
                 "长对话自动摘要",
                 "允许向同一模型额外发送较早问答生成摘要，可能计费。关闭时仅本地精简。",
@@ -479,13 +487,14 @@ impl Ui {
                 self.hit(rect(423., y, 594., 56.), id, false);
             }
         }
-        self.round(rect(423., 288., 594., 1.), 0., 0x3e58871a, 0.);
+        self.round(rect(423., 312., 594., 1.), 0., 0x3e58871a, 0.);
         let c = &self.model.cfg.provider;
-        let n = c.notes.len();
+        let pending = c.candidates.len();
+        let n = c.notes.len() + pending;
         let page = c.memoPage;
         let editing = c.memoEdit != 0;
         self.text(
-            rect(423., 306., 125., 30.),
+            rect(423., 321., 125., 30.),
             &format!("本机记忆  ·  {n}"),
             15.,
             580,
@@ -493,15 +502,19 @@ impl Ui {
             0,
         );
         self.text(
-            rect(552., 306., 325., 30.),
-            "添加、编辑和删除立即生效",
+            rect(552., 321., 325., 30.),
+            &if pending > 0 {
+                format!("待确认 {pending} 条 · 确认后才会使用")
+            } else {
+                "添加、编辑和删除立即生效".into()
+            },
             13.,
             430,
             MUTED,
             0,
         );
         if n != 0 {
-            let clear = rect(900., 306., 117., 30.);
+            let clear = rect(900., 321., 117., 30.);
             let confirm = c.memoConfirm == -1;
             self.text(
                 clear,
@@ -517,9 +530,9 @@ impl Ui {
             );
             self.hit(clear, "cfg/memoClear", false);
         }
-        self.configField(rect(423., 352., 475., 41.), 6, "添加偏好、项目进展或待办");
+        self.configField(rect(423., 362., 475., 41.), 6, "添加偏好、项目进展或待办");
         self.button(
-            rect(910., 352., 107., 41.),
+            rect(910., 362., 107., 41.),
             "cfg/memoSave",
             if editing { "更新" } else { "添加" },
             true,
@@ -538,9 +551,40 @@ impl Ui {
                 1,
             );
         }
-        for i in page * 5..n.min(page * 5 + 5) {
-            let y = 408. + 48. * (i % 5) as f32;
+        for i in page * 4..n.min(page * 4 + 4) {
+            let y = 415. + 58. * (i % 4) as f32;
             let c = &self.model.cfg.provider;
+            if i < pending {
+                let item = &c.candidates[i];
+                let title = item["text"].str();
+                let count = item["count"].num(1);
+                let label = match item["kind"].as_str() {
+                    Some("project") => "项目",
+                    Some("preference") => "偏好",
+                    _ => "建议",
+                };
+                let hint = format!("{label}  ·  提及 {count} 次");
+                self.text(
+                    rect(433., y, 426., 25.),
+                    &self.fitLabel(&title, 426., 14., 480),
+                    14.,
+                    480,
+                    INK,
+                    0,
+                );
+                self.text(rect(433., y + 25., 426., 21.), &hint, 12., 430, MUTED, 0);
+                for (x, prefix, txt, color) in [
+                    (866., "memoSkip", "忽略", MUTED),
+                    (941., "memoKeep", "记住", INDIGO),
+                ] {
+                    let r = rect(x, y + 5., 76., 36.);
+                    self.text(r, txt, 14., 520, color, 1);
+                    self.hit(r, &format!("cfg/{prefix}{i}"), false);
+                }
+                self.round(rect(433., y + 52., 584., 1.), 0., 0x3e588712, 0.);
+                continue;
+            }
+            let i = i - pending;
             let (key, body) = &c.notes[i];
             let confirm = c.memoConfirm == *key;
             let edit = format!("cfg/memoItem{i}");
@@ -580,7 +624,7 @@ impl Ui {
         if page != 0 {
             self.button(rect(825., 659., 90., 34.), "cfg/memoPrev", "上一页", false);
         }
-        if (page + 1) * 5 < n {
+        if (page + 1) * 4 < n {
             self.button(rect(927., 659., 90., 34.), "cfg/memoNext", "下一页", false);
         }
         self.text(
@@ -593,7 +637,7 @@ impl Ui {
         );
         self.text(
             rect(423., 732., 594., 25.),
-            "上方两个开关需返回后保存才生效。请勿填写密钥等敏感信息。",
+            "开关需返回后保存才生效。请勿填写密钥等敏感信息。",
             13.,
             430,
             MUTED,
@@ -1097,7 +1141,7 @@ impl Ui {
         } else if visual == 2 && c.plainHttp() {
             "画面可直接发送，HTTP 传输未加密。"
         } else if visual == 2 {
-            "每轮可直接发送所选范围内最多 6 张画面。"
+            "根据上下文，每轮最多发送 6 至 24 张画面。"
         } else if visual == 1 {
             "每轮提问先征得同意，再按需发送画面。"
         } else {

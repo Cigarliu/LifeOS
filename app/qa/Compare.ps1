@@ -27,10 +27,10 @@ function Convert-Metric([string]$Value) {
 function Get-Build([string]$Root, [string]$Version) {
     $commit = [IO.File]::ReadAllText((Join-Path $Root 'COMMIT')).Trim()
     if (($commit -cnotmatch '^[a-f0-9]{40}$') -or
-        (($Version -eq '0.9.2') -and ($commit -ne '23266b4e957c631ea81ada8a46703b3022f5cd68'))) {
+        (($Version -eq '0.9.8') -and ($commit -ne '25604a899e06e196488df2642064a986f74a4565'))) {
         throw "版本标记无效　$Version"
     }
-    if ($Version -eq '0.9.8' -and $script:packagedCandidateCommit -and
+    if ($Version -eq '0.9.9' -and $script:packagedCandidateCommit -and
         $commit -cne $script:packagedCandidateCommit) {
         throw '候选版本与本次对比包不一致。请将整份 ZIP 重新解压到新目录，再运行 START.cmd。'
     }
@@ -305,11 +305,11 @@ function New-TrialSection($A, $B) {
     }
     $output = '<section><h2>'+ $heading +'</h2><div class="'+$tint+'"><strong>'+$check.Title+'</strong>'
     if ($check.Notes.Count) { $output += '　' + ($check.Notes -join '。') + '。' }
-    $output += '</div><p>'+ $scope +'</p><p class="reports"><span><a href="'+$A.Link+'">0.9.2 原始报告</a>　'+(Convert-Text $A.Codec)+'</span><span><a href="'+$B.Link+'">0.9.8 原始报告</a>　'+(Convert-Text $B.Codec)+'</span></p>'
+    $output += '</div><p>'+ $scope +'</p><p class="reports"><span><a href="'+$A.Link+'">0.9.8 原始报告</a>　'+(Convert-Text $A.Codec)+'</span><span><a href="'+$B.Link+'">0.9.9 原始报告</a>　'+(Convert-Text $B.Codec)+'</span></p>'
     if ($check.Losses.Count) {
         $output += '<details><summary>查看逐项差异</summary><pre>' + (Convert-Text (($check.Losses | Sort-Object) -join [Environment]::NewLine)) + '</pre></details>'
     }
-    $output += '<div class="scroll"><table><thead><tr><th>指标</th><th>0.9.2</th><th>0.9.8</th><th>新版 − 旧版</th></tr></thead><tbody>'
+    $output += '<div class="scroll"><table><thead><tr><th>指标</th><th>0.9.8</th><th>0.9.9</th><th>新版 − 旧版</th></tr></thead><tbody>'
     foreach ($k in $A.Metric.Keys) {
         $x = $A.Metric[$k]; $y = $B.Metric[$k]
         $diff = '—'; $tone = ''
@@ -328,7 +328,7 @@ function New-TrialSection($A, $B) {
 }
 
 function New-ComparisonPage([string]$Sections, [string]$Before, [string]$After, [bool]$Reversed) {
-    $order = if ($Reversed) { '0.9.8 → 0.9.2' } else { '0.9.2 → 0.9.8' }
+    $order = if ($Reversed) { '0.9.9 → 0.9.8' } else { '0.9.8 → 0.9.9' }
     $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm'
     return @"
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -350,7 +350,7 @@ th{background:#edf3fc;color:#324664}td:nth-child(3){font-weight:600}.gain{color:
  .reports{font-size:14px;column-gap:16px}
 }
 </style></head><body><main><header><small>LifeOS　 /　 Windows x64　 /　 $stamp</small><h1>双屏性能对比</h1>
-<div>0.9.2 · $Before　 /　 0.9.8 · $After</div><p>每项依次运行 $order。差值为新版减旧版，百分比指标的差值为百分点。绿色表示改善，红色表示下降。单轮数据受温度和缓存影响，建议交换顺序再测一次。</p>
+<div>0.9.8 · $Before　 /　 0.9.9 · $After</div><p>每项依次运行 $order。差值为新版减旧版，百分比指标的差值为百分点。绿色表示改善，红色表示下降。单轮数据受温度和缓存影响，建议交换顺序再测一次。</p>
 <small>工作集和私有内存取自测试进程，每 500 ms 读取一次。测试卡、诊断和临时库均会占用资源，不能代替后台办公或长期稳定性验收。未写入个人历史。</small></header>
 $Sections
 <footer>数据仅保存在本机。无须联网即可查看本页。保留同目录下的分项报告，可逐项核对。</footer></main></body></html>
@@ -359,7 +359,7 @@ $Sections
 
 function Start-LifeOSComparison {
     $choice = $Mode
-    Write-Host 'LifeOS 0.9.2 与 0.9.8 双屏对比' -ForegroundColor Cyan
+    Write-Host 'LifeOS 0.9.8 与 0.9.9 双屏对比' -ForegroundColor Cyan
     Write-Host '请从托盘退出 LifeOS。请勿在远程桌面中测试。'
     Write-Host '采集测试会在两块扩展屏幕上全屏显示数字，仅读取排除设置，采用临时内存库。'
     Write-Host '先关闭敏感窗口与通知，保持屏幕常亮，不要切换窗口或分辨率。按 Esc 取消。'
@@ -387,8 +387,8 @@ function Start-LifeOSComparison {
         if ($choice -eq 'Cancel') { return }
     }
     $plan = if ($choice -eq 'All') { 'Full','Stress' } else { $choice }
-    $a = Get-Build (Join-Path $PSScriptRoot 'baseline') '0.9.2'
-    $b = Get-Build (Join-Path $PSScriptRoot 'candidate') '0.9.8'
+    $a = Get-Build (Join-Path $PSScriptRoot 'baseline') '0.9.8'
+    $b = Get-Build (Join-Path $PSScriptRoot 'candidate') '0.9.9'
     if ($a.Commit -eq $b.Commit -or $a.Hashes['LifeOS-QA.exe'] -eq $b.Hashes['LifeOS-QA.exe']) {
         throw '两个版本相同，拒绝比较'
     }
@@ -404,7 +404,7 @@ function Start-LifeOSComparison {
             $results[$build.Version] = Invoke-OneTrial $build $trial $folder $screens
             Start-Sleep -Milliseconds 1200
         }
-        $sections += New-TrialSection $results['0.9.2'] $results['0.9.8']
+        $sections += New-TrialSection $results['0.9.8'] $results['0.9.9']
     }
     $report = Join-Path $folder 'LifeOS-Compare.html'
     $page = New-ComparisonPage $sections $a.Commit $b.Commit ([bool]$Reverse)

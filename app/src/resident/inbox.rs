@@ -46,17 +46,28 @@ pub(super) fn message(command: AppCommand) {
                     | MoveApproved
                     | Watch
             ) {
+                memory::revoke();
                 crate::watch::revoke();
             }
             let destructive = matches!(action, Lock | Exit | Erase | MoveApproved | Retention);
             if destructive
+                || (action == Watch && v["action"] == "save")
                 || matches!(action, Ask | CancelAsk | Privacy | ModelSave)
                 || (action == ChatStore
                     && matches!(
                         v["op"].as_str(),
-                        Some("delete" | "clear" | "forget" | "clearMemories")
+                        Some(
+                            "delete"
+                                | "clear"
+                                | "forget"
+                                | "clearMemories"
+                                | "remember"
+                                | "acceptCandidate"
+                                | "dismissCandidate"
+                        )
                     ))
             {
+                memory::revoke();
                 let generation = ask_epoch().fetch_add(1, Ordering::AcqRel) + 1;
                 if action != Ask {
                     crate::ask::reset();

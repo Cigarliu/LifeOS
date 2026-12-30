@@ -8,6 +8,7 @@ impl State {
         );
     }
     pub(super) fn interrupt(&mut self, reason: i64) {
+        memory::revoke();
         self.watch.interrupt();
         if reason != 1 {
             self.idx.reset();
@@ -194,6 +195,9 @@ impl State {
         }
         if self.idx.enabled && self.life.ready() {
             self.watch.tick(&self.db, &self.path, now());
+        }
+        if self.life.ready() && self.path.to_str() != Some(":memory:") {
+            self.memory.tick(&self.root, &self.path, &self.watch);
         }
         if Instant::now() >= self.prune {
             self.maintain_history();

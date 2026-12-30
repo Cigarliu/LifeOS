@@ -336,3 +336,43 @@ impl Watch {
 
 #[cfg(test)]
 mod tests;
+
+impl Watch {
+    pub(crate) fn ask_allowed(&self) -> bool {
+        !self.blocked && self.book.service.ask
+    }
+    // Only the native host sets this metadata, never the model. Do not send
+    // the endpoint's path, headers, secret or raw permission store to the UI.
+    pub(crate) fn ask_access(&self, v: &Value) -> Value {
+        if !self.ask_allowed() {
+            return Value::Null;
+        }
+        let s = &self.book.service;
+        let Ok(client) = s.provider() else {
+            return Value::Null;
+        };
+        json!({"origin":client.origin(),"model":s.model,"text":true,
+            "images":s.ask_images && DecisionService::image_turn(v)})
+    }
+    pub(crate) fn probe_client(&self, v: &Value) -> Res<Jev> {
+        if self.blocked {
+            return Err("服务设置不可读".into());
+        }
+        let (base, model, key) = self.book.service.credentials(v)?;
+        Jev::new(&base, &model, &key)
+    }
+    pub(crate) fn memory_service(&self) -> Option<(String, String, String)> {
+        let s = &self.book.service;
+        (!self.blocked && s.memory_remote).then(|| (s.base.clone(), s.model.clone(), s.key.clone()))
+    }
+    pub(crate) fn memory_id(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let (base, model, key) = self.memory_service()?;
+        let mut h = Sha256::new();
+        for part in [base, model, key] {
+            h.update((part.len() as u64).to_le_bytes());
+            h.update(part.as_bytes());
+        }
+        Some(h.finalize().iter().map(|x| format!("{x:02x}")).collect())
+    }
+}

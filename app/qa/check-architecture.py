@@ -80,4 +80,11 @@ for file in [SRC/"watch.rs", *(SRC/"watch").rglob("*.rs")]:
     if file.name != "provider.rs" and file.name != "tests.rs":
         assert not re.search(r"\b(?:reqwest|TcpStream|TcpListener|UdpSocket)\b",code),file
 for file in (SRC/"ask").rglob("*.rs"):
-    assert not re.search(r'(?<!tokio::sync::)\bwatch::(?!Draft\b)',read(file)),file
+    # Read-only projection of explicitly granted decision capabilities.
+    allowed={"Draft"}
+    path=file.relative_to(SRC).as_posix()
+    if path in {"ask/tools/decision.rs","ask/tools/decision/tests.rs"}:
+        allowed.update({"decision_service","DecisionService","Judgment"})
+    if path=="ask/tools/decision/tests.rs":
+        allowed.add("Watch")
+    assert not re.search(r'(?<!tokio::sync::)\bwatch::(?!('+'|'.join(sorted(allowed))+r')\b)',read(file)),file

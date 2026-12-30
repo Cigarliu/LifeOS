@@ -146,6 +146,10 @@ impl StreamView {
                 title
             }
             "review_watch" => "复核关注命中".to_owned(),
+            "evaluate_evidence" => "核对证据".to_owned(),
+            "rank_evidence" => "筛选相关证据".to_owned(),
+            "locate_visual" => "查找画面线索".to_owned(),
+            "recall_conversations" => "查阅以往对话".to_owned(),
             "conversation_memory" => "回看本段对话".to_owned(),
             "list_activities" if args["review"] == true => "汇总活动与覆盖时长".to_owned(),
             "list_activities" => "查看活动片段".to_owned(),
@@ -396,6 +400,7 @@ async fn agent_run(
     view.status = "准备回答".into();
     view.publish(&progress);
     let mut rx = agent.prompt_messages(vec![prompt]).await;
+    let mut rendered = 0;
     let mut result: Option<String> = None;
     let mut truncated = false;
     let mut loop_aborted = false;
@@ -462,6 +467,10 @@ async fn agent_run(
                         control.progress();
                     }
                     metrics.complete(&usage,estimate);
+                    if content.iter().any(|c|matches!(c,Content::ToolCall{..})){
+                        let stage=content.iter().filter_map(|c|match c{Content::Text{text}=>Some(text.as_str()),_=>None}).collect::<String>();
+                        eyes.public_stage(&stage);
+                    }
                     // The final message replaces provisional text. A tool preamble
                     // never gets concatenated into a subsequent assistant round.
                     view.reset_text();
@@ -483,7 +492,7 @@ async fn agent_run(
                     if next["mode"]=="follow"{agent.follow_up(msg)}else{agent.steer(msg)}
                 }
                 if eyes.needs_confirmation() {progress(json!({"state":"confirm"}));}
-                if view.dirty { view.publish(&progress); }
+                let current=eyes.revision(); if view.dirty||current!=rendered { rendered=current;view.publish(&progress); }
             }
         }
     }

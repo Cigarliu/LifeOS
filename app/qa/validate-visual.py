@@ -19,13 +19,22 @@ ask-setup ask-empty ask-review-draft ask-review-menu ask-rate-limit ask-restored
 ask-table ask-scroll-hover ask-scroll-drag ask-long-scroll
 ask-retry-ready ask-reference-question ask-long-trace ask-trace-detail
 ask-rich ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
-ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-review-auto watch-review-direct watch-hits watch-service watch-d1 watch-official""".split()
+ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-review-auto watch-review-direct watch-hits watch-service watch-d1 watch-official watch-chat-access watch-test-image memory-candidates
+ask-region ask-region-draft ask-region-correction ask-memory-sources ask-memory-review""".split()
+FOLLOW_FRAMES = (4, 15, 28, 40, 48, 57, 69, 76, 84, 95)
+SCENES.extend(f"follow-{i:03}" for i in FOLLOW_FRAMES)
 
 # Region in the reference canvas, minimum pixels of high contrast foreground.
 # Labels, keycaps and dividers can shift a few pixels depending on installed fonts.
 INK = {
     **{name: (464, 202, 976, 661, 850) for name in SCENES if name.startswith("about")},
     **{name: (410, 150, 1030, 760, 800) for name in SCENES if name.startswith("watch-")},
+    **{name: (951, 149, 1370, 635, 300) for name in SCENES if name.startswith("follow-")},
+    "memory-candidates": (420, 130, 1017, 766, 1400),
+    "ask-memory-sources": (951,145,1370,635,450),
+    "ask-memory-review": (972,310,1350,645,500),
+    "ask-region-draft": (952, 530, 1370, 747, 380),
+    "ask-region-correction": (952, 500, 1370, 747, 380),
     "model-memory": (420, 130, 1017, 766, 1400),
     "ask-context": (950, 160, 1350, 747, 550),
     "ask-thread": (950, 145, 1350, 599, 540),
@@ -141,12 +150,13 @@ def main(root):
             lo, hi = image.convert("L").getextrema()
             if name != "enlarged" and hi-lo < 80:
                 local.append("flat or blank image")
-            if name in ("watch-service","watch-d1","watch-official"):
+            if name in ("watch-service","watch-d1","watch-official","watch-test-image","watch-chat-access"):
                 for area, minimum in [((445,101,665,145),220), ((408,174,692,212),120),
                                       ((702,174,1032,212),100), ((408,300,493,326),50),
-                                      ((408,484,970,516),120), ((408,516,970,540),200),
-                                      ((408,548,970,580),110), ((408,580,970,604),200),
-                                      ((408,612,970,644),160), ((408,644,970,668),200),
+                                      ((408,509,970,539),120), ((408,539,970,563),200),
+                                      ((408,565,970,595),110), ((408,595,970,619),200),
+                                      ((408,621,970,651),160), ((408,651,970,675),200),
+                                      ((744,106,850,142),65), ((861,106,967,142),65),
                                       ((424,681,1016,717),200)]:
                     if foreground(image,area)<minimum:
                         local.append(f"missing decision service control or disclosure at {area}")
@@ -154,10 +164,16 @@ def main(root):
                 right = min(image.getpixel((585,189)))>246
                 if (left,right)!=(name!="watch-official",name=="watch-official"):
                     local.append("wrong selected provider")
-                for y in (502,566,630):
+                for y in (527,583,639):
                     r,g,b=image.getpixel((994,y))
-                    if (b-r>150)!=(name=="watch-service"):
+                    if name!="watch-chat-access" and (b-r>150)!=(name in ("watch-service","watch-test-image")):
                         local.append("incorrect background grant after switching services")
+            if name in ("follow-028","follow-048","ask-region","ask-region-draft"):
+                blue = sum(1 for r,g,b in image.crop((46,150,907,700)).getdata()
+                           if b>208 and b-r>135 and b-g>92 and g<150)
+                entry["selectionPixels"] = blue
+                if blue < 520:
+                    local.append("missing focus or user selection outline")
             review_modes = ("watch-review", "watch-review-auto", "watch-review-direct")
             if name in review_modes:
                 for i, x in enumerate((423, 529, 635)):
@@ -268,10 +284,17 @@ def main(root):
                     local.append("missing compact model tabs or fields")
                 if foreground(image, (735, 660, 830, 700)) < 25 or foreground(image, (837, 660, 939, 700)) < 2000:
                     local.append("missing compact model actions")
-            if name == "model-memory":
-                if foreground(image, (552, 306, 877, 336)) < 80:
+            if name in ("model-memory","memory-candidates"):
+                for y in (128,188,248):
+                    if foreground(image, (423, y, 957, y+57)) < 180:
+                        local.append(f"missing memory setting at {y}")
+                if name == "memory-candidates":
+                    for x in (866,941):
+                        if foreground(image, (x,420,x+76,456)) < 30:
+                            local.append("missing choice on pending preference")
+                if foreground(image, (552, 321, 877, 351)) < 80:
                     local.append("missing immediate-effect notice beside preferences")
-                if foreground(image, (910, 352, 1017, 393)) < 3000 or not 30 < foreground(image, (900, 776, 1017, 817)) < 1000:
+                if foreground(image, (910, 362, 1017, 403)) < 3000 or not 30 < foreground(image, (900, 776, 1017, 817)) < 1000:
                     local.append("expected one primary preference action and a secondary Back")
             if name in model_pages:
                 # The selected segment has an opaque white fill on a blue-gray track.
@@ -328,6 +351,25 @@ def main(root):
         problems.extend(f"{name}: {msg}" for msg in local)
         cards.append(f'<a href="{name}.png"><img loading="lazy" src="{name}.png" alt="{name}">{name}</a>')
     changes = {}
+    try:
+        timing = json.loads((root / "follow-timing.json").read_text(encoding="utf-8"))
+        frames = timing["frames"]
+        if timing["fps"] != 12 or len(frames) != 96 or any(
+                q["frame"] != i or abs(q["milliseconds"] - i * 1000 / 12) > 1 for i, q in enumerate(frames)):
+            problems.append("follow: invalid sample sequence")
+        if (frames[4]["enabled"] or not frames[15]["enabled"] or frames[15]["at"] == frames[4]["at"]
+                or frames[28]["at"] != frames[15]["at"] or frames[28]["bounds"] == frames[15]["bounds"]
+                or frames[40]["lane"] != 1 or not frames[48]["merged"] or not frames[57]["paused"]
+                or frames[69]["paused"] or not frames[84]["replay"] or frames[95]["at"] != frames[4]["at"]):
+            problems.append("follow: opt-in, zoom, lane switch, coalescing, pause, replay or return failed")
+        if timing["complete"]:
+            for i in range(96):
+                with Image.open(root / f"follow-{i:03}.png") as frame:
+                    if frame.size != (1440,900) or frame.format != "PNG":
+                        problems.append(f"follow: wrong format for frame {i}")
+                    frame.verify()
+    except (OSError, KeyError, IndexError, ValueError, SyntaxError) as exc:
+        problems.append(f"follow: {exc}")
     for a, b, rect, minimum in (
         ("about", "about-error", (449, 305, 991, 370), 440),
         ("about-error", "about", (965, 494, 1010, 566), 200),
@@ -337,6 +379,17 @@ def main(root):
         ("update-confirm-portable", "update-confirm", (484,384,956,412), 260),
         ("about-ready", "update-later", (449,259,991,285), 280),
         ("update-retry", "about-download", (449,221,991,300), 2400),
+        ("follow-004","follow-015",(8,824,1432,900),750),
+        ("follow-015","follow-028",(58,183,893,658),72000),
+        ("follow-028","follow-040",(58,183,893,658),90000),
+        ("follow-040","follow-048",(58,183,893,658),35000),
+        ("follow-048","follow-057",(41,84,910,137),500),
+        ("follow-069","follow-076",(950,150,1370,640),1000),
+        ("follow-076","follow-084",(58,183,893,658),90000),
+        ("watch-chat-access","watch-service",(408,466,1032,680),1100),
+        ("watch-service","watch-test-image",(408,688,1032,728),300),
+        ("ask-memory-sources","ask-memory-review",(970,270,1350,650),1500),
+        ("model-memory","memory-candidates",(422,126,1018,749),300),
         ("watch-rules", "watch-hits", (410, 180, 1030, 760), 1800),
         ("watch-rules", "watch-review", (410, 180, 1030, 760), 1800),
         ("watch-review", "watch-review-auto", (408, 641, 732, 679), 4000),
@@ -387,14 +440,14 @@ def main(root):
                 problems.append(f"{b}: no meaningful control change from {a}, {changed} pixels")
     data = {"screens": evidence, "changed_pixels": changes, "failures": problems}
     (root/"visual-checks.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
-    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.9.8 · Native QA</title>
+    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.9.9 · Native QA</title>
     <style>body{font:15px 'Segoe UI',sans-serif;margin:4%;color:#182744;background:#f5f8ff}
     main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:24px}
     a{color:inherit;text-decoration:none}img{display:block;width:100%;border-radius:12px;margin-bottom:8px}
     pre{color:#923d25;white-space:pre-wrap}</style>
-    <h1>LifeOS 0.9.8 · 原生回溯</h1>
+    <h1>LifeOS 0.9.9 · 原生回溯</h1>
     <p>使用两路 128 × 96 合成 AVC 录像，检查画面比例、双屏区分、文字对比度及控件状态变化。点击图片查看原图。</p>
-    <p>这项检查不计算 SSIM。界面一致性、动态过渡与真实历史性能仍需单独验收。</p>"""
+    <p>跟随序列使用两路 1920 × 1080 合成素材，按每秒 12 帧采样原生画面，覆盖同帧放大、换屏、手动接管、回放和返回。此项只验证交互与绘制，真实历史性能需单独验收。</p>"""
     html += "<pre>" + escape("\n".join(problems)) + "</pre><main>" + "".join(cards) + "</main>"
     (root/"visual-summary.html").write_text(html, encoding="utf-8")
     if problems:

@@ -732,6 +732,7 @@ impl Ui {
             return;
         }
         self.diagnostics();
+        self.model.advanceFollow();
         if self.model.scrolling()
             || self.model.askAnimating()
             || (self.model.askPulsing() && ms() - self.lastDraw >= 50.)
@@ -1233,7 +1234,7 @@ impl Ui {
             SetTimer(
                 Some(self.host),
                 1,
-                if self.testDir == "measure" {
+                if self.testDir == "measure" || self.testDir == "bridge" {
                     180000
                 } else {
                     60000
@@ -1310,6 +1311,9 @@ impl Ui {
             delay = delay.min((self.coalesceUntil - ms()).ceil() as u32)
         }
         if self.open && self.entered && !self.dialogOpen && self.model.timeline.timelineReady {
+            if let Some(tick) = self.model.followDelay() {
+                delay = delay.min(tick.max(1));
+            }
             if let Some(tick) = self.model.askRetryWake(self.lastDraw, ms()) {
                 delay = delay.min(tick.max(1));
             }

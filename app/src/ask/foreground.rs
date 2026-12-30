@@ -163,6 +163,16 @@ pub(super) fn prompt(
 ) -> (String, bool) {
     let q = string(v, "q");
     let mut data = json!({"question":q});
+    if ep.tools
+        && ep.memories
+        && ["summary", "recalled"].iter().any(|k| {
+            v["memoryContext"][*k]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        })
+    {
+        data["memoryContext"] = v["memoryContext"].clone();
+    }
     if !ep.soul.is_empty() {
         data["soul"] = json!(ep.soul);
     }
@@ -211,7 +221,7 @@ pub(super) fn prompt(
         }
     }
     let with_cursor = data["cursor_foreground"].is_object();
-    if !with_cursor && ep.soul.is_empty() {
+    if !with_cursor && ep.soul.is_empty() && !data["memoryContext"].is_object() {
         (q, false)
     } else {
         (data.to_string(), with_cursor)

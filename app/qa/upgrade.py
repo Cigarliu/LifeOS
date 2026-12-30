@@ -1,4 +1,4 @@
-"""Real Windows 0.9.1 / 0.9.2 / 0.9.7 -> 0.9.8 upgrade gate, only on a clean hosted runner.
+"""Real Windows 0.9.1 / 0.9.2 / 0.9.7 -> 0.9.9 upgrade gate, only on a clean hosted runner.
 
 Run from app/ after installer/verify.ps1. Download the two x64 artifacts of
 one pinned run to target/previous/{installer,portable} and check out
@@ -43,8 +43,14 @@ PREVIOUS = {
         "Setup": "34d9e790a227add3b1a0402cdd2b3a188ea48246bb363f6484cfab6ddba0da94",
         "Portable": "a8884f8cd262c35b3c6fc1749184e128f0e1509dee8f9aa92b4d491331c21e2c",
     },
+    "0.9.8": {
+        "version": "0.9.8", "run": 52741728210,
+        "commit": "25604a899e06e196488df2642064a986f74a4565",
+        "Setup": "479c772ea5b0ddada306c50ead65c79d968cd6ec29722518d3936f39476da960",
+        "Portable": "daebdf5ed85565406e9f0eaaa210d5e1127167392e911e0f2389705c8f833870",
+    },
 }
-VERSION = "0.9.8"
+VERSION = "0.9.9"
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\LifeOS.Rewind_is1"
 SILENT = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
 

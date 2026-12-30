@@ -29,8 +29,8 @@ function New-CoverageFixture($Build, [int]$Rounds) {
 "@
 }
 
-$base = [pscustomobject]@{ Version='0.9.2'; Commit='23266b4e' }
-$next = [pscustomobject]@{ Version='0.9.8'; Commit='c0ffee00' }
+$base = [pscustomobject]@{ Version='0.9.8'; Commit='25604a89' }
+$next = [pscustomobject]@{ Version='0.9.9'; Commit='c0ffee00' }
 $left = New-CoverageFixture $base 12
 $right = New-CoverageFixture $next 12
 $a = Read-Coverage $left $base 12
@@ -61,20 +61,20 @@ Assert-Compare ((Get-TrialVerdict $full $full).Notes.Count -eq 0 -and $full.Rows
 Assert-CompareRejected {Get-TrialVerdict $full $a} 'mixed modes'
 $section = New-TrialSection $a $b
 $page = New-ComparisonPage $section $base.Commit $next.Commit $true
-Assert-Compare ($page.Contains('0.9.8 → 0.9.2') -and $page.Contains('48.5') -and $page.Contains('快测仅作观察')) 'page'
+Assert-Compare ($page.Contains('0.9.9 → 0.9.8') -and $page.Contains('48.5') -and $page.Contains('快测仅作观察')) 'page'
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('lifeos-compare-'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($testRoot)
 try {
     $manifest = ''
     foreach ($filename in 'COMMIT','LifeOS-QA.exe','LifeOS.exe') {
         $target = Join-Path $testRoot $filename
-        [IO.File]::WriteAllText($target,'23266b4e957c631ea81ada8a46703b3022f5cd68')
+        [IO.File]::WriteAllText($target,'25604a899e06e196488df2642064a986f74a4565')
         $manifest += (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash + '  '+$filename+[Environment]::NewLine
     }
     [IO.File]::WriteAllText((Join-Path $testRoot 'SHA256SUMS.txt'),$manifest)
-    Assert-Compare ((Get-Build $testRoot '0.9.2').Commit -eq '23266b4e') 'checksum'
+    Assert-Compare ((Get-Build $testRoot '0.9.8').Commit -eq '25604a89') 'checksum'
     [IO.File]::AppendAllText((Join-Path $testRoot 'LifeOS-QA.exe'),'mismatch')
-    Assert-CompareRejected {Get-Build $testRoot '0.9.2'} 'checksum mismatch'
+    Assert-CompareRejected {Get-Build $testRoot '0.9.8'} 'checksum mismatch'
     # A valid directory from another kit has its own internally consistent manifest.
     # Comparing only the short ID displayed in the report would miss this mix-up.
     $savedPin = $script:packagedCandidateCommit
@@ -88,9 +88,9 @@ try {
         }
         [IO.File]::WriteAllText((Join-Path $testRoot 'SHA256SUMS.txt'),$manifest)
         $script:packagedCandidateCommit = $actualCommit
-        Assert-Compare ((Get-Build $testRoot '0.9.8').Commit -eq 'c0ffee00') 'correct packaged build'
+        Assert-Compare ((Get-Build $testRoot '0.9.9').Commit -eq 'c0ffee00') 'correct packaged build'
         $script:packagedCandidateCommit = 'c0ffee00' + ('b' * 32)
-        Assert-CompareRejected {Get-Build $testRoot '0.9.8'} 'whole candidate folder from a different kit'
+        Assert-CompareRejected {Get-Build $testRoot '0.9.9'} 'whole candidate folder from a different kit'
     } finally {
         $script:packagedCandidateCommit = $savedPin
     }

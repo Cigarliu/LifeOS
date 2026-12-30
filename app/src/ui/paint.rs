@@ -1148,6 +1148,7 @@ impl Ui {
             // for every monitor on every frame. Highlights retain clipping.
             if radius > 0. && !thumb && self.model.player.pinned.is_empty() {
                 let sz = pic.GetSize();
+                let r = self.followImage(r, lane, at);
                 let transform = Mat::scale(
                     (r.right - r.left) / sz.width,
                     (r.bottom - r.top) / sz.height,
@@ -1297,7 +1298,12 @@ impl Ui {
         } else {
             self.model.frameAt(lane, moment)
         };
-        let texture = if at >= 0 {
+        let stale = !thumb
+            && self.model.followStep().is_some_and(|s| {
+                s.focus.lane == lane
+                    && (at != s.focus.start || self.presenter.displays[lane as usize].frontAt != at)
+            });
+        let texture = if at >= 0 && !stale {
             self.picture(lane, at, thumb)
         } else {
             None
@@ -2116,7 +2122,7 @@ impl Ui {
         let span = self.model.span().max(1);
         let unit = (W - 2. * left) / span as f32;
         let delta = ((W / 2. - left + 50.) / unit) as i64;
-        let pos = self.model.player.pos;
+        let pos = self.model.followRail();
         let (low, high) = (pos - delta, pos + delta);
         let at = |t: i64| W * 0.5 + (t - pos) as f32 * unit;
         for m in 0..2 {
@@ -2931,6 +2937,10 @@ impl Ui {
         Some(match id {
             "about/badge" => "关于 LifeOS 与版本更新",
             "ask/toggle" => "Ask LifeOS · Ctrl + J",
+            "ask/track" => "查找时自动定位时间与屏幕，拖动时间轴可接管",
+            "ask/replay" => "在本机按查找顺序回看，不请求模型",
+            "ask/trackReturn" => "返回跟随前的屏幕与时刻",
+            "ask/region" => "拖动框选画面中的一处细节",
             "ask/history" => "对话与跟进",
             "ask/new" => "新对话",
             "ask/help" => "检索与隐私",

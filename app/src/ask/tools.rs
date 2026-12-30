@@ -5,6 +5,8 @@ use super::{discovery, sight, timeline, ReadMoment, Search, ShowMoment};
 use serde_json::Value;
 use std::sync::{atomic::AtomicU64, Arc};
 use tokio_util::sync::CancellationToken;
+mod decision;
+pub(super) use decision::enable_decisions;
 mod review_watch;
 pub(super) use review_watch::{enable_review, wants_review};
 

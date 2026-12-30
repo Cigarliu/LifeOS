@@ -116,6 +116,7 @@ impl Ui {
         }
         self.snap("single", true);
         let saved = self.model.clone();
+        self.followScreens(center);
         self.paritySidebar(center);
         self.model = saved;
         self.model.player.lane = 1;

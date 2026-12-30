@@ -1,0 +1,860 @@
+//! Optional local navigation. Only host-issued frame keys can drive the
+//! playhead. UI animation never requests intermediate video frames.
+use super::*;
+
+const HOLD_MS: f64 = 640.;
+const REPLAY_MS: f64 = 1700.;
+const ZOOM_MS: f64 = 460.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Visit {
+    Text,
+    Inspect,
+    Compare,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Focus {
+    pub lane: i32,
+    pub at: i64,
+    pub start: i64,
+    pub bounds: [i64; 4],
+    pub kind: Visit,
+}
+
+impl Focus {
+    pub fn label(self) -> &'static str {
+        match self.kind {
+            Visit::Text => "核对文字",
+            Visit::Compare => "对比画面",
+            Visit::Inspect if self.cropped() => "放大细节",
+            Visit::Inspect => "查看画面",
+        }
+    }
+    pub fn cropped(self) -> bool {
+        self.bounds != [0, 0, 10000, 10000]
+    }
+    pub fn selection(self) -> Value {
+        json!({"lane":self.lane, "at":self.at, "start":self.start, "bounds":self.bounds})
+    }
+    fn read(j: &Value) -> Option<Self> {
+        let lane = j["lane"].as_i64()?;
+        let at = j["at"].as_i64()?;
+        let start = j["start"].as_i64()?;
+        if !(0..=1).contains(&lane) || !(1..=at).contains(&start) {
+            return None;
+        }
+        let mut bounds = [0, 0, 10000, 10000];
+        if !j["bounds"].is_null() {
+            let values = j["bounds"].as_array()?;
+            if values.len() != 4 {
+                return None;
+            }
+            for (out, value) in bounds.iter_mut().zip(values) {
+                *out = value.as_i64()?;
+                if !(0..=10000).contains(out) {
+                    return None;
+                }
+            }
+            if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
+                return None;
+            }
+        } else if j["crop"].boolean() {
+            return None;
+        }
+        let kind = match j["kind"].as_str() {
+            Some("text") => Visit::Text,
+            Some("compare") => Visit::Compare,
+            Some("inspect") | None => Visit::Inspect,
+            _ => return None,
+        };
+        Some(Self {
+            lane: lane as i32,
+            at,
+            start,
+            bounds,
+            kind,
+        })
+    }
+
+    fn camera(self) -> Camera {
+        let [x, y, u, v] = self.bounds.map(|f| f as f32 / 10000.);
+        let scale = (0.70 / (u - x).max(v - y)).clamp(1., 2.6);
+        let offset = |center: f32| (center * scale - 0.5).clamp(0., scale - 1.);
+        Camera {
+            scale,
+            x: offset((x + u) * 0.5),
+            y: offset((y + v) * 0.5),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Camera {
+    scale: f32,
+    x: f32,
+    y: f32,
+}
+impl Camera {
+    const WIDE: Self = Self {
+        scale: 1.,
+        x: 0.,
+        y: 0.,
+    };
+    fn approach(self, target: Self, t: f32) -> Self {
+        let blend = |a, b| a + (b - a) * t;
+        Self {
+            scale: blend(self.scale, target.scale),
+            x: blend(self.x, target.x),
+            y: blend(self.y, target.y),
+        }
+    }
+    fn image(self, r: Rect) -> Rect {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        rect(
+            r.left - self.x * w,
+            r.top - self.y * h,
+            w * self.scale,
+            h * self.scale,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Step {
+    pub mid: i64,
+    pub i: usize,
+    pub focus: Focus,
+}
+
+#[derive(Clone, Debug)]
+struct ReturnPoint {
+    lane: i32,
+    at: i64,
+    pins: Vec<Mark>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Navigation {
+    pub enabled: bool,
+    pub paused: bool,
+    pub replay: bool,
+    pub current: Option<Step>,
+    origin: Option<ReturnPoint>,
+    queued: Option<Step>,
+    pub merged: usize,
+    pub wide: bool,
+    deadline: Option<f64>,
+    since: f64,
+    displayed: Option<f64>,
+    previous: Option<Camera>,
+    fromLane: i32,
+    fromTime: i64,
+    #[cfg(feature = "acceptance")]
+    pub sample: Option<f64>,
+}
+
+impl Navigation {
+    pub fn now(&self) -> f64 {
+        #[cfg(feature = "acceptance")]
+        if let Some(t) = self.sample {
+            return t;
+        }
+        ms()
+    }
+    fn motion(&self) -> bool {
+        #[cfg(feature = "acceptance")]
+        if self.sample.is_some() {
+            return true;
+        }
+        intro::motion()
+    }
+    fn progress(&self, start: f64, duration: f64) -> f32 {
+        if !self.motion() {
+            return 1.;
+        }
+        let u = ((self.now() - start) / duration).clamp(0., 1.) as f32;
+        1. - (1. - u).powi(3)
+    }
+    pub fn active(&self) -> bool {
+        !self.paused && (self.enabled || self.replay)
+    }
+    pub fn hasReturn(&self) -> bool {
+        self.origin.is_some()
+    }
+    pub fn reset(&mut self) {
+        *self = Self {
+            enabled: self.enabled,
+            #[cfg(feature = "acceptance")]
+            sample: self.sample,
+            ..Self::default()
+        };
+    }
+    fn camera(&self) -> Camera {
+        let Some(step) = self.current.filter(|_| self.active()) else {
+            return Camera::WIDE;
+        };
+        let Some(t) = self.displayed else {
+            return Camera::WIDE;
+        };
+        let end = if self.wide {
+            Camera::WIDE
+        } else {
+            step.focus.camera()
+        };
+        self.previous
+            .unwrap_or(Camera::WIDE)
+            .approach(end, self.progress(t, ZOOM_MS))
+    }
+    pub fn pause(&mut self) {
+        if self.enabled || self.replay {
+            self.paused = true;
+        }
+        self.queued = None;
+        self.deadline = None;
+    }
+}
+
+impl AskTurn {
+    pub(super) fn readStages(&mut self, j: &Value) {
+        if let Some(stages) = j["stages"].as_array() {
+            let mut next = Vec::new();
+            let mut remaining = 32768;
+            for line in stages
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(96)
+            {
+                if next.last().is_some_and(|s: &String| s == line) {
+                    continue;
+                }
+                let text: String = line.chars().take(remaining).collect();
+                remaining -= text.chars().count();
+                next.push(text);
+                if remaining == 0 {
+                    break;
+                }
+            }
+            if !next.is_empty() {
+                self.stages = next;
+            }
+        }
+    }
+    pub(super) fn readTrail(&mut self, j: &Value) -> Option<Step> {
+        let prior = self.trail.last().copied();
+        if let Some(trail) = j["trail"].as_array() {
+            let mut route: Vec<_> = trail
+                .iter()
+                .rev()
+                .filter_map(Focus::read)
+                .take(96)
+                .collect();
+            route.reverse();
+            route.dedup();
+            if !route.is_empty() {
+                self.trail = route;
+            }
+        }
+        if let Some(f) = Focus::read(&j["focus"]) {
+            if self.trail.last() != Some(&f) {
+                if self.trail.len() >= 96 {
+                    self.trail.remove(0);
+                }
+                self.trail.push(f);
+            }
+        }
+        let item = self.lastStep()?;
+        (Some(item.focus) != prior).then_some(item)
+    }
+    pub(super) fn fallbackTrail(&mut self, j: &Value) {
+        if !self.trail.is_empty() || !self.searched {
+            return;
+        }
+        self.trail = j["views"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Focus::read)
+            .take(24)
+            .collect();
+        if self.trail.is_empty() {
+            self.trail = j["refs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Focus::read)
+                .take(8)
+                .map(|f| Focus {
+                    kind: Visit::Text,
+                    ..f
+                })
+                .collect();
+        }
+        self.trail.dedup();
+    }
+    fn lastStep(&self) -> Option<Step> {
+        Some(Step {
+            mid: self.mid,
+            i: self.trail.len().checked_sub(1)?,
+            focus: *self.trail.last()?,
+        })
+    }
+}
+
+impl Model {
+    fn followVisible(&self) -> bool {
+        self.ask.chatOpen
+            && self.sheet == "-"
+            && !self.player.large
+            && !self.pointer.dragging
+            && self.ask.chatPop.is_empty()
+            && self.ask.chatState != "confirm"
+    }
+    pub(super) fn pauseFollow(&mut self) {
+        if self.ask.chatOpen && (self.asking() || self.ask.nav.current.is_some()) {
+            self.ask.nav.pause();
+        }
+    }
+    pub(super) fn followStep(&self) -> Option<Step> {
+        let n = &self.ask.nav;
+        n.current.filter(|s| {
+            n.active()
+                && self.ask.chatOpen
+                && !self.player.large
+                && self.player.pos == s.focus.at
+                && self.player.lane == s.focus.lane
+        })
+    }
+    pub(super) fn followAnimating(&self) -> bool {
+        let n = &self.ask.nav;
+        self.followVisible()
+            && self.followStep().is_some()
+            && n.motion()
+            && (n.now() - n.since < 300. || n.displayed.is_some_and(|t| n.now() - t < ZOOM_MS))
+    }
+    pub(super) fn followDelay(&self) -> Option<u32> {
+        let n = &self.ask.nav;
+        if !self.followVisible() || !n.active() {
+            return None;
+        }
+        Some((n.deadline? - n.now()).ceil().max(0.) as u32)
+    }
+    pub(super) fn followRail(&self) -> i64 {
+        let Some(step) = self.followStep() else {
+            return self.player.pos;
+        };
+        let n = &self.ask.nav;
+        let limit = self.span() / 3;
+        let offset = (n.fromTime - step.focus.at).clamp(-limit, limit);
+        step.focus.at + (offset as f64 * (1. - n.progress(n.since, 270.)) as f64) as i64
+    }
+    fn displayStep(&mut self, step: Step) {
+        let f = step.focus;
+        if self.referenceKnownMissing(f.lane, f.at, f.start) {
+            self.ask.nav.pause();
+            self.tell("这一步的原画面已不可用");
+            return;
+        }
+        let n = &mut self.ask.nav;
+        if !n.active() {
+            return;
+        }
+        let same = n
+            .current
+            .is_some_and(|prev| prev.focus.lane == f.lane && prev.focus.start == f.start)
+            && self.player.lane == f.lane
+            && self.player.pos == n.current.unwrap().focus.at;
+        n.previous = same.then(|| n.camera());
+        n.origin.get_or_insert_with(|| ReturnPoint {
+            lane: self.player.lane,
+            at: self.player.pos,
+            pins: self.player.pinned.clone(),
+        });
+        n.fromLane = self.player.lane;
+        n.fromTime = self.player.pos;
+        n.since = n.now();
+        n.displayed = None;
+        n.wide = false;
+        n.current = Some(step);
+        n.queued = None;
+        n.deadline = n.replay.then_some(n.since + REPLAY_MS);
+        self.player.lane = f.lane;
+        self.seekWithoutInput(f.at);
+        repaint();
+    }
+    pub(super) fn offerFollow(&mut self, step: Step) {
+        if !self.ask.nav.enabled
+            || self.ask.nav.paused
+            || self.ask.nav.replay
+            || !self.cfg.historyTools
+        {
+            return;
+        }
+        if !self.followVisible() || self.player.playing || self.player.gliding {
+            self.ask.nav.pause();
+            return;
+        }
+        let n = &mut self.ask.nav;
+        if n.current.is_some() && n.now() < n.since + HOLD_MS {
+            if n.queued.replace(step).is_some() {
+                n.merged += 1;
+            }
+            n.deadline = Some(n.since + HOLD_MS);
+            return;
+        }
+        self.displayStep(step);
+    }
+    pub(super) fn advanceFollow(&mut self) {
+        if self.followDelay() != Some(0) {
+            return;
+        }
+        let n = &mut self.ask.nav;
+        n.deadline = None;
+        if let Some(step) = n.queued.take() {
+            self.displayStep(step);
+            return;
+        }
+        let Some(prev) = n.current.filter(|_| n.replay) else {
+            return;
+        };
+        let i = prev.i + 1;
+        if let Some(&focus) = self.chatTurn(prev.mid).and_then(|t| t.trail.get(i)) {
+            self.displayStep(Step {
+                mid: prev.mid,
+                i,
+                focus,
+            });
+        }
+    }
+    pub(super) fn followAction(&mut self, op: &str, mid: Option<i64>) -> bool {
+        match op {
+            "track" => {
+                let n = &mut self.ask.nav;
+                if n.enabled {
+                    n.enabled = false;
+                    n.pause();
+                    n.replay = false;
+                    n.current = None;
+                } else {
+                    n.enabled = true;
+                    n.paused = false;
+                    n.replay = false;
+                    if self.ask.chatState == "working" {
+                        if let Some(step) = self.turn().and_then(AskTurn::lastStep) {
+                            self.displayStep(step);
+                        }
+                    }
+                }
+            }
+            "trackPause" => self.ask.nav.pause(),
+            "trackResume" => {
+                let n = &mut self.ask.nav;
+                n.paused = false;
+                if n.replay {
+                    if let Some(step) = n.current {
+                        self.displayStep(step);
+                    }
+                } else if n.enabled {
+                    if let Some(step) = self.turn().and_then(AskTurn::lastStep) {
+                        self.displayStep(step);
+                    }
+                }
+            }
+            "trackReturn" => {
+                let n = &mut self.ask.nav;
+                let Some(point) = n.origin.take() else {
+                    return true;
+                };
+                n.reset();
+                if self.asking() {
+                    self.ask.nav.pause();
+                }
+                self.player.lane = point.lane;
+                self.seekWithoutInput(point.at);
+                if self.player.pos == point.at {
+                    self.player.pinned = point.pins;
+                }
+            }
+            "trackZoom" => {
+                let n = &mut self.ask.nav;
+                n.previous = Some(n.camera());
+                n.displayed = Some(n.now());
+                n.fromLane = self.player.lane;
+                n.wide = !n.wide;
+            }
+            "replay" => {
+                if self.asking() {
+                    self.tell("回答完成后可以回放");
+                    return true;
+                }
+                let Some(t) = mid.and_then(|mid| self.chatTurn(mid)).filter(|t| t.done) else {
+                    return true;
+                };
+                let Some(&focus) = t.trail.first() else {
+                    return true;
+                };
+                let step = Step {
+                    mid: t.mid,
+                    i: 0,
+                    focus,
+                };
+                let n = &mut self.ask.nav;
+                n.replay = true;
+                n.paused = false;
+                n.merged = 0;
+                self.displayStep(step);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl Ui {
+    pub(super) fn followDisplayReady(&self, focus: Focus) -> bool {
+        let d = &self.presenter.displays[focus.lane as usize];
+        d.front.is_some()
+            && d.frontAt == focus.start
+            && d.pending == 0
+            && self.model.frameAt(focus.lane, focus.at) == focus.start
+    }
+
+    // Start the zoom after publication, even if a cold seek outlasts the
+    // original movement. A stale front buffer never gets the next crop.
+    pub(super) fn followMonitor(&mut self, mut r: Rect, lane: i32) -> Rect {
+        let Some(s) = self.model.followStep().filter(|s| s.focus.lane == lane) else {
+            return r;
+        };
+        if !self.followDisplayReady(s.focus) {
+            if self
+                .model
+                .referenceKnownMissing(lane, s.focus.at, s.focus.start)
+            {
+                self.model.ask.nav.pause();
+                self.model.tell("原画面已不可用，已暂停跟随");
+            }
+            return r;
+        }
+        let n = &mut self.model.ask.nav;
+        let now = n.now();
+        let first = *n.displayed.get_or_insert(now);
+        if n.fromLane != lane {
+            let k = 1. - n.progress(first, 300.);
+            let dx = if lane == 0 { -26. * k } else { 26. * k };
+            let inset = 8. * k;
+            r.left += dx + inset;
+            r.right += dx - inset;
+            r.top += inset;
+            r.bottom -= inset;
+        }
+        r
+    }
+
+    pub(super) fn followImage(&self, r: Rect, lane: i32, at: i64) -> Rect {
+        if self.model.followStep().is_some_and(|s| {
+            s.focus.lane == lane && s.focus.start == at && self.followDisplayReady(s.focus)
+        }) {
+            self.model.ask.nav.camera().image(r)
+        } else {
+            r
+        }
+    }
+    pub(super) fn followOutline(&self, r: Rect, lane: i32) {
+        let Some(step) = self.model.followStep().filter(|s| {
+            s.focus.lane == lane && s.focus.cropped() && self.followDisplayReady(s.focus)
+        }) else {
+            return;
+        };
+        let n = &self.model.ask.nav;
+        let image = n.camera().image(r);
+        self.frameOutline(r, image, step.focus.bounds);
+    }
+    pub(super) fn frameOutline(&self, frame: Rect, image: Rect, bounds: [i64; 4]) {
+        let [x, y, u, v] = bounds.map(|i| i as f32 / 10000.);
+        let (w, h) = (image.right - image.left, image.bottom - image.top);
+        let part = Rect {
+            left: image.left + x * w,
+            top: image.top + y * h,
+            right: image.left + u * w,
+            bottom: image.top + v * h,
+        };
+        self.clip(frame);
+        for r in [
+            Rect {
+                bottom: part.top,
+                ..frame
+            },
+            Rect {
+                top: part.bottom,
+                ..frame
+            },
+            Rect {
+                top: part.top,
+                bottom: part.bottom,
+                right: part.left,
+                ..frame
+            },
+            Rect {
+                top: part.top,
+                bottom: part.bottom,
+                left: part.right,
+                ..frame
+            },
+        ] {
+            if r.right > r.left && r.bottom > r.top {
+                self.round(r, 0., 0x0e1c3735, 0.);
+            }
+        }
+        self.round(part, 5., 0xffffffdc, 4.);
+        self.round(part, 5., 0x396bf5ff, 2.);
+        self.unclip();
+    }
+
+    pub(super) fn followBar(&mut self, x: f32, y: f32, right: f32) {
+        let n = &self.model.ask.nav;
+        let (on, paused, replay, wide, origin, current) = (
+            n.enabled,
+            n.paused,
+            n.replay,
+            n.wide,
+            n.hasReturn(),
+            n.current,
+        );
+        let active = n.active();
+        let mut left = x;
+        if self.model.cfg.historyTools || on {
+            let r = rect(left, y, 110., 32.);
+            if self.surface.hover == "ask/track" {
+                self.round(r, 9., 0xffffffad, 0.);
+            }
+            self.round(
+                rect(left + 5., y + 7., 32., 18.),
+                9.,
+                if on { INDIGO } else { 0xa0aec8ff },
+                0.,
+            );
+            self.round(
+                rect(left + if on { 21. } else { 7. }, y + 9., 14., 14.),
+                7.,
+                0xffffffff,
+                0.,
+            );
+            self.text(
+                rect(left + 46., y, 63., 32.),
+                "跟随 AI",
+                13.,
+                550,
+                if on { INDIGO } else { INK },
+                0,
+            );
+            self.hit(r, "ask/track", false);
+            left += 117.;
+        }
+        let mut edge = right;
+        let mut action = |ui: &mut Ui, id: &str, title: &str, active: bool| {
+            edge -= 86.;
+            ui.askTag(rect(edge, y, 78., 31.), id, title, active);
+        };
+        if self.model.canMarkRegion() {
+            let armed = self.model.ask.region.armed;
+            action(
+                self,
+                "region",
+                if armed {
+                    "取消圈选"
+                } else if self.model.asking() {
+                    "圈选纠正"
+                } else {
+                    "圈选提问"
+                },
+                armed,
+            );
+        }
+        if origin {
+            action(self, "trackReturn", "返回原处", false);
+        }
+        if paused && (on || replay) {
+            action(
+                self,
+                "trackResume",
+                if replay {
+                    "继续回放"
+                } else {
+                    "恢复跟随"
+                },
+                true,
+            );
+        } else if active && (current.is_some() || self.model.asking()) {
+            if let Some(s) = current {
+                if s.focus.cropped() {
+                    action(
+                        self,
+                        "trackZoom",
+                        if wide { "放大局部" } else { "查看全图" },
+                        false,
+                    );
+                }
+            }
+            if self.model.asking() || replay {
+                action(
+                    self,
+                    "trackPause",
+                    if replay {
+                        "暂停回放"
+                    } else {
+                        "暂停跟随"
+                    },
+                    false,
+                );
+            }
+        }
+        let status = if self.model.ask.region.armed {
+            if self.model.asking() || !self.model.cfg.visionEnabled {
+                "在画面上拖动框选，位置将写入文字草稿"
+            } else {
+                "拖动框选局部，发送前可核对附件"
+            }
+            .to_owned()
+        } else if paused && (on || replay) {
+            if replay {
+                "回放已暂停"
+            } else {
+                "已手动接管"
+            }
+            .to_owned()
+        } else if let Some(s) = current.filter(|_| active) {
+            let screen = if s.focus.lane == 0 {
+                "主屏"
+            } else {
+                "副屏"
+            };
+            let count = if replay {
+                let count = self.model.chatTurn(s.mid).map_or(0, |t| t.trail.len());
+                if count == s.i + 1 {
+                    format!("回放结束  ·  {count} 步")
+                } else {
+                    format!("回放  {}/{count}", s.i + 1)
+                }
+            } else if !self.followDisplayReady(s.focus) {
+                "正在定位".to_string()
+            } else {
+                s.focus.label().to_owned()
+            };
+            format!(
+                "{count}   ·   {screen}    {}  {}",
+                dayLabel(s.focus.at),
+                clockLabel(s.focus.at, true)
+            )
+        } else if on {
+            "查找时自动定位，拖动时间轴可暂停".to_string()
+        } else {
+            String::new()
+        };
+        if !status.is_empty() {
+            self.round(rect(left - 5., y + 9., 1., 14.), 0., 0x7186ac47, 0.);
+            self.text(
+                rect(left + 10., y, edge - left - 15., 32.),
+                &status,
+                12.5,
+                450,
+                0x425d81ff,
+                0,
+            );
+        }
+    }
+
+    pub(super) fn followReceipt(&mut self, t: &AskTurn, l: f32, a: f32, live: bool) {
+        let n = &self.model.ask.nav;
+        let showing = n.current.filter(|s| s.mid == t.mid && n.active());
+        let (i, f) = showing
+            .map(|s| (s.i, s.focus))
+            .unwrap_or_else(|| (t.trail.len() - 1, *t.trail.last().unwrap()));
+        let mut text = if !live && showing.is_none() {
+            format!("查找过程   ·   {} 步", t.trail.len())
+        } else {
+            let prefix = if n.replay && showing.is_some() {
+                "回放"
+            } else {
+                f.label()
+            };
+            format!(
+                "{prefix}   ·   {}   {}    {} / {}",
+                if f.lane == 0 { "主屏" } else { "副屏" },
+                clockLabel(f.at, true),
+                (i + 1).min(t.trail.len()),
+                t.trail.len()
+            )
+        };
+        if live && n.merged > 0 {
+            text += &format!("   ·   合并 {} 步", n.merged);
+        }
+        self.round(
+            rect(l + 5., a + 9., 6., 6.),
+            3.,
+            if showing.is_some() {
+                INDIGO
+            } else {
+                0xa3b6d6ff
+            },
+            0.,
+        );
+        self.text(
+            rect(l + 24., a, 303., 24.),
+            &text,
+            12.,
+            450,
+            if showing.is_some() { INDIGO } else { MUTED },
+            0,
+        );
+        if t.done && !self.model.asking() {
+            self.askTag(
+                rect(l + 330., a - 2., 86., 27.),
+                "replay",
+                if n.replay && showing.is_some() {
+                    "重新回放"
+                } else {
+                    "回放过程"
+                },
+                false,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    #[test]
+    fn zoom_respects_screen_edges_and_keeps_crop_visible() {
+        for bounds in [
+            [0, 0, 160, 200],
+            [9200, 9100, 10000, 10000],
+            [500, 200, 9700, 8600],
+            [1300, 4200, 6700, 7400],
+        ] {
+            let f = Focus {
+                lane: 0,
+                at: 12,
+                start: 10,
+                bounds,
+                kind: Visit::Inspect,
+            };
+            let end = f.camera();
+            assert!((1.0..=2.6).contains(&end.scale));
+            for i in 0..=10 {
+                let camera = Camera::WIDE.approach(end, i as f32 / 10.);
+                let [x, y, u, v] = bounds.map(|v| v as f32 / 10000.);
+                assert!(
+                    x * camera.scale >= camera.x - 0.00001
+                        && y * camera.scale >= camera.y - 0.00001
+                );
+                assert!(
+                    u * camera.scale - camera.x <= 1.00001
+                        && v * camera.scale - camera.y <= 1.00001
+                );
+            }
+        }
+    }
+}

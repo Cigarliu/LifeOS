@@ -1,4 +1,4 @@
-# 0.9.8 更新与发布
+# 0.9.9 更新与发布
 
 - 在受保护的环境生成 Ed25519 密钥对，备份密钥。将原始 32 字节种子的标准 Base64 作为 Actions secret `LIFEOS_UPDATE_SIGNING_KEY`。将原始 32 字节公钥的标准 Base64 作为 Actions variable `LIFEOS_UPDATE_PUBLIC_KEY`。请保护标签的创建权限。不要把私钥交给构建、分支测试、日志或客户端。
 - 只有对应 Cargo 版本的正式标签、全部门禁通过、公私钥匹配且两个包都来自本提交，才允许创建全新的 Release。签名覆盖 `latest.json` 内 payload 字符串的 UTF-8 字节。清单、发布说明、Setup 和 Portable 的 URL、长度和 SHA-256 由 `manifest.py` 生成。保留两种 EXE 的原名以兼容 0.9.1 的 GitHub API 检查。更新签名和 Windows Authenticode 分开。

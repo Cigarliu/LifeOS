@@ -8,6 +8,9 @@ use lifeos::Res;
 use serde_json::{json, Value};
 use std::path::Path;
 
+pub(crate) mod learning;
+pub(crate) use learning::{proactive, recall_for};
+
 // SQLite and schema tests run on Linux too. No production fallback to plaintext.
 #[cfg(all(test, not(windows)))]
 fn crypt(data: &[u8], _: bool) -> Res<Vec<u8>> {
@@ -119,7 +122,12 @@ pub fn verify_copy(source: &Db, copy: &Db) -> Res<()> {
             "chat_turns",
             "chat_notes",
             "chat_guards",
+            "chat_learning",
+            "chat_auto",
         ] {
+            if matches!(table, "chat_learning" | "chat_auto") && !learning::present(source)? {
+                continue;
+            }
             if table == "chat_guards" && !guarded(source)? {
                 continue;
             }
@@ -139,6 +147,7 @@ fn has_selection(db: &Db) -> Res<bool> {
     )? != 0)
 }
 fn clear(db: &Db) -> Res<()> {
+    learning::discard(db, 0)?;
     if guarded(db)? || db.one("SELECT 1 FROM chat_threads LIMIT 1", &[])? != 0 {
         prepare_guards(db)?;
         db.exec(
@@ -213,6 +222,10 @@ fn turn(v: &Value, out: &Value) -> Res<Value> {
         "tools":v["tools"]==true,"vision":v["vision"]==true,"textOnly":v["textOnly"]==true,
         "contextUsed":n(out,"contextUsed"),"contextMax":n(out,"contextMax"),"compacted":out["compacted"]==true,
         "image":out["image"]==true || v["image"]==true,"searches":n(out,"searches"),"searched":out["searched"]==true});
+    if v["memoryEnabled"] == true {
+        row["memoryAuto"] = json!(v["memoryAuto"] == true);
+        row["memoryService"] = json!(s(v, "memoryService"));
+    }
     if v["reviewOnce"] == true {
         row["reviewOnce"] = json!(true);
     }
@@ -309,15 +322,35 @@ fn turn(v: &Value, out: &Value) -> Res<Value> {
     if matches!(s(v, "mode"), "steer" | "follow") {
         row["mode"] = v["mode"].clone();
     }
-    for key in ["refs", "views"] {
+    if out["decisionImage"] == true {
+        row["decisionImage"] = json!(true);
+    }
+    if out["stages"].is_array() {
+        row["stages"] = json!(items(&out["stages"])
+            .filter_map(Value::as_str)
+            .take(12)
+            .map(|v| v.chars().take(360).collect::<String>())
+            .collect::<Vec<_>>());
+    }
+    for key in ["refs", "views", "trail"] {
         let mut links = vec![];
-        for (i, r) in items(&out[key]).take(8).enumerate() {
+        for (i, r) in items(&out[key])
+            .take(match key {
+                "views" => 24,
+                "trail" => 32,
+                _ => 8,
+            })
+            .enumerate()
+        {
             let mut link =
                 json!({"lane":n(r,"lane"),"at":n(r,"at"),"start":n(r,"start"),"app":s(r,"app")});
             if let Some(keys) = out["sourceGuards"].get(key) {
                 link["appKey"] = keys[i].as_str().ok_or(BAD)?.into();
             }
-            if key == "views" {
+            if key == "trail" {
+                link["kind"] = r["kind"].clone();
+            }
+            if key != "refs" {
                 link["crop"] = json!(r["crop"] == true);
                 link["bounds"] = Value::Array(
                     items(&r["bounds"])
@@ -495,12 +528,18 @@ pub fn append(path: &Path, v: &Value, out: &Value) -> Res<()> {
              SELECT ?1,coalesce(max(seq),0)+1,?2 FROM chat_path WHERE cid=?1",
             &[cid, mid],
         )?;
+        learning::enqueue(&db, v, &row)?;
         db.exec(
             "UPDATE chat_threads SET started=1,
              draft=CASE WHEN issued<=?2 THEN NULL ELSE draft END WHERE cid=?1",
             &[cid, mid],
         )
-    })
+    })?;
+    #[cfg(windows)]
+    if v["memoryEnabled"] == true {
+        learning::wake();
+    }
+    Ok(())
 }
 
 // The overlay can disappear before the native queue consumes a message.
@@ -603,6 +642,7 @@ fn save_draft(db: &Db, v: &Value, cid: i64) -> Res<()> {
 }
 
 fn delete(db: &Db, cid: i64, floor: i64) -> Res<()> {
+    learning::discard(db, cid)?;
     db.exec("DELETE FROM chat_guards WHERE cid=?", &[cid])?;
     db.exec(
         "INSERT INTO chat_guards(cid,input,cleared) VALUES(?,0,?)",
@@ -690,7 +730,7 @@ fn check_sources(db: &Db, row: &mut Value, witnesses: &mut Witnesses) -> Res<()>
         row["oldCursor"] = Value::Null;
     }
     let mut positions = vec![];
-    for key in ["refs", "views"] {
+    for key in ["refs", "views", "trail"] {
         let mut live = vec![];
         for r in items(&row[key]) {
             let app = r.get("appKey").map(|v| v.as_str().unwrap_or_default());
@@ -739,6 +779,10 @@ fn read_turns(db: &Db, cid: i64, lower: i64, upper: i64, for_ui: bool) -> Res<Ve
             row["cid"] = json!(cid);
             row["mid"] = json!(mid);
             row["follow"] = json!(r.n(1) != 0);
+            if let Some(fields) = row.as_object_mut() {
+                fields.remove("memoryAuto");
+                fields.remove("memoryService");
+            }
             check_sources(db, &mut row, &mut witnesses)?;
             for link in row["refs"].as_array_mut().into_iter().flatten() {
                 if for_ui && previews > 0 && link["preview"].is_array() {
@@ -992,6 +1036,7 @@ fn remember(db: &Db, v: &Value) -> Res<()> {
     } else if db.one("SELECT 1 FROM chat_notes WHERE id=?", &[id])? == 0 {
         return Err("记忆已删除".into());
     }
+    learning::manual(db, id)?;
     db.put(
         "UPDATE chat_notes SET body=?2 WHERE id=?1",
         &[id],
@@ -1003,7 +1048,11 @@ fn notes(db: &Db, keyword: &str, limit: i64) -> Res<Vec<Value>> {
     let term = keyword.trim().to_lowercase();
     let mut result = vec![];
     db.query(
-        "SELECT id,body FROM chat_notes ORDER BY id DESC LIMIT ?",
+        if learning::present(db)? {
+            "SELECT n.id,n.body,a.id FROM chat_notes n LEFT JOIN chat_auto a ON n.id=a.id ORDER BY n.id DESC LIMIT ?"
+        } else {
+            "SELECT id,body,0 FROM chat_notes ORDER BY id DESC LIMIT ?"
+        },
         &[MAX_MEMORIES],
         |r| {
             if result.len() as i64 >= limit {
@@ -1012,7 +1061,7 @@ fn notes(db: &Db, keyword: &str, limit: i64) -> Res<Vec<Value>> {
             let id = r.n(0);
             let text = unseal("note", id, r.bytes(1))?;
             if text.as_str().ok_or(BAD)?.to_lowercase().contains(&term) {
-                result.push(json!({"id":id,"text":text}));
+                result.push(json!({"id":id,"text":text,"automatic":r.n(2)>0}));
             }
             Ok(())
         },
@@ -1028,6 +1077,7 @@ pub fn recall(path: &Path, keyword: &str) -> Res<Vec<String>> {
     }
     Ok(notes(&db, keyword, MAX_MEMORIES)?
         .iter()
+        .filter(|r| r["automatic"] != true)
         .map(|r| s(r, "text").to_owned())
         .collect())
 }
@@ -1037,7 +1087,7 @@ pub fn handle(path: &Path, v: &Value) -> Res<Value> {
     let cid = n(v, "cid");
     let mut out = json!({"op":op,"request":n(v,"request"),"cid":cid,"requestedCid":cid,"keyword":s(v,"keyword"),"follow":v["follow"]==true,
         "before":n(v,"before"),"after":n(v,"after"),"findMid":n(v,"findMid"),"resume":0,
-        "more":false,"hasNewer":false,"draft":"","threads":[],"turns":[],"memories":[]});
+        "more":false,"hasNewer":false,"draft":"","threads":[],"turns":[],"memories":[],"candidates":[],"pendingMemory":0});
     let db = if matches!(op, "load" | "list" | "memories") {
         let db = Db::reader(path)?;
         if !ready(&db)? {
@@ -1065,11 +1115,16 @@ pub fn handle(path: &Path, v: &Value) -> Res<Value> {
                 ],
             ),
             "remember" => remember(&db, v),
-            "forget" => db.exec(
-                "DELETE FROM chat_notes WHERE id=?",
-                &[positive(n(v, "id"))?],
-            ),
-            "clearMemories" => db.exec("DELETE FROM chat_notes", &[]),
+            "forget" => {
+                let id = positive(n(v, "id"))?;
+                learning::manual(&db, id)?;
+                db.exec("DELETE FROM chat_notes WHERE id=?", &[id])
+            }
+            "acceptCandidate" | "dismissCandidate" => learning::respond(&db, v),
+            "clearMemories" => {
+                learning::discard(&db, 0)?;
+                db.exec("DELETE FROM chat_notes", &[])
+            }
             _ => Err("未知的对话操作".into()),
         })?;
         db
@@ -1093,8 +1148,10 @@ pub fn handle(path: &Path, v: &Value) -> Res<Value> {
             }
         }
         "list" => threads(&db, v, &mut out)?,
-        "memories" | "forget" | "remember" | "clearMemories" => {
-            out["memories"] = Value::Array(notes(&db, "", MAX_MEMORIES)?)
+        "memories" | "forget" | "remember" | "clearMemories" | "acceptCandidate"
+        | "dismissCandidate" => {
+            out["memories"] = Value::Array(notes(&db, "", MAX_MEMORIES)?);
+            learning::review(&db, &mut out)?;
         }
         _ => {}
     }

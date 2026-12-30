@@ -209,12 +209,22 @@ fn failed_revocation_blocks_service_even_if_database_becomes_writable() {
     let db = Archive::open(Path::new(":memory:")).unwrap();
     let mut w = Watch::open(&db, 1000);
     w.book = super::super::tests::setup();
+    w.book.service.ask = true;
+    w.book.service.ask_images = true;
+    w.book.service.memory_remote = true;
+    w.book.store(&db).unwrap();
+    assert!(w.ask_allowed());
+    assert!(w.memory_service().is_some());
     db.db.exec("PRAGMA query_only=ON", &[]).unwrap();
     let v = w.command(&db, &json!({"action":"pause","id":1}), 2500);
     assert_eq!(v["error"], true);
     db.db.exec("PRAGMA query_only=OFF", &[]).unwrap();
     w.started(3000, 2);
     assert!(w.blocked);
+    assert!(!w.ask_allowed());
+    assert!(w.ask_access(&json!({})).is_null());
+    assert!(w.memory_service().is_none());
+    assert!(decision_service(&db).unwrap().is_some()); // stale on-disk grant
 }
 
 #[test]

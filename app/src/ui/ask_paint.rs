@@ -236,7 +236,8 @@ impl Ui {
             self.surface.left + 48.,
             W - self.surface.left - 48. - 486. * self.askReveal(),
         );
-        let (y0, y1) = (self.surface.top + 93., H - self.surface.top - 191.);
+        self.followBar(x, self.surface.top + 91., limit);
+        let (y0, y1) = (self.surface.top + 135., H - self.surface.top - 191.);
         for m in 0..2 {
             if self.model.player.lane != 2 && self.model.player.lane != m {
                 continue;
@@ -249,7 +250,7 @@ impl Ui {
                     a = (a + b) / 2. + 24.;
                 }
             }
-            let r = self.video(
+            let frame = self.followMonitor(
                 Rect {
                     left: x,
                     top: a,
@@ -257,11 +258,10 @@ impl Ui {
                     bottom: b,
                 },
                 m,
-                self.model.player.pos,
-                15.,
-                false,
-                None,
             );
+            let r = self.video(frame, m, self.model.player.pos, 15., false, None);
+            self.followOutline(r, m);
+            self.regionOverlay(r, m);
             let y = r.bottom + 11.;
             if let Some(app) = self
                 .model
@@ -409,9 +409,9 @@ impl Ui {
         if row.contextTurns < 0 {
             return String::new();
         }
-        let mut value = format!("前文  ·  {} 轮问答", row.contextTurns);
+        let mut value = format!("本次带入 {} 轮完整问答", row.contextTurns);
         if row.contextQuestions > 0 {
-            value += &format!("  ·  {} 轮仅提问", row.contextQuestions);
+            value += &format!("，另有 {} 轮只带入问题", row.contextQuestions);
         }
         if row.compacted {
             value += "  ·  已压缩";
@@ -434,7 +434,12 @@ impl Ui {
             }
             .to_string()
         } else if limited {
-            "前文受限".to_string()
+            if meter.is_some_and(|t| t.contextQuestions > 0) {
+                "部分仅提问"
+            } else {
+                "部分前文"
+            }
+            .to_string()
         } else if let Some(t) = meter.filter(|t| t.contextTurns > 0) {
             format!("前文 {} 轮", t.contextTurns)
         } else if meter.is_some_and(|t| t.compacted) {
@@ -554,6 +559,8 @@ impl Ui {
                     " · 引用仅文字 "
                 } else if a.chatReference.is_some() {
                     " · 引用 "
+                } else if a.chatImage && a.region.crop.is_some() {
+                    " · 圈选局部  "
                 } else if a.chatImage {
                     "截图  "
                 } else if a.chatNearbyText {
@@ -937,7 +944,20 @@ impl Ui {
         Some((title, summary))
     }
     fn askContextMenu(&mut self, x: f32, y: f32, composerTop: f32, proposal: bool) {
-        let details = if proposal {
+        let details = if self.model.ask.chatPop == "memory" {
+            self.model.chatTurn(self.model.ask.memoryMid).map(|t| {
+                let mut note = t.memoryHints.join("\n\n");
+                let missing = t.memoryUsed.saturating_sub(t.memoryHints.len());
+                if missing != 0 {
+                    if !note.is_empty() {
+                        note += "\n\n";
+                    }
+                    note += &format!("{missing} 条记忆没有保留摘录。");
+                }
+                note += "\n\n可在模型设置的隐私页管理记忆。";
+                ("这次回答参考的记忆", note)
+            })
+        } else if proposal {
             self.model.chatTurn(self.model.ask.chatProposal).map(|t| {
                 (
                     if t.proposal.starts_with("【项目·") {
@@ -1133,7 +1153,7 @@ impl Ui {
         let curtain = rect(x + 1., y, 456., bottom - y - 1.);
         self.hit(curtain, "ask/dismiss", false);
         match pop.as_str() {
-            "context" | "proposal" => {
+            "context" | "proposal" | "memory" => {
                 return self.askContextMenu(x, y, composerTop, pop == "proposal")
             }
             "attach" => return self.askAttachMenu(x, bottom),
@@ -1877,7 +1897,7 @@ impl Ui {
         live: bool,
     ) -> f32 {
         let r = l + 418.;
-        let inspect = t.searched || !t.activity.is_empty();
+        let inspect = t.searched || !t.activity.is_empty() || !t.trail.is_empty();
         if inspect && self.surface.hover == "ask/trace" {
             self.round(rect(l - 5., a - 1., 425., 26.), 9., 0x416ce60c, 0.);
         }
@@ -1963,7 +1983,7 @@ impl Ui {
                     l - 4.,
                     a,
                     420.,
-                    if !t.expanded && !t.traceSummary.is_empty() {
+                    if !t.expanded && t.trail.is_empty() && !t.traceSummary.is_empty() {
                         50.
                     } else {
                         24.
@@ -1974,6 +1994,12 @@ impl Ui {
             );
         }
         a += 32.;
+        if !t.trail.is_empty() {
+            if a < end && a + 27. > y {
+                self.followReceipt(t, l, a, live);
+            }
+            a += 33.;
+        }
         if !t.expanded && !t.traceSummary.is_empty() {
             self.text(
                 rect(l + 24., a - 7., 390., 23.),
@@ -2290,7 +2316,13 @@ impl Ui {
         if t.image || t.reference.is_some() {
             let label = format!(
                 "{} · {}   {}  {}",
-                if t.image { "附图" } else { "引用" },
+                if t.selection.is_some() {
+                    "圈选局部"
+                } else if t.image {
+                    "附图"
+                } else {
+                    "引用"
+                },
                 if t.lane != 0 { "副屏" } else { "主屏" },
                 dayLabel(t.at),
                 clockLabel(t.at, true)
@@ -2299,12 +2331,55 @@ impl Ui {
             a += 24.;
         }
         let live = latest && self.model.ask.chatState == "working";
-        if !confirm && (live || t.searched || !t.activity.is_empty()) {
-            let collapsed = if t.traceSummary.is_empty() { 32. } else { 57. };
+        if !confirm && (live || t.searched || !t.activity.is_empty() || !t.trail.is_empty()) {
+            let collapsed = if t.traceSummary.is_empty() { 32. } else { 57. }
+                + if t.trail.is_empty() { 0. } else { 33. };
             if !t.expanded && (a >= end || a + collapsed <= y) {
                 a += collapsed;
             } else {
                 a = self.askActivity(t, l, a, y, end, live);
+            }
+        }
+        if t.done && t.memoryUsed > 0 {
+            if a < end && a + 28. > y {
+                let r = rect(l - 4., a - 2., 166., 28.);
+                if self.surface.hover == "ask/usedMemory" {
+                    self.round(r, 8., 0x4268de0e, 0.);
+                }
+                let label = format!("参考了 {} 条记忆", t.memoryUsed);
+                self.text(rect(l + 4., a, 132., 24.), &label, 12.5, 450, MUTED, 0);
+                self.chevron(
+                    l + 16. + self.measure(&label, 12.5, 450),
+                    a + 13.,
+                    self.model.ask.chatPop == "memory" && self.model.ask.memoryMid == t.mid,
+                    MUTED,
+                );
+                self.hit(r, "ask/usedMemory", false);
+            }
+            a += 32.;
+        }
+        if !confirm {
+            // Public tool preambles have their own layout. The final Markdown
+            // and its UTF-16 citation offsets must remain untouched.
+            for text in &t.stages {
+                if text.trim() == t.answer.trim() {
+                    continue;
+                }
+                let line = self.layout(text, 13.5, 400, 393., 32768., true);
+                unsafe {
+                    let _ = line.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 21., 16.);
+                }
+                let height = self.textMetrics(&line).height;
+                if a < end && a + height > y {
+                    self.round(
+                        rect(l + 7., a + 2., 2., (height - 3.).max(2.)),
+                        1.,
+                        0x88a6dd85,
+                        0.,
+                    );
+                    self.drawAskLayout(l + 21., a, &line, 0x455d83ff);
+                }
+                a += height + 11.;
             }
         }
         if let Some(target) = t.refs.get(t.reveal as usize) {
