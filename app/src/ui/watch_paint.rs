@@ -426,28 +426,28 @@ impl Ui {
         self.round(rect(LEFT, 477., WIDTH, 1.), 0., RULE, 0.);
         let w = &self.model.watch;
         let (text, images, direct) = (w.allowText, w.allowImages, w.allowDirect);
-        self.watchToggle(493., "watch/text", "允许后台发送文字", true, text);
+        self.watchToggle(484., "watch/text", "允许后台发送文字", true, text);
         self.text(
-            rect(LEFT, 530., WIDTH, 24.),
+            rect(LEFT, 516., WIDTH, 24.),
             "发送规则问题、前台应用信息和屏幕文字摘录（OCR），仅用于已启用的规则。",
             13.,
             450,
             MUTED,
             0,
         );
-        self.watchToggle(568., "watch/images", "允许额外发送画面", text, images);
+        self.watchToggle(548., "watch/images", "允许规则附图", text, images);
         self.text(
-            rect(LEFT, 605., WIDTH, 24.),
-            "按需附图时，仅在文字无法判断后发送整屏缩略图，可能含其他窗口和敏感内容。",
+            rect(LEFT, 580., WIDTH, 24.),
+            "开启后可逐条选择按需附图。文字无法判断时发送整屏缩略图，可能含敏感内容。",
             13.,
             450,
             MUTED,
             0,
         );
-        self.watchToggle(635., "watch/direct", "允许规则每次附图", images, direct);
+        self.watchToggle(612., "watch/direct", "允许规则每次附图", images, direct);
         self.text(
-            rect(551., 635., 422., 36.),
-            "需逐条确认，首次请求就会发送画面。",
+            rect(LEFT, 644., WIDTH, 24.),
+            "需在规则中另选「每次附图」。首次判断就会发送画面，可能增加费用。",
             13.,
             450,
             MUTED,
@@ -490,14 +490,15 @@ impl Ui {
             (w.images, w.direct)
         };
         let suggestion = match row["evidence"].as_str() {
-            Some("visual") => "Ask 建议每次附图",
-            Some("auto") => "Ask 建议按需附图",
-            Some("text") => "Ask 建议仅文字",
+            Some("visual") if !always => "Ask 建议每次附图（未采用）",
+            Some("auto") if !chosen || always => "Ask 建议按需附图（未采用）",
+            Some("text") if chosen => "Ask 建议仅文字（未采用）",
+            Some("text" | "auto" | "visual") => "与 Ask 建议一致",
             _ => "",
         };
-        let panel = rect(LEFT, 183., WIDTH, 339.);
+        let panel = rect(LEFT, 183., WIDTH, if deleting { 339. } else { 279. });
         self.round(panel, 14., 0xffffffc0, 0.);
-        let area = rect(425., 197., 583., 311.);
+        let area = rect(425., 197., 583., if deleting { 311. } else { 251. });
         // Never ellipsize a question or destination in a consent surface.
         // Measure the actual DirectWrite lines, including fallback fonts.
         let mut content = vec![
@@ -561,7 +562,7 @@ impl Ui {
             );
         } else {
             self.text(
-                rect(LEFT, 530., WIDTH, 26.),
+                rect(LEFT, 474., WIDTH, 26.),
                 "最多同时启用 10 条。仅检查启用后的新记录，30 天后需重新确认。",
                 13.5,
                 500,
@@ -569,7 +570,7 @@ impl Ui {
                 0,
             );
             self.text(
-                rect(LEFT, 556., WIDTH, 26.),
+                rect(LEFT, 503., WIDTH, 26.),
                 "需开启屏幕文字索引。逐屏检查所有活动屏幕，每次每屏最多 2 帧。",
                 13.5,
                 450,
@@ -577,7 +578,7 @@ impl Ui {
                 0,
             );
             self.text(
-                rect(LEFT, 582., WIDTH, 26.),
+                rect(LEFT, 532., WIDTH, 26.),
                 "应用匹配时自动发送以上问题、前台进程名及每帧最多 768 字的 OCR 摘录。",
                 13.5,
                 450,
@@ -585,13 +586,25 @@ impl Ui {
                 0,
             );
             self.text(
-                rect(LEFT, 608., WIDTH, 26.),
+                rect(LEFT, 561., WIDTH, 26.),
                 "后台请求可能计费，命中记录最多保留 7 天。",
                 13.5,
                 450,
                 MUTED,
                 0,
             );
+            self.round(rect(LEFT, 597., WIDTH, 1.), 0., RULE, 0.);
+            self.text(
+                rect(LEFT, 605., 220., 29.),
+                "这条规则的发送方式",
+                14.,
+                550,
+                INK,
+                0,
+            );
+            if !enabled {
+                self.text(rect(633., 605., 399., 29.), suggestion, 13., 450, MUTED, 2);
+            }
             self.round(rect(LEFT, 641., 324., 38.), 11., 0xe5ebf8ff, 0.);
             for (i, (id, label, allowed, selected)) in [
                 ("watch/text", "仅文字", ready, !chosen),
@@ -625,9 +638,6 @@ impl Ui {
                     "d1 / Jev 设置  ›",
                     false,
                 );
-            }
-            if !enabled {
-                self.text(rect(745., 641., 138., 38.), suggestion, 13., 450, MUTED, 0);
             }
             let disclosure = if chosen && always {
                 "每次判断都会随文字发送整屏缩略图，可能包含其他窗口和敏感内容。"

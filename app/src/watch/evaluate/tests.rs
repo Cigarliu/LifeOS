@@ -7,12 +7,15 @@ struct Probe {
 impl DecisionProvider for Probe {
     fn decide(
         &self,
-        q: &[String],
+        q: &[provider::Question<'_>],
         _e: &provider::Observation<'_>,
         images: &[String],
         _: &AtomicBool,
     ) -> Res<Vec<Option<bool>>> {
-        self.calls.lock().unwrap().push((q.to_vec(), images.len()));
+        self.calls
+            .lock()
+            .unwrap()
+            .push((q.iter().map(|s| s.text.to_owned()).collect(), images.len()));
         Ok(q.iter()
             .enumerate()
             .map(|(i, _)| {

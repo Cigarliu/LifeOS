@@ -175,7 +175,8 @@ def compare(reference, candidate, output, baseline_090=False):
                 if WATCH_MODES <= candidate_names:
                     # The third grant and the repositioned warning are both
                     # checked in the native service and reset scenes.
-                    boxes += [(408,635,1032,681), (408,681,1032,717)]
+                    boxes[-1:] = [(408,484,1032,548), (408,548,1032,612),
+                                  (408,612,1032,681), (408,681,1032,717)]
                 stable=diff.copy()
                 for x,y,right,bottom in boxes:
                     if np.count_nonzero(diff[y:bottom,x:right].max(axis=2)>20)<50:
@@ -186,7 +187,7 @@ def compare(reference, candidate, output, baseline_090=False):
                     failures.add(p)
             if name == "watch-review" and WATCH_MODES <= candidate_names:
                 # All three states and their disclosure are separately gated.
-                exclude = (408,638,1032,713)
+                exclude = (408,447,1032,713)
             if name == "model-memory" and COMPACT & candidate_names:
                 # Only these labels and the secondary Back were restyled.
                 # Keep all switches, entries, note controls and separators gated.

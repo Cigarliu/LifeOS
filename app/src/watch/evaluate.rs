@@ -191,11 +191,6 @@ impl Job {
         if texts.len() != self.times.len() || texts.len() > 2 {
             return Err("观察数量无效".into());
         }
-        let questions: Vec<_> = self
-            .rules
-            .iter()
-            .map(|r| r.draft.question.clone())
-            .collect();
         let mut h = Sha256::new();
         h.update(self.app.as_bytes());
         for r in &self.rules {
@@ -240,7 +235,10 @@ impl Job {
         let subset = |indices: &[usize]| {
             indices
                 .iter()
-                .map(|&i| questions[i].clone())
+                .map(|&i| provider::Question {
+                    text: &self.rules[i].draft.question,
+                    images: self.rules[i].images,
+                })
                 .collect::<Vec<_>>()
         };
         check()?;

@@ -133,7 +133,9 @@ def main(root):
             if name in ("watch-service","watch-d1","watch-official"):
                 for area, minimum in [((445,101,665,145),220), ((408,174,692,212),120),
                                       ((702,174,1032,212),100), ((408,300,493,326),50),
-                                      ((408,605,1032,629),200), ((408,635,970,671),160),
+                                      ((408,484,970,516),120), ((408,516,970,540),200),
+                                      ((408,548,970,580),110), ((408,580,970,604),200),
+                                      ((408,612,970,644),160), ((408,644,970,668),200),
                                       ((424,681,1016,717),200)]:
                     if foreground(image,area)<minimum:
                         local.append(f"missing decision service control or disclosure at {area}")
@@ -141,7 +143,7 @@ def main(root):
                 right = min(image.getpixel((585,189)))>246
                 if (left,right)!=(name!="watch-official",name=="watch-official"):
                     local.append("wrong selected provider")
-                for y in (514,588,653):
+                for y in (502,566,630):
                     r,g,b=image.getpixel((994,y))
                     if (b-r>150)!=(name=="watch-service"):
                         local.append("incorrect background grant after switching services")
@@ -151,6 +153,10 @@ def main(root):
                     r, g, b = image.getpixel((x, 660))
                     if (b-r > 150) != (name == review_modes[i]):
                         local.append("wrong per-rule image mode")
+                for area in ((408,474,1032,501),(408,503,1032,529),(408,532,1032,558),(408,561,1032,587),
+                             (408,605,628,634),(633,605,1032,634)):
+                    if foreground(image, area) < 100:
+                        local.append(f"missing watch consent text at {area}")
                 if foreground(image,(408,685,1032,713)) < 100:
                     local.append("missing per-rule image disclosure")
             if name.startswith("ask-scroll") or name in ("ask-table","ask-long-scroll"):
