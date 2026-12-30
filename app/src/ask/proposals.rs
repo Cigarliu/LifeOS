@@ -12,7 +12,7 @@ fn parse(mut args: Value) -> Result<Draft, HostError> {
     if fields.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "title" | "question" | "app" | "cooldown_minutes"
+            "title" | "question" | "app" | "cooldown_minutes" | "evidence"
         )
     }) {
         return Err(invalid());
@@ -37,8 +37,9 @@ impl HostTool for ProposeWatch {
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","additionalProperties":false,"properties":{
             "title":{"type":"string","minLength":1,"maxLength":40},
-            "question":{"type":"string","minLength":1,"maxLength":240,"description":"用单行自然语言说明可观察的判断条件"},
+            "question":{"type":"string","minLength":1,"maxLength":240,"description":"用简短的单行问句描述当前可核实的一个条件，保留用户要求的排除项，不要加入操作指令"},
             "app":{"type":"string","maxLength":80,"description":"可选，准确的本机前台进程名，空串表示不限应用。不要填写路径、产品别名或屏幕文字。"},
+            "evidence":{"type":"string","enum":["text","auto","visual"],"description":"建议证据方式，不授予权限。文字本身能确定选 text；通常能读到文字、偶尔需要画面选 auto；依赖图标、进度、实时界面或区分截图回放选 visual。"},
             "cooldown_minutes":{"type":"integer","minimum":1,"maximum":1440}
         },"required":["title","question","cooldown_minutes"]})
     }

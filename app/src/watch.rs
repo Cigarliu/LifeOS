@@ -5,7 +5,6 @@ mod provider;
 mod service;
 #[cfg(windows)]
 pub(crate) use provider::{DEFAULT_ENDPOINT, DEFAULT_MODEL};
-#[cfg(windows)]
 pub(crate) const SELF_HOSTED_MODEL: &str = "d1-2b";
 #[cfg(windows)]
 pub(crate) use service::revoke;
@@ -24,6 +23,14 @@ const MAX_RULES: usize = 32;
 const MAX_HITS: usize = 64;
 const LEASE: i64 = 30 * DAY;
 
+// A recommendation is never a grant. Missing on drafts from older versions.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Evidence {
+    Text,
+    Auto,
+    Visual,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Draft {
@@ -31,6 +38,8 @@ pub(crate) struct Draft {
     pub question: String,
     pub app: String,
     pub cooldown_minutes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
 }
 fn unsafe_label(c: char) -> bool {
     c.is_control()
@@ -68,6 +77,8 @@ struct Settings {
     key: String,
     text: bool,
     images: bool,
+    #[serde(default)]
+    direct: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -77,6 +88,7 @@ impl Default for Settings {
             key: String::new(),
             text: false,
             images: false,
+            direct: false,
         }
     }
 }
@@ -94,6 +106,8 @@ struct Rule {
     draft: Draft,
     since: i64,
     images: bool,
+    #[serde(default)]
+    direct: bool,
     last_hit: [i64; 2],
 }
 // The Windows sampler stores the file stem. An optional executable
@@ -120,6 +134,7 @@ impl Rule {
             self.state = Status::Paused;
         }
         self.images = false;
+        self.direct = false;
     }
     fn eligible(&self, lane: usize, now: i64, app: &str) -> bool {
         let last = self.last_hit[lane];
@@ -217,6 +232,7 @@ impl Book {
                 draft,
                 since: 0,
                 images: false,
+                direct: false,
                 last_hit: [0; 2],
             },
         );
@@ -235,6 +251,7 @@ impl Book {
                 let model = v["model"].as_str().ok_or("请填写模型")?.trim().to_owned();
                 let text = v["allowText"].as_bool().ok_or("请确认文字权限")?;
                 let images = text && v["allowImages"] == true;
+                let direct = images && v["allowDirect"] == true;
                 let mut key = v["key"].as_str().unwrap_or("").to_owned();
                 if v["clearKey"] == true {
                     key.clear();
@@ -247,6 +264,7 @@ impl Book {
                     key,
                     text,
                     images,
+                    direct,
                 };
                 if s.text || !s.key.is_empty() {
                     s.provider()?;
@@ -294,7 +312,12 @@ impl Book {
                 if v["images"] == true && !self.service.images {
                     return Err("服务未获图片权限".into());
                 }
+                let direct = v["direct"] == true;
+                if direct && (v["images"] != true || !self.service.direct) {
+                    return Err("请先在服务和规则中明确允许每次附图".into());
+                }
                 p.images = v["images"] == true;
+                p.direct = direct;
                 p.state = Status::Enabled;
                 p.since = now;
                 p.last_hit = [0; 2];
@@ -323,16 +346,16 @@ impl Book {
             .map(|p| {
                 json!({"id":p.id,"title":p.draft.title,
      "question":p.draft.question,"app":p.draft.app,"cooldown_minutes":p.draft.cooldown_minutes,
-     "state":p.state,"images":p.images,"expires":p.since.saturating_add(LEASE)})
+     "state":p.state,"images":p.images,"direct":p.direct,"evidence":p.draft.evidence,"expires":p.since.saturating_add(LEASE)})
             })
             .collect();
         let hits:Vec<_>=self.hits.iter().filter_map(|h|{
        let p=self.policies.iter().find(|p|p.id==h.policy_id)?;
        Some(json!({"id":h.id,"policy_id":p.id,"title":p.draft.title,"at":h.at,"lane":h.lane,
-       "app":h.app,"reason":if h.visual {"画面复核命中"}else{"文字与应用命中"},"feedback":h.feedback}))
+       "app":h.app,"reason":if h.visual {"画面判断命中"}else{"文字与应用命中"},"feedback":h.feedback}))
     }).collect();
         json!({"base":self.service.base,"model":self.service.model,"hasKey":!self.service.key.is_empty(),
-       "allowText":self.service.text,"allowImages":self.service.images,"policies":policies,"hits":hits,
+       "allowText":self.service.text,"allowImages":self.service.images,"allowDirect":self.service.direct,"policies":policies,"hits":hits,
        "status":status,"checks":self.checks,"unknown":self.unknown})
     }
 }

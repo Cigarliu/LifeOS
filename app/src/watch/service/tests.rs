@@ -325,9 +325,7 @@ fn shadow_unknown_reopens_only_the_granted_lane_as_two_real_jpegs() {
     assert!(!visual.to_string().contains("not-authorized"));
     assert_eq!(visual["assets"].as_object().unwrap().len(), 2);
     for (i, expected) in [first, second].into_iter().enumerate() {
-        let key = visual["state"][format!("第{}帧", i + 1)]["桌面图像"]
-            .as_str()
-            .unwrap();
+        let key = visual["state"]["帧"][i]["画面"].as_str().unwrap();
         assert_eq!(
             visual["assets"][key]["data_base64"],
             STANDARD.encode(expected)

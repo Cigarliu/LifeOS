@@ -8,6 +8,7 @@ pub(super) fn draft() -> Draft {
         question: "Did the selected value change?".into(),
         app: "Editor".into(),
         cooldown_minutes: 2,
+        evidence: None,
     }
 }
 pub(super) fn setup() -> Book {
@@ -268,4 +269,39 @@ fn preparation_respects_process_screen_time_and_batch_limit() {
     );
     b.edit(&json!({"action":"delete","id":1}), 9000).unwrap();
     assert!(b.policies.iter().all(|p| p.id != 1));
+}
+
+#[test]
+fn direct_is_a_new_grant_and_never_inherited_from_a_hint_or_old_record() {
+    let mut raw = json!(setup());
+    raw["service"].as_object_mut().unwrap().remove("direct");
+    let rule = raw["policies"][0].as_object_mut().unwrap();
+    rule.remove("direct");
+    rule.remove("evidence");
+    let mut book: Book = serde_json::from_value(raw).unwrap();
+    assert!(book.policies[0].images);
+    assert!(!book.policies[0].direct && !book.service.direct);
+    assert!(book.policies[0].draft.evidence.is_none());
+    book.policies[0].draft.evidence = Some(Evidence::Visual);
+    let grant = json!({"action":"enable","id":1,"images":true,"direct":true});
+    assert!(book.edit(&grant, 1200).is_err());
+    assert!(!book.policies[0].direct);
+    let save = json!({"action":"save","allowText":true,"allowImages":true,"allowDirect":true,
+        "model":"d1-2b","base":"http://localhost/v1/systemone"});
+    book.edit(&save, 1300).unwrap();
+    assert!(!book.policies[0].images && !book.can_run(1400));
+    assert!(book
+        .edit(&json!({"action":"enable","id":1,"direct":true}), 1450)
+        .is_err());
+    book.edit(&grant, 1500).unwrap();
+    assert_eq!(book.view("")["policies"][0]["direct"], true);
+    let mut book: Book = serde_json::from_value(json!(book)).unwrap();
+    assert!(book.policies[0].direct && book.service.direct);
+    book.clean(1500 + LEASE);
+    assert!(!book.policies[0].direct && !book.policies[0].images);
+    book.edit(&grant, 1600 + LEASE).unwrap();
+    let mut revoke = save;
+    revoke["allowDirect"] = false.into();
+    book.edit(&revoke, 1700 + LEASE).unwrap();
+    assert!(!book.can_run(1800 + LEASE) && !book.policies[0].direct);
 }

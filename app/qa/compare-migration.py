@@ -23,6 +23,7 @@ REFERENCE = PIN["visual_archive"]
 RUN = PIN["run"]
 REFERENCE_090 = "bf4092974a000131fa83282ecbec49206b3debc5eab0518feb226e44eb0a0f7f"
 RUN_090 = 52675757746
+WATCH_MODES = {"watch-review-auto", "watch-review-direct"}
 WATCH = {"watch-rules", "watch-hits", "watch-service", "watch-review"}
 ABOUT = {"about", "about-update", "about-download", "about-ready", "about-error"}
 CHAT_SCROLL = {"ask-table","ask-scroll-hover","ask-scroll-drag","ask-long-scroll"}
@@ -132,6 +133,8 @@ def compare(reference, candidate, output, baseline_090=False):
         additions = (TABS if split else set()) | (ABOUT if about else set())
         if "watch-d1" in candidate_names or "watch-official" in candidate_names:
             additions |= {"watch-d1","watch-official"}
+        if WATCH_MODES & candidate_names:
+            additions |= WATCH_MODES
         if CHAT_SCROLL & candidate_names:
             additions |= CHAT_SCROLL
         if UPDATE & candidate_names:
@@ -169,6 +172,10 @@ def compare(reference, candidate, output, baseline_090=False):
                 # selection states and reset grants are gated independently.
                 boxes=[(445,101,665,145),(408,174,1032,212),
                        (408,300,493,326),(408,605,1032,629)]
+                if WATCH_MODES <= candidate_names:
+                    # The third grant and the repositioned warning are both
+                    # checked in the native service and reset scenes.
+                    boxes += [(408,635,1032,681), (408,681,1032,717)]
                 stable=diff.copy()
                 for x,y,right,bottom in boxes:
                     if np.count_nonzero(diff[y:bottom,x:right].max(axis=2)>20)<50:
@@ -177,6 +184,9 @@ def compare(reference, candidate, output, baseline_090=False):
                 row.update(excludedBoxes=boxes,gated=metrics(stable))
                 if np.any(stable>20):
                     failures.add(p)
+            if name == "watch-review" and WATCH_MODES <= candidate_names:
+                # All three states and their disclosure are separately gated.
+                exclude = (408,638,1032,713)
             if name == "model-memory" and COMPACT & candidate_names:
                 # Only these labels and the secondary Back were restyled.
                 # Keep all switches, entries, note controls and separators gated.

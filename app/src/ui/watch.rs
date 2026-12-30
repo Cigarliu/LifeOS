@@ -23,7 +23,9 @@ pub(super) struct WatchState {
     pub returnAt: Option<(i32, i64)>,
     pub allowText: bool,
     pub allowImages: bool,
+    pub allowDirect: bool,
     pub images: bool,
+    pub direct: bool,
     pub scroll: i32,
     pub limit: i32,
     pub message: String,
@@ -55,6 +57,13 @@ impl WatchState {
                 .iter()
                 .all(|k| self.data[k].as_str().is_some_and(|s| !s.is_empty()))
     }
+    pub(super) fn clearGrants(&mut self) {
+        self.allowText = false;
+        self.allowImages = false;
+        self.allowDirect = false;
+        self.images = false;
+        self.direct = false;
+    }
     fn submit(&mut self, mut op: Value) {
         op["cmd"] = "watch".into();
         self.pending = true;
@@ -76,11 +85,9 @@ impl Model {
         self.selecting = false;
         self.pendingHigh = 0;
         self.caret = utf16_len(&self.ask.chatDraft);
-        self.watch.images = false;
+        self.watch.clearGrants();
         self.watch.scroll = 0;
         self.watch.limit = 0;
-        self.watch.allowText = false;
-        self.watch.allowImages = false;
     }
 
     pub(super) fn watchMessage(&mut self, j: &Value) {
@@ -210,21 +217,23 @@ impl Model {
                 c.note("切换服务后请重新授权，保存后生效。", false);
                 self.focus.clear();
                 self.caret = 0;
-                w.allowText = false;
-                w.allowImages = false;
-                w.images = false;
+                w.clearGrants();
             }
             "watch/text" => {
                 w.allowText = !w.allowText;
                 w.allowImages = false;
+                w.allowDirect = false;
             }
-            "watch/images" if w.allowText => w.allowImages = !w.allowImages,
+            "watch/images" if w.allowText => {
+                w.allowImages = !w.allowImages;
+                w.allowDirect = false;
+            }
+            "watch/direct" if w.allowText && w.allowImages => w.allowDirect = !w.allowDirect,
             "watch/remove" => {
                 c.eraseKey();
                 c.hasKey = false;
                 c.clearKey = true;
-                w.allowText = false;
-                w.allowImages = false;
+                w.clearGrants();
             }
             "cfg/save" => {
                 if w.allowText && (c.input[0].trim().is_empty() || c.input[2].trim().is_empty()) {
@@ -234,7 +243,8 @@ impl Model {
                 c.saving = true;
                 w.submit(json!({"action":"save","base":c.input[0].trim(),
                     "key":c.input[1].trim(),"clearKey":c.clearKey,"model":c.input[2].trim(),
-                    "allowText":w.allowText,"allowImages":w.allowText && w.allowImages}));
+                    "allowText":w.allowText,"allowImages":w.allowText && w.allowImages,
+                    "allowDirect":w.allowText && w.allowImages && w.allowDirect}));
             }
             _ => (),
         }
@@ -301,8 +311,10 @@ impl Model {
         if op == "watch/service" && matches!(w.page, Rules | Hits | Review(_)) {
             w.fromHits = w.page == Hits;
             w.page = Service;
-            w.allowText = w.data["allowText"].boolean();
-            w.allowImages = w.allowText && w.data["allowImages"].boolean();
+            w.clearGrants();
+            w.allowText = w.data["allowText"].as_bool() == Some(true);
+            w.allowImages = w.allowText && w.data["allowImages"].as_bool() == Some(true);
+            w.allowDirect = w.allowImages && w.data["allowDirect"].as_bool() == Some(true);
             let c = &mut self.cfg.provider;
             c.loaded = true;
             c.input[0] = w.data["base"].str();
@@ -322,11 +334,18 @@ impl Model {
                     return;
                 }
                 let permit = w.data["allowImages"].as_bool() == Some(true);
-                if op == "watch/images" && permit {
-                    w.images = !w.images;
-                }
-                if op == "watch/enable" && w.scroll == w.limit {
-                    w.submit(json!({"action":"enable","id":id,"images":permit && w.images}));
+                let direct = permit && w.data["allowDirect"].as_bool() == Some(true);
+                match op {
+                    "watch/text" => (w.images, w.direct) = (false, false),
+                    "watch/images" if permit => (w.images, w.direct) = (true, false),
+                    "watch/direct" if direct => (w.images, w.direct) = (true, true),
+                    "watch/enable" if w.scroll == w.limit => {
+                        w.submit(
+                            json!({"action":"enable","id":id,"images":permit && w.images,
+                            "direct":direct && w.images && w.direct}),
+                        );
+                    }
+                    _ => (),
                 }
                 return;
             }
@@ -357,8 +376,11 @@ impl Model {
                     (Rules, "watch/review")
                         if matches!(state, "draft" | "paused" | "expired" | "enabled") =>
                     {
-                        w.limit = -1; // Wait for the first layout of the full scope.
+                        // Wait for the first layout of the full scope.
+                        w.limit = -1;
+                        // Recommendations and previous approvals are never defaults.
                         w.images = false;
+                        w.direct = false;
                         w.page = Review(id);
                     }
                     (Rules, "watch/pause") if state == "enabled" => {
@@ -451,7 +473,7 @@ mod tests {
             if text {
                 assert_eq!(
                     command().unwrap(),
-                    json!({"cmd":"watch","action":"enable","id":2,"images":images && choose})
+                    json!({"cmd":"watch","action":"enable","id":2,"images":images && choose,"direct":false})
                 );
             } else {
                 assert!(command().is_none());
@@ -460,19 +482,79 @@ mod tests {
     }
 
     #[test]
+    fn direct_requires_both_grants_and_a_fresh_choice_per_rule() {
+        for (images, direct) in [
+            (true, None),
+            (true, Some(false)),
+            (false, Some(true)),
+            (true, Some(true)),
+        ] {
+            let mut m = open(true, images);
+            let mut state = reply(true, images);
+            if let Some(value) = direct {
+                state["watch"]["allowDirect"] = value.into();
+            }
+            state["watch"]["policies"][0]["evidence"] = "visual".into();
+            state["watch"]["policies"][0]["state"] = "paused".into();
+            state["watch"]["policies"][0]["images"] = true.into();
+            state["watch"]["policies"][0]["direct"] = true.into();
+            m.update(&state);
+            m.act("watch/review/2", 0);
+            assert!(!m.watch.images && !m.watch.direct);
+            m.act("watch/direct", 0);
+            let granted = images && direct == Some(true);
+            assert_eq!((m.watch.images, m.watch.direct), (granted, granted));
+            m.act("watch/enable", 0);
+            assert!(command().is_none());
+            m.watch.limit = 0;
+            m.act("watch/enable", 0);
+            assert_eq!(
+                command().unwrap(),
+                json!({"cmd":"watch","action":"enable","id":2,
+                "images":granted,"direct":granted})
+            );
+            m.update(&state);
+            m.act("watch/review/2", 0);
+            assert!(!m.watch.images && !m.watch.direct);
+        }
+    }
+
+    #[test]
+    fn service_direct_never_survives_revocation_of_a_prerequisite() {
+        for revoke in ["watch/text", "watch/images", "watch/remove"] {
+            let mut m = open(true, true);
+            m.act("watch/service", 0);
+            assert!(!m.watch.allowDirect);
+            m.act("watch/direct", 0);
+            assert!(m.watch.allowDirect);
+            m.act(revoke, 0);
+            m.act("watch/direct", 0);
+            assert!(!m.watch.allowDirect);
+            m.act("cfg/save", 0);
+            assert_eq!(command().unwrap()["allowDirect"], false);
+        }
+        let mut m = open(true, true);
+        m.act("watch/service", 0);
+        m.act("watch/direct", 0);
+        m.act("cfg/save", 0);
+        assert_eq!(command().unwrap()["allowDirect"], true);
+    }
+
+    #[test]
     fn watch_cancels_pending_approval_on_snapshot_change_or_escape() {
         let mut m = open(true, true);
+        m.watch.data["allowDirect"] = true.into();
         for refresh in [false, true] {
             m.act("watch/review/2", 0);
-            m.act("watch/images", 0);
-            assert!(m.watch.images);
+            m.act("watch/direct", 0);
+            assert!(m.watch.images && m.watch.direct);
             if refresh {
                 m.update(&reply(true, true))
             } else {
                 m.act("esc", 0)
             }
             m.act("watch/enable", 0);
-            assert!(command().is_none() && !m.watch.images);
+            assert!(command().is_none() && !m.watch.images && !m.watch.direct);
         }
         m.act("watch/drop/2", 0);
         assert!(command().is_none());
@@ -528,6 +610,8 @@ mod tests {
         assert!(!m.watch.allowText && !m.watch.allowImages);
         m.act("watch/text", 0);
         m.act("watch/images", 0);
+        m.act("watch/direct", 0);
+        assert!(m.watch.allowDirect);
         m.act("cfg/field0", 0);
         m.cfg.provider.input[0] = "https://different.invalid/decide".into();
         m.providerChanged();
@@ -538,7 +622,7 @@ mod tests {
             cmd,
             json!({"cmd":"watch","action":"save",
             "base":"https://different.invalid/decide","model":"fixture","key":"",
-            "clearKey":true,"allowText":false,"allowImages":false})
+            "clearKey":true,"allowText":false,"allowImages":false,"allowDirect":false})
         );
         m.update(&json!({"type":"watch","error":true,"message":"fixture"}));
         assert!(m.watchService() && !m.cfg.provider.saving && m.cfg.provider.error);

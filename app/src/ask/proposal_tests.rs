@@ -16,6 +16,8 @@ async fn watch_draft_strictly_rejects_commands_invalid_args_and_stale_calls() {
     for (k, v) in [
         ("enabled", json!(true)),
         ("allowImages", json!(true)),
+        ("direct", json!(true)),
+        ("evidence", json!("yes")),
         ("id", json!(1)),
         ("title", json!("")),
         ("title", json!("x".repeat(41))),
@@ -40,6 +42,7 @@ async fn watch_draft_strictly_rejects_commands_invalid_args_and_stale_calls() {
     assert!(f.0.discovery.take_watch().is_none());
     let mut draft = watch_args();
     draft.as_object_mut().unwrap().remove("app");
+    draft["evidence"] = json!("visual");
     let result = tool.execute(draft, context()).await.unwrap();
     let ack: Value = serde_json::from_str(&result.text).unwrap();
     for key in ["enabled", "external_actions", "reminders"] {
@@ -50,7 +53,9 @@ async fn watch_draft_strictly_rejects_commands_invalid_args_and_stale_calls() {
     }
     assert!(!result.text.contains("待核对的变化"));
     assert!(tool.execute(watch_args(), context()).await.is_err());
-    assert!(f.0.discovery.take_watch().unwrap().app.is_empty());
+    let draft = f.0.discovery.take_watch().unwrap();
+    assert!(draft.app.is_empty());
+    assert_eq!(json!(draft)["evidence"], "visual");
     f.0.epoch.fetch_add(1, Ordering::AcqRel);
     assert!(tool.execute(watch_args(), context()).await.is_err());
     assert!(f.0.discovery.take_watch().is_none());

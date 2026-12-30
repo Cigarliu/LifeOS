@@ -813,9 +813,9 @@ impl Ui {
         self.fixtureClick("watch/open");
         self.configuration(json!({"type":"watch","watch":{
             "base":"https://example.invalid/v1/systemone","model":"example","hasKey":true,
-            "allowText":true,"allowImages":true,"status":"已启用 1 条","checks":18,"unknown":2,
+            "allowText":true,"allowImages":true,"allowDirect":true,"status":"已启用 1 条","checks":18,"unknown":2,
             "policies":[
-                {"id":3,"state":"draft","app":"editor","title":"文档导出","question":"前台编辑器是否显示了文档导出完成的结果？","cooldown_minutes":30},
+                {"id":3,"state":"draft","evidence":"visual","app":"editor","title":"文档导出","question":"前台编辑器是否显示了文档导出完成的结果？","cooldown_minutes":30},
                 {"id":2,"state":"enabled","app":"","title":"文件同步","question":"是否有文件同步完成？","cooldown_minutes":10,"expires":1721012034000i64},
                 {"id":1,"state":"paused","app":"viewer","title":"查看预览","question":"是否打开了文档预览？","cooldown_minutes":5}
             ],
@@ -836,9 +836,23 @@ impl Ui {
         assert!(
             self.hasHit("watch/enable")
                 && self.hasHit("watch/images")
+                && self.hasHit("watch/direct")
                 && !self.model.watch.images
+                && !self.model.watch.direct
                 && !self.hasHit("watch/pause/2")
         );
+        self.fixtureClick("watch/images");
+        self.snap("watch-review-auto", false);
+        assert!(self.model.watch.images && !self.model.watch.direct);
+        self.fixtureClick("watch/direct");
+        self.snap("watch-review-direct", false);
+        assert!(self.model.watch.images && self.model.watch.direct);
+        self.fixtureClick("watch/images");
+        self.native(1.);
+        assert!(self.model.watch.images && !self.model.watch.direct);
+        self.fixtureClick("watch/text");
+        self.native(1.);
+        assert!(!self.model.watch.images && !self.model.watch.direct);
         // Stress long CJK questions and URLs. The confirmation is withheld
         // until the last line is visible, also on the portrait surface.
         self.model.watch.data["policies"][0]["question"] = "证".repeat(240).into();
@@ -876,15 +890,28 @@ impl Ui {
         assert!(
             self.hasHit("cfg/field1")
                 && self.hasHit("watch/text")
+                && self.hasHit("watch/direct")
+                && self.model.watch.allowDirect
                 && !self.hasHit("cfg/eye")
                 && !self.hasHit("cfg/models")
                 && self.model.cfg.provider.input[1].is_empty()
         );
+        self.fixtureClick("watch/images");
+        self.native(1.);
+        assert!(!self.model.watch.allowDirect && !self.hasHit("watch/direct"));
+        self.fixtureClick("watch/images");
+        self.native(1.);
+        assert!(!self.model.watch.allowDirect && self.hasHit("watch/direct"));
+        self.fixtureClick("watch/direct");
+        self.native(1.);
+        assert!(self.model.watch.allowDirect);
         self.fixtureClick("watch/official");
         self.snap("watch-official", false);
         assert!(
             !self.model.watch.allowText
                 && !self.model.watch.allowImages
+                && !self.model.watch.allowDirect
+                && !self.hasHit("watch/direct")
                 && !self.model.cfg.provider.hasKey
         );
         assert_eq!(

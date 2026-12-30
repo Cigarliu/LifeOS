@@ -142,7 +142,11 @@ fn granted(cancel: &AtomicBool) -> Res<()> {
 impl Job {
     pub fn run(self, path: &Path, service: &Settings, cancel: &AtomicBool) -> Res<Review> {
         granted(cancel)?;
-        if !service.text || (!service.images && self.rules.iter().any(|r| r.images)) {
+        if !service.text
+            || self.rules.iter().any(|r| {
+                (r.images && !service.images) || (r.direct && (!service.direct || !r.images))
+            })
+        {
             return Err("未获授权".into());
         }
         let db = Archive::cursor_snapshot(path)?;
@@ -213,27 +217,55 @@ impl Job {
         if self.previous == Some(digest) && !self.rules.iter().any(|p| p.images) {
             return Ok(review);
         }
-        let records: Vec<_> = texts
-            .iter()
-            .zip(&self.times)
-            .map(|(text, t)| json!({"距末帧毫秒":at-t,"文字摘录":text}))
-            .collect();
-        let evidence = json!({"本机前台进程":review.app,"时间顺序从早到晚":records}).to_string();
-        check()?;
-        let results = provider.decide(&questions, &evidence, &[], cancel)?;
-        if results.len() != self.rules.len() {
-            return Err("回答数量不符".into());
-        }
-        let mut pending = Vec::new();
-        for (i, (r, v)) in self.rules.iter().zip(results).enumerate() {
-            if r.images && v.is_none() {
-                pending.push(i)
+        // Each rule belongs to one authorized evidence scope. A direct
+        // rule skips OCR-only inference, never the index/privacy checks.
+        let evidence = provider::Observation {
+            app: &review.app,
+            frames: texts
+                .iter()
+                .zip(&self.times)
+                .map(|(text, t)| (at - t, text.as_deref()))
+                .collect(),
+        };
+        let mut plain = Vec::new();
+        for (i, r) in self.rules.iter().enumerate() {
+            if r.direct && !r.images {
+                return Err("未获画面授权".into());
             }
-            review.answers.push((r.id, v, false));
+            if !r.direct {
+                plain.push(i);
+            }
+            review.answers.push((r.id, None, false));
         }
+        let subset = |indices: &[usize]| {
+            indices
+                .iter()
+                .map(|&i| questions[i].clone())
+                .collect::<Vec<_>>()
+        };
+        check()?;
+        if !plain.is_empty() {
+            let results = provider.decide(&subset(&plain), &evidence, &[], cancel)?;
+            if results.len() != plain.len() {
+                return Err("回答数量不符".into());
+            }
+            for (i, v) in plain.into_iter().zip(results) {
+                review.answers[i].1 = v;
+            }
+        }
+        // Only a direct grant or an explicit abstention on an image-enabled
+        // question is eligible. A network failure cannot enter this path.
+        let pending: Vec<_> = self
+            .rules
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                (r.images && (r.direct || review.answers[i].1.is_none())).then_some(i)
+            })
+            .collect();
         if !pending.is_empty() {
             check()?;
-            let subset: Vec<_> = pending.iter().map(|&i| questions[i].clone()).collect();
+            let subset = subset(&pending);
             let resolved = visuals(&self.times).and_then(|images| {
                 check()?;
                 if images.len() != texts.len() {

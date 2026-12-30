@@ -208,7 +208,7 @@ impl Watch {
                     self.status = "无法保存验证结果，后台已停用".into();
                     self.blocked = true;
                 } else if failed {
-                    self.status = "补图失败，相关问题按证据不足处理".into();
+                    self.status = "画面判断失败，相关问题按证据不足处理".into();
                     self.next = Some(Instant::now() + Duration::from_secs(120));
                 } else {
                     self.status = "最近一次判断已完成".into();

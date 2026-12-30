@@ -317,8 +317,7 @@ impl Model {
     }
     pub fn providerChanged(&mut self) {
         if self.watchService() {
-            self.watch.allowText = false;
-            self.watch.allowImages = false;
+            self.watch.clearGrants();
         }
         let c = &mut self.cfg.provider;
         if c.soulPage {

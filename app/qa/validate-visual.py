@@ -18,7 +18,7 @@ conflict typed welcome compatible diag privacy gap wide portrait hover highlight
 ask-setup ask-empty ask-greeting ask-permission ask-answer ask-history ask-desktop ask-settings model-editor model-capabilities model-privacy model-direct model-list model-effort ask-image ask-image-permission
 ask-table ask-scroll-hover ask-scroll-drag ask-long-scroll
 ask-rich ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
-ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-hits watch-service watch-d1 watch-official""".split()
+ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-review-auto watch-review-direct watch-hits watch-service watch-d1 watch-official""".split()
 
 # Region in the reference canvas, minimum pixels of high contrast foreground.
 # Labels, keycaps and dividers can shift a few pixels depending on installed fonts.
@@ -133,17 +133,26 @@ def main(root):
             if name in ("watch-service","watch-d1","watch-official"):
                 for area, minimum in [((445,101,665,145),220), ((408,174,692,212),120),
                                       ((702,174,1032,212),100), ((408,300,493,326),50),
-                                      ((408,605,1032,629),200)]:
+                                      ((408,605,1032,629),200), ((408,635,970,671),160),
+                                      ((424,681,1016,717),200)]:
                     if foreground(image,area)<minimum:
                         local.append(f"missing decision service control or disclosure at {area}")
                 left = min(image.getpixel((430,189)))>246
                 right = min(image.getpixel((585,189)))>246
                 if (left,right)!=(name!="watch-official",name=="watch-official"):
                     local.append("wrong selected provider")
-                for y in (514,588):
+                for y in (514,588,653):
                     r,g,b=image.getpixel((994,y))
                     if (b-r>150)!=(name=="watch-service"):
                         local.append("incorrect background grant after switching services")
+            review_modes = ("watch-review", "watch-review-auto", "watch-review-direct")
+            if name in review_modes:
+                for i, x in enumerate((423, 529, 635)):
+                    r, g, b = image.getpixel((x, 660))
+                    if (b-r > 150) != (name == review_modes[i]):
+                        local.append("wrong per-rule image mode")
+                if foreground(image,(408,685,1032,713)) < 100:
+                    local.append("missing per-rule image disclosure")
             if name.startswith("ask-scroll") or name in ("ask-table","ask-long-scroll"):
                 if foreground(image,(954,149,1370,640))<1800:
                     local.append("empty chat viewport")
@@ -313,6 +322,8 @@ def main(root):
         ("update-retry", "about-download", (449,221,991,300), 2400),
         ("watch-rules", "watch-hits", (410, 180, 1030, 760), 1800),
         ("watch-rules", "watch-review", (410, 180, 1030, 760), 1800),
+        ("watch-review", "watch-review-auto", (408, 641, 732, 679), 4000),
+        ("watch-review-auto", "watch-review-direct", (408, 641, 732, 679), 4000),
         ("watch-d1","watch-official",(408,174,692,212),500),
         ("watch-service","watch-d1",(408,243,1032,465),650),
         ("watch-service", "watch-review", (410, 180, 1030, 760), 1800),

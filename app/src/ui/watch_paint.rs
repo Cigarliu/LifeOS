@@ -225,6 +225,8 @@ impl Ui {
         let cooldown = row["cooldown_minutes"].num(0);
         let scope = if state != "enabled" {
             ""
+        } else if row["images"].boolean() && row["direct"].boolean() {
+            "  ·  每次附图"
         } else if row["images"].boolean() {
             "  ·  按需附图"
         } else {
@@ -423,7 +425,7 @@ impl Ui {
         }
         self.round(rect(LEFT, 477., WIDTH, 1.), 0., RULE, 0.);
         let w = &self.model.watch;
-        let (text, images) = (w.allowText, w.allowImages);
+        let (text, images, direct) = (w.allowText, w.allowImages, w.allowDirect);
         self.watchToggle(493., "watch/text", "允许后台发送文字", true, text);
         self.text(
             rect(LEFT, 530., WIDTH, 24.),
@@ -436,15 +438,24 @@ impl Ui {
         self.watchToggle(568., "watch/images", "允许额外发送画面", text, images);
         self.text(
             rect(LEFT, 605., WIDTH, 24.),
-            "仅当模型返回 unknown 且规则允许时才附图。需模型支持，画面可能含敏感内容。",
+            "按需附图时，仅在文字无法判断后发送整屏缩略图，可能含其他窗口和敏感内容。",
             13.,
             450,
             MUTED,
             0,
         );
-        self.round(rect(LEFT, 653., WIDTH, 51.), 11., 0xfff3e5ab, 0.);
+        self.watchToggle(635., "watch/direct", "允许规则每次附图", images, direct);
         self.text(
-            rect(424., 653., 592., 51.),
+            rect(551., 635., 422., 36.),
+            "需逐条确认，首次请求就会发送画面。",
+            13.,
+            450,
+            MUTED,
+            0,
+        );
+        self.round(rect(LEFT, 681., WIDTH, 36.), 11., 0xfff3e5ab, 0.);
+        self.text(
+            rect(424., 681., 592., 36.),
             "更改接口、模型、密钥或权限会暂停已启用的规则，需逐条重新确认。",
             13.,
             500,
@@ -471,11 +482,18 @@ impl Ui {
         let Some(row) = w.entry(id) else { return };
         let ready = w.ready();
         let enabled = row["state"] == "enabled" && !deleting;
-        let images = w.data["allowImages"].boolean() && ready;
-        let chosen = if enabled {
-            row["images"].boolean()
+        let images = ready && w.data["allowImages"] == true;
+        let direct = images && w.data["allowDirect"] == true;
+        let (chosen, always) = if enabled {
+            (row["images"].boolean(), row["direct"].boolean())
         } else {
-            w.images
+            (w.images, w.direct)
+        };
+        let suggestion = match row["evidence"].as_str() {
+            Some("visual") => "Ask 建议每次附图",
+            Some("auto") => "Ask 建议按需附图",
+            Some("text") => "Ask 建议仅文字",
+            _ => "",
         };
         let panel = rect(LEFT, 183., WIDTH, 339.);
         self.round(panel, 14., 0xffffffc0, 0.);
@@ -574,23 +592,60 @@ impl Ui {
                 MUTED,
                 0,
             );
-            self.watchToggle(
-                638.,
-                "watch/images",
-                "仅在文字不足时为这条规则附图",
-                images && !enabled,
-                chosen,
-            );
-            self.text(
-                rect(LEFT, 677., WIDTH, 28.),
-                if images {
-                    "服务无法判断时发送整屏缩略图，可能包含其他窗口和敏感内容。"
+            self.round(rect(LEFT, 641., 324., 38.), 11., 0xe5ebf8ff, 0.);
+            for (i, (id, label, allowed, selected)) in [
+                ("watch/text", "仅文字", ready, !chosen),
+                ("watch/images", "按需附图", images, chosen && !always),
+                ("watch/direct", "每次附图", direct, chosen && always),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let r = rect(LEFT + 3. + i as f32 * 106., 644., 106., 32.);
+                if allowed && !enabled {
+                    self.hit(r, id, true);
+                }
+                let color = if selected {
+                    self.round(r, 9., 0x236ef6ff, 0.);
+                    0xffffffff
+                } else if allowed && !enabled {
+                    if self.surface.hover == id {
+                        self.round(r, 9., 0xffffffb0, 0.);
+                    }
+                    INK
                 } else {
-                    "默认不发送截图。可在 d1 / Jev 设置中单独允许附图。"
-                },
+                    0x8291adff
+                };
+                self.text(r, label, 13.5, 550, color, 1);
+            }
+            if !enabled && ready && !direct {
+                self.button(
+                    rect(885., 643., 147., 34.),
+                    "watch/service",
+                    "d1 / Jev 设置  ›",
+                    false,
+                );
+            }
+            if !enabled {
+                self.text(rect(745., 641., 138., 38.), suggestion, 13., 450, MUTED, 0);
+            }
+            let disclosure = if chosen && always {
+                "每次判断都会随文字发送整屏缩略图，可能包含其他窗口和敏感内容。"
+            } else if chosen {
+                "仅在文字无法判断时发送整屏缩略图，可能包含其他窗口和敏感内容。"
+            } else if enabled || direct {
+                "这条规则只发送文字，不发送截图。"
+            } else if images {
+                "当前只发送文字。若要每次附图，请先在服务设置中允许。"
+            } else {
+                "当前只发送文字。若要附图，请先在服务设置中允许。"
+            };
+            self.text(
+                rect(LEFT, 685., WIDTH, 28.),
+                disclosure,
                 13.,
                 450,
-                MUTED,
+                if chosen && always { WARNING } else { MUTED },
                 0,
             );
         }
