@@ -17,6 +17,7 @@ use std::{
 mod activities;
 mod discovery;
 mod foreground;
+mod idle;
 mod proposals;
 mod review;
 mod tools;
@@ -35,8 +36,6 @@ mod sight;
 mod timeline;
 #[cfg(windows)]
 pub use sight::visual_decision;
-const VISUAL_TIMEOUT: Duration = Duration::from_secs(120);
-const TIMEOUT: Duration = Duration::from_secs(45);
 const RATE_NOTICE: &str = "模型服务限流或暂时繁忙";
 const LIMIT: usize = 36;
 const DISPLAY_LIMIT: usize = 12_000;
@@ -243,14 +242,27 @@ struct Search {
     ids: Arc<Mutex<Vec<Value>>>,
     epoch: Arc<AtomicU64>,
     ticket: u64,
-    deadline: Instant,
+    idle: Arc<idle::Idle>,
 }
 impl Search {
     fn stale(&self) -> bool {
         self.epoch.load(Ordering::Acquire) != self.ticket
     }
+    fn stop_reason(&self) -> Option<&'static str> {
+        if self.stale() {
+            Some("请求已取消")
+        } else {
+            self.idle.expired().then_some(idle::TIMED_OUT)
+        }
+    }
     fn expired(&self) -> bool {
-        self.stale() || Instant::now() >= self.deadline
+        self.stop_reason().is_some()
+    }
+    fn check(&self) -> Res<()> {
+        match self.stop_reason() {
+            Some(reason) => Err(reason.into()),
+            None => Ok(()),
+        }
     }
     #[cfg(test)]
     fn lookup(&self, args: &Value, cancel: impl Fn() -> bool) -> Res<Value> {
@@ -270,9 +282,7 @@ impl Search {
     // Markers and reveal requests both refer to source IDs from this run.
     // A marker can never request navigation.
     fn verified(&self, answer: &str, model: &str, reveal: Option<usize>) -> Res<Value> {
-        if self.expired() {
-            return Err("本次请求已停止".into());
-        }
+        self.check()?;
         let all = self.ids.lock().map_err(|_| "无法读取来源")?;
         let (mut text, mut sources, mut anchors) = extract_links(answer, all.len(), false);
         if sources.iter().any(|&i| all[i]["pending"] == true) {
@@ -328,9 +338,7 @@ impl Search {
         let db = Archive::read_snapshot(&self.path)?;
         let mut refs = vec![];
         for &i in &sources {
-            if self.expired() {
-                return Err("检索已停止或超时".into());
-            }
+            self.check()?;
             let r = &all[i];
             let (lane, at) = self.location(r)?;
             let row = sight::record(&db, lane, at)?;
@@ -545,9 +553,7 @@ struct ShowMoment {
 }
 impl ShowMoment {
     fn request(&self, args: &Value) -> Res<()> {
-        if self.search.expired() {
-            return Err("已停止定位".into());
-        }
+        self.search.check()?;
         let id = args["id"]
             .as_u64()
             .filter(|id| {
@@ -682,9 +688,7 @@ fn selected_image(s: &Search, t: i64, approved: &Value) -> Res<String> {
         return Err("所选画面已变化，请重新附图".into());
     }
     let data = crate::vision::inspect_source(&s.path, s.scope.lane, t, start, 1440, None)?;
-    if s.expired() {
-        return Err("本次请求已停止".into());
-    }
+    s.check()?;
     Ok(base64::engine::general_purpose::STANDARD.encode(data))
 }
 #[cfg(not(windows))]
@@ -1024,7 +1028,7 @@ fn dispatch(
                 ""
             };
             let mut access = if ep.profile.tools {
-                format!("可发送范围内的光标时间、前台应用名、屏幕文字摘录、可见时长、记录缺口和索引变化。最多 {} 次检索、{} 个活动片段、{} 条来源。", s.discovery.calls(),s.discovery.calls() * s.discovery.limit().min(12) as u64,s.discovery.limit())
+                format!("可发送范围内的光标时间、前台应用名、屏幕文字摘录、可见时长、记录缺口和索引变化。最多 {} 次检索、{} 个活动片段、{} 条来源。", s.discovery.calls(),s.discovery.activity_pages() * s.discovery.limit().min(12) as u64,s.discovery.limit())
             } else {
                 "本轮不提供历史工具。".to_string()
             };
@@ -1063,9 +1067,7 @@ fn dispatch(
                 json!({"state":"confirm","canRemember":v["image"]!=true && v["reviewDraft"]!=true,"model":ep.profile.model,"text":format!("{review}将问题{personalization}{conversation}发往 {}。{access}{attachment}{caution}",ep.origin)}),
             );
         }
-        if s.expired() {
-            return Err("请求已取消".into());
-        }
+        s.check()?;
         let at = media_time(s, v, &ep.profile)?;
         let eyes = sight::Eyes::new(s, &ep, v);
         let requested = Arc::new(AtomicU64::new(0));
@@ -1121,9 +1123,7 @@ fn dispatch(
             // Only the host can commit a real pending user message. Don't
             // accept a reference, an arbitrary transcript, or a seek from the adapter.
             let next = with_archive(|| {
-                if s.expired() {
-                    return Err("已取消".into());
-                }
+                s.check()?;
                 let Some(next) = session::matching(v, s.ticket, input_id, text) else {
                     return Ok(None);
                 };
@@ -1157,9 +1157,7 @@ fn dispatch(
             })
             .transpose()?;
         let (prompt, with_cursor) = foreground::prompt(s, &ep.profile, v, &eyes);
-        if s.expired() {
-            return Err("请求已取消".into());
-        }
+        s.check()?;
         let answer = engine.run(
             runtime::Request {
                 control: runtime::Control::new(s),
@@ -1174,7 +1172,7 @@ fn dispatch(
                 boundary: &boundary,
             },
             &|mut event| {
-                if !s.stale() && matches!(event["state"].as_str(), Some("working" | "confirm")) {
+                if !s.expired() && matches!(event["state"].as_str(), Some("working" | "confirm")) {
                     // The adapter can signal readiness. Only host-issued
                     // challenges carry a valid prompt, destination and token.
                     if event["state"] == "confirm" {
@@ -1215,10 +1213,11 @@ fn dispatch(
                     progress(event)
                 }
             },
-        )?;
-        if s.stale() {
-            return Err("请求已取消".into());
-        }
+        );
+        // Tool and transport failures can race cancellation or idle expiry.
+        // Preserve the host's reason even if the runtime returned a generic error.
+        s.check()?;
+        let answer = answer?;
         let reveal = (requested.load(Ordering::Acquire) as usize).checked_sub(1);
         let mut done = finish_answer(s, &eyes, &model, context, at, answer, reveal)?;
         done["contextNotice"] = json!(notice);
@@ -1326,7 +1325,7 @@ pub fn launch(
                     ids: Default::default(),
                     epoch: epoch.clone(),
                     ticket,
-                    deadline: Instant::now() + TIMEOUT,
+                    idle: Default::default(),
                 };
                 let profile = Endpoint::read(&root)?;
                 if let Some(ep) = &profile {
@@ -1334,9 +1333,6 @@ pub fn launch(
                         return Err("已取消".into());
                     }
                     runtime::active().capabilities().validate(&ep.profile,&v)?;
-                    if sight::available(&ep.profile, &v) {
-                        s.deadline = Instant::now() + VISUAL_TIMEOUT;
-                    }
                     prepare(&mut s, &mut v, &ep.profile)?;
                     if s.stale() {
                         return Err("已取消".into());
@@ -1468,7 +1464,7 @@ mod tests {
                 ids: Default::default(),
                 epoch: Default::default(),
                 ticket: 0,
-                deadline: Instant::now() + TIMEOUT,
+                idle: Default::default(),
             },
             db,
         )
@@ -1479,6 +1475,28 @@ mod tests {
             drop(db);
             std::fs::remove_file(s.path).unwrap();
         }
+    }
+    #[test]
+    fn idle_timeout_is_shared_across_clones_and_late_progress_cannot_revive_a_run() {
+        let f = fixture();
+        let tool = f.0.clone();
+        let control = runtime::Control::new(&f.0);
+        for _ in 0..4 {
+            tool.idle.advance(240);
+            assert!(!tool.expired());
+            control.progress();
+        }
+        // Reading the state alone must not buy more time.
+        f.0.idle.advance(240);
+        assert!(!control.expired());
+        f.0.idle.advance(60);
+        control.progress();
+        assert_eq!(control.stop_reason(), Some(idle::TIMED_OUT));
+        assert!(tool.idle.wait_for_user().is_err());
+        assert_eq!(tool.check().unwrap_err(), idle::TIMED_OUT);
+        tool.epoch.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(control.stop_reason(), Some("请求已取消"));
+        f.close();
     }
     #[test]
     fn draft_before_restore_uses_the_thread_chosen_by_that_load() {

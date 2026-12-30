@@ -330,6 +330,76 @@ fn canceling_consent_recovers_both_unsent_inputs_once() {
 }
 
 #[test]
+fn composer_usage_updates_once_per_answer_while_details_follow_each_request() {
+    let mut m = open_chat(
+        json!([{"mid":100,"q":"first","text":"answer","contextUsed":4096,
+                "contextMax":8192,"contextReported":true,"contextTurns":0}]),
+        false,
+        false,
+    );
+    m.setDraft("follow up");
+    let request = submit(&mut m);
+    assert_eq!(m.completedMeter().unwrap().mid, 100);
+    let (_, waiting) = Ui::askContextDetails(&m).unwrap();
+    assert!(waiting.contains("等待") && waiting.contains("50%"));
+    for (used, reported, label) in [
+        (512, false, "≈6.3%"),
+        (6144, true, "75%"),
+        (2048, true, "25%"),
+    ] {
+        m.update(&json!({
+            "type":"ask","id":request["id"],"state":"working","contextUsed":used,
+            "contextMax":8192,"contextReported":reported,"contextTurns":1
+        }));
+        assert_eq!(m.completedMeter().unwrap().usageLabel(), "50%");
+        assert_eq!(m.chatMeter().unwrap().usageLabel(), label);
+        let (title, details) = Ui::askContextDetails(&m).unwrap();
+        assert!(title.contains("本次") && details.contains(label));
+        assert!(details.contains("上次") && details.contains("50%"));
+    }
+    m.update(&json!({
+        "type":"ask","id":request["id"],"state":"done","text":"answer",
+        "contextUsed":1024,"contextMax":8192,"contextReported":true,"contextTurns":1
+    }));
+    assert_eq!(m.completedMeter().unwrap().usageLabel(), "12.5%");
+    let (_, details) = Ui::askContextDetails(&m).unwrap();
+    assert!(details.contains("12.5%") && !details.contains("50%"));
+}
+
+#[test]
+fn first_request_and_failed_followup_keep_interim_usage_in_details_only() {
+    let mut m = open_chat(json!([]), false, false);
+    m.setDraft("first");
+    let first = submit(&mut m);
+    assert!(m.completedMeter().is_none());
+    assert!(Ui::askContextDetails(&m).unwrap().1.contains("等待"));
+    m.update(&json!({
+        "type":"ask","id":first["id"],"state":"working",
+        "contextUsed":300,"contextMax":1000,"contextTurns":0
+    }));
+    assert!(m.completedMeter().is_none());
+    assert!(Ui::askContextDetails(&m).unwrap().1.contains("≈30%"));
+    m.update(&json!({
+        "type":"ask","id":first["id"],"state":"done","text":"answer",
+        "contextUsed":400,"contextMax":1000,"contextReported":true,"contextTurns":0
+    }));
+    m.setDraft("follow up");
+    let next = submit(&mut m);
+    m.update(&json!({
+        "type":"ask","id":next["id"],"state":"working","contextUsed":800,
+        "contextMax":1000,"contextReported":true,"contextTurns":1
+    }));
+    finish_turn(&mut m, &next, "error", false);
+    assert_eq!(m.completedMeter().unwrap().usageLabel(), "40%");
+    let (title, details) = Ui::askContextDetails(&m).unwrap();
+    assert!(title.contains("未完成") && details.contains("80%") && details.contains("40%"));
+    ask_command(&mut m, "ask/retry");
+    assert!(!Ui::askContextDetails(&m).unwrap().1.contains("80%"));
+    m.act("ask/stop", 0);
+    assert_eq!(m.completedMeter().unwrap().usageLabel(), "40%");
+}
+
+#[test]
 fn branch_meter_and_request_skip_an_unsaved_answer() {
     let mut m = open_chat(
         json!([{"mid":100,"contextUsed":5,"contextMax":11,"q":"first","text":"saved"}]),
@@ -347,7 +417,9 @@ fn branch_meter_and_request_skip_an_unsaved_answer() {
     }
     m.act("ask/edit", 0);
     assert_eq!(m.chatMeter().unwrap().mid, 100);
+    assert_eq!(m.completedMeter().unwrap().mid, 100);
     assert_eq!(submit(&mut m)["parentMid"], 100);
+    assert_eq!(m.completedMeter().unwrap().mid, 100);
 }
 
 #[test]

@@ -68,8 +68,18 @@ impl<'a> Control<'a> {
     pub fn expired(&self) -> bool {
         self.0.expired()
     }
-    pub fn max_turns(&self, visual: bool) -> usize {
-        self.0.discovery.calls() as usize + if visual { 8 } else { 3 }
+    pub fn stop_reason(&self) -> Option<&'static str> {
+        self.0.stop_reason()
+    }
+    // Report actual model or tool progress, never timer ticks or UI refreshes.
+    pub fn progress(&self) {
+        if !self.0.stale() {
+            self.0.idle.progress();
+        }
+    }
+    pub fn max_turns(&self, _visual: bool) -> usize {
+        // A runaway-loop safeguard independent of the history access grant.
+        64
     }
     pub fn drain(&self, input: &Value) -> Vec<Value> {
         super::session::drain(input, self.0.ticket)

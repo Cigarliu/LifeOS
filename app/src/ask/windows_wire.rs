@@ -115,7 +115,6 @@ fn visual_wire_reads_dual_frames_zoom_and_earlier_moment_without_ocr() {
         until: 12100,
         focus: Some(11000),
     };
-    f.0.deadline = Instant::now() + VISUAL_TIMEOUT;
     let args = json!({"q":"Compare the selected images, then open the earlier one.","consent":true,"lane":2,"at":11000,"scope":"here"});
     let out = run(&f.0, Some(ep), &args, |event| {
         assert!(!event.to_string().contains("data:image/"))

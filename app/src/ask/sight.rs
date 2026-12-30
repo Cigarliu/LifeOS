@@ -148,6 +148,9 @@ impl Eyes {
     pub(super) fn image_reserve(&self) -> ImageReserve {
         ImageReserve(Arc::downgrade(&self.0))
     }
+    pub(super) fn retrievals_exhausted(&self) -> bool {
+        self.s.calls.load(Ordering::Relaxed) >= self.s.discovery.calls()
+    }
     pub(super) fn enabled(&self) -> bool {
         self.access.load(Ordering::Acquire) != DENIED
     }
@@ -185,6 +188,8 @@ impl Eyes {
         Some(json!({"state":"confirm","visualToken":serial,"text":text}))
     }
     async fn permission(&self, first: &Value, ctx: &HostContext) -> Res<()> {
+        self.s.check()?;
+        let mut challenge = None;
         if self.access.load(Ordering::Acquire) == ASK {
             let (m, t) = self.s.location(first)?;
             let screens = match self.s.scope.lane {
@@ -205,14 +210,24 @@ impl Eyes {
                 revision: self.s.ticket,
                 access: Arc::downgrade(&self.access),
             });
-            *self.prompt.lock().map_err(|_| "确认不可用")? = Some((serial, question));
+            challenge = Some((serial, question));
         }
-        while self.access.load(Ordering::Acquire) == PENDING {
-            if self.s.expired() || ctx.cancel.is_cancelled() {
-                return Err("已停止查看".into());
+        if self.access.load(Ordering::Acquire) == PENDING {
+            // Publish only after pausing. The host still checks revocation while
+            // waiting, even after the UI has consumed the one-shot prompt.
+            let _waiting = self.s.idle.wait_for_user()?;
+            if challenge.is_some() {
+                *self.prompt.lock().map_err(|_| "确认不可用")? = challenge;
             }
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            while self.access.load(Ordering::Acquire) == PENDING {
+                self.s.check()?;
+                if ctx.cancel.is_cancelled() {
+                    return Err("已停止查看".into());
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
         }
+        self.s.check()?;
         if self.access.load(Ordering::Acquire) != ALLOWED {
             return Err("本轮未授权图片，请仅使用已有文字，不再请求图片。".into());
         }
@@ -249,9 +264,7 @@ impl Eyes {
         Ok(items)
     }
     fn verify(&self, db: &Archive, r: &Value) -> Res<()> {
-        if self.s.expired() {
-            return Err("已停止".into());
-        }
+        self.s.check()?;
         let (m, t) = self.s.location(r)?;
         let row = record(db, m, t)?;
         if row["t"] != r["start"] || row["app"] != r["app"] || row["appKey"] != r["appKey"] {
@@ -438,11 +451,13 @@ impl Inspect {
         let s = &eyes.s;
         let _one = eyes.lock.lock().await;
         let check = || {
-            if s.expired() || ctx.cancel.is_cancelled() {
-                Err("已停止查看画面")
-            } else {
-                Ok(())
+            if let Some(reason) = s.stop_reason() {
+                return Err(reason);
             }
+            if ctx.cancel.is_cancelled() {
+                return Err("已停止查看画面");
+            }
+            Ok(())
         };
         check()?;
         if !eyes.enabled() {
@@ -519,6 +534,7 @@ impl Inspect {
                     .map_err(|_| "无法完成解码")?
                     .map_err(|_| "无法解码所选画面，请尝试其他时刻")?;
             check()?;
+            s.idle.progress();
             remaining = remaining
                 .checked_sub(jpeg.len())
                 .ok_or("本轮图片大小已达上限")?;
@@ -589,9 +605,7 @@ impl Eyes {
         mut attach: impl FnMut(&str, &str, &[u8]) -> bool,
     ) -> Res<Vec<Value>> {
         let fail = "画面已过期或对话已停止";
-        if self.s.expired() {
-            return Err(fail.into());
-        }
+        self.s.check()?;
         let pending = std::mem::take(&mut self.ledger.lock().map_err(|_| fail)?.queued);
         let mut sent = vec![];
         if !pending.is_empty() {
@@ -613,16 +627,12 @@ impl Eyes {
             db.end_snapshot().map_err(|_| fail)?;
             self.transmitting.store(true, Ordering::Release);
         }
-        if self.s.expired() {
-            return Err(fail.into());
-        }
+        self.s.check()?;
         Ok(sent)
     }
     pub(super) fn delivered(&self, sent: Vec<Value>) -> Res<()> {
         let fail = "画面已过期或对话已停止";
-        if self.s.expired() {
-            return Err(fail.into());
-        }
+        self.s.check()?;
         if !sent.is_empty() {
             let mut all = self.s.ids.lock().map_err(|_| fail)?;
             let mut fresh = false;

@@ -41,6 +41,7 @@ impl Search {
         };
         let (lo, hi, lane) = self.bounds(&window, false)?;
         self.take_lookup()?;
+        self.discovery.take_activity_page()?;
         let stopped = || cancel() || self.expired();
         if stopped() {
             return Err("已停止检索".into());

@@ -159,7 +159,7 @@ fn exercise(read: impl Fn() -> Res<Option<Endpoint>>, now: i64, rows: &mut Vec<V
             ids: Default::default(),
             epoch: Default::default(),
             ticket: 0,
-            deadline: Instant::now() + TIMEOUT,
+            idle: Default::default(),
         };
         prepare(&mut search, &mut v, &ep.profile).map_err(|_| "context")?;
         let started = Instant::now();
@@ -445,7 +445,7 @@ fn continuity_trial(correction_only: bool) {
             ids: Default::default(),
             epoch: Default::default(),
             ticket: 0,
-            deadline: Instant::now() + if i == 0 { TIMEOUT } else { VISUAL_TIMEOUT },
+            idle: Default::default(),
         };
         prepare(&mut s, &mut v, &ep.profile).unwrap();
         let started = Instant::now();

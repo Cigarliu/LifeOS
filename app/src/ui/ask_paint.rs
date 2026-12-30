@@ -417,11 +417,13 @@ impl Ui {
         value
     }
     pub fn askUsage(&mut self, x: f32, y: f32) {
-        let Some(t) = self.model.chatMeter() else {
+        let meter = self.model.completedMeter();
+        if meter.is_none() && !self.model.asking() && self.model.chatMeter().is_none() {
             return;
-        };
-        let previous = !self.model.turn().is_some_and(|a| std::ptr::eq(t, a));
-        let limited = !t.contextNotice.is_empty() || t.contextQuestions > 0;
+        }
+        let previous =
+            meter.is_some_and(|t| !self.model.turn().is_some_and(|a| std::ptr::eq(t, a)));
+        let limited = meter.is_some_and(|t| !t.contextNotice.is_empty() || t.contextQuestions > 0);
         let caption = if previous {
             if self.model.ask.chatEdit != 0 {
                 "分支前"
@@ -431,9 +433,9 @@ impl Ui {
             .to_string()
         } else if limited {
             "前文受限".to_string()
-        } else if t.contextTurns > 0 {
+        } else if let Some(t) = meter.filter(|t| t.contextTurns > 0) {
             format!("前文 {} 轮", t.contextTurns)
-        } else if t.compacted {
+        } else if meter.is_some_and(|t| t.compacted) {
             "已压缩".to_string()
         } else {
             String::new()
@@ -465,7 +467,7 @@ impl Ui {
             let theta = percent * 0.06283185;
             pt(x + 339. + 6. * theta.sin(), y - 6. * theta.cos())
         };
-        let used = t.percent() as f32;
+        let used = meter.map_or(0., AskTurn::percent) as f32;
         let mut i = 0.;
         while i < used {
             unsafe {
@@ -481,7 +483,7 @@ impl Ui {
         }
         self.text(
             rect(x + 349., y - 14., 43., 28.),
-            &t.usageLabel(),
+            &meter.map_or_else(|| "上下文".into(), AskTurn::usageLabel),
             11.5,
             450,
             MUTED,
@@ -861,40 +863,38 @@ impl Ui {
         }
     }
 
-    fn askContextMenu(&mut self, x: f32, y: f32, composerTop: f32, proposal: bool) {
-        let t = if proposal {
-            self.model.chatTurn(self.model.ask.chatProposal)
+    pub(super) fn askContextDetails(model: &Model) -> Option<(&'static str, String)> {
+        let latest = model.chatMeter();
+        let running = model.asking();
+        let unfinished = latest.is_some_and(|t| !t.done);
+        let title = if model.ask.chatEdit != 0 {
+            "分支前的上下文"
+        } else if running {
+            "本次回答的上下文"
+        } else if unfinished {
+            "未完成请求的上下文"
+        } else if model.turn().is_some_and(|t| !t.done) {
+            "上次回答的上下文"
         } else {
-            self.model.chatMeter()
+            "最近一次回答的上下文"
         };
-        let Some(t) = t else {
-            self.model.ask.chatPop.clear();
-            return;
-        };
-        let (title, summary) = if proposal {
-            ("保存为模型偏好？", t.proposal.clone())
+        let mut summary = if running && !unfinished {
+            "正在等待本次请求的用量。".to_string()
         } else {
-            let title = if !self.model.turn().is_some_and(|a| std::ptr::eq(t, a)) {
-                if self.model.ask.chatEdit != 0 {
-                    "分支前的上下文"
-                } else {
-                    "上次请求的上下文"
-                }
-            } else if self.model.asking() {
-                "本次请求的上下文"
-            } else if t.done {
-                "最近一次请求的上下文"
-            } else {
-                "未完成请求的上下文"
-            };
+            let t = latest?;
             let source = if t.contextReported {
-                "最近一次模型上报    "
+                "最近一次模型上报"
             } else if t.contextTurns < 0 {
-                "历史记录    "
+                "历史记录"
             } else {
-                "本机估算    "
+                "本机估算"
             };
-            let mut summary = format!("{source}{} / {} tokens", t.used, t.budget);
+            let mut summary = format!(
+                "{source}    {}\n{} / {} tokens",
+                t.usageLabel(),
+                t.used,
+                t.budget
+            );
             if t.contextTurns >= 0 {
                 summary.push('\n');
                 summary += &Self::askCarry(t);
@@ -905,8 +905,35 @@ impl Ui {
                 summary.push('\n');
                 summary += &t.contextNotice;
             }
-            summary += "\n\n占比按单次请求计算，会随图片、工具结果和前文的长度变化。";
-            (title, summary)
+            summary
+        };
+        if running || unfinished {
+            if let Some(last) = model.completedMeter() {
+                summary += &format!(
+                    "\n上次回答    {}（{} / {} tokens）",
+                    last.usageLabel(),
+                    last.used,
+                    last.budget
+                );
+            }
+            if running {
+                summary += "\n回答完成后，右下角的占比会更新。";
+            }
+        }
+        summary += "\n\n占比按单次模型请求计算。即使对话变长，图片、工具结果或前文减少时，占比也可能下降。";
+        Some((title, summary))
+    }
+    fn askContextMenu(&mut self, x: f32, y: f32, composerTop: f32, proposal: bool) {
+        let details = if proposal {
+            self.model
+                .chatTurn(self.model.ask.chatProposal)
+                .map(|t| ("保存为模型偏好？", t.proposal.clone()))
+        } else {
+            Self::askContextDetails(&self.model)
+        };
+        let Some((title, summary)) = details else {
+            self.model.ask.chatPop.clear();
+            return;
         };
         let note = self.layout(&summary, 13.5, 400, 332., 16384., true);
         unsafe {

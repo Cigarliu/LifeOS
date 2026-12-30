@@ -1,8 +1,9 @@
 //! yoagent transport, session conversion, turn events and execution limits.
 use super::*;
 use yoagent::{
-    context::ExecutionLimits, provider::ModelConfig, AgentEvent, AgentMessage, Content, Message,
-    RetryConfig, StopReason, StreamDelta,
+    context::{ExecutionLimits, TokenAccounting},
+    provider::ModelConfig,
+    AgentEvent, AgentMessage, Content, Message, RetryConfig, StopReason, StreamDelta,
 };
 
 pub(super) fn configure_ep(
@@ -142,7 +143,13 @@ impl StreamView {
             label.push_str(&format!(" · 屏幕 {screen}"));
         }
         self.status = cut(&label, 24);
-        if self.actions.len() < 16 {
+        // Keep the recent trail and never evict a tool that is still running.
+        if self.actions.len() >= 32 {
+            if let Some(old) = self.actions.iter().position(|a| !a.running) {
+                self.actions.remove(old);
+            }
+        }
+        if self.actions.len() < 32 {
             self.actions.push(ToolActivity {
                 id,
                 started: Instant::now(),
@@ -337,31 +344,31 @@ async fn agent_run(
             ExecutionLimits::default()
                 .with_max_turns(control.max_turns(eyes.enabled()))
                 .with_max_total_tokens((ep.context as usize).saturating_mul(3))
-                .with_max_duration(if eyes.enabled() {
-                    VISUAL_TIMEOUT
-                } else {
-                    TIMEOUT
-                })
+                // Long tool chains replay the same large prompt. Count growth, not
+                // repeated input. The host watches inactivity even within a stream.
+                .with_token_accounting(TokenAccounting::Growth)
+                .with_max_duration(Duration::MAX)
                 .with_max_consecutive_identical_tool_calls(Some(2)),
         )
         .with_system_prompt(instructions);
     if !tools.is_empty() {
         agent = agent.with_tools(yo_tools::adapt(tools));
     }
-    if control.expired() {
-        return Err("已取消".into());
+    if let Some(reason) = control.stop_reason() {
+        return Err(reason.into());
     }
     view.status = "准备回答".into();
     view.publish(&progress);
     let mut rx = agent.prompt_messages(vec![prompt]).await;
     let mut result: Option<String> = None;
     let mut truncated = false;
+    let mut loop_aborted = false;
     let mut timer = tokio::time::interval(STREAM_PERIOD);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        if control.expired() {
+        if let Some(reason) = control.stop_reason() {
             agent.abort();
-            return Err("已停止或超过本轮时限。可以继续使用本地搜索。".into());
+            return Err(reason.into());
         }
         tokio::select! {
             e=rx.recv()=>match e{
@@ -370,12 +377,24 @@ async fn agent_run(
                     view.reset_text();
                     result=None;
                 }
-                Some(AgentEvent::MessageUpdate{message:AgentMessage::Llm(Message::Assistant{..}),delta})=>view.delta(delta),
+                Some(AgentEvent::MessageUpdate{message:AgentMessage::Llm(Message::Assistant{..}),delta})=>{
+                    // Thinking and tool arguments can progress without repainting.
+                    if matches!(&delta, StreamDelta::Text { delta: chunk } | StreamDelta::Thinking { delta: chunk }
+                        | StreamDelta::ToolCallDelta { delta: chunk } if !chunk.is_empty()) {
+                        control.progress();
+                    }
+                    view.delta(delta);
+                }
+                Some(AgentEvent::LoopDetected { aborted: true, .. }) => loop_aborted = true,
                 Some(AgentEvent::ToolExecutionStart{tool_call_id,tool_name,args})=>{
+                    control.progress();
                     view.start(tool_call_id,&tool_name,&args);
                     view.publish(&progress);
                 }
                 Some(AgentEvent::ToolExecutionEnd{tool_call_id,result,is_error,..})=>{
+                    if !is_error {
+                        control.progress();
+                    }
                     view.finish(&tool_call_id,is_error,result.details["hits"].as_u64());
                     view.publish(&progress);
                 }
@@ -403,6 +422,9 @@ async fn agent_run(
                         Content::Text{text}=>yoagent::context::estimate_tokens(text),
                         _=>0
                     }).sum();
+                    if !content.is_empty() {
+                        control.progress();
+                    }
                     metrics.complete(&usage,estimate);
                     // The final message replaces provisional text. A tool preamble
                     // never gets concatenated into a subsequent assistant round.
@@ -440,6 +462,9 @@ async fn agent_run(
     }
     if slot.focus.lost_input() {
         return Err(NO_ROOM.into());
+    }
+    if loop_aborted && result.is_none() {
+        return Err("模型连续重复了相同操作，已停止。可以缩小时间范围或补充线索后重试。".into());
     }
     let answer = result.ok_or(if eyes.attempted() || attached {
         "模型没有完成回答。已尝试发送图片，请核对模型的视觉能力、上下文长度和服务状态。"

@@ -336,7 +336,7 @@ fn run_suite(
                     ids: Default::default(),
                     epoch: Default::default(),
                     ticket: 0,
-                    deadline: Instant::now() + if visual { VISUAL_TIMEOUT } else { TIMEOUT },
+                    idle: Default::default(),
                 };
                 if task.goal == Goal::Recall {
                     task.prefill(&path, &v, p).map_err(|_| "fixture")?;

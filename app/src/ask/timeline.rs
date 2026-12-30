@@ -413,7 +413,7 @@ mod tests {
                 ids: Default::default(),
                 epoch: Default::default(),
                 ticket: 0,
-                deadline: Instant::now() + TIMEOUT,
+                idle: Default::default(),
             }),
         }
     }

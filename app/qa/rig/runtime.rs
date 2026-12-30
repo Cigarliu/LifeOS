@@ -3,7 +3,7 @@
 use super::{
     field, runtime,
     tools::{HostContext, HostTool},
-    Res, Value, TIMEOUT,
+    Res, Value,
 };
 use futures::StreamExt;
 use rig_agent::{agent::MultiTurnStreamItem, prelude::AgentBuilder};
@@ -121,7 +121,7 @@ impl runtime::Runtime for Rig {
             let http = reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(TIMEOUT)
+                .read_timeout(std::time::Duration::from_secs(300))
                 .build()
                 .map_err(|_| "rig transport")?;
             let key = if ep.key.is_empty() {

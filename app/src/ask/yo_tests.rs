@@ -27,6 +27,167 @@ fn provider_configuration_reaches_the_agent() {
 }
 
 #[test]
+fn prolonged_search_stops_retrieving_and_finishes_on_the_evidence() {
+    let f = fixture();
+    let n = f.0.discovery.calls() as usize;
+    assert!(n > 14);
+    let mut responses: Vec<_> = (0..n)
+        .map(|i| {
+            call(
+                &format!("step{i}"),
+                "search_history",
+                json!({"keyword":format!("missing{i}")}),
+            )
+        })
+        .collect();
+    responses.push(reply("已查完，证据不足。"));
+    let (ep, serve) = provider_with_grants(move |index| index < n, responses, || {});
+    let server = serve();
+    let result = run(
+        &f.0,
+        Some(ep),
+        &json!({"q":"核查这些不同的时段","consent":true}),
+        |_| {},
+    )
+    .unwrap();
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), n + 1);
+    assert_eq!(result["text"], "已查完，证据不足。");
+    assert!(bodies[n]["messages"].to_string().contains("本次检索已结束"));
+    assert_eq!(f.0.calls.load(Ordering::Relaxed), n as u64);
+    assert_eq!(result["activity"].as_array().unwrap().len(), 32);
+    assert!(result["activity"]
+        .to_string()
+        .contains(&format!("missing{}", n - 1)));
+    f.close();
+}
+
+#[test]
+fn broader_text_search_respects_existing_activity_and_source_grants() {
+    for window in [2048, 24576, 262144] {
+        let access = discovery::Access::new(window, None);
+        assert!(access.activity_pages() * access.limit().min(12) as u64 <= 168);
+        for _ in 0..access.activity_pages() {
+            access.take_activity_page().unwrap();
+        }
+        assert!(access.clone().take_activity_page().is_err());
+        assert!(access.calls() > access.activity_pages());
+    }
+}
+
+#[test]
+#[ignore = "wall-clock regression, local HTTP and synthetic history, 126 seconds"]
+fn long_visual_session_crosses_two_minutes_in_real_time() {
+    let f = fixture();
+    let (mut ep, serve) = provider_with_grants(
+        |index| {
+            if index > 0 {
+                std::thread::sleep(Duration::from_secs(42));
+            }
+            true
+        },
+        vec![
+            call("one", "search_history", json!({"keyword":"ZX42"})),
+            call("two", "read_moment", json!({"at":2500})),
+            call("three", "list_apps", json!({})),
+            reply("长任务已完成"),
+        ],
+        || {},
+    );
+    ep.profile.vision = true;
+    ep.profile.visual = "ask".into();
+    let server = serve();
+    let started = Instant::now();
+    let answer = run(
+        &f.0,
+        Some(ep),
+        &json!({"q":"分步核对","consent":true}),
+        |_| {},
+    )
+    .unwrap();
+    let elapsed = started.elapsed();
+    let requests = server.join().unwrap();
+    assert!(requests[0]["tools"].to_string().contains("inspect_frames"));
+    assert_eq!(requests.len(), 4);
+    assert!(elapsed > Duration::from_secs(120));
+    assert_eq!(answer["text"], "长任务已完成");
+    eprintln!(
+        "elapsed={:.2}s requests={}",
+        elapsed.as_secs_f64(),
+        requests.len()
+    );
+    f.close();
+}
+
+#[test]
+fn tool_progress_keeps_a_long_request_alive() {
+    let f = fixture();
+    let idle = f.0.idle.clone();
+    let (ep, serve) = provider_with_grants(
+        move |index| {
+            // Each subsequent model reply arrives after another 200 seconds.
+            if index > 0 {
+                idle.advance(200);
+            }
+            true
+        },
+        vec![
+            call("one", "search_history", json!({"keyword":"ZX42"})),
+            call("two", "read_moment", json!({"at":2500})),
+            reply("完成"),
+        ],
+        || {},
+    );
+    let server = serve();
+    let answer = run(&f.0, Some(ep), &json!({"q":"继续","consent":true}), |_| {}).unwrap();
+    assert_eq!(answer["text"], "完成");
+    assert_eq!(server.join().unwrap().len(), 3);
+    f.close();
+}
+
+#[test]
+fn visual_consent_pauses_idle_timeout_but_not_cancellation() {
+    let _guard = CONSENT_TEST.lock().unwrap();
+    for cancel in [false, true] {
+        let f = fixture();
+        let mut replies = vec![call("a", "inspect_frames", json!({"current":true}))];
+        if !cancel {
+            replies.push(reply("仅文字"));
+        }
+        let (mut ep, server) = provider(true, replies);
+        ep.profile.vision = true;
+        let result = run(
+            &f.0,
+            Some(ep),
+            &json!({"q":"查看","consent":true}),
+            |event| {
+                if let Some(token) = event["visualToken"].as_u64() {
+                    f.0.idle.advance(900);
+                    assert!(!f.0.expired());
+                    if cancel {
+                        f.0.epoch.fetch_add(1, Ordering::AcqRel);
+                        assert_eq!(f.0.stop_reason(), Some("请求已取消"));
+                    } else {
+                        sight::visual_decision(f.0.ticket, &json!({"token":token,"allow":false}));
+                    }
+                }
+            },
+        );
+        let requests = server.join().unwrap();
+        if cancel {
+            assert_eq!(result.unwrap_err(), "请求已取消");
+            assert_eq!(requests.len(), 1);
+        } else {
+            assert_eq!(result.unwrap()["text"], "仅文字");
+            assert_eq!(requests.len(), 2);
+            f.0.idle.advance(300);
+            assert_eq!(f.0.stop_reason(), Some(idle::TIMED_OUT));
+        }
+        f.close();
+    }
+}
+
+#[test]
 fn tool_activity_pairs_by_id_and_never_reveals_thinking_or_tool_deltas() {
     let mut ui = StreamView::default();
     ui.delta(StreamDelta::Thinking {
@@ -370,7 +531,7 @@ fn compaction_never_sends_a_request_without_the_current_question() {
     .unwrap();
     ep.profile.context = 4096;
     ep.profile.output = 2048;
-    f.0.deadline = Instant::now() + Duration::from_secs(3);
+    f.0.idle = Arc::new(idle::Idle::new(Duration::from_secs(3)));
     let v = json!({"q":"问".repeat(1500),"consent":true});
     let problem = run(&f.0, Some(ep), &v, |_| {}).unwrap_err();
     assert!(problem.contains("上下文空间不足"), "{problem}");

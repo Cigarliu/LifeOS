@@ -546,7 +546,9 @@ impl Model {
             && self.cfg.visionEnabled
             && matches!(self.ask.chatVisualPolicy.as_str(), "ask" | "always")
     }
-    pub fn chatMeter(&self) -> Option<&AskTurn> {
+    // Only a finished answer changes the composer percentage. During an edit
+    // or a pending fork, the inherited prefix ends at a saved answer.
+    pub fn completedMeter(&self) -> Option<&AskTurn> {
         let a = &self.ask;
         if a.chatNewer && a.chatEdit == 0 {
             return None;
@@ -557,19 +559,21 @@ impl Model {
         } else {
             rows.iter().position(|r| r.mid == a.chatEdit)?
         };
-        // Do not show usage from newer pages or from a failed branch parent.
-        for t in rows[..end].iter().rev() {
-            if a.chatEdit != 0 && t.unsaved {
-                continue;
-            }
-            if t.budget > 0 && (a.chatEdit == 0 || t.done) {
+        let last = rows[..end].iter().rev().find(|t| {
+            t.committed()
+                || (t.done && a.chatEdit == 0 && (a.chatParent.is_none() || t.mid == a.chatId))
+        })?;
+        // A legacy answer without usage must not inherit an older receipt.
+        (last.budget > 0).then_some(last)
+    }
+    // The details also expose intermediate samples and failed requests.
+    pub fn chatMeter(&self) -> Option<&AskTurn> {
+        if !self.ask.chatNewer && self.ask.chatEdit == 0 {
+            if let Some(t) = self.turn().filter(|t| !t.done && t.budget > 0) {
                 return Some(t);
             }
-            if t.done {
-                break;
-            }
         }
-        None
+        self.completedMeter()
     }
     pub fn chatTurn(&self, mid: i64) -> Option<&AskTurn> {
         self.conversation()?.iter().find(|row| row.mid == mid)

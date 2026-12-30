@@ -8,6 +8,7 @@ pub(super) struct Access {
     pub(super) notebook: work::Notebook,
     pub(super) activity_guards: Arc<Mutex<Vec<Value>>>,
     sources: usize,
+    activity_calls: Arc<AtomicU64>,
     memories: Option<Arc<Vec<String>>>,
     pending: Arc<Mutex<Option<String>>>,
     pub(super) watch: Arc<Mutex<Option<crate::watch::Draft>>>,
@@ -23,6 +24,7 @@ impl Access {
     pub(super) fn new(available_tokens: u32, memories: Option<Vec<String>>) -> Self {
         Self {
             notebook: Default::default(),
+            activity_calls: Default::default(),
             activity_guards: Default::default(),
             sources: (available_tokens as usize / 2048).clamp(6, LIMIT),
             memories: memories.map(Arc::new),
@@ -34,7 +36,19 @@ impl Access {
         self.sources
     }
     pub(super) fn calls(&self) -> u64 {
+        // Searching another keyword or reading a known moment should not spend
+        // the small evidence slot budget. Each accepted read still consumes a call.
+        48
+    }
+    pub(super) fn activity_pages(&self) -> u64 {
+        // Preserve the advertised activity volume and the 168 replay guards.
         (self.sources as u64 / 2 + 2).clamp(6, 14)
+    }
+    pub(super) fn take_activity_page(&self) -> Res<()> {
+        if self.activity_calls.fetch_add(1, Ordering::Relaxed) >= self.activity_pages() {
+            return Err("本轮活动已查完，请使用已有结果或按时刻核对".into());
+        }
+        Ok(())
     }
     pub(super) fn next_question(&self, q: &str) {
         self.notebook.question(q);
@@ -77,6 +91,7 @@ pub(super) fn register(tools: &mut Vec<Box<dyn HostTool>>, s: &Search) {
 pub(super) fn failure(e: String) -> HostError {
     HostError(match e.as_str() {
         "已达到本轮检索上限"
+        | "本轮活动已查完，请使用已有结果或按时刻核对"
         | "来源已满，请使用现有来源"
         | "屏幕超出授权范围"
         | "请求的日期超出了本次查找范围"

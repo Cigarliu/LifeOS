@@ -76,6 +76,14 @@ impl StreamProvider for Transport {
         if cancel.is_cancelled() {
             return Err(fail());
         }
+        // On the last permitted lookup let the model finish with the evidence
+        // already obtained, including any approved pictures for this request.
+        if eyes.retrievals_exhausted() && !config.tools.is_empty() {
+            config.tools.clear();
+            config.system_prompt.push_str(
+                "\n本次检索已结束。请直接依据已经核实的结果作答，引用已有来源，明确尚未查证的部分。"
+            );
+        }
         let reply = match OpenAiCompatProvider.stream(config, tx, cancel).await {
             // A user's retry must not fan out into additional throttled requests.
             // Keep the structured delay, never forward the provider's body.
