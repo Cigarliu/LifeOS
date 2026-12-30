@@ -1921,7 +1921,12 @@ impl Ui {
             );
             if t.searched {
                 let mut label = "已检索历史".to_owned();
-                if t.searches > 0 {
+                // A history read, a tool step and a delivered image are different
+                // units. Avoid an ambiguous count beside a mixed or partial trail.
+                if t.searches > 0
+                    && t.views.is_empty()
+                    && (t.activity.is_empty() || t.activity.len() == t.searches as usize)
+                {
                     label += &format!("  ·  {} 次", t.searches);
                 }
                 if !t.views.is_empty() {
