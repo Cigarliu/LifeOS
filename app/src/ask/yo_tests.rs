@@ -530,6 +530,12 @@ fn rate_limit_repeated_then_cold_retry_keeps_only_successful_history() {
         let (tx,rx)=std::sync::mpsc::channel();
         let mut v=json!({"id":n,"mid":n,"cid":cid,"q":q,"scope":"all","lane":2,"at":2500,"cursorLane":0,"askRevision":n,"textOnly":false,"image":false,"consent":false});
         if let Some((c,m))=parent{v["parentCid"]=json!(c);v["parentMid"]=json!(m);}
+        if matches!(n,120|121) {
+            v["reviewDraft"]=json!(true);
+            v["id"]=json!(120);
+            v["mid"]=json!(120);
+            v["consent"]=json!(n==121);
+        }
         launch(root.clone(),f.0.path.clone(),v,11000+n as i64,Arc::new(AtomicU64::new(n)),move |o|{if o["state"]!="working"{let _=tx.send(o);}}).unwrap();
         rx.recv_timeout(Duration::from_secs(10)).unwrap()
     };
@@ -551,6 +557,11 @@ fn rate_limit_repeated_then_cold_retry_keeps_only_successful_history() {
     assert_eq!(ui["turns"].as_array().unwrap().len(),1);
     assert_eq!(ui["draft"],"RETRY-ME");
     std::thread::sleep(Duration::from_millis(2100));
+    let confirm=send(120,77,"RETRY-ME",None);
+    assert_eq!(confirm["state"],"confirm","{confirm}");
+    assert_eq!(confirm["canRemember"],false);
+    assert!(string(&confirm,"text").contains("核对当前范围"));
+    assert_eq!(load()["draft"],"RETRY-ME");
     assert_eq!(send(121,77,"RETRY-ME",None)["text"],"ANSWER-OK");
     assert_eq!(send(122,77,"more",None)["text"],"CONT-OK");
     let ui=load();

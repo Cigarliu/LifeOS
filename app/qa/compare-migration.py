@@ -139,6 +139,8 @@ def compare(reference, candidate, output, baseline_090=False):
             additions |= {"privacy-range","ask-review-draft"}
         if "privacy-backup" in candidate_names or "ask-review-menu" in candidate_names:
             additions |= {"privacy-backup","ask-review-menu"}
+        if "ask-restored-draft" in candidate_names:
+            additions |= {"ask-restored-draft"}
         if "ask-rate-limit" in candidate_names:
             additions |= {"ask-rate-limit"}
         if CHAT_SCROLL & candidate_names:

@@ -364,6 +364,7 @@ function Start-LifeOSComparison {
         Write-Host '  3   回放压力  纯合成素材，每版 100 次呼出，无须实际录屏'
         Write-Host '  4   完整采集和回放压力'
         Write-Host '1、2、4 会实录两屏，两版合计约 4–5、15、20–30 分钟，结束后自动打开本机报告。'
+        Write-Host '两版实录开始前各需点一次“确定”，直接回车会取消。请留在电脑前。' -ForegroundColor Yellow
         do {
             $key = Read-Host '输入 1 至 4 开始，直接回车取消'
             if ([string]::IsNullOrWhiteSpace($key)) { return }

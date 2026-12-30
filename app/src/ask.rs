@@ -101,7 +101,7 @@ pub fn revoke() {
     }
 }
 fn confirm_before_send(v: &Value, ep: &Endpoint) -> bool {
-    ep.profile.confirm_text || v["image"] == true
+    ep.profile.confirm_text || v["image"] == true || v["reviewDraft"] == true
 }
 fn authorize(v: &Value, ticket: u64, ep: &Endpoint) -> Res<()> {
     let mut normalized = v.clone();
@@ -119,7 +119,9 @@ fn authorize(v: &Value, ticket: u64, ep: &Endpoint) -> Res<()> {
         ep.profile.summarize
     ]);
     let mut pending = GRANT.lock().map_err(|_| "请重新提问")?;
-    if v["rememberText"] == true && (v["consent"] != true || v["image"] == true) {
+    if v["rememberText"] == true
+        && (v["consent"] != true || v["image"] == true || v["reviewDraft"] == true)
+    {
         *pending = None;
         return Err("请单独确认本次发送。".into());
     }
@@ -1045,8 +1047,13 @@ fn dispatch(
             if questions > 0 {
                 conversation.push_str(&format!("及最多 {questions} 轮仅含提问的前文"));
             }
+            let review = if v["reviewDraft"] == true {
+                "已恢复草稿文字，请核对当前范围和附件。"
+            } else {
+                ""
+            };
             return Ok(
-                json!({"state":"confirm","canRemember":v["image"]!=true,"model":ep.profile.model,"text":format!("将问题{personalization}{conversation}发往 {}。{access}{attachment}{caution}",ep.origin)}),
+                json!({"state":"confirm","canRemember":v["image"]!=true && v["reviewDraft"]!=true,"model":ep.profile.model,"text":format!("{review}将问题{personalization}{conversation}发往 {}。{access}{attachment}{caution}",ep.origin)}),
             );
         }
         if s.expired() {

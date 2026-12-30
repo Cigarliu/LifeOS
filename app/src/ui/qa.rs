@@ -1296,6 +1296,18 @@ impl Ui {
                     assert!(self.model.asking());
                     self.reply(json!({"state":"done","text":"已继续。"}));
                     assert_eq!(self.model.ask.chatCid, cid);
+                    self.model = before_error.clone();
+                    self.model.setDraft("请继续整理刚才的内容。");
+                    self.model.ask.chatReviewDraft = true;
+                    self.model.act("ask/send", 0);
+                    assert!(self.model.turn().unwrap().awaitingConsent);
+                    self.reply(json!({"state":"confirm","model":"验收样例","canRemember":false,"text":"已恢复草稿文字，请核对当前范围和附件。将问题和最多 1 轮问答摘录发往 https://example.invalid。可发送范围内的光标时间、前台应用名、屏幕文字摘录、可见时长、记录缺口和索引变化。最多 12 次检索、144 个活动片段、12 条来源。不发送截图。"}));
+                    self.snap("ask-restored-draft", false);
+                    assert!(
+                        self.hasHit("ask/allow")
+                            && self.hasHit("ask/stop")
+                            && !self.hasHit("ask/remember")
+                    );
                     self.model = before_error;
                     self.model.act("ask/new", 0);
                     self.model.setDraft("刚才在哪看到 needle？");

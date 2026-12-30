@@ -449,3 +449,36 @@ fn failed_pending_draft_save_does_not_uncommit_the_answer() {
     assert_eq!(next["cid"], branch["cid"]);
     assert!(next["parentCid"].is_null() && next["parentMid"].is_null());
 }
+
+#[test]
+fn cold_draft_requires_fresh_scope_review_even_after_cancel_with_direct_send() {
+    let mut m = open_chat(json!([]), false, false);
+    m.chatFetch(51, 0, 0);
+    m.update(
+        &json!({"type":"chatStore","op":"load","cid":51,"request":m.ask.chatLoad,
+            "turns":[{"mid":10,"scope":"all","q":"old","text":"answer"}],
+            "draft":"try again"
+        }),
+    );
+    assert_eq!(m.ask.chatDraft, "try again");
+    for pass in 0..2 {
+        let r = submit(&mut m);
+        assert_eq!(r["reviewDraft"], true);
+        assert_eq!(r["image"], false);
+        assert_eq!(r["consent"], false);
+        assert!(m.turn().unwrap().awaitingConsent);
+        m.update(&json!({"type":"ask","id":r["id"],"cid":51,"state":"confirm","text":"review","canRemember":false}));
+        if pass == 0 {
+            m.act("ask/stop", 0);
+            assert_eq!(m.ask.chatDraft, "try again");
+        } else {
+            let approved = ask_command(&mut m, "ask/allow");
+            assert_eq!(approved["reviewDraft"], true);
+            assert_eq!(approved["id"], r["id"]);
+            assert_eq!(approved["consent"], true);
+            finish_turn(&mut m, &r, "done", false);
+        }
+    }
+    m.setDraft("follow up");
+    assert!(submit(&mut m)["reviewDraft"].is_null());
+}

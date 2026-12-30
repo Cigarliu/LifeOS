@@ -239,6 +239,7 @@ pub struct AskState {
     pub chatDraft: String,
     pub chatFind: String,
     pub chatLoadedDraft: String,
+    pub(super) chatReviewDraft: bool,
     pub chatLeft: f32,
     pub chatTop: f32,
     pub chatBottom: f32,
@@ -297,6 +298,7 @@ impl Default for AskState {
             chatDraft: String::new(),
             chatFind: String::new(),
             chatLoadedDraft: String::new(),
+            chatReviewDraft: false,
             chatLeft: 0.,
             chatTop: 0.,
             chatBottom: 0.,
@@ -741,6 +743,7 @@ impl Model {
         a.chatTail = true;
         a.chatGlide = -999.;
         a.chatLoadedDraft.clear();
+        a.chatReviewDraft = false;
         self.setDraft("");
         self.focus.clear();
     }
@@ -940,6 +943,10 @@ impl Model {
             }
         }
         a.chatLoadedDraft = j["draft"].str();
+        // The protected draft contains text only. Never treat the previous
+        // successful turn's scope or the current direct-send setting as
+        // authorization for a restored question.
+        a.chatReviewDraft = !a.chatLoadedDraft.is_empty();
         a.chatDraft.clone_from(&a.chatLoadedDraft);
         if !typed.is_empty() || (!outside && !preedit.is_empty()) {
             if initial && !a.chatLoadedDraft.is_empty() {
@@ -1491,7 +1498,7 @@ impl Model {
         a.chatLoad = 0;
         a.chatSeek = 0;
         a.chatLoaded = true;
-        entry.awaitingConsent = !self.cfg.directTextEnabled || entry.image;
+        entry.awaitingConsent = !self.cfg.directTextEnabled || entry.image || a.chatReviewDraft;
         entry.mid = a.chatId;
         entry.issued = a.chatId;
         let cursor = if a.chatAttached || entry.image {
@@ -1513,6 +1520,9 @@ impl Model {
             entry.image,
             entry.lane
         );
+        if a.chatReviewDraft {
+            a.chatPayload.push_str(r#","reviewDraft":true"#);
+        }
         a.chats[a.chatIndex as usize].push(entry);
         self.trimChat();
         self.ask.chatImage = false;
@@ -2172,6 +2182,7 @@ impl Model {
                 self.ask.chatState = "working".into();
                 self.ask.chatTail = true;
                 self.ask.chatScroll = 0;
+                self.ask.chatReviewDraft = false;
                 send(approvedAsk(&self.ask.chatPayload, op == "remember"));
             }
             "new" => {
