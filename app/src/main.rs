@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(test, all(windows, feature = "acceptance")))]
+mod activity_check;
 #[cfg(any(windows, test))]
 mod archive;
 #[cfg(any(windows, test))]
@@ -82,6 +84,8 @@ fn main() {
             ask::field::check(&root)
         };
         std::process::exit(if result.is_ok() { 0 } else { 2 });
+    } else if mode.as_deref() == Some(std::ffi::OsStr::new("--activity-check")) {
+        std::process::exit(activity_check::run());
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--measure")) {
         std::process::exit(resident::measure(false));
     } else if mode.as_deref() == Some(std::ffi::OsStr::new("--background")) {

@@ -1,6 +1,7 @@
 mod identity;
 pub(crate) use access::visible_source;
 mod access;
+pub(crate) mod activity;
 pub(crate) mod ask_read;
 mod evidence;
 mod lookup;

@@ -14,6 +14,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+mod activities;
 mod discovery;
 mod foreground;
 mod tools;
@@ -810,6 +811,45 @@ fn prepare(s: &mut Search, v: &mut Value, ep: &crate::model_config::Config) -> R
         None
     };
     s.discovery = discovery::Access::new(session::window(ep), memories);
+    // A follow-up may repeat a prior observation even without a new tool call.
+    // Keep its dependencies local and only inherit from replayable answers.
+    if v["context"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|r| r.get("activityGuards").is_some())
+    {
+        let prior = history(v, ep, &s.scope);
+        let mut inherited = s
+            .discovery
+            .activity_guards
+            .lock()
+            .map_err(|_| "活动已中止")?;
+        for (i, row) in v["context"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .rev()
+            .enumerate()
+        {
+            if let Some(checks) = row
+                .as_object_mut()
+                .and_then(|obj| obj.remove("activityGuards"))
+            {
+                if prior
+                    .iter()
+                    .rev()
+                    .nth(i)
+                    .is_some_and(|p| !p.answer.is_empty())
+                {
+                    activities::merge(
+                        &mut inherited,
+                        checks.as_array().into_iter().flatten().cloned(),
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -949,7 +989,7 @@ fn dispatch(
                 ""
             };
             let mut access = if ep.profile.tools {
-                format!("可查范围内的应用及最多 {} 条记录。将附上范围内的回溯光标时间及前台应用名（如有）。", s.discovery.limit())
+                format!("含范围内的光标时间和前台应用名。可查应用、活动时段与索引变化，最多 {} 次检索、{} 个活动片段、{} 条来源。", s.discovery.calls(),s.discovery.calls() * s.discovery.limit().min(12) as u64,s.discovery.limit())
             } else {
                 "本轮不提供历史工具。".to_string()
             };
@@ -1156,6 +1196,17 @@ fn finish_answer(
     reveal: Option<usize>,
 ) -> Res<Value> {
     let mut out = s.verified(&answer.text, model, reveal)?;
+    // Later answers can depend on earlier observations in the same runtime.
+    // Keep the witnesses until this run ends, including live follow-ups.
+    let checks = s
+        .discovery
+        .activity_guards
+        .lock()
+        .map_err(|_| "活动已中止")?;
+    if !checks.is_empty() {
+        out["activityGuards"] = Value::Array(checks.clone());
+    }
+    drop(checks);
     out["working"] = s.discovery.notebook.take();
     out["activity"] = json!(answer.activity);
     if answer.truncated || answer.text.chars().nth(DISPLAY_LIMIT).is_some() {
@@ -1277,6 +1328,7 @@ pub fn launch(
                 for item in unsent {
                     post(json!({"type":"askRejected","q":item["q"],"inputId":item["inputId"],"id":id}));
                 }
+                if let Some(obj)=out.as_object_mut(){obj.remove("activityGuards");}
                 session::project(&v,&mut out);
                 send(out)
             })

@@ -1,5 +1,6 @@
 //! Portable domain rules. Keep framework, persistence and OS dependencies outside.
 #![forbid(unsafe_code)]
+pub mod activity;
 pub mod adaptive;
 pub mod health;
 pub mod lifecycle;

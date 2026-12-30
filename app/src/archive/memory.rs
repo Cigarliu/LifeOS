@@ -117,16 +117,18 @@ pub(super) fn possible(bits: &[u8], codes: &[[u16; 3]]) -> bool {
             .flatten()
             .all(|&v| bits[(v >> 3) as usize & (len - 1)] & (1 << (v & 7)) != 0)
 }
-pub(super) fn read_key(db: &Db) -> Res<Option<Key>> {
+pub(super) fn guarded(db: &Db) -> Res<bool> {
     // A missing guard could mean that a legacy writer inserted OCR during
     // an interruption. Treat the whole filter as untrusted and rebuild.
-    if db.one(
+    Ok(db.one(
         "SELECT count(*) FROM sqlite_master WHERE
          (type='table' AND name IN ('memory_v1','memory_key')) OR
          (type='trigger' AND name IN ('memory_add','memory_del','memory_change','memory_repair'))",
         &[],
-    )? != 6
-    {
+    )? == 6)
+}
+pub(super) fn read_key(db: &Db) -> Res<Option<Key>> {
+    if !guarded(db)? {
         return Ok(None);
     }
     let mut key = None;

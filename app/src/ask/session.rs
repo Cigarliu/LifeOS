@@ -281,6 +281,9 @@ pub(super) fn advance(s: &Search, v: &Value, item: Value, mut done: Option<Value
         }
         crate::chat_store::append(&s.path, &current, out)
             .map_err(|_| "上一条回答未能保存，已停止后续追问")?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.remove("activityGuards");
+        }
         for k in [
             "q",
             "mid",

@@ -4,8 +4,9 @@ members = ["core"]
 exclude = ["win", "vendor/qppocr-kernels"]
 
 [package]
+default-run = "lifeos"
 name = "lifeos"
-version = "0.8.0"
+version = "0.8.2"
 edition = "2021"
 publish = false
 [dependencies]
@@ -43,7 +44,14 @@ codegen-units = 1
 debug=0
 
 [features]
+decision-lab = []
 acceptance = ["lifeos-win/acceptance"]
 
 [patch.crates-io]
 qppocr-kernels = { path = "vendor/qppocr-kernels" }
+
+# Separate process, no archive or desktop entry points, not part of the portable build.
+[[bin]]
+name = "lifeos-decisions"
+path = "src/decisions.rs"
+required-features = ["decision-lab"]

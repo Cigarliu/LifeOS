@@ -16,6 +16,8 @@ rig-core = {version="=0.47.2",default-features=false,features=["reqwest","native
 rig-agent = {version="=0.47.2",default-features=false}
 """
 CHECKS = [
+    "ask::tests::activity_hints_are_scoped_and_citations_require_a_new_read",
+    "ask::tests::activity_paging_and_uncited_turn_expire_after_erasure",
     "ask::field::field_protocol_replays_granted_context_and_never_reads_user_data",
     "ask::tests::prior_pairs_use_native_roles_only_inside_the_same_grant",
     "ask::tests::reopening_a_saved_thread_replays_ordered_roles_and_rechecks_the_destination",

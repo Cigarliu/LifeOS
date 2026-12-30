@@ -19,9 +19,11 @@
   <sub>交互原型 · 拖动时间轴，切换双屏，搜索「山脊」回到 15:42:52</sub>
 </p>
 
-## 0.8.0 · Rust 原生预览
+## 0.8.2 · Rust 原生预览
 
-上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-080) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
+上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-082) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
+
+**从一帧回到一段经历。** 可以问「这半小时切换过哪些应用，哪些时段两块屏幕都有画面？」Ask 可按需查看授权范围内的活动时段、应用和文字索引变化，再从原始时刻取证。只在查询时生成片段。硬件包里的 **ACTIVITY.cmd** 可离线测历史，**DECISIONS.cmd** 则用虚构片段对照 Rust 规则、小模型和 Jev。
 
 把回溯停在关心的那一秒，Ask 可以从此处核对前台应用，再按需调阅相邻画面。工具启用后，直接发送文字会包含授权范围内的光标时间和前台应用，首次升级会重新确认。查看[架构和平台边界](app/ARCHITECTURE.md)。双屏快测可运行硬件包中的 **QUICK.cmd**。
 

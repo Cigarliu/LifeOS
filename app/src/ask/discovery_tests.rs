@@ -334,9 +334,12 @@ async fn host_contract_runs_without_an_agent_and_denies_ungranted_operations() {
             "read_moment",
             "sample_timeline",
             "show_moment",
-            "list_apps"
+            "list_apps",
+            "list_activities"
         ]
     );
+    let rejected = tools[5].execute(json!({"screen":2}), context()).await;
+    assert!(matches!(rejected, Err(HostError(msg)) if msg=="屏幕超出授权范围"));
     let rejected = tools[4].execute(json!({"screen":2}), context()).await;
     assert!(matches!(rejected, Err(HostError(msg)) if msg=="屏幕超出授权范围"));
     let result = tools[0]
@@ -810,5 +813,127 @@ fn foreground_consent_never_rebinds_a_missing_or_replaced_screen() {
     v["consent"] = json!(true);
     prepare(&mut f.0, &mut v, &ep.profile).unwrap();
     assert!(authorize(&v, 13, &ep).is_err());
+    f.close();
+}
+
+#[test]
+fn activity_hints_are_scoped_and_citations_require_a_new_read() {
+    let mut f = fixture();
+    add_discovery_frame(&mut f, 0, 3300, "Dawn", "Private line");
+    add_discovery_frame(&mut f, 1, 3300, "OtherScreen", "restricted");
+    add_discovery_frame(&mut f, 0, 5200, "Future", "");
+    for bad in [
+        json!({"screen":2}),
+        json!({"from":4000}),
+        json!({"app":"x"}),
+        json!({"screen":1.2}),
+    ] {
+        assert!(f.0.activities(&bad, || false).is_err());
+    }
+    let (ep, server) = provider(
+        true,
+        vec![
+            call(
+                "segments",
+                "list_activities",
+                json!({"from":2150,"until":4500}),
+            ),
+            call("get", "read_moment", json!({"screen":1,"at":3300})),
+            reply("可见该应用【来源:1】"),
+        ],
+    );
+    let out = run(
+        &f.0,
+        Some(ep),
+        &json!({"q":"有哪些活动？","consent":true}),
+        |_| {},
+    )
+    .unwrap();
+    let requests = server.join().unwrap();
+    let content = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(content.contains("Dawn") && content.contains("Editor"));
+    for value in [
+        "Private line",
+        "restricted",
+        "OtherScreen",
+        "Future",
+        "ZX42",
+        "activityGuards",
+        "appKey",
+    ] {
+        assert!(!content.contains(value));
+    }
+    assert_eq!(out["refs"][0]["at"], 3300);
+    assert_eq!(out["refs"].as_array().unwrap().len(), 1);
+    assert_eq!(out["activityGuards"].as_array().unwrap().len(), 2);
+    assert!(f.0.activities(&json!({}), || true).is_err());
+    f.close();
+}
+
+#[test]
+fn activity_paging_and_uncited_turn_expire_after_erasure() {
+    let mut f = fixture();
+    for i in 0..16 {
+        add_discovery_frame(
+            &mut f,
+            0,
+            3200 + 50 * i,
+            if i % 2 == 0 { "Left" } else { "Right" },
+            "",
+        );
+    }
+    let page = f.0.activities(&json!({"screen":1}), || false).unwrap();
+    assert_eq!(page["partial"], true);
+    assert_eq!(page["resume"]["screen"], 1);
+    let next = f.0.activities(&page["resume"], || false).unwrap();
+    assert_eq!(next["partial"], false);
+    let rows = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(next["items"].as_array().unwrap());
+    let mut until = 4000;
+    for item in rows {
+        assert_eq!(item["until"], until);
+        until = item["from"].as_i64().unwrap();
+        assert!(item["overlap_ms"].is_null() && item["id"].is_null());
+    }
+    assert_eq!(until, 2000);
+    assert!(f.0.ids.lock().unwrap().is_empty());
+    let out = json!({"state":"done","text":"example","activityGuards":f.0.discovery.activity_guards.lock().unwrap().clone()});
+    let ep = Endpoint::new(
+        "https://example.invalid".into(),
+        "scope".into(),
+        String::new(),
+    )
+    .unwrap();
+    let mut v = json!({"cid":21,"mid":22,"q":"where","lane":0,"scope":"all"});
+    f.0.scope = Scope::new(&v, 3999).unwrap();
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+    crate::chat_store::append(&f.0.path, &v, &out).unwrap();
+    v["mid"] = json!(23);
+    v["q"] = json!("repeat");
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+    assert_ne!(v["context"][0]["expired"], true);
+    assert!(!v.to_string().contains("activityGuards"));
+    assert_eq!(
+        *f.0.discovery.activity_guards.lock().unwrap(),
+        out["activityGuards"].as_array().unwrap().clone()
+    );
+    crate::chat_store::append(&f.0.path, &v, &out).unwrap();
+    f.1.erase(3600).unwrap();
+    prepare(&mut f.0, &mut v, &ep.profile).unwrap();
+    let h = history(&v, &ep.profile, &f.0.scope);
+    assert_eq!(h.len(), 2);
+    assert!(h.iter().all(|p| p.answer.is_empty()));
+    assert!(f.0.discovery.activity_guards.lock().unwrap().is_empty());
+    let mut many = vec![];
+    activities::merge(&mut many, (0..169).map(|i| json!([i])));
+    assert_eq!(many, [Value::Null]);
     f.close();
 }

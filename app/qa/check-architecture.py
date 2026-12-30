@@ -59,3 +59,14 @@ pins=json.loads(read(APP/"qa/frozen-071.json"))
 for file,digest in pins["sha256"].items():
     assert sha256((APP/file).read_bytes()).hexdigest()==digest,file
 print("Verified dependency directions, native imports, typed routing and",len(pins["sha256"]),"baseline assets from",pins["ref"])
+
+# The lab may see synthetic observations and aggregate them using core.
+# Only its transport adapter is allowed to access an inference service.
+lab = next(t for t in packages["lifeos"]["targets"] if t["name"]=="lifeos-decisions")
+assert lab["required-features"]==["decision-lab"]
+for file in [SRC/"decisions.rs", *(SRC/"decision_lab").glob("*.rs"), *(SRC/"decision_io").glob("*.rs")]:
+    code=read(file)
+    assert not re.search(r"\b(?:archive|chat_store|model_config|resident|lifeos_win|rusqlite|ask|db)::",code),file
+    if file.name!="network.rs":
+        assert not re.search(r"\b(?:reqwest|TcpStream|TcpListener|UdpSocket)\b",code),file
+assert "decision_lab" not in read(SRC/"main.rs")

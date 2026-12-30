@@ -153,6 +153,12 @@ fn turn(v: &Value, out: &Value) -> Res<Value> {
         let c = &v["oldCursor"];
         row["oldCursor"] = json!({"at":n(c,"at"),"lane":n(c,"lane"),"start":n(c,"start")});
     }
+    if let Some(checks) = out["activityGuards"].as_array() {
+        if checks.len() > 168 {
+            return Err(BAD.into());
+        }
+        row["activityGuards"] = Value::Array(checks.clone());
+    }
     // Private dependency keys, never the sent labels or a clickable source.
     // Queued questions share the prompt, so each saved answer needs them.
     if v["tools"] == true && v["cursorBindings"].is_array() {
@@ -383,7 +389,13 @@ fn delete(db: &Db, cid: i64) -> Res<()> {
     db.exec("DELETE FROM chat_threads WHERE cid=?", &[cid])
 }
 
-fn check_sources(db: &Db, row: &mut Value) -> Res<()> {
+#[derive(Default)]
+struct Witnesses {
+    verifier: crate::archive::activity::Verifier,
+    seen: std::collections::HashMap<(i64, i64, i64, i64, String), bool>,
+}
+
+fn check_sources(db: &Db, row: &mut Value, witnesses: &mut Witnesses) -> Res<()> {
     let visible = |r: &Value, key: &str, app: Option<&str>| -> Res<bool> {
         match (r["lane"].as_i64(), r["at"].as_i64(), r[key].as_i64()) {
             (Some(lane @ (0 | 1)), Some(at), Some(start)) if start > 0 && at >= start => {
@@ -398,6 +410,35 @@ fn check_sources(db: &Db, row: &mut Value) -> Res<()> {
     }
     // Unlike a legacy position-only hint, the new prompt can name an app
     // without any tool call. On expiry keep the text locally, never replay it.
+    if let Some(checks) = row.get("activityGuards") {
+        let mut expired = false;
+        for check in items(checks) {
+            let [Some(lane), Some(lo), Some(hi), Some(count)] =
+                [0, 1, 2, 3].map(|i: usize| check[i].as_i64())
+            else {
+                expired = true;
+                break;
+            };
+            let key = check[4].as_str().unwrap_or("");
+            let index = (lane, lo, hi, count, key.to_owned());
+            let valid = if let Some(cached) = witnesses.seen.get(&index) {
+                *cached
+            } else if witnesses.seen.len() >= 512 {
+                false
+            } else {
+                let valid = witnesses.verifier.retained(db, lane, lo, hi, count, key)?;
+                witnesses.seen.insert(index, valid);
+                valid
+            };
+            if !valid {
+                expired = true;
+                break;
+            }
+        }
+        if expired {
+            row["expired"] = json!(true);
+        }
+    }
     let bindings = row.as_object_mut().ok_or(BAD)?.remove("cursorBindings");
     if let Some(bindings) = bindings {
         for c in items(&bindings) {
@@ -443,10 +484,13 @@ fn check_sources(db: &Db, row: &mut Value) -> Res<()> {
 
 fn read_turns(db: &Db, cid: i64, lower: i64, upper: i64, for_ui: bool) -> Res<Vec<Value>> {
     let mut rows = vec![];
+    // Repeated dependencies are checked once in this read snapshot. Give
+    // recent turns priority when a path exceeds the verification budget.
+    let mut witnesses = Witnesses::default();
     db.query(
         "SELECT p.mid,p.follow,t.body FROM chat_path p
          JOIN chat_turns t ON t.mid=p.mid
-         WHERE p.cid=? AND p.seq BETWEEN ? AND ? ORDER BY p.seq",
+         WHERE p.cid=? AND p.seq BETWEEN ? AND ? ORDER BY p.seq DESC",
         &[cid, lower, upper],
         |r| {
             let mid = r.n(0);
@@ -454,9 +498,10 @@ fn read_turns(db: &Db, cid: i64, lower: i64, upper: i64, for_ui: bool) -> Res<Ve
             row["cid"] = json!(cid);
             row["mid"] = json!(mid);
             row["follow"] = json!(r.n(1) != 0);
-            check_sources(db, &mut row)?;
+            check_sources(db, &mut row, &mut witnesses)?;
             if for_ui {
                 let fields = row.as_object_mut().ok_or(BAD)?;
+                fields.remove("activityGuards");
                 fields.remove("oldCursor");
                 fields.remove("working");
                 fields.remove("grant");
@@ -468,6 +513,7 @@ fn read_turns(db: &Db, cid: i64, lower: i64, upper: i64, for_ui: bool) -> Res<Ve
             Ok(())
         },
     )?;
+    rows.reverse();
     Ok(rows)
 }
 

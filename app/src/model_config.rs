@@ -276,7 +276,7 @@ fn env_scope(c: &Config) -> Value {
         .iter()
         .map(|x| format!("{x:02x}"))
         .collect::<String>();
-    json!({"v":2,"base":c.base,"model":c.model,"tools":c.tools,"account":account})
+    json!({"v":if c.tools {3}else{2},"base":c.base,"model":c.model,"tools":c.tools,"account":account})
 }
 fn env_direct(db: &Db, c: &Config) -> Res<bool> {
     if !c.enabled
@@ -351,7 +351,7 @@ fn load(root: &Path) -> Res<(Config, bool)> {
             return Err(PROFILE_ERROR.into());
         }
         let mut c = Config::parse(&v, Config::default(), false, false)?;
-        if c.tools && v["cursorConsent"] != 1 {
+        if c.tools && v["cursorConsent"] != 2 {
             c.confirm_text = true;
         }
         config = Some(c);
@@ -386,7 +386,7 @@ pub fn remember_text(root: &Path, expected: &Config, current: impl Fn() -> bool)
 fn save(root: &Path, c: &Config) -> Res<()> {
     let mut data = c.fields();
     data["v"] = json!(1);
-    data["cursorConsent"] = json!(1);
+    data["cursorConsent"] = json!(2);
     data["key"] = json!(c.key);
     let mut plain = serde_json::to_vec(&data).map_err(|_| "无法保存模型配置。")?;
     let sealed = crypt(&plain, true);
@@ -728,6 +728,7 @@ mod tests {
             "enabled":true,"key":"test-key","tools":true,"confirmText":false,"directTextChosen":true});
         assert_eq!(temp.dispatch(legacy.clone())["confirmText"], false);
         legacy["v"] = json!(1);
+        legacy["cursorConsent"] = json!(1);
         let db = Db::open(&temp.0.join("location.db")).unwrap();
         db.put(
             "INSERT OR REPLACE INTO model_profile VALUES(1,?)",

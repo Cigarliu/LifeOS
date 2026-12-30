@@ -1,0 +1,30 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline'">
+<title>LifeOS · 活动判断实验</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#1c2a47;background:#f3f6fd;font:15px/1.65 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1080px;padding:36px 24px;margin:auto}nav,.row{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}nav{color:#526483;font-size:14px}nav b{color:#253358;font-size:20px}i{font-style:normal;color:#535cf0}h1{letter-spacing:-.045em;font-size:clamp(27px,3.5vw,40px);margin:34px 0 4px;line-height:1.35}
+p{margin:8px 0 13px;color:#576880}header{margin-bottom:25px}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+section,article{padding:24px 26px;border-radius:20px;background:white;border:1px solid #dfe6f3;margin-bottom:14px}
+h2{font-size:19px;margin:0 0 8px}h3{margin:0;font-size:17px}.row span{color:#535cf0;font-size:13px}strong{display:block;font-size:30px;margin-top:16px;font-weight:600}small{color:#697595;font-size:13px}
+.bar{height:7px;border-radius:10px;background:#edf0f8;overflow:hidden;margin:10px 0}.bar div{height:100%;background:linear-gradient(100deg,#2e89fb,#7261fc)}
+article p{font-size:13px;margin:12px 0 0}.scroll{max-width:100%;overflow:auto}
+table{width:100%;border-collapse:collapse;font-size:14px;text-align:right;white-space:nowrap}td,th{border-bottom:1px solid #e6ebf5;padding:11px 12px}td:first-child,th:first-child{text-align:left;padding-left:4px}
+th{color:#5e7192;font-weight:500}td:nth-child(2){font-weight:600}summary{color:#40557f;cursor:pointer;font-weight:600}details{padding:5px 0}
+.off{color:#727e97}.ok{color:#08745c}.bad{color:#ad491e}.hint{border-left:3px solid #7a85fa;padding-left:13px;font-size:14px}
+footer{margin:22px 4px 0;color:#5c7089;font-size:13px}
+@media(max-width:740px){main{padding:20px 12px}.cards{grid-template-columns:1fr;gap:0}article,section{padding:17px 18px}strong{margin-top:4px}}
+</style></head>
+<body><main><nav><b><i>◀◀</i>　LifeOS</b> <span>活动判断实验　/　@VERSION@</span></nav>
+<header><h1>一段活动，三个判断</h1><p>任务是否切换、信息是否值得记住、当前是否需要进一步核对。每组使用相同的 40 个虚构案例。</p></header>
+<div class="cards">@CARDS@</div>
+<section><h2>每个判断的表现</h2>
+<p>准确率按全部 40 题计算，包含正确判断为证据不足的题。覆盖率只计明确的是或否。错误和跳过均不得分。</p>
+<div class="scroll"><table><thead><tr><th>方案</th><th>任务</th><th>准确率</th><th>覆盖率</th><th>精确率</th><th>召回率</th><th>F1</th><th>误报</th><th>证据不足却判是</th></tr></thead><tbody>@METRICS@</tbody></table></div>
+<p class="hint">误报指参考答案为否却判是。证据不足时判是单独计数。没有有效分母时显示「—」。重点检查误记和不必要的唤醒。</p></section>
+<section><h2>耗时与请求</h2><div class="scroll"><table><thead><tr><th>方案</th><th>P50</th><th>P95</th><th>错误</th><th>跳过</th><th>请求数</th><th>请求体 / 回复体</th><th>输入 / 输出 tokens</th><th>用量回执</th></tr></thead><tbody>@COST@</tbody></table></div>
+<p>每例独立调用一次。B、C 的延迟包含网络和服务端时间，统计已尝试的调用，包括首个请求和错误，不含跳过的题。字节数统计准备发送的请求正文和实际读取的成功响应正文，用量仅合计收到回执的请求。</p></section>
+<section><details><summary>逐题对照 · 40 例</summary><p>依次为任务切换、记忆候选、需要复核。问号表示证据不足，绿色为整题匹配。红色为判断有差异或请求失败。</p><div class="scroll"><table><thead><tr><th>组别</th><th>案例</th><th>参考</th><th>A</th><th>B</th><th>C</th></tr></thead><tbody>@CASES@</tbody></table></div></details></section>
+<section><h2>如何解读</h2><p>样本是手工标注的诊断题，包含同一目标切换应用、修正、恢复、双屏干扰和信息缺失。结果不能外推到真实办公。三组都不接触个人记录，也不会写入记忆或唤醒助手。</p>
+<p>未运行的方案不计分。超时、通信异常、服务拒绝、无效输出和预算耗尽分开记录。每个模型限 40 次请求，最多 10 分钟。请勿将只完成部分案例的结果当成整组实测。</p></section>
+<footer>LifeOS · activity-v1　/　离线可查看　/　报告不包含密钥、服务地址、原始回复或桌面内容</footer></main></body></html>

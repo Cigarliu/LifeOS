@@ -5,7 +5,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $fixture = Join-Path $root 'target/fixture'
 $history = Join-Path $fixture 'LifeOS/Rewind/history.db'
 $binary = (Resolve-Path (Join-Path $root 'target/hardware/LifeOS-QA.exe')).Path
-$output = Join-Path $fixture 'LifeOS-080-results.html'
+$output = Join-Path $fixture 'LifeOS-082-results.html'
 $destination = Join-Path $root 'target/ci-measurement.html'
 if (Test-Path -LiteralPath $fixture) {throw 'Refusing to reuse an existing test profile'}
 $previousTarget = $env:CARGO_TARGET_DIR
@@ -29,7 +29,7 @@ function Assert-LifeOSPlayback([string]$document) {
         $document.Contains($fixture) -or $document.Contains($root)) {
         throw 'The report leaked source content or included non-numeric media'
     }
-    if (!$document.Contains('LifeOS 0.8.0') -or !$document.Contains('回放循环 0 次')) {
+    if (!$document.Contains('LifeOS 0.8.2') -or !$document.Contains('回放循环 0 次')) {
         throw 'Unexpected version or fixture wrap'
     }
     if (!$document.Contains('≤ 10,485,760') -or $document.Contains('≤ 5,532,160')) {
@@ -95,12 +95,12 @@ try {
     $options.WorkingDirectory = $fixture
     $options.UseShellExecute = $false
     $options.Environment['LOCALAPPDATA'] = $fixture
-    function Invoke-LifeOSTest([string]$argument) {
+    function Invoke-LifeOSTest([string]$argument, [int]$timeoutMs = 206000) {
         $options.ArgumentList.Clear()
         $options.ArgumentList.Add($argument)
         $process = [System.Diagnostics.Process]::Start($options)
         try {
-            if (!$process.WaitForExit(206000)) {
+            if (!$process.WaitForExit($timeoutMs)) {
                 $process.Kill($true)
                 [void]$process.WaitForExit(10000)
                 throw "Timed out $argument"
@@ -116,6 +116,46 @@ try {
     if ((Test-Path -LiteralPath "$history-wal") -and (Get-Item -LiteralPath "$history-wal").Length) {
         throw 'Read-only benchmark left writes in SQLite WAL'
     }
+    # Reuse only the isolated 31-minute profile. A page contains at most
+    # 512 observations per screen, so both continuous tracks cross a cut.
+    if ($options.Environment['LOCALAPPDATA'] -cne $fixture -or
+        (Test-Path -LiteralPath (Join-Path $fixture 'LifeOS/Rewind/location.db'))) {
+        throw 'Activity checks require the isolated synthetic archive without a location override'
+    }
+    $activityPath = Join-Path (Split-Path -LiteralPath $binary) 'LifeOS-082-Activity.html'
+    if (Test-Path -LiteralPath $activityPath) {throw 'Unexpected stale activity report'}
+    $inventory = @(Get-ChildItem -LiteralPath $fixture -Force -Recurse | Select-Object -ExpandProperty FullName)
+    Invoke-LifeOSTest '--activity-check' 30000
+    $after = @(Get-ChildItem -LiteralPath $fixture -Force -Recurse | Select-Object -ExpandProperty FullName)
+    if (Compare-Object -ReferenceObject $inventory -DifferenceObject $after) {
+        throw 'Activity check changed the synthetic profile file list'
+    }
+    if ((Get-FileHash -LiteralPath $history -Algorithm SHA256).Hash -ne $hash -or
+        ((Test-Path -LiteralPath "$history-wal") -and (Get-Item -LiteralPath "$history-wal").Length)) {
+        throw 'Activity check modified the archive or wrote to its WAL'
+    }
+    $activity = [IO.File]::ReadAllText($activityPath, [Text.UTF8Encoding]::new($false,$true))
+    if (!$activity.Contains('LifeOS 0.8.2') -or !$activity.Contains('扫描完成') -or
+        $activity -match 'SecretFixture|history\.db|\d{13}|[a-z]:[\\/]|data:|https?://|<(img|video|canvas|script|iframe)\b' -or
+        $activity.Contains($fixture) -or $activity.Contains($root)) {
+        throw 'Incomplete or unsafe activity report'
+    }
+    $counts = @{
+        '至少一屏有记录'=1860; '双屏同时有记录'=1860; '主屏覆盖'=1860; '副屏覆盖'=1860
+        '主屏片段'=2; '副屏片段'=2; '已读页数'=2; '扫描记录数'=1860
+        '画面片段内的采样'=1860; '带文字索引的采样'=2
+        '相邻索引变化'=0; '相邻索引重复'=0; '相邻索引不可比较'=1856
+    }
+    foreach ($entry in $counts.GetEnumerator()) {
+        if ((Read-LifeOSMetric $activity $entry.Key) -ne $entry.Value) {throw "Invalid activity metric $($entry.Key)"}
+    }
+    $median = Read-LifeOSMetric $activity '单页耗时 P50'
+    $tail = Read-LifeOSMetric $activity '单页耗时 P95'
+    $total = Read-LifeOSMetric $activity '快照查询总耗时'
+    if ($median -le 0 -or $tail -lt $median -or ($total + 0.002) -lt ($median + $tail)) {
+        throw 'Inconsistent page or snapshot timing'
+    }
+    Move-Item -LiteralPath $activityPath -Destination (Join-Path $root 'target/ci-activity.html') -Force
     $html = [IO.File]::ReadAllText($output, [Text.UTF8Encoding]::new($false,$true))
     foreach ($expected in @('已完成双屏实测','最长双屏重叠 1860.0 s','回放循环 0 次',
         '就绪 · 6 个样本','随机定位 · 20 个样本','双屏拖动 · 40 个样本',
@@ -133,7 +173,7 @@ try {
     Assert-LifeOSPlayback $html
     Move-Item -LiteralPath $output -Destination $destination -Force
     Invoke-LifeOSTest '--stress'
-    $stress = Join-Path $fixture 'LifeOS-080-stress.html'
+    $stress = Join-Path $fixture 'LifeOS-082-stress.html'
     $report = [IO.File]::ReadAllText($stress, [Text.UTF8Encoding]::new($false,$true))
     foreach ($expected in @('已完成双屏实测','最长双屏重叠 1860.0 s','就绪 · 100 个样本','时间轴就绪 · 100 个样本','双屏拖动 · 40 个样本','隔离压力测试','DPAPI 解密均值','双屏拖动私有提交峰值','持续回放私有提交峰值','解码回退重试','顺序续解','相对逐帧重解少送')) {
         if (!$report.Contains($expected)) {throw "Missing stress evidence for $expected"}

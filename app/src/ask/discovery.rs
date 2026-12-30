@@ -6,6 +6,7 @@ use super::*;
 #[derive(Clone)]
 pub(super) struct Access {
     pub(super) notebook: work::Notebook,
+    pub(super) activity_guards: Arc<Mutex<Vec<Value>>>,
     sources: usize,
     memories: Option<Arc<Vec<String>>>,
     pending: Arc<Mutex<Option<String>>>,
@@ -21,6 +22,7 @@ impl Access {
     pub(super) fn new(available_tokens: u32, memories: Option<Vec<String>>) -> Self {
         Self {
             notebook: Default::default(),
+            activity_guards: Default::default(),
             sources: (available_tokens as usize / 2048).clamp(6, LIMIT),
             memories: memories.map(Arc::new),
             pending: Default::default(),
@@ -49,6 +51,7 @@ pub(super) fn describe(instruction: &mut String) {
         "缩写、昵称、译名和屏幕上的名称可能不同。结合上下文提出候选，用记录核实，避免把同名对象混为一谈。",
         "遇到简称或拼写不准的应用名，可先看 list_apps，结合首字母、全称、中文和英文译名、拼写相近的应用提出候选。字面未命中时尝试短词、别名或用 keywords 并查不同写法。名称相似只作线索，再按应用、当前屏幕、时段或画面核实。",
         "判断打开或使用了什么应用，先核对 list_apps 的前台进程名和产品名，而非只搜 OCR。应用名和文字筛选取交集。用 read_moment 或 sample_timeline 按时刻核对来源。前台只说明该屏当时可见，不能推断启动、操作或后台状态。桌面标签也可能表示未知。",
+        "需要还原经过时可用 list_activities 看连续区间与双屏重叠，按需核对代表帧、文字或图像。应用可见和文字索引变化均不能证明任务归属或完成。",
         "核对时区、查询范围和光标。cursor_in_time_range=false 表明本次查询未涵盖光标。OCR 未命中、部分扫描、有限抽样或缺口不能证明没有打开或没有发生，只说明实际查过的时段、屏幕和证据局限。",
         "证据有歧义时说明不同可能，必要时只追问一个关键区别。只使用当前可用的工具，记忆提议仍需用户确认。"
     ));
@@ -56,6 +59,7 @@ pub(super) fn describe(instruction: &mut String) {
 
 pub(super) fn register(tools: &mut Vec<Box<dyn HostTool>>, s: &Search) {
     tools.push(Box::new(Apps(s.clone())));
+    tools.push(Box::new(activities::Activities(s.clone())));
     if s.discovery.memories.is_some() {
         tools.push(Box::new(Recall(s.clone())));
         tools.push(Box::new(Remember(s.clone())));
@@ -111,7 +115,7 @@ impl Search {
         Ok(())
     }
 
-    fn bounds(&self, args: &Value, history: bool) -> Res<(i64, i64, i64)> {
+    pub(super) fn bounds(&self, args: &Value, history: bool) -> Res<(i64, i64, i64)> {
         let fields = args.as_object().ok_or("请检查检索参数")?;
         if fields.iter().any(|(key, value)| match key.as_str() {
             "keyword" | "keywords" if history => false,

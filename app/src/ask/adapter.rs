@@ -126,6 +126,7 @@ impl StreamView {
             }
             "read_moment" => "查看时刻文字".to_owned(),
             "conversation_memory" => "回看本段对话".to_owned(),
+            "list_activities" => "查看活动片段".to_owned(),
             "list_apps" => "查看应用记录".to_owned(),
             "recall_memory" => "查找已确认的记忆".to_owned(),
             "remember" => "提议记住".to_owned(),

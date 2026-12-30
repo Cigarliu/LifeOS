@@ -14,7 +14,7 @@ fn interrupted(db: &Db, start: i64, at: i64) -> Res<bool> {
 // A reused integer primary key must not make a deleted app look live.
 // Hash only the two sealed rows, without DPAPI-opening icons or titles on
 // chat restore. The caller already holds the archive's read snapshot.
-fn app_identity(db: &Db, app: i64) -> Res<String> {
+pub(super) fn app_identity(db: &Db, app: i64) -> Res<String> {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
     let mut key = String::with_capacity(64);
@@ -31,7 +31,9 @@ fn app_identity(db: &Db, app: i64) -> Res<String> {
         }
         Ok(())
     };
-    let sql = "SELECT a.body,t.body FROM apps a LEFT JOIN app_titles t ON t.id=a.id WHERE a.id=?";
+    let sql = "SELECT a.body,t.body FROM apps a LEFT JOIN app_titles t ON t.id=a.id
+        WHERE a.id=? AND typeof(a.body)='blob' AND length(a.body) BETWEEN 1 AND 32768
+          AND (t.id IS NULL OR (typeof(t.body)='blob' AND length(t.body) BETWEEN 1 AND 4096))";
     if let Err(e) = db.query(sql, &[app], &mut read) {
         // Read-only access to an unmigrated 0.7.1 archive.
         if db.one(
@@ -41,7 +43,11 @@ fn app_identity(db: &Db, app: i64) -> Res<String> {
         {
             return Err(e);
         }
-        db.query("SELECT body,NULL FROM apps WHERE id=?", &[app], &mut read)?;
+        db.query(
+            "SELECT body,NULL FROM apps WHERE id=? AND typeof(body)='blob' AND length(body) BETWEEN 1 AND 32768",
+            &[app],
+            &mut read,
+        )?;
     }
     Ok(key)
 }
