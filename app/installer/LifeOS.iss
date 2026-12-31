@@ -8,7 +8,16 @@
 AppId=LifeOS.Rewind
 AppName=LifeOS
 AppVersion={#AppVersion}
-AppPublisher=LifeOS
+AppPublisher=Cigarliu
+AppPublisherURL=https://github.com/Cigarliu/LifeOS
+AppSupportURL=https://github.com/Cigarliu/LifeOS/issues
+AppUpdatesURL=https://github.com/Cigarliu/LifeOS/releases
+AppCopyright=Copyright (c) 2026 Cigarliu and LifeOS contributors
+VersionInfoCompany=Cigarliu
+VersionInfoProductName=LifeOS
+VersionInfoProductVersion={#ResourceVersion}
+VersionInfoDescription=LifeOS {#AppVersion} Setup
+VersionInfoCopyright=Copyright (c) 2026 Cigarliu and LifeOS contributors
 VersionInfoVersion={#ResourceVersion}
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
@@ -39,6 +48,7 @@ Name: "zhCN"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Files]
 Source: "..\release\LifeOS.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\release\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\release\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\release\NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
 

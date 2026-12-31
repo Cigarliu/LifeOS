@@ -1,4 +1,4 @@
-# Rig adapter contract tests
+# LifeOS 1.0.0 · Rig adapter contract tests
 
 From the app directory on Linux, run the following with Python 3, Rust 1.97.1 or newer, pkg-config, OpenSSL and SQLite development files.
 

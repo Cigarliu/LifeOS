@@ -201,7 +201,7 @@ def main():
             print(f"Running {size} with pinned Q4_K_M weights", flush=True)
             download(model, model_path)
             code, tokens, usage = measure(directory, server)
-            report = directory / "LifeOS-100-rc2-Decisions.json"
+            report = directory / "LifeOS-100-Decisions.json"
             html = report.with_suffix(".html")
             validate(json.loads(report.read_text(encoding="utf-8")), code, tokens)
             if not html.stat().st_size or usage["peak_rss_kib"] <= 0 or usage["cpu_seconds"] <= 0:

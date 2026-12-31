@@ -1,4 +1,4 @@
-"""Real Windows 0.9.1 / 0.9.2 / 0.9.7 / 0.9.8 / 0.9.9 -> 1.0 RC upgrade gate on a clean hosted runner.
+"""Real Windows 0.9.1 / 0.9.2 / 0.9.7 / 0.9.8 / 0.9.9 -> 1.0.0 upgrade gate on a clean hosted runner.
 
 Run from app/ after installer/verify.ps1. Download the two x64 artifacts of
 one pinned run to target/previous/{installer,portable} and check out
@@ -56,9 +56,8 @@ PREVIOUS = {
         "Portable": "75b16400c69975c356a8bb95fcae7756792612e2efb2bd76301f02e3d1d0a3cf",
     },
 }
-VERSION = "1.0.0-rc.2"
-# Prior clients only accept stable manifests. Mirror the actual RC bytes
-# under the future stable name on loopback, using a disposable key only.
+VERSION = "1.0.0"
+# Use a disposable key only on the loopback upgrade fixture.
 MIRROR_VERSION = VERSION.split("-")[0]
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\LifeOS.Rewind_is1"
 RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"

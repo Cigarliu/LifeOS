@@ -60,7 +60,7 @@ function Assert-Installed([string]$ExpectedVersion) {
         (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath -ne $exe) {
         throw 'Invalid Start menu shortcut.'
     }
-    foreach ($name in 'LifeOS.exe', 'LICENSE.txt', 'NOTICE.txt') {
+    foreach ($name in 'LifeOS.exe', 'LICENSE.txt', 'NOTICE.txt', 'README.md') {
         if ((Get-FileHash -LiteralPath "$appDir/$name").Hash -ne (Get-FileHash -LiteralPath "$root/release/$name").Hash) {
             throw "Installed $name differs from the portable release."
         }

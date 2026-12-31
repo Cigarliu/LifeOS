@@ -1,5 +1,7 @@
 [package]
 name = "lifeos-core"
-version = "1.0.0-rc.2"
+version = "1.0.0"
+authors = ["Cigarliu and LifeOS contributors"]
+repository = "https://github.com/Cigarliu/LifeOS"
 edition = "2021"
 publish = false

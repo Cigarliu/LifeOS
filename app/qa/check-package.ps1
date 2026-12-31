@@ -3,6 +3,12 @@ param([switch]$Packed)
 $ErrorActionPreference = 'Stop'
 
 function Test-LifeOSImage([string]$Image, [string]$Stage) {
+  $resource = [Diagnostics.FileVersionInfo]::GetVersionInfo($Image)
+  if ($resource.ProductName -ne 'LifeOS' -or $resource.CompanyName -ne 'Cigarliu' -or
+      $resource.LegalCopyright -ne 'Copyright (c) 2026 Cigarliu and LifeOS contributors' -or
+      ($Packed -and ($resource.ProductVersion -ne $version -or $resource.FileVersion -ne $version))) {
+    throw "$Stage Windows version resource mismatch"
+  }
   # The real Windows executable performs full, reused and edited OCR on a
   # fixed synthetic fixture. No desktop session or capture APIs are needed.
   $timer = [System.Diagnostics.Stopwatch]::StartNew()

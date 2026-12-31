@@ -132,7 +132,7 @@ fn html(data: &Value) -> String {
 }
 pub fn save(data: &Value) -> Result<(), &'static str> {
     let bytes = serde_json::to_vec_pretty(data).map_err(|_| "报告生成失败")?;
-    std::fs::write("LifeOS-100-rc2-Decisions.json", bytes)
-        .and_then(|_| std::fs::write("LifeOS-100-rc2-Decisions.html", html(data)))
+    std::fs::write("LifeOS-100-Decisions.json", bytes)
+        .and_then(|_| std::fs::write("LifeOS-100-Decisions.html", html(data)))
         .map_err(|_| "无法保存报告，请检查当前目录。")
 }

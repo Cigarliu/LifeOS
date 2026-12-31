@@ -572,6 +572,14 @@ impl Ui {
             _ => "绿色版",
         };
         self.card(rect(403., y, 634., h), "关于 LifeOS", true);
+        self.text(
+            rect(606., y + 12., 371., 30.),
+            "© 2026 Cigarliu 与 LifeOS 贡献者",
+            12.,
+            450,
+            MUTED,
+            2,
+        );
         self.aboutLink(
             rect(698., y + 60., 114., 34.),
             "about/project",

@@ -113,7 +113,71 @@ fn icon_resources(ico: &[u8]) -> Vec<u8> {
         group.extend_from_slice(&id.to_le_bytes());
     }
     record(&mut out, 14, 101, &group);
+    record(&mut out, 16, 1, &version_info());
     out
+}
+
+// Encode a Win32 VS_VERSION_INFO tree in the same .res as the icon.
+// String lengths count UTF-16 units, binary lengths count bytes. Child
+// blocks begin on DWORD boundaries and exclude their trailing padding.
+fn version_info() -> Vec<u8> {
+    fn utf16(s: &str) -> Vec<u8> {
+        s.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+    fn block(key: &str, text: bool, data: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![0, 0];
+        let size = if text { data.len() / 2 } else { data.len() };
+        out.extend(u16::try_from(size).unwrap().to_le_bytes());
+        out.extend(u16::from(text).to_le_bytes());
+        out.extend(utf16(key));
+        out.resize(out.len().next_multiple_of(4), 0);
+        out.extend(data);
+        for child in children {
+            out.resize(out.len().next_multiple_of(4), 0);
+            out.extend(child);
+        }
+        let len = u16::try_from(out.len()).unwrap();
+        out[..2].copy_from_slice(&len.to_le_bytes());
+        out
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    let num = |s: &str| u32::from(s.parse::<u16>().expect("16-bit Windows version component"));
+    let hi = num(env!("CARGO_PKG_VERSION_MAJOR")) << 16 | num(env!("CARGO_PKG_VERSION_MINOR"));
+    let lo = num(env!("CARGO_PKG_VERSION_PATCH")) << 16;
+    let fixed = [
+        0xfeef04bd, 0x10000, hi, lo, hi, lo, 0x3f, 0, 0x40004, 1, 0, 0, 0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect::<Vec<_>>();
+    let strings = [
+        ("CompanyName", "Cigarliu"),
+        ("FileDescription", "LifeOS for Windows"),
+        ("FileVersion", version),
+        (
+            "LegalCopyright",
+            "Copyright (c) 2026 Cigarliu and LifeOS contributors",
+        ),
+        ("ProductName", "LifeOS"),
+        ("ProductVersion", version),
+    ]
+    .map(|(k, v)| block(k, true, &utf16(v), &[]));
+    let info = block(
+        "StringFileInfo",
+        true,
+        &[],
+        &[block("040904B0", true, &[], &strings)],
+    );
+    let var = block(
+        "VarFileInfo",
+        true,
+        &[],
+        &[block("Translation", false, &[9, 4, 176, 4], &[])],
+    );
+    block("VS_VERSION_INFO", false, &fixed, &[info, var])
 }
 
 // Compress vector commands with the inbox Windows XPRESS Huffman codec.
