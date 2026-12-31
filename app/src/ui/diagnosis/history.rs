@@ -237,11 +237,25 @@ impl Ui {
         };
         field(self, 0, 421., 247., 290., "YYYY-MM-DD HH:MM:SS");
         field(self, 1, 729., 247., 290., "YYYY-MM-DD HH:MM:SS");
+        if h.running {
+            for (r, text) in [
+                (rect(421., 300., 150., 34.), "从播放所在秒开始"),
+                (rect(729., 300., 164., 34.), "到播放所在秒结束"),
+                (rect(876., 379., 143., 37.), "预览删除范围"),
+                (rect(876., 582., 143., 38.), "保存备注"),
+            ] {
+                if !h.loaded && text == "保存备注" {
+                    continue;
+                }
+                self.round(r, 10., 0xd9e2f077, 0.);
+                self.text(r, text, 13., 450, 0x7786a3ff, 1);
+            }
+        }
         if self.model.player.pos > 0 && !h.running {
             self.button(
                 rect(421., 300., 150., 34.),
                 "history/start",
-                "从播放位置开始",
+                "从播放所在秒开始",
                 false,
             );
             self.button(
@@ -354,7 +368,8 @@ impl Ui {
         self.model.player.pos = pos;
         self.model.player.lane = 0;
         self.model.timeline.stars = vec![(0, pos)];
-        self.model.prefs.estimate="近 6.5 天视频日均 180.0 MiB · 30 天约 5.27 GiB\n约 34.5 天达到容量目标（未扣自动清理，仅估视频增量）".into();
+        self.model.prefs.history = "1184.0 MiB · 28410 帧".into();
+        self.model.prefs.estimate="近 6.5 天视频日均 180.0 MiB · 30 天约 5.27 GiB\n约 4.8 天达到容量目标（未扣自动清理，仅估视频增量）".into();
         self.snap("history-storage", false);
         self.fixtureClick("history/open");
         let id = self.model.cfg.maintenance.request;

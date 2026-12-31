@@ -2924,15 +2924,15 @@ impl Ui {
                     if self.model.previousSheet == "historyTools"
                         && self.model.confirmAction != "discardNote"
                     {
-                        self.card(rect(415., 263., 610., 374.), title, true);
+                        self.card(rect(415., 291., 610., 318.), title, true);
                         self.paragraph(
-                            rect(442., 338., 556., 218.),
+                            rect(442., 357., 556., 176.),
                             &self.model.confirmation.clone(),
                             14.,
                             true,
                         );
-                        self.button(rect(766., 572., 105., 37.), "cancel", "取消", false);
-                        self.button(rect(883., 572., 105., 37.), "confirm", action, true);
+                        self.button(rect(766., 544., 105., 37.), "cancel", "取消", false);
+                        self.button(rect(883., 544., 105., 37.), "confirm", action, true);
                         return;
                     }
                     self.card(rect(460., 307., 520., 286.), title, true);

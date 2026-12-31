@@ -115,7 +115,12 @@ impl Ui {
         active: bool,
         enabled: bool,
     ) -> Rect {
-        self.round(bounds, 11., 0xffffffed, 0.);
+        self.round(
+            bounds,
+            11.,
+            if enabled { 0xffffffed } else { 0xe4ebf6cc },
+            0.,
+        );
         self.round(
             bounds,
             11.,
@@ -552,7 +557,11 @@ impl Ui {
         let editing = c.memoEdit != 0;
         self.text(
             rect(423., 321., 125., 30.),
-            &format!("本机记忆  ·  {total}"),
+            &if filter == 0 {
+                format!("本机记忆  ·  {total}")
+            } else {
+                format!("本机记忆 {n}/{total}")
+            },
             15.,
             580,
             INK,
@@ -749,7 +758,16 @@ impl Ui {
             if c.error { 0xbc404bff } else { MUTED },
             0,
         );
-        self.button(rect(900., 776., 117., 41.), "cfg/memoBack", "返回", false);
+        self.button(
+            rect(900., 776., 117., 41.),
+            "cfg/memoBack",
+            if c.memoConfirm == -2 {
+                "放弃修改"
+            } else {
+                "返回"
+            },
+            false,
+        );
     }
 
     // A local menu needs a tighter shadow than the full modal behind it.

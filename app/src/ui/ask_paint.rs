@@ -1960,18 +1960,18 @@ impl Ui {
         if a.chatEdit == 0 && (a.chatNewer || a.chatScroll + 65 < a.chatLimit) {
             // Keep the action out of the text viewport, including the last
             // visible line and its inline source chips.
-            let jump = rect(x + 168., y - 44., 102., 31.);
-            let hot = self.surface.hover == "ask/latest";
-            self.round(jump, 11., if hot { 0xdce8ffff } else { 0x4376e917 }, 0.);
-            self.askIcon(x + 186., y - 28.5, "latest", INDIGO);
-            self.text(
-                rect(x + 199., y - 44., 66., 31.),
-                "回到最新",
-                13.,
-                550,
-                INDIGO,
-                0,
+            // Reserve a separate slot beside Follow. Never put a second
+            // clickable label over the switch while viewing older answers.
+            let jump = rect(x + 259., y - 44., 30., 31.);
+            let hot = self.surface.hover == "ask/latest" || self.model.focus == "ask/latest";
+            self.round(
+                rect(x + 262., y - 40.5, 24., 24.),
+                12.,
+                if hot { 0xdce8ffff } else { 0x4376e91f },
+                0.,
             );
+            self.round(rect(x + 262., y - 40.5, 24., 24.), 12., INDIGO, 1.3);
+            self.askIcon(x + 274., y - 28.5, "latest", INDIGO);
             self.hit(jump, "ask/latest", false);
         }
     }
@@ -2854,7 +2854,7 @@ impl Ui {
             INK,
             0,
         );
-        self.askFollowSwitch(x, y);
+        self.askFollowSwitch(x - 12., y);
         let help = rect(x + 293., y + 13., 28., 30.);
         if self.surface.hover == "ask/help" || self.model.ask.chatPop == "help" {
             self.round(help, 9., 0x4268de12, 0.);

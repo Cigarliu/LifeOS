@@ -56,7 +56,7 @@ PREVIOUS = {
         "Portable": "75b16400c69975c356a8bb95fcae7756792612e2efb2bd76301f02e3d1d0a3cf",
     },
 }
-VERSION = "1.0.0-rc.1"
+VERSION = "1.0.0-rc.2"
 # Prior clients only accept stable manifests. Mirror the actual RC bytes
 # under the future stable name on loopback, using a disposable key only.
 MIRROR_VERSION = VERSION.split("-")[0]

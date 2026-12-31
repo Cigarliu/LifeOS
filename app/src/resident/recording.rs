@@ -3,10 +3,16 @@ use super::*;
 use crate::notice::{Alert, Fault};
 impl State {
     pub(super) fn tray(&self) {
-        update_tray(
-            self.life.paused,
-            if self.life.paused { "" } else { &self.error },
-        );
+        update_tray(self.life.paused, self.tray_issue());
+    }
+    fn tray_issue(&self) -> &str {
+        // Manual pause may suppress a transient encoder fault. It must not
+        // reveal previously hidden unread counts while privacy is blocking.
+        if self.life.paused && self.error != crate::privacy::BLOCKED {
+            ""
+        } else {
+            &self.error
+        }
     }
     pub(super) fn interrupt(&mut self, reason: i64) {
         memory::revoke();
@@ -231,4 +237,14 @@ impl State {
             *next_index = Instant::now() + Duration::from_millis(wait);
         }
     }
+}
+
+#[test]
+fn manual_pause_cannot_expose_the_badge_under_a_privacy_block() {
+    let mut state = State::new(":memory:".into()).unwrap();
+    state.life.paused = true;
+    state.error = crate::privacy::BLOCKED.into();
+    assert_eq!(state.tray_issue(), crate::privacy::BLOCKED);
+    state.error = "encoder failure".into();
+    assert!(state.tray_issue().is_empty());
 }

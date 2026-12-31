@@ -45,7 +45,9 @@ impl State {
 
     pub(super) fn refresh_notices(&mut self, alert: Option<Alert>) {
         self.notices.unread = self.watch.unread();
-        let alert = alert.filter(|_| !self.life.locked && !self.life.shown && !self.picking);
+        let alert = alert.filter(|_| {
+            self.backend != 0 && !self.life.locked && !self.life.shown && !self.picking
+        });
         post_event(AppEvent::Notice(self.notices, alert), 0);
     }
     pub(super) fn notice_settings(&mut self, v: &Value) -> Res<()> {
@@ -62,25 +64,8 @@ impl State {
     }
 
     pub(super) fn set_pause(&mut self, pause: Pause) -> Res<()> {
-        self.armed = false;
+        self.persist_pause(pause)?;
         let pausing = pause.0 != 0;
-        // Never resume before the new setting has been stored. On failure to
-        // persist a pause, stop this session and require a manual recovery.
-        let saved = self.db.set_option(1, pause.0);
-        if !pausing && saved.is_err() {
-            return saved;
-        }
-        self.life.paused = pausing;
-        self.notices.pause = if saved.is_ok() { pause } else { Pause(1) };
-        self.refresh_notices(saved.is_err().then_some(Alert::Health(Fault::Pause)));
-        if pausing {
-            self.interrupt(2);
-        } else {
-            self.waiting();
-            self.tray();
-        }
-        self.retry = Instant::now();
-        saved?;
         self.timeline()?;
         if self.life.shown && !self.life.locked {
             post(
@@ -89,6 +74,31 @@ impl State {
         }
         Ok(())
     }
+
+    fn persist_pause(&mut self, pause: Pause) -> Res<()> {
+        self.armed = false;
+        // Stop on a failed write in either direction. Publish the warning
+        // after the tray update so a pause can't dismiss its own warning.
+        let saved = self.db.set_option(1, pause.0);
+        let current = if saved.is_ok() { pause } else { Pause(1) };
+        self.life.paused = current.0 != 0;
+        self.notices.pause = current;
+        if self.life.paused {
+            self.interrupt(2);
+        } else {
+            self.waiting();
+            self.tray();
+        }
+        if let Err(reason) = &saved {
+            self.diag["暂停设置异常"] = json!(reason);
+        } else if let Some(d) = self.diag.as_object_mut() {
+            d.remove("暂停设置异常");
+        }
+        self.refresh_notices(saved.is_err().then_some(Alert::Health(Fault::Pause)));
+        self.retry = Instant::now();
+        saved
+    }
+
     pub(super) fn expire_pause(&mut self, at: i64) {
         if !self.notices.pause.deadline().is_some_and(|t| t <= at) {
             return;
@@ -100,11 +110,11 @@ impl State {
         }
         // Expiry never changes lock, display, privacy, or picker state. The
         // regular work path must still pass every gate before opening capture.
-        if let Err(e) = self.set_pause(Pause(0)) {
-            if self.life.paused {
-                self.notices.pause = Pause(1);
-                self.diag["定时恢复异常"] = json!(e);
-                self.refresh_notices(Some(Alert::Health(Fault::Pause)));
+        // A full timeline invalidates search results, playback and active
+        // windows. Only update the status and the not-yet-presented snapshot.
+        if self.persist_pause(Pause(0)).is_ok() {
+            if let Some(opening) = self.opening.as_mut() {
+                opening["paused"] = false.into();
             }
         }
     }
@@ -157,5 +167,28 @@ mod tests {
             .unwrap();
         assert_eq!(s.db.option(QUIET, 0).unwrap(), 1);
         assert!(s.notices.quiet && s.notices.alerts);
+    }
+
+    #[test]
+    fn expiry_preserves_the_opening_window_and_failed_resume_stays_paused() {
+        let mut s = State::new(":memory:".into()).unwrap();
+        s.backend = 3;
+        s.control(&json!({"cmd":"pause","minutes":5})).unwrap();
+        s.life.shown = true;
+        s.opening = Some(json!({"paused":true,"windowId":32}));
+        s.expire_pause(s.notices.pause.0);
+        assert_eq!(s.opening, Some(json!({"paused":false,"windowId":32})));
+        assert!(!s.life.ready());
+        s.life.shown = false;
+        s.control(&json!({"cmd":"pause","minutes":5})).unwrap();
+        s.db.db.exec("PRAGMA query_only=ON", &[]).unwrap();
+        s.expire_pause(s.notices.pause.0);
+        assert!(s.life.paused && s.notices.pause == Pause(1));
+        assert!(s.diag["暂停设置异常"].is_string());
+        assert!(s.control(&json!({"cmd":"pause","paused":false})).is_err());
+        assert!(s.life.paused);
+        s.db.db.exec("PRAGMA query_only=OFF", &[]).unwrap();
+        s.control(&json!({"cmd":"pause","paused":false})).unwrap();
+        assert!(!s.life.paused && s.diag["暂停设置异常"].is_null());
     }
 }

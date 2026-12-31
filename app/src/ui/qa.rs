@@ -294,6 +294,14 @@ impl Ui {
         let track = self.bounds(ASK_SCROLLBAR);
         assert!(track.right - track.left >= 17.);
         let latest = self.bounds("ask/latest");
+        let follow = self.bounds("ask/track");
+        assert!(follow.right < latest.left && latest.right < self.bounds("ask/help").left);
+        for (r, key) in [(latest, "ask/latest"), (follow, "ask/track")] {
+            assert_eq!(
+                self.controlAt((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5),
+                key
+            );
+        }
         assert!(
             latest.bottom < track.top,
             "jump action must not hide a single line"
@@ -1159,6 +1167,11 @@ impl Ui {
                     self.model.prefs.backend = 3;
                     self.model.prefs.diagnostics=concat!("本段平均 CPU    2.125%\n后台 CPU    近 10 / 60 秒 1.25% / 2.03% · 秒样本 P95 4.80% · 本段峰值 8.10% · OCR 延后 3 次\n","工作集 / 显存峰值    125.8 MiB / 64.0 MiB\n本地识别    屏 2 · 全屏 640 ms · 线程 CPU 540 ms · 全屏 142 / 增量 201 / 复用 21\n","采集    C · DXGI Desktop Duplication · 2 屏 · 2 秒\n屏幕 1    1920 × 1080 · HW MFT / HEVC Encoder / D3D11 NV12 / Q82 / GOP30\n","屏幕 2    1920 × 1080 · HW MFT / HEVC Encoder / D3D11 NV12 / Q82 / GOP30\n编码格式    HEVC · CQ 82\n提交 / 复用    36 / 34 帧\n","回溯呼出    首绘 35 ms · 就绪 302 ms\n历史库    1.2 GiB · 3481 帧\n数据    本地 DPAPI · 7 天 / 2 GiB\n系统    Windows 26100 · x64\n版本    界面测试数据\n").into();
                     self.snap("diag", false);
+                    let old_len = self.model.prefs.diagnostics.len();
+                    self.model.prefs.diagnostics.push_str("历史库可用空间    不足 1 GiB · 624 MiB\n后台关注    已停用，请检查关注设置和本地存储\n");
+                    self.snap("diag-alerts", false);
+                    self.model.prefs.diagnostics.truncate(old_len);
+                    self.native(1.);
                     assert!(self.model.scrollMax > 0, "scrollable diagnostics");
                     self.model.scroll = self.model.scrollMax;
                     self.snap("diag-bottom", false);
@@ -1168,7 +1181,7 @@ impl Ui {
                 self.fixtureAct("esc", 0);
                 self.fixtureAct("privacy", 0);
                 self.model.update(
-                    &json!({"type":"storageEstimate","text":"近 7 天视频 0.1 MiB，记录不足一周。"}),
+                    &json!({"type":"storageEstimate","text":"视频 0.1 MiB · 记录不足一天，暂不预测"}),
                 );
                 self.snap("privacy", false);
                 assert!(self.hasHit("backup"));
@@ -1223,7 +1236,10 @@ impl Ui {
                 self.fixtureAct("days", 0);
                 self.snap("days", false);
                 self.fixtureAct("select", 1);
+                let folder =
+                    std::mem::replace(&mut self.model.prefs.folder, r"D:\LifeOS\History".into());
                 self.snap("warning", false);
+                self.model.prefs.folder = folder;
                 self.fixtureAct("esc", 0);
                 self.fixtureAct("search", 0);
             }

@@ -522,6 +522,23 @@ impl Ui {
             self.post(FIRST, 0);
         }
     }
+    // Invalidate a queued document or PNG before its source is destroyed.
+    // A completed, user-owned file is never deleted by archive operations.
+    fn checkExportSource(&mut self, req: &Value) {
+        if !self.exportPending() {
+            return;
+        }
+        let invalidates = match req["cmd"].as_str() {
+            Some("erase" | "retention") => true,
+            Some("moveApproved") => req["backup"] != true,
+            Some("chatStore") => matches!(req["op"].as_str(), Some("clear" | "delete")),
+            Some("update") => req["action"] == "install",
+            _ => false,
+        };
+        if invalidates {
+            self.revokeExport();
+        }
+    }
     fn command(&mut self, cmd: &str) {
         if self.isolated || !self.open || self.locked {
             return;
@@ -576,6 +593,7 @@ impl Ui {
                 let Ok(mut req) = serde_json::from_str::<Value>(s) else {
                     return;
                 };
+                self.checkExportSource(&req);
                 let moving = req["cmd"] == "moveApproved";
                 if moving || req["cmd"] == "erase" {
                     self.model.forgetAsk();
@@ -980,7 +998,11 @@ impl Ui {
             let _ = EndMenu();
         }
         if action == 1 && !self.welcoming {
-            self.notify(r#"{"cmd":"pause"}"#)
+            if self.paused && self.notices.status.pause.deadline().is_some() {
+                self.submit(json!({"cmd":"pause","paused":false}));
+            } else {
+                self.notify(r#"{"cmd":"pause"}"#)
+            }
         } else if self.open {
             self.dismiss(0, true)
         } else if tray {
@@ -1374,8 +1396,14 @@ impl Ui {
                 let issue = RecordingIssue::from_status(b.0);
                 let notify = issue == RecordingIssue::Fault && issue != self.recordingIssue;
                 self.paused = a.0 != 0;
+                if self.open && !self.welcoming && self.model.prefs.paused != self.paused {
+                    self.model.prefs.paused = self.paused;
+                    repaint();
+                }
                 self.recordingIssue = issue;
-                if issue == RecordingIssue::Privacy || self.paused {
+                if issue == RecordingIssue::Privacy
+                    || (self.paused && matches!(self.notices.balloon, Some(Alert::Hit(_))))
+                {
                     self.dismissAlert()
                 }
                 self.receiveAlert(notify.then_some(Alert::Health(crate::notice::Fault::Capture)))
@@ -1436,6 +1464,7 @@ impl Ui {
                                 && !self.dialogOpen
                                 && !self.suspended
                                 && (self.paused || self.locked)
+                                && !self.exportPending()
                                 && commit()
                             {
                                 PostQuitMessage(0)
@@ -1616,6 +1645,7 @@ impl Ui {
         );
     }
     unsafe fn stop(&mut self) {
+        self.revokeExport();
         self.dismiss(0, false);
         self.finishDevice(true);
         if self.testDir.is_empty() && !self.icon.hWnd.is_invalid() {
@@ -1916,5 +1946,35 @@ fn pause_hotkey_respects_modal_owner_lock_and_repeat_guard() {
         ui.dispatchHotkey(1, true, 1500, 1500);
         ui.dispatchHotkey(1, true, 1560, 1560);
         assert_eq!(CALLS.get(), 1);
+    }
+}
+
+#[test]
+fn pending_exports_are_revoked_only_for_source_changes_or_install() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let mut ui = Ui::default();
+    for req in [
+        json!({"cmd":"erase"}),
+        json!({"cmd":"retention"}),
+        json!({"cmd":"moveApproved"}),
+        json!({"cmd":"chatStore","op":"delete"}),
+        json!({"cmd":"chatStore","op":"clear"}),
+        json!({"cmd":"update","action":"install"}),
+    ] {
+        let tok = Arc::new(AtomicBool::new(false));
+        ui.exporting = Some(tok.clone());
+        for safe in [
+            json!({"cmd":"moveApproved","backup":true}),
+            json!({"cmd":"chatStore","op":"load"}),
+            json!({"cmd":"update","action":"check"}),
+        ] {
+            ui.checkExportSource(&safe);
+            assert!(ui.exportPending());
+        }
+        ui.checkExportSource(&req);
+        assert!(!ui.exportPending() && tok.load(Ordering::Acquire));
     }
 }

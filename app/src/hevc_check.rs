@@ -15,7 +15,7 @@ use std::{
 };
 
 const SIZE: Size = (1920, 1080);
-const REPORT: &str = "LifeOS-100-rc1-HEVC.json";
+const REPORT: &str = "LifeOS-100-rc2-HEVC.json";
 use lifeos_win::encode::{
     enc_probe_count, enc_probe_unknown_quality, enc_shutdown_stats, enc_take_quality_failure,
 };

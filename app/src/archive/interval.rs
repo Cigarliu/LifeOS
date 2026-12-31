@@ -245,6 +245,57 @@ mod tests {
         }
     }
     #[test]
+    fn real_avc_packets_survive_per_lane_cuts_byte_for_byte() {
+        let mut a = db();
+        let app = a.label("Sample".into(), String::new).unwrap();
+        for m in 0..2 {
+            let packets = crate::fixtures::stress_packets(m).unwrap();
+            for i in 0..2 * packets.len() {
+                let t = 10000 + i as i64 * 2000;
+                let index = i % packets.len();
+                let key = t - index as i64 * 2000;
+                a.store(
+                    &crate::archive::Sample {
+                        m: m as i64,
+                        t,
+                        until: t + 2000,
+                        app,
+                        size: (1920, 1080),
+                        hevc: false,
+                    },
+                    key,
+                    None,
+                    packets[index],
+                )
+                .unwrap();
+            }
+        }
+        let plan = a.preview_cut(15200, 18700).unwrap();
+        assert_eq!(plan.end, [36000, 32000]);
+        a.apply_cut(plan, |_| Ok(())).unwrap();
+        for m in 0..2 {
+            let packets = crate::fixtures::stress_packets(m).unwrap();
+            let end = plan.end[m];
+            let m = m as i64;
+            assert!(a.clip(m, 15200).is_err());
+            assert!(a.clip(m, end - 1).is_err());
+            for (at, count) in [
+                (15199, 3),
+                (end + (packets.len() as i64 - 1) * 2000, packets.len()),
+            ] {
+                let mut i = 0;
+                a.packets(m, &a.clip(m, at).unwrap(), |bytes, final_packet| {
+                    assert_eq!(bytes, packets[i]);
+                    i += 1;
+                    assert_eq!(final_packet, i == count);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(i, count);
+            }
+        }
+    }
+    #[test]
     fn overlapping_stops_cannot_remove_an_unrelated_keyframe() {
         let mut a = db();
         for (t, key) in [(1000, 1000), (2000, 1000), (2500, 2500), (3100, 2500)] {
@@ -289,6 +340,17 @@ mod tests {
         a.star(0, 1200, true).unwrap();
         a.save_note(0, 1200, "会议备注").unwrap();
         assert_eq!(a.note(0, 1200).unwrap(), "会议备注");
+        #[cfg(windows)]
+        a.db.query(
+            "SELECT body FROM star_notes WHERE m=0 AND t=1200",
+            &[],
+            |r| {
+                let secret = "会议备注".as_bytes();
+                assert!(!r.bytes(0).windows(secret.len()).any(|w| w == secret));
+                Ok(())
+            },
+        )
+        .unwrap();
         assert_eq!(
             a.search("会议备注", "star", &serde_json::json!({}))
                 .unwrap()[0][1],

@@ -22,9 +22,12 @@ fn sections(report: &str) -> Sections<'_> {
             continue;
         }
         let has = |words: &[&str]| words.iter().any(|word| key.contains(word));
-        let index = if key.ends_with("异常") {
+        let index = if key.ends_with("异常")
+            || (key == "历史库可用空间" && value.starts_with("不足"))
+            || (key == "后台关注" && value != "判断异常 0 次")
+        {
             0
-        } else if has(&["CPU", "工作集", "本地识别", "隐私保护"]) {
+        } else if has(&["后台关注", "CPU", "工作集", "本地识别", "隐私保护"]) {
             1
         } else if has(&["资源复用", "屏幕", "采集", "授权", "图形", "采样", "显卡"])
         {
@@ -163,7 +166,7 @@ impl Ui {
     pub fn diagnosticPanel(&mut self) {
         let (x, y, w, h) = (893., 70., 478., 740.);
         let (px, pw) = (x + 14., w - 28.);
-        self.panelShell(rect(x, y, w, h), "硬件诊断", "LifeOS  1.0.0-rc.1");
+        self.panelShell(rect(x, y, w, h), "硬件诊断", "LifeOS  1.0.0-rc.2");
         let mut at = y + 56.;
         self.panelAction(px, at, pw, "lab", "双屏采集对比", "A / B / C", 0x155ecbff);
         at += 40.;
@@ -351,6 +354,14 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn status_alerts_are_first_only_when_needed() {
+        let alert = sections("历史库可用空间    不足 1 GiB · 520 MiB\n后台关注    判断异常 1 次");
+        assert_eq!(alert[0].len(), 2);
+        let ok = sections("历史库可用空间    2048 MiB\n后台关注    判断异常 0 次");
+        assert!(ok[0].is_empty() && ok[4].len() == 1 && ok[1].len() == 1);
+    }
+
     #[test]
     fn diagnostic_categories_preserve_complete_values() {
         let report="异常    错误 1\nCPU    12%\n显卡    adapter    more\nFull decoder path\n历史    24 小时\n系统    26\n无值    ";

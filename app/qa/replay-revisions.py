@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 REVISIONS = {
-    "live": "cefb9ecb0c3ca0402792466b215bb6e9bfdfac63",
+    "base": "bb34e4d2e7fe5bf0b3a5f95b0eef79b68ae7e2e4",
     "events": "90478249b436016bf9a7a21370cc7f98cf9f2518",
     "candidate": os.environ["GITHUB_SHA"],
 }
@@ -26,7 +26,8 @@ def run(name, sha):
     out.mkdir(parents=True)
     subprocess.run([str(folder / "LifeOS-QA.exe"), "--stress"], cwd=out,
                    timeout=360, check=True)
-    html = (out / "LifeOS-099-stress.html").read_text(encoding="utf-8-sig")
+    report = "LifeOS-100-rc2-stress.html" if name == "candidate" else "LifeOS-099-stress.html"
+    html = (out / report).read_text(encoding="utf-8-sig")
     if not all(s in html for s in ("合成 1080p AVC 双轨，每屏 930 帧", "回放循环 0 次",
                                    "双屏均变化的拖动步数</td><td>40 / 40",
                                    "呼出成功次数</td><td>100 次", "就绪 · 100 个样本")):
@@ -44,8 +45,8 @@ def run(name, sha):
 if __name__ == "__main__":
     # Give each build one first (cold), second and last position. Keep
     # the same fixture, decoder checks and time limits in every run.
-    order = {"ABC": ("events", "candidate", "live"),
-             "BCA": ("candidate", "live", "events"),
-             "CAB": ("live", "events", "candidate")}[sys.argv[1]]
+    order = {"ABC": ("events", "candidate", "base"),
+             "BCA": ("candidate", "base", "events"),
+             "CAB": ("base", "events", "candidate")}[sys.argv[1]]
     for build in order:
         run(build, REVISIONS[build])

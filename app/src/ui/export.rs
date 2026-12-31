@@ -254,11 +254,7 @@ impl Ui {
         if !self.exportAllowed() {
             return;
         }
-        if self
-            .exporting
-            .as_ref()
-            .is_some_and(|token| !token.load(Ordering::Acquire))
-        {
+        if self.exportPending() {
             self.model.tell("上一份文件正在保存，请稍后重试");
         } else if let Job::Copy(f) = job {
             let message = match self.exportPixels(f) {
@@ -314,6 +310,11 @@ impl Ui {
             self.exporting = None;
             self.model.tell("无法启动保存，请重试");
         }
+    }
+    pub(super) fn exportPending(&self) -> bool {
+        self.exporting
+            .as_ref()
+            .is_some_and(|token| !token.load(Ordering::Acquire))
     }
     pub(super) fn revokeExport(&mut self) {
         if let Some(cancel) = self.exporting.take() {

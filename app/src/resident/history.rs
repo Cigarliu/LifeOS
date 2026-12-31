@@ -182,3 +182,55 @@ impl State {
         post(reply);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn signed_off_interval_is_bound_to_this_preview_and_page() {
+        let mut s = State::new(":memory:".into()).unwrap();
+        s.life.shown = true;
+        let app = s.db.label("示例应用".into(), String::new).unwrap();
+        for t in [1000, 3000] {
+            s.db.store(
+                &crate::archive::Sample {
+                    m: 0,
+                    t,
+                    until: t + 2000,
+                    app,
+                    size: (128, 96),
+                    hevc: false,
+                },
+                t,
+                None,
+                &[0, 0, 1, 101, 1],
+            )
+            .unwrap();
+        }
+        let preview = json!({"cmd":"historyTools","op":"preview","id":1,"from":1000,"until":2000});
+        let erase = |ticket: u64| json!({"cmd":"erase","ticket":ticket,"all":false,"from":1000,"until":2000});
+        s.control(&preview).unwrap();
+        let (id, _) = s.history_tools.preview.unwrap();
+        let mut wrong = erase(id);
+        wrong["until"] = json!(4000);
+        assert!(s.control(&wrong).is_err());
+        assert!(s.control(&erase(id)).is_err());
+        s.control(&preview).unwrap();
+        let (id, _) = s.history_tools.preview.unwrap();
+        s.control(&json!({"cmd":"historyTools","op":"cancel","id":2}))
+            .unwrap();
+        assert!(s.control(&erase(id)).is_err());
+        s.control(&preview).unwrap();
+        let (id, _) = s.history_tools.preview.unwrap();
+        s.control(&json!({"cmd":"hide"})).unwrap();
+        s.life.shown = true;
+        assert!(s.control(&erase(id)).is_err());
+        assert!(s.db.clip(0, 1700).is_ok());
+        s.control(&preview).unwrap();
+        let (id, _) = s.history_tools.preview.unwrap();
+        s.control(&erase(id)).unwrap();
+        assert!(s.control(&erase(id)).is_err());
+        assert!(s.db.clip(0, 1700).is_err());
+        assert!(s.db.clip(0, 3000).is_ok());
+    }
+}

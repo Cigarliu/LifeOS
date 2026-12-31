@@ -185,7 +185,7 @@ fn rows<'a>(
         item(
             6,
             "定时暂停",
-            "",
+            "5–60 分钟",
             Mark::Timer,
             welcome || (paused && !notices.timed),
         ),
