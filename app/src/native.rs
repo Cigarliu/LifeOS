@@ -1397,6 +1397,33 @@ pub(crate) mod integration {
         assert_eq!(after.sequential - before.sequential, 4);
         assert_eq!(after.retries, before.retries);
         eprintln!("Fast CPU AVC: 7 matched pictures, 4 continuations, 0 direct, 0 retries");
+        // Reproduce the UI's six-second strides, reverse direction and
+        // resume. Compare every byte with a separately drained AVC decoder.
+        unsafe {
+            pb_test_clear();
+            pb_test_expect(0, 31);
+        }
+        playback.tracks = Default::default();
+        playback.tracks[0].decoder = Some(Decoder::on_device(null_mut(), size, false).unwrap());
+        let before = replay_stats();
+        for n in [0, 3, 6, 9, 12, 1, 4, 7, 10] {
+            let t = 1 + 2000 * n;
+            let c = b.clip(0, t).unwrap();
+            if n == 0 || n == 1 {
+                playback
+                    .frame(&b, 0, &c, false, 31, Instant::now())
+                    .unwrap();
+            } else {
+                playback.frame_fast(&b, 0, &c, 31, Instant::now()).unwrap();
+            }
+            let actual = pin(0, t).pixels(size).unwrap();
+            let expected = control.read(&b, 0, &c).unwrap();
+            assert!(actual == expected, "scrub pixels diverged at {n}");
+        }
+        let after = replay_stats();
+        assert!(after.sequential > before.sequential);
+        assert_eq!(after.retries, before.retries);
+        eprintln!("AVC scrub: 9 exact BGRA matches including reverse and resume");
         // The same timestamp in another archive cannot reuse this device's
         // retained frame or the previous decrypted packet prefix.
         show(&mut playback, 0, &a.clip(0, 1).unwrap(), false, 31);

@@ -42,8 +42,10 @@ def run(name, sha):
 
 
 if __name__ == "__main__":
-    order = list(REVISIONS)
-    if sys.argv[1] == "BA":
-        order.reverse()
+    # Give each build one first (cold), second and last position. Keep
+    # the same fixture, decoder checks and time limits in every run.
+    order = {"ABC": ("events", "candidate", "live"),
+             "BCA": ("candidate", "live", "events"),
+             "CAB": ("live", "events", "candidate")}[sys.argv[1]]
     for build in order:
         run(build, REVISIONS[build])

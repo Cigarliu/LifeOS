@@ -2027,6 +2027,30 @@ mod tests {
     }
 
     #[test]
+    fn dual_scrub_reverses_and_releases_on_the_matching_pair() {
+        let mut ui = Ui::default();
+        ui.model.readTimeline(&json!({
+            "runs":[[1,1200001,0,"A"],[1,1200001,1,"B"]],
+            "times":[[1,6001,12001],[1,6001,12001]]
+        }));
+        ui.model.player.lane = 2;
+        ui.model.player.zoom = 0;
+        ui.model.moveTo(1);
+        send_pointer(&mut ui, WM_LBUTTONDOWN, 720, 850);
+        assert!(ui.model.pointer.dragging);
+        for (x, at) in [(705, 6001), (690, 12001), (705, 6001)] {
+            send_pointer(&mut ui, WM_MOUSEMOVE, x, 850);
+            for m in 0..2 {
+                assert_eq!(ui.model.frameAt(m, ui.model.player.pos), at);
+            }
+        }
+        send_pointer(&mut ui, WM_LBUTTONUP, 705, 850);
+        assert!(!ui.model.pointer.dragging && !ui.model.player.playing);
+        assert_eq!(ui.model.player.lane, 2);
+        assert_eq!(ui.model.frameAt(1, ui.model.player.pos), 6001);
+    }
+
+    #[test]
     fn ask_drag_owns_pointer_outside_and_retains_the_composer_selection() {
         let mut ui = scroll_fixture();
         let pos = ui.model.player.pos;
