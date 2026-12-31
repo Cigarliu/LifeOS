@@ -1,7 +1,7 @@
 name: LifeOS 0.9.9 • Rust native parity
 on:
   push:
-    branches: [feature/lifeos-099, fix/ask-live-099, feature/lifeos-events]
+    branches: [feature/lifeos-099, fix/ask-live-099, feature/lifeos-events, perf/lifeos-replay]
     tags: ["v*.*.*"]
   workflow_dispatch:
 permissions:
@@ -526,6 +526,46 @@ jobs:
         with:
           name: Playback-098-099-${{ matrix.order }}
           path: kit/Runs/**/*.html
+          if-no-files-found: error
+
+  revisions:
+    if: github.ref == 'refs/heads/perf/lifeos-replay'
+    needs: hardware
+    runs-on: windows-2025
+    timeout-minutes: 24
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [AB, BA]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-0.9.9-Hardware-QA
+          run-id: 52783930375
+          github-token: ${{ github.token }}
+          path: kit/live
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-0.9.9-Hardware-QA
+          run-id: 52793583953
+          github-token: ${{ github.token }}
+          path: kit/events
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-0.9.9-Hardware-QA
+          path: kit/candidate
+      - run: python -X utf8 app/qa/replay-revisions.py ${{ matrix.order }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Revision-replay-${{ matrix.order }}
+          path: reports/**/*.html
           if-no-files-found: error
 
   publish:

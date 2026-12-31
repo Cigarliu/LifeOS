@@ -1164,3 +1164,66 @@ fn idle_or_failed_chat_never_offers_to_resume_a_missing_target() {
     m.update(&json!({"type":"ask","id":req["id"],"cid":req["cid"],"state":"error","retryAfterMs":30000,"text":"服务繁忙"}));
     assert!(!m.canResumeFollow() && m.followStep().is_none());
 }
+
+#[test]
+fn queued_follow_up_keeps_manual_control_but_not_the_previous_camera() {
+    for manual in [false, true] {
+        let mut m = open_chat(json!([]), false, false);
+        m.setDraft("先找副屏记录");
+        let req = submit(&mut m);
+        let a = json!({"kind":"text","lane":1,"at":350,"start":340});
+        let b = json!({"kind":"match","lane":0,"at":200,"start":200});
+        for hit in [&a, &b] {
+            m.update(
+                &json!({"type":"ask","state":"working","id":req["id"],"cid":50,
+                "liveInput":true,"focus":hit}),
+            );
+        }
+        assert_eq!((m.player.lane, m.player.pos), (1, 350));
+        assert!(m.followDelay().is_some());
+        m.setDraft("再显示主屏原文");
+        m.act("ask/queue", 0);
+        let mid = m.ask.chatPending[0].inputId;
+        if manual {
+            m.act("seek", 175);
+        }
+        m.update(&json!({"type":"ask","id":req["id"],"cid":50,"mid":mid,
+            "state":"working","mode":"follow","accepted":[mid],"q":"再显示主屏原文",
+            "priorTurns":[{"mid":req["mid"],"q":"先找副屏记录","text":"找到",
+                "searched":true,"trail":[a,b]}]}));
+        assert_eq!(m.turn().unwrap().mid, mid);
+        assert!(m.ask.nav.current.is_none() && m.ask.nav.retryFrame.is_none());
+        assert!(m.followDelay().is_none() && m.ask.nav.hasReturn());
+        assert_eq!(m.ask.nav.paused, manual);
+        let target = json!({"lane":0,"at":250,"start":240});
+        m.update(&json!({"type":"ask","id":req["id"],"cid":50,"mid":mid,
+            "state":"done","text":"原文","searched":true,"refs":[target],"reveal":0}));
+        if manual {
+            assert_eq!((m.player.lane, m.player.pos), (1, 175));
+            m.act("ask/trackResume", 0);
+        }
+        assert_eq!((m.player.lane, m.player.pos), (0, 250));
+        m.act("ask/trackReturn", 0);
+        assert_eq!((m.player.lane, m.player.pos), (0, 140));
+    }
+}
+
+#[test]
+fn cancelling_a_follow_up_never_resumes_the_previous_turn() {
+    let mut m = open_chat(json!([]), false, false);
+    m.setDraft("第一问");
+    let req = submit(&mut m);
+    m.update(&json!({"type":"ask","state":"done","id":req["id"],"cid":50,
+        "text":"原文","searched":true,"trail":[{"lane":1,"at":350,"start":340}]}));
+    assert_eq!(m.player.pos, 350);
+    m.setDraft("第二问");
+    submit(&mut m);
+    m.act("seek", 175);
+    m.act("ask/stop", 0);
+    assert_eq!(m.turn().unwrap().q, "第一问");
+    assert!(!m.canResumeFollow());
+    m.act("ask/trackResume", 0);
+    assert_eq!(m.player.pos, 175);
+    m.act("ask/replay", 0);
+    assert_eq!(m.player.pos, 350);
+}

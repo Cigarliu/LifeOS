@@ -534,6 +534,29 @@ impl Surface {
 }
 
 impl Ui {
+    // Resolve the actual header fonts (including CJK fallback) while the
+    // worker opens the first decoder. No extra draw or swap-chain present.
+    pub(super) fn prepareHeader(&self) {
+        let head = format!("head{}", self.model.player.lane);
+        if let Some(shapes) = self.surface.style.get(&head) {
+            for a in shapes
+                .iter()
+                .filter(|a| a.kind == 'T' && !a.value.is_empty())
+            {
+                let r = a.r;
+                let layout = self.layout(
+                    &a.value,
+                    a.font,
+                    a.weight,
+                    r.right - r.left + 10.,
+                    r.bottom - r.top,
+                    false,
+                );
+                self.textMetrics(&layout);
+            }
+        }
+    }
+
     pub fn openSurface(&mut self) {
         let binding = std::mem::take(&mut self.graphics.resuming);
         self.surface

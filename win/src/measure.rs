@@ -233,6 +233,7 @@ struct Session {
     delta: Vec<f64>,
     milestones: [Vec<f64>; 6],
     first_decoder: Vec<f64>,
+    cold_decoder: Option<f64>,
     drag_decode: Vec<f64>,
     drag_submit: Vec<f64>,
     drag_flush: Vec<f64>,
@@ -417,6 +418,9 @@ impl Session {
             self.reused += ui.reused as i32;
             let d = stats().first_decoder_ms;
             if d > 0. {
+                if self.ready.is_empty() {
+                    self.cold_decoder = Some(d);
+                }
                 self.first_decoder.push(d);
             }
             if let Some(mem) = memory(unsafe { GetCurrentProcess() }) {
@@ -718,6 +722,9 @@ impl Session {
                     2,
                 );
             }
+        }
+        if let Some(cold) = self.cold_decoder {
+            rows.info("首次打开 · MFT 初始化", cold, "ms", 2);
         }
         rows.info(
             "首个 MFT 初始化 P95",

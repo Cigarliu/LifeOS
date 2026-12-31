@@ -179,6 +179,10 @@ impl Ui {
             {"kind":"project","text":"整理航拍资料时保留原文标题和拍摄地点。","at":center-172800000}
         ]}));
         self.snap("ask-memory-sources", false);
+        // Region steering paused following, but this turn has no target.
+        // The header must not advertise a resume action the controller rejects.
+        assert!(self.model.ask.nav.paused && !self.model.canResumeFollow());
+        assert!(self.hasHit("ask/track") && !self.hasHit("ask/trackResume"));
         self.fixtureClick("ask/usedMemory");
         assert_eq!(self.model.ask.chatPop, "memory");
         self.snap("ask-memory-review", false);

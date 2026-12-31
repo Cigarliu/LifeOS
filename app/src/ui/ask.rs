@@ -1896,6 +1896,9 @@ impl Model {
             // Cancel/retry must now use this path, never the old parent.
             self.ask.chatParent = None;
             t = self.readChatRow(j, false, Some(&t));
+            self.ask.nav.nextTurn();
+            t.startPosition = self.player.pos;
+            t.startLane = self.player.lane;
             t.started = ms();
             // The active row is held locally until the snapshot is applied.
             // Reserve its slot now, even if setup removes it below.

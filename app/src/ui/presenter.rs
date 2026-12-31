@@ -14,6 +14,12 @@ pub struct Display {
     pub mapped: Option<Picture>,
     pub failure: String,
 }
+// The sink independently checks codec, GOP, ordinal, decoder budget and PTS.
+// This hint permits the same ordered path as playback for short forward scrubs.
+fn forwardScrub(from: i64, at: i64, entered: bool, playing: bool) -> bool {
+    entered && !playing && from >= 0 && at > from && at - from <= 8_000
+}
+
 impl Default for Display {
     fn default() -> Self {
         Self {
@@ -532,7 +538,10 @@ impl Ui {
                 if !self.entered && self.opening.requested < 0. {
                     self.opening.requested = intro::elapsed();
                 }
-                d.pending = request(lane, at, false);
+                let ordered = d.front.is_some()
+                    && !retry_failed
+                    && forwardScrub(d.frontAt, at, self.entered, self.model.player.playing);
+                d.pending = requestFrame(lane, at, false, ordered);
                 self.model.ask.nav.markFrame(
                     lane,
                     at,
@@ -574,6 +583,23 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_nearby_forward_scrubs_can_retain_a_decoder() {
+        for (from, at, eligible) in [
+            (-1, 1, false),
+            (1, 1, false),
+            (9, 1, false),
+            (1, 6001, true),
+            (1, 8001, true),
+            (1, 8002, false),
+            (1, i64::MAX, false),
+        ] {
+            assert_eq!(forwardScrub(from, at, true, false), eligible);
+            assert!(!forwardScrub(from, at, false, false));
+            assert!(!forwardScrub(from, at, true, true));
+        }
+    }
 
     #[test]
     fn receipts_match_the_request_and_publish_the_pair_together() {

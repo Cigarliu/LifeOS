@@ -1223,9 +1223,11 @@ fn dispatch(
             // accept a reference, an arbitrary transcript, or a seek from the adapter.
             let next = with_archive(|| {
                 s.check()?;
-                let Some(next) = session::matching(v, s.ticket, input_id, text) else {
-                    return Ok(None);
-                };
+                // Do not acknowledge a correction that changed owners while
+                // queued in the framework. The next provider turn waits for
+                // this acknowledgement. On failure the host recovers the text.
+                let next = session::matching(v, s.ticket, input_id, text)
+                    .ok_or("补充消息与当前问题不匹配，已停止。请核对后重发。")?;
                 let done = last
                     .map(|reply| -> Res<Value> {
                         let reveal = (requested.swap(0, Ordering::AcqRel) as usize).checked_sub(1);
@@ -1262,11 +1264,9 @@ fn dispatch(
                     withheld.fetch_or(revoked, Ordering::AcqRel);
                     s.discovery.next_question(text);
                 }
-                session::advance(s, v, next, done).map(Some)
+                session::advance(s, v, next, done)
             })?;
-            if let Some(update) = next {
-                progress(update)
-            }
+            progress(next);
             Ok(())
         };
         let attachment = at

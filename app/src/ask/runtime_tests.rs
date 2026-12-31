@@ -627,6 +627,47 @@ fn stale_correction_does_not_steer_the_successor_and_is_recoverable() {
     let recover = session::end(0, &mut v);
     assert_eq!(recover.len(), 2);
     assert_eq!(recover[0]["q"], "改一下");
+    let expected = json!({"reveal":1,"proposal":{},"watchDraft":{}});
+    let mut out = expected.clone();
+    evidence_check::cancel_if_steered(&recover, &mut out);
+    assert_eq!(out, expected);
+    f.close();
+}
+
+#[test]
+fn stale_correction_in_framework_queue_must_not_be_acknowledged_on_new_turn() {
+    let _guard = CONSENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let f = fixture();
+    let mut v = json!({"id":4,"cid":1,"mid":4,"issued":1550,"lane":0,"scope":"all","q":"原问题"});
+    session::begin(&v, 0, true);
+    let follow =
+        json!({"id":4,"cid":1,"expectedMid":4,"inputId":5,"mode":"follow","q":"下一个问题"});
+    let steer = json!({"id":4,"cid":1,"expectedMid":4,"inputId":6,"mode":"steer","q":"改一下"});
+    assert!(session::input(&follow, 0));
+    assert!(session::input(&steer, 0));
+    let other = json!({"id":4,"cid":2});
+    assert!(session::drain(&other, 0).is_empty());
+    let pending = session::drain(&v, 0);
+    assert_eq!(pending.len(), 2);
+    assert!(session::matching(&other, 0, 6, "改一下").is_none());
+    assert!(session::matching(&v, 0, 6, "改一下").is_some());
+    session::advance(
+        &f.0,
+        &v,
+        pending[0].clone(),
+        Some(json!({"text":"完成","state":"done"})),
+    )
+    .unwrap();
+    assert!(session::matching(&v, 0, 6, "改一下").is_none());
+    let current = json!({"id":4,"cid":1,"expectedMid":5,"inputId":7,"mode":"steer","q":"核对"});
+    assert!(session::input(&current, 0));
+    let unsent = session::end(0, &mut v);
+    assert_eq!(unsent.len(), 2);
+    assert_eq!(unsent[0]["q"], "改一下");
+    assert_eq!(unsent[1]["q"], "核对");
+    let mut out = json!({"watchDraft":{}});
+    evidence_check::cancel_if_steered(&unsent, &mut out);
+    assert!(out.get("watchDraft").is_none());
     f.close();
 }
 

@@ -309,7 +309,7 @@ pub(super) fn drain(v: &Value, ticket: u64) -> Vec<Value> {
     };
     let Some(live) = guard
         .as_mut()
-        .filter(|a| a.ticket == ticket && a.state["id"] == v["id"] && v["cid"].is_number())
+        .filter(|a| a.ticket == ticket && a.state["id"] == v["id"] && a.state["cid"] == v["cid"])
     else {
         return vec![];
     };
@@ -326,10 +326,10 @@ pub(super) fn matching(v: &Value, ticket: u64, id: u64, text: &str) -> Option<Va
     let guard = LIVE.lock().ok()?;
     let live = guard
         .as_ref()
-        .filter(|a| a.ticket == ticket && a.state["id"] == v["id"] && v["cid"].is_number())?;
+        .filter(|a| a.ticket == ticket && a.state["id"] == v["id"] && a.state["cid"] == v["cid"])?;
     live.sent
         .iter()
-        .find(|r| r["inputId"] == id && r["q"] == text)
+        .find(|r| r["inputId"] == id && r["q"] == text && targets_turn(&live.state, r))
         .cloned()
 }
 pub(super) fn project(state: &Value, msg: &mut Value) {
@@ -490,6 +490,13 @@ pub(super) fn finish(
             live.state["pending"] = json!([]);
             project(&live.state, v);
             live.sent.append(&mut live.queued);
+            // A late correction still belongs in the draft. It has no authority to
+            // withdraw the next question's reveal, memory or watch proposal.
+            for item in &mut live.sent {
+                if !targets_turn(&live.state, item) {
+                    item["mode"] = Value::Null;
+                }
+            }
             return (live.sent, current());
         }
     }

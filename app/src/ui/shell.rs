@@ -795,7 +795,10 @@ impl Ui {
         if self.surface.chain.is_none() {
             self.openSurface();
             if !self.entered {
-                self.opening.canvas = intro::elapsed()
+                self.opening.canvas = intro::elapsed();
+                if !self.opening.reused && !self.complete() && !self.welcoming {
+                    self.prepareHeader();
+                }
             }
             if !self.entered || self.changingArchive {
                 intro::behind()

@@ -170,6 +170,16 @@ impl Navigation {
             ..Self::default()
         };
     }
+    // A queued question keeps the user's controls and return point, but
+    // never the previous question's pending seek, zoom, retry or audit stamp.
+    pub(super) fn nextTurn(&mut self) {
+        let origin = self.origin.take();
+        let (paused, manual) = (self.paused, self.manual);
+        self.reset();
+        self.origin = origin;
+        self.paused = paused;
+        self.manual = manual;
+    }
     fn camera(&self) -> Camera {
         let Some(step) = self.current.filter(|_| self.active()) else {
             return Camera::WIDE;
@@ -475,10 +485,10 @@ impl Model {
             } else {
                 n.enabled
                     && self.cfg.historyTools
-                    && self.ask.chatState != "error"
                     && self.turn().is_some_and(|t| {
                         t.canFollow(self.cfg.configRevision)
-                            && (self.asking() || t.visibleStep().is_some())
+                            && (self.asking()
+                                || (self.ask.chatState == "done" && t.visibleStep().is_some()))
                     })
             }
     }

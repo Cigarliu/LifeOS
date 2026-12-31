@@ -205,7 +205,7 @@ impl Ui {
         }
         let nav = &self.model.ask.nav;
         let on = nav.enabled;
-        let resume = on && nav.paused && !nav.replay;
+        let resume = on && !nav.replay && self.model.canResumeFollow();
         // Use the existing title-bar gap. While paused the label resumes
         // this view, and the switch can still turn following off entirely.
         let row = rect(x + 163., y + 13., 104., 30.);
