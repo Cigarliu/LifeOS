@@ -44,7 +44,11 @@ pub(super) fn message(command: AppCommand) {
                 }
                 _ => (),
             }
-            if matches!(action, Show | Lock | Pause | Exit | DisplayChanged) {
+            // An explicit resume can arrive after a timed pause has already
+            // expired. Do not cancel the newly running session on that path.
+            if matches!(action, Show | Lock | Exit | DisplayChanged)
+                || (action == Pause && v["paused"] != false)
+            {
                 INTERRUPT.store(true, Ordering::Release);
                 lab::wake();
             }

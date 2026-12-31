@@ -111,6 +111,7 @@ impl Book {
             self.hits.insert(
                 0,
                 Hit {
+                    unread: true,
                     id: next,
                     policy_id: id,
                     at: review.at,

@@ -35,6 +35,8 @@ mod lab;
 mod model_config;
 #[cfg(windows)]
 mod native;
+#[cfg(any(windows, test))]
+mod notice;
 mod ocr;
 #[cfg(any(windows, test))]
 mod platform;

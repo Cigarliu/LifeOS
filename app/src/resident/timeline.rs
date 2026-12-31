@@ -42,6 +42,12 @@ impl State {
         if let Err(e) = self.idx.collect(&self.db) {
             self.diag["上次文字索引异常"] = json!(e);
         }
+        let (blocked, failures) = self.watch.failures();
+        self.diag["后台关注"] = json!(if blocked {
+            "已停用，请检查关注设置和本地存储".into()
+        } else {
+            format!("判断异常 {failures} 次")
+        });
         self.diag["采集自动恢复"] = json!(self.health.summary());
         if !self.health.last.is_empty() {
             self.diag["上次采集异常"] = json!(self.health.last);

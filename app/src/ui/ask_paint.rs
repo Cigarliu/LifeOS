@@ -2767,9 +2767,17 @@ impl Ui {
                     self.askButton(l + 74., a + 17., "edit");
                 }
             }
-            if t.issued > 0 {
+            if t.exportable() {
+                self.askTag(rect(l + 96., a + 3., 75., 28.), "export", "导出 MD", false);
+            }
+            if t.issued > 0 && !(t.exportable() && !t.proposal.is_empty()) {
                 self.text(
-                    rect(l + 96., a + 2., 130., 30.),
+                    rect(
+                        l + if t.exportable() { 180. } else { 96. },
+                        a + 2.,
+                        130.,
+                        30.,
+                    ),
                     &format!("{}  {}", dayLabel(t.issued), clockLabel(t.issued, false)),
                     11.5,
                     400,

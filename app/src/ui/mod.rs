@@ -33,6 +33,7 @@ mod ask_regression;
 mod config;
 mod config_paint;
 mod diagnosis;
+mod export;
 mod follow;
 mod graphics;
 mod icon;
@@ -42,6 +43,7 @@ mod presenter;
 mod rich;
 pub(crate) mod shell;
 mod state;
+mod tour;
 mod watch;
 mod watch_paint;
 use ask::*;
@@ -179,6 +181,7 @@ fn nativeStyle() -> &'static str {
     })
 }
 enum Effect {
+    Export(export::Job),
     Request(AppCommand),
     Send(String),
     Forget,
@@ -277,12 +280,14 @@ struct Ui {
     wantSettings: bool,
     dialogOpen: bool,
     modal: Option<shell::Modal>,
+    exporting: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     entered: bool,
     changingArchive: bool,
     open: bool,
     paused: bool,
     locked: bool,
     recordingIssue: shell::RecordingIssue,
+    notices: crate::notice::Inbox,
     authorizing: bool,
     generation: i32,
     lab: i32,

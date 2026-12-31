@@ -1399,6 +1399,9 @@ impl Ui {
         if let Some(tex) = texture {
             let pic = self.mapVideo(lane as usize, &tex, thumb);
             self.paintVideo(&pic, r, radius, lane, at, thumb, item);
+            if !thumb && !self.model.ask.chatOpen && self.model.ask.region.export.is_some() {
+                self.regionOverlay(r, lane);
+            }
         } else {
             self.missingVideo(r, lane, moment, at, radius, thumb);
         }
@@ -2909,13 +2912,29 @@ impl Ui {
             match self.model.sheet.as_str() {
                 "diag" => self.diagnosticPanel(),
                 "privacy" => self.privacyPanel(),
+                "historyTools" => self.historyPanel(),
                 "confirm" => {
                     let (title, action) = match self.model.confirmAction.as_str() {
+                        "discardNote" => ("放弃备注修改", "放弃修改"),
                         "backupApproved" => ("备份本地历史", "开始备份"),
                         "moveApproved" => ("迁移本地历史", "确认迁移"),
                         cmd if cmd.contains("\"cmd\":\"erase\"") => ("永久删除记录", "永久删除"),
                         _ => ("请确认", "确认"),
                     };
+                    if self.model.previousSheet == "historyTools"
+                        && self.model.confirmAction != "discardNote"
+                    {
+                        self.card(rect(415., 263., 610., 374.), title, true);
+                        self.paragraph(
+                            rect(442., 338., 556., 218.),
+                            &self.model.confirmation.clone(),
+                            14.,
+                            true,
+                        );
+                        self.button(rect(766., 572., 105., 37.), "cancel", "取消", false);
+                        self.button(rect(883., 572., 105., 37.), "confirm", action, true);
+                        return;
+                    }
                     self.card(rect(460., 307., 520., 286.), title, true);
                     self.paragraph(
                         rect(487., 380., 466., 120.),
@@ -3209,7 +3228,11 @@ impl Ui {
         match name {
             "main" => self.widget("menu"),
             "screens" => self.widget(&format!("screens{}", self.model.player.lane)),
-            "help" => self.widget("keys"),
+            "help" => {
+                self.widget("keys");
+                self.button(rect(758., 179., 116., 31.), "tour", "快速体验", false);
+            }
+            "frameExport" => self.framePanel(),
             "time" => self.calendar(),
             "settings" => self.settings(),
             "about" => self.aboutPanel(),
@@ -3250,6 +3273,9 @@ impl Ui {
             self.dc().SetTransform(&(Mat::translation(0., -top) * base));
         }
         self.widget("controls");
+        if self.model.haveFrames() && self.model.ask.chatState != "confirm" {
+            self.button(rect(1039., 775., 111., 34.), "frames", "导出画面", false);
+        }
         self.widget(if self.model.starred() {
             "marked"
         } else {
@@ -3299,7 +3325,9 @@ impl Ui {
                 );
             }
         }
-        if sheet == "welcome" {
+        if self.model.tools.tour != 0 {
+            self.tourPage();
+        } else if sheet == "welcome" {
             self.widget(if self.model.prefs.wgc {
                 "compatible"
             } else {
@@ -3311,6 +3339,7 @@ impl Ui {
                 &self.exclusionTitle(),
                 false,
             );
+            self.button(rect(793., 199., 107., 30.), "tour", "快速体验", false);
             self.hit(rect(511., 607., 166., 44.), "cancel", true);
             self.hit(rect(687., 607., 242., 44.), "start", true);
         } else {

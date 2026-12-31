@@ -183,7 +183,7 @@ impl ProviderEdit {
         if self.soulPage {
             field == 5
         } else if self.memoryPage {
-            field == 6
+            !self.memoryBusy && self.memoReview == 0 && field == 6
         } else {
             match self.page {
                 ProviderPage::Connection => (0..=2).contains(&field),
@@ -284,6 +284,7 @@ pub struct ConfigState {
     pub providerLoaded: bool,
     pub providerReadFailed: bool,
     pub visionEnabled: bool,
+    pub(super) maintenance: diagnosis::Maintenance,
     pub historyTools: bool,
     pub configRevision: i64,
     pub configuredBase: String,
@@ -299,6 +300,7 @@ impl Default for ConfigState {
             providerLoaded: false,
             providerReadFailed: false,
             visionEnabled: false,
+            maintenance: Default::default(),
             historyTools: false,
             configRevision: 0,
             configuredBase: String::new(),
@@ -317,13 +319,17 @@ impl Model {
             && c.loaded
     }
     pub fn editingText(&self) -> bool {
-        self.editingMirror()
+        self.historyField().is_some()
+            || self.editingMirror()
             || self.editingProvider()
             || self.editingSearch()
             || self.chatEditing()
             || self.chatFinding()
     }
     pub fn editBuffer(&self) -> &str {
+        if let Some(i) = self.historyField() {
+            return &self.cfg.maintenance.fields[i];
+        }
         if self.editingMirror() {
             &self.about.mirror
         } else if self.editingProvider() {
@@ -337,6 +343,9 @@ impl Model {
         }
     }
     pub fn editBufferMut(&mut self) -> &mut String {
+        if let Some(i) = self.historyField() {
+            return &mut self.cfg.maintenance.fields[i];
+        }
         if self.editingMirror() {
             &mut self.about.mirror
         } else if self.editingProvider() {
@@ -377,6 +386,9 @@ impl Model {
         if c.soulPage {
             c.soulFollow = true;
             return;
+        }
+        if c.field == 6 {
+            c.memoConfirm = 0;
         }
         if (0..=2).contains(&c.field) {
             c.resetConfirmation();
@@ -584,6 +596,7 @@ impl Model {
             return true;
         }
         c.memoReview = 0;
+        c.memoConfirm = 0;
         c.memoPending = j["pendingMemory"].num(0);
         c.memoSummaries = j["summaryCount"].num(0);
         c.automatic = j["memories"]
@@ -723,6 +736,10 @@ impl Model {
                     body["prior"] = json!(prior);
                 }
                 c.memoryBusy = true;
+                c.field = -1;
+                self.focus.clear();
+                self.selecting = false;
+                self.pendingHigh = 0;
                 let body = body.to_string();
                 chatStore("remember", &body[1..body.len() - 1]);
                 return;
@@ -1104,5 +1121,44 @@ impl Model {
             c.pending.clear();
             c.note("", false);
         }
+    }
+}
+
+#[cfg(test)]
+mod memory_center_tests {
+    use super::*;
+
+    #[test]
+    fn typing_invalidates_discard_and_submitted_memory_cannot_change_in_flight() {
+        let mut m = Model::default();
+        m.sheet = "model".into();
+        m.cfg.provider.loaded = true;
+        m.cfg.provider.memoryPage = true;
+        m.cfg.provider.notes = vec![(14, "约定一".into()), (15, "约定二".into())];
+        m.providerAction("memoItem0");
+        assert!(m.editingProvider());
+        m.cfg.provider.input[6] = "改一".into();
+        m.providerChanged();
+        m.providerAction("esc");
+        assert_eq!(m.cfg.provider.memoConfirm, -2);
+        m.cfg.provider.input[6].push('二');
+        m.providerChanged();
+        assert_eq!(m.cfg.provider.memoConfirm, 0);
+        m.providerAction("esc");
+        assert!(m.cfg.provider.memoryPage);
+        m.providerAction("memoSave");
+        m.providerFocus(6);
+        assert!(!m.editingProvider() && m.cfg.provider.memoryBusy);
+        m.providerAction("memoItem1");
+        assert_eq!(m.cfg.provider.memoEdit, 14);
+        assert!(m.memoryMessage(&json!({"op":"remember","error":"写入失败"})));
+        m.providerFocus(6);
+        assert!(m.editingProvider());
+        assert_eq!(m.cfg.provider.input[6], "改一二");
+        m.providerAction("esc");
+        assert!(m.cfg.provider.memoryPage);
+        m.providerAction("esc");
+        assert!(!m.cfg.provider.memoryPage && m.cfg.provider.input[6].is_empty());
+        COMMANDS.with_borrow_mut(VecDeque::clear);
     }
 }

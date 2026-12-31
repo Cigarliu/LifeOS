@@ -42,7 +42,12 @@ impl Ui {
         let c = &self.model.cfg.provider;
         let id = format!("cfg/field{i}");
         let active = self.model.editingProvider() && c.field == i as i32;
-        let mut field = self.fieldFrame(bounds, &id, active, c.loaded && !c.saving);
+        let mut field = self.fieldFrame(
+            bounds,
+            &id,
+            active,
+            c.loaded && !c.saving && (i != 6 || !c.memoryBusy),
+        );
         if (i == 1 || i == 2) && !self.model.watchService() {
             field.right -= 30.;
         }
@@ -1336,7 +1341,7 @@ impl Ui {
             INK,
             2,
         );
-        if c.loaded && c.page != ProviderPage::Privacy {
+        if c.loaded && !c.saving && c.pending.is_empty() && c.page != ProviderPage::Privacy {
             self.button(
                 rect(624., 70., 112., 33.),
                 "cfg/center",

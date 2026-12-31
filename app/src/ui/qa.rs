@@ -928,7 +928,9 @@ impl Ui {
         self.model.act("esc", 0);
         self.model.watch.data["base"] = "https://example.invalid/v1/systemone".into();
         self.model.act("watch/hits", 0);
+        self.model.watch.data["hits"][0]["unread"] = true.into();
         self.snap("watch-hits", false);
+        assert!(self.hasHit("watch/question/5") && self.hasHit("watch/readAll"));
         assert!(self.hasHit("watch/seek/5") && self.hasHit("watch/incorrect/4"));
         self.fixtureClick("watch/correct/5");
         assert!(self.model.watch.pending && self.model.watch.locating.is_none());

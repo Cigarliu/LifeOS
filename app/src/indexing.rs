@@ -254,11 +254,13 @@ pub struct Indexer {
     reply: fn(i64, &str),
     pub enabled: bool,
     pub status: String,
+    fault: Option<String>,
     queue: Queue,
     rx: Receiver<Done>,
     generation: u64,
     lanes: [Lane; 2],
     last_manual: Option<i64>,
+    pub(crate) backfill_result: Option<Res<bool>>,
     deferred: [Option<Done>; 2],
     counts: [usize; 5],
     turn: usize,
@@ -287,6 +289,7 @@ impl Indexer {
         Self {
             enabled,
             reply,
+            fault: (!spawned).then(|| "识别线程启动失败".into()),
             status: if spawned {
                 "离线混合模型 · 等待采样"
             } else {
@@ -298,16 +301,22 @@ impl Indexer {
             generation: 0,
             lanes: Default::default(),
             last_manual: None,
+            backfill_result: None,
             deferred: Default::default(),
             counts: [0; 5],
             turn: 0,
         }
     }
+    pub(crate) fn take_fault(&mut self) -> Option<String> {
+        self.fault.take()
+    }
     pub fn reset(&mut self) {
+        self.fault = None;
         self.generation += 1;
         self.turn = 0;
         self.lanes = Default::default();
         self.last_manual = None;
+        self.backfill_result = None;
         self.deferred = Default::default();
         let mut p = self.queue.0.lock().unwrap();
         p.generation = self.generation;
@@ -396,7 +405,10 @@ impl Indexer {
         });
         match res {
             Ok(()) => self.lanes[m].sent(now),
-            Err(e) => self.status = e,
+            Err(e) => {
+                self.fault = Some(e.clone());
+                self.status = e;
+            }
         }
     }
     pub fn collect(&mut self, db: &Archive) -> Res<()> {
@@ -418,6 +430,17 @@ impl Indexer {
                     continue;
                 }
                 self.last_manual = None;
+                // Explicit local history backfill uses the same single manual
+                // slot. Never export text to the overlay or overwrite user OCR.
+                if id == i64::MIN {
+                    self.backfill_result = Some(result.out.and_then(|out| {
+                        if !self.enabled {
+                            return Err("本地识别已关闭".into());
+                        }
+                        db.write_backfill(m as i64, result.t, &out)
+                    }));
+                    continue;
+                }
                 (self.reply)(
                     id,
                     result
@@ -457,6 +480,7 @@ impl Indexer {
                 Ok(v) => v,
                 Err(e) => {
                     lane.busy = false;
+                    self.fault = Some(e.clone());
                     self.status.clone_from(e);
                     continue;
                 }
@@ -497,6 +521,7 @@ impl Indexer {
         }
         if let Some(e) = error {
             self.status = format!("本地文字写入失败 · {e}");
+            self.fault = Some(self.status.clone());
             return Err(e);
         }
         Ok(())
@@ -622,6 +647,8 @@ mod tests {
             idx.deferred[0] = Some(done);
             for attempt in 1..=WRITE_ATTEMPTS {
                 assert!(idx.collect(&db).is_err());
+                assert!(idx.take_fault().is_some());
+                assert!(idx.take_fault().is_none());
                 assert_eq!(idx.lanes[0].busy, attempt < WRITE_ATTEMPTS);
                 assert_eq!(
                     idx.lanes[0].charge.take(),
@@ -848,6 +875,57 @@ mod tests {
         assert_eq!(p.take().unwrap().m, 0);
         assert_eq!(p.take().unwrap().m, 1);
         assert!(p.take().is_none())
+    }
+    #[test]
+    fn cancelled_backfill_is_never_displayed_or_written_over_a_manual_result() {
+        let mut db = Archive::open(std::path::Path::new(":memory:")).unwrap();
+        let app = db.label("Editor".into(), String::new).unwrap();
+        for t in [1000, 3000, 5000] {
+            db.store(
+                &crate::archive::Sample {
+                    m: 0,
+                    t,
+                    until: t + 2000,
+                    app,
+                    size: (128, 96),
+                    hevc: false,
+                },
+                t,
+                None,
+                &[1, 2, 3],
+            )
+            .unwrap();
+        }
+        db.annotate(0, 3000, "原文").unwrap();
+        let mut idx =
+            Indexer::with_events(true, || {}, |_, _| panic!("backfill leaked to overlay"));
+        let (tx, rx) = mpsc::channel();
+        idx.rx = rx;
+        for (t, expected) in [
+            (1000, Some(Ok(true))),
+            (3000, Some(Ok(false))),
+            (5000, None),
+        ] {
+            let mut result = completed(t, None, "全屏");
+            result.manual = Some(i64::MIN);
+            result.out.as_mut().unwrap().text = "追加".into();
+            idx.last_manual = result.manual;
+            if t == 5000 {
+                idx.reset();
+            }
+            tx.send(result).unwrap();
+            idx.collect(&db).unwrap();
+            assert_eq!(idx.backfill_result.take(), expected);
+        }
+        assert_eq!(db.missing_ocr(1000, 6000).unwrap(), [(0, 5000)]);
+        assert_eq!(
+            db.find("原文", "", &serde_json::Value::Null, "", || false)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
     #[test]
     fn stale_results_do_not_cross_index_generation() {

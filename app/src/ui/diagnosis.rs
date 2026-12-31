@@ -1,6 +1,8 @@
 //! Diagnostic values wrap independently from labels. Copying the report uses
 //! the original, unabridged text rather than the visible rows.
 use super::*;
+mod history;
+pub(super) use history::Maintenance;
 
 const SECTIONS: [&str; 6] = [
     "需要关注",
@@ -253,7 +255,7 @@ impl Ui {
         let cursor = pos > 0 && pos >= self.model.timeline.first && pos <= self.model.timeline.last;
         let extent = if cursor { 39. } else { 0. };
         self.panelShell(
-            rect(993., 70., 378., 366. + extent),
+            rect(993., 70., 378., 430. + extent),
             if self.model.prefs.restored {
                 "本地历史 · 恢复核对"
             } else {
@@ -269,16 +271,18 @@ impl Ui {
             0x192338ff,
             0,
         );
-        self.text(
-            rect(1017., 149., 330., 23.),
-            &self.model.prefs.estimate,
-            12.,
-            450,
-            0x526783ff,
-            0,
-        );
+        for (i, line) in self.model.prefs.estimate.lines().take(2).enumerate() {
+            self.text(
+                rect(1017., 148. + 19. * i as f32, 330., 20.),
+                line,
+                12.,
+                450,
+                0x526783ff,
+                0,
+            );
+        }
         self.paragraph(
-            rect(1017., 179., 330., 46.),
+            rect(1017., 199., 330., 46.),
             &format!(
                 "保留 {} 天，目标 {} GiB。先到上限时自动清理，收藏所在的视频段会保留。",
                 self.model.prefs.days, self.model.prefs.gib
@@ -288,17 +292,26 @@ impl Ui {
         );
         self.panelAction(
             1005.,
-            230.,
+            250.,
+            354.,
+            "history/open",
+            "管理时段与收藏备注",
+            "删除 · 补索引",
+            0x155ecbff,
+        );
+        self.panelAction(
+            1005.,
+            294.,
             354.,
             "backup",
             "备份并校验历史",
             "保留原库",
             0x155ecbff,
         );
-        self.round(rect(1017., 274., 330., 1.), 0., 0x354b741f, 0.);
+        self.round(rect(1017., 338., 330., 1.), 0., 0x354b741f, 0.);
         self.panelAction(
             1005.,
-            282.,
+            346.,
             354.,
             "eraseRecent",
             "删除最近 15 分钟",
@@ -308,7 +321,7 @@ impl Ui {
         if cursor {
             self.panelAction(
                 1005.,
-                321.,
+                385.,
                 354.,
                 "eraseCursor",
                 "从播放位置删除至今",
@@ -318,16 +331,16 @@ impl Ui {
         }
         self.panelAction(
             1005.,
-            321. + extent,
+            385. + extent,
             354.,
             "eraseAll",
             "清空历史及对话",
             "",
             0xbb432fff,
         );
-        self.round(rect(1017., 366. + extent, 330., 1.), 0., 0x354b741f, 0.);
+        self.round(rect(1017., 430. + extent, 330., 1.), 0., 0x354b741f, 0.);
         self.paragraph(
-            rect(1017., 375. + extent, 330., 48.),
+            rect(1017., 439. + extent, 330., 48.),
             "手动删除会移除范围内的收藏。局部清理后，已有对话和个人偏好中的文字仍会保留。",
             12.5,
             false,

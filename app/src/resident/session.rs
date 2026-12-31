@@ -3,9 +3,16 @@ use super::*;
 impl State {
     pub(super) fn session_action(&mut self, cmd: Action, v: &Value) -> Res<()> {
         match cmd {
-            Action::OcrReady if self.record.is_none() => self.idx.collect(&self.db)?,
+            Action::OcrReady if self.record.is_none() => {
+                let result = self.idx.collect(&self.db);
+                self.advance_backfill();
+                result?;
+            }
             Action::Start => {
                 self.life.started = true;
+                self.refresh_notices(None);
+                self.check_disk();
+                self.check_ocr();
                 self.waiting();
                 if !self.life.paused && !self.life.locked && !self.life.shown {
                     self.request(false);
@@ -26,6 +33,8 @@ impl State {
                         self.switch(status)?;
                         self.life.paused = false;
                     }
+                    self.notices.pause = crate::notice::Pause(self.life.paused as i64);
+                    self.refresh_notices(None);
                     self.db.set_option(1, self.life.paused as _)?;
                     self.waiting();
                     self.tray();
@@ -93,11 +102,27 @@ impl State {
                 self.waiting();
                 self.retry = Instant::now()
             }
+            Action::Pause if v.get("minutes").is_some() => {
+                let pause = v["minutes"]
+                    .as_i64()
+                    .and_then(|m| crate::notice::Pause::timed(now(), m))
+                    .ok_or("请选择暂停时长")?;
+                if self.backend == 0
+                    || self.picking
+                    || self.life.locked
+                    || (self.life.paused && self.notices.pause.deadline().is_none())
+                {
+                    return Err("请先确认记录方式并恢复记录".into());
+                }
+                self.set_pause(pause)?;
+            }
             Action::Pause if self.backend == 0 => {
                 // Resume opens the welcome page. Stay paused until its native
                 // callback arrives, including if the picker fails or is closed.
                 self.armed = false;
                 self.life.paused = true;
+                self.notices.pause = crate::notice::Pause(1);
+                self.refresh_notices(None);
                 self.tray();
                 self.db.set_option(1, 1)?;
                 if self.life.started && !self.life.locked && !self.picking {
@@ -105,22 +130,10 @@ impl State {
                 }
             }
             Action::Pause => {
-                self.armed = false;
-                self.life.paused = !self.life.paused;
-                if self.life.paused {
-                    self.interrupt(2)
-                } else {
-                    self.waiting()
-                }
-                self.tray();
-                self.retry = Instant::now();
-                self.db.set_option(1, self.life.paused as _)?;
-                self.timeline()?;
-                if self.life.shown {
-                    post(
-                        json!({"message":if self.life.paused{"已暂停记录"}else{"返回桌面后继续记录"}}),
-                    )
-                }
+                // A menu can stay open across the deadline. An explicit resume
+                // must remain a resume even if the timer already fired.
+                let paused = v["paused"].as_bool().unwrap_or(!self.life.paused);
+                self.set_pause(crate::notice::Pause(i64::from(paused)))?;
             }
             Action::Privacy
                 if !self.life.locked

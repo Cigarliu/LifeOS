@@ -17,10 +17,10 @@ macro_rules! actions {
 }
 actions! {
     Start=>"start", Show=>"show", Hide=>"hide", Lock=>"lock", Unlock=>"unlock",
-    Pause=>"pause", DisplayChanged=>"displayChanged", Exit=>"exit", Ready=>"ready",
+    Pause=>"pause", Notice=>"notice", DisplayChanged=>"displayChanged", Exit=>"exit", Ready=>"ready",
     Privacy=>"privacy", Backend=>"backend", RequestBorder=>"requestBorder",
     KeepBorder=>"keepBorder", Ocr=>"ocr", Startup=>"startup", Transparency=>"transparency",
-    StorageEstimate=>"storageEstimate", Retention=>"retention", MoveCancel=>"moveCancel", MoveApproved=>"moveApproved", Erase=>"erase",
+    HistoryTools=>"historyTools", StorageEstimate=>"storageEstimate", Retention=>"retention", MoveCancel=>"moveCancel", MoveApproved=>"moveApproved", Erase=>"erase",
     LabRun=>"labRun", LabOpen=>"labOpen", Clip=>"clip", Star=>"star", Text=>"text",
     Window=>"window", CancelFind=>"cancelFind", Ask=>"ask", ChatStore=>"chatStore",
     AskInput=>"askInput", VisualDecision=>"visualDecision", CancelAsk=>"cancelAsk",
@@ -43,6 +43,7 @@ impl AppCommand {
     }
 }
 pub enum AppEvent {
+    Notice(crate::notice::Status, Option<crate::notice::Alert>),
     Background(crate::events::background::Reply),
     AskSignals(crate::events::Subscription),
     Restore {

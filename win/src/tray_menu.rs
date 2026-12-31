@@ -123,6 +123,10 @@ enum Mark {
     History,
     Pause,
     Resume,
+    Timer,
+    Inbox,
+    Bell,
+    Moon,
     Adjust,
     Exit,
 }
@@ -136,6 +140,15 @@ struct Item<'a> {
     disabled: bool,
 }
 
+const ROWS: usize = 9;
+#[derive(Default)]
+pub struct Notices {
+    pub unread: String,
+    pub quiet: bool,
+    pub alerts: bool,
+    pub timed: bool,
+}
+
 fn rows<'a>(
     dpi: u32,
     paused: bool,
@@ -143,7 +156,8 @@ fn rows<'a>(
     status: &'a str,
     toggle: &'a str,
     pause: &'a str,
-) -> [Item<'a>; 5] {
+    notices: &'a Notices,
+) -> [Item<'a>; ROWS] {
     let item = |id, label, shortcut, mark, disabled| Item {
         id,
         label,
@@ -167,6 +181,36 @@ fn rows<'a>(
             pause,
             if paused { Mark::Resume } else { Mark::Pause },
             false,
+        ),
+        item(
+            6,
+            "定时暂停",
+            "",
+            Mark::Timer,
+            welcome || (paused && !notices.timed),
+        ),
+        item(7, "关注命中", &notices.unread, Mark::Inbox, welcome),
+        item(
+            8,
+            "命中提醒",
+            if notices.alerts {
+                "已开启"
+            } else {
+                "已关闭"
+            },
+            Mark::Bell,
+            welcome,
+        ),
+        item(
+            9,
+            "免打扰",
+            if notices.quiet {
+                "已开启"
+            } else {
+                "已关闭"
+            },
+            Mark::Moon,
+            welcome,
         ),
         item(4, "设置", "", Mark::Adjust, welcome),
         item(3, "退出 LifeOS", "", Mark::Exit, false),
@@ -392,6 +436,26 @@ fn coverage(mark: Mark, u: f32, v: f32) -> bool {
         }
         Mark::Pause => line(6., 3.5, 6., 14.5) || line(12., 3.5, 12., 14.5),
         Mark::Resume => line(5., 3., 5., 15.) || line(5., 3., 14., 9.) || line(5., 15., 14., 9.),
+        Mark::Timer => {
+            (29.0..46.).contains(&distance(9., 10.))
+                || line(7., 1., 11., 1.)
+                || line(9., 10., 12., 7.)
+        }
+        Mark::Inbox => {
+            (35.0..53.).contains(&distance(9., 9.)) || (5.0..13.).contains(&distance(9., 9.))
+        }
+        Mark::Bell => {
+            (v < 8. && (17.0..32.).contains(&distance(9., 8.)))
+                || line(4., 8., 3., 13.)
+                || line(14., 8., 15., 13.)
+                || line(3., 13., 15., 13.)
+                || line(8., 16., 10., 16.)
+        }
+        Mark::Moon => {
+            let d = distance(9., 9.);
+            let e = distance(13., 5.);
+            (35.0..53.).contains(&d) && e > 30. || (28.0..45.).contains(&e) && d < 45.
+        }
         Mark::Adjust => {
             ring(6., 5.)
                 || ring(12., 13.)
@@ -470,17 +534,17 @@ unsafe fn symbol(dc: HDC, mark: Mark, x: i32, y: i32, n: i32, fg: COLORREF, bg: 
 // for exactly that scope and validate itemData before dereferencing it.
 thread_local! {
     static ACTIVE:Cell<HMENU>=Cell::new(HMENU::default());
-    static ITEMS:Cell<[usize;5]>=const {Cell::new([0;5])};
+    static ITEMS:Cell<[usize;ROWS]>=const {Cell::new([0;ROWS])};
 }
 
 struct Popup<'a> {
     menu: HMENU,
     background: HBRUSH,
-    rows: &'a [Item<'a>; 5],
+    rows: &'a [Item<'a>; ROWS],
 }
 
 impl<'a> Popup<'a> {
-    unsafe fn new(rows: &'a [Item<'a>; 5]) -> Option<Self> {
+    unsafe fn new(rows: &'a [Item<'a>; ROWS]) -> Option<Self> {
         if !ACTIVE.get().is_invalid() {
             return None;
         }
@@ -524,7 +588,7 @@ impl<'a> Popup<'a> {
             let mut name = format!("{}{sep}{}\0", item.label, item.shortcut)
                 .encode_utf16()
                 .collect::<Vec<_>>();
-            let row = MENUITEMINFOW {
+            let mut row = MENUITEMINFOW {
                 cbSize: size_of::<MENUITEMINFOW>() as u32,
                 fMask: MIIM_FTYPE | MIIM_ID | MIIM_DATA | MIIM_STATE | MIIM_STRING,
                 fType: if contrast { MFT_STRING } else { MFT_OWNERDRAW },
@@ -538,7 +602,26 @@ impl<'a> Popup<'a> {
                 dwTypeData: PWSTR(name.as_mut_ptr()),
                 ..Default::default()
             };
+            if item.id == 6 {
+                let Ok(duration) = CreatePopupMenu() else {
+                    continue;
+                };
+                for (id, label) in [
+                    (15, w!("5 分钟")),
+                    (25, w!("15 分钟")),
+                    (40, w!("30 分钟")),
+                    (70, w!("60 分钟")),
+                ] {
+                    let _ = AppendMenuW(duration, MF_STRING, id, label);
+                }
+                row.fMask |= MIIM_SUBMENU;
+                row.hSubMenu = duration;
+            }
             if InsertMenuItemW(self.menu, u32::MAX, true, &row).is_err() {
+                if !row.hSubMenu.is_invalid() {
+                    let _ = DestroyMenu(row.hSubMenu);
+                    continue;
+                }
                 let flags = if item.disabled {
                     MF_STRING | MF_GRAYED
                 } else {
@@ -555,7 +638,7 @@ impl Drop for Popup<'_> {
         unsafe {
             let _ = DestroyMenu(self.menu);
             ACTIVE.set(HMENU::default());
-            ITEMS.set([0; 5]);
+            ITEMS.set([0; ROWS]);
             if !self.background.is_invalid() {
                 let _ = DeleteObject(self.background.into());
             }
@@ -605,6 +688,7 @@ pub unsafe fn show(
     status: &str,
     toggle: &str,
     pause: &str,
+    notices: &Notices,
 ) -> i32 {
     if is_active() {
         return 0;
@@ -615,7 +699,7 @@ pub unsafe fn show(
         0 => GetDpiForSystem(),
         n => n,
     };
-    let items = rows(dpi, paused, welcome, status, toggle, pause);
+    let items = rows(dpi, paused, welcome, status, toggle, pause, notices);
     let Some(mut popup) = Popup::new(&items) else {
         return 0;
     };
@@ -684,6 +768,11 @@ pub mod qa {
             } else {
                 "Ctrl + Alt + Space"
             };
+            let notices = Notices {
+                unread: "3 条未读".into(),
+                alerts: true,
+                ..Default::default()
+            };
             let items = rows(
                 dpi,
                 dpi == 120,
@@ -691,10 +780,23 @@ pub mod qa {
                 "正在记录",
                 toggle,
                 "Ctrl + Alt + P",
+                &notices,
             );
-            let Some(popup) = Popup::new(&items) else {
+            let Some(mut popup) = Popup::new(&items) else {
                 return 3;
             };
+            popup.populate();
+            let durations = GetSubMenu(popup.menu, 3);
+            if GetMenuItemCount(Some(popup.menu)) != ROWS as i32
+                || durations.is_invalid()
+                || GetMenuItemCount(Some(durations)) != 4
+                || [15, 25, 40, 70]
+                    .into_iter()
+                    .enumerate()
+                    .any(|(i, id)| GetMenuItemID(durations, i as i32) != id)
+            {
+                return 9;
+            }
             let mut width = 0;
             for item in &items {
                 let mut measure = MeasureItem {
@@ -766,7 +868,7 @@ pub mod qa {
     }
 
     pub unsafe fn test_tray_render() -> i32 {
-        let surface = match Bitmap::new(800, 512) {
+        let surface = match Bitmap::new(800, 800) {
             Ok(surface) => surface,
             Err(code) => return code,
         };

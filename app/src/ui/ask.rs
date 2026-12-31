@@ -2784,6 +2784,9 @@ impl Model {
     fn askRowAction(&mut self, mid: i64, op: &str) {
         let Some(t) = self.chatTurn(mid) else { return };
         match op {
+            "export" if t.exportable() => {
+                export::request(export::Job::Markdown(self.ask.chatCid, mid));
+            }
             _ if op.starts_with("continue/") => {
                 if let Some(i) = op
                     .strip_prefix("continue/")

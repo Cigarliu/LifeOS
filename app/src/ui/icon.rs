@@ -57,13 +57,13 @@ impl Drop for WindowIcons {
     }
 }
 
-pub(super) unsafe fn tray(idle: bool, failed: bool) -> HICON {
+pub(super) unsafe fn tray(idle: bool, failed: bool, unread: bool) -> HICON {
     let dpi = FindWindowW(w!("Shell_TrayWnd"), None)
         .map(|w| GetDpiForWindow(w))
         .unwrap_or_else(|_| GetDpiForSystem());
     let size = GetSystemMetricsForDpi(SM_CXSMICON, dpi.max(96)).clamp(16, 128);
-    if idle || failed {
-        if let Some(h) = badged(size, failed) {
+    if idle || failed || unread {
+        if let Some(h) = badged(size, idle, failed, unread) {
             return h;
         }
     }
@@ -72,7 +72,7 @@ pub(super) unsafe fn tray(idle: bool, failed: bool) -> HICON {
 
 // Patch a private copy of the small DIB. The executable and normal icon never
 // change. This is performed only when the status changes, with no animation.
-unsafe fn badged(size: i32, failed: bool) -> Option<HICON> {
+unsafe fn badged(size: i32, idle: bool, failed: bool, unread: bool) -> Option<HICON> {
     let sizes = [16usize, 20, 24, 32, 40, 48];
     let index = sizes
         .iter()
@@ -103,7 +103,10 @@ unsafe fn badged(size: i32, failed: bool) -> Option<HICON> {
             let dx = n as f32 - x as f32 - 0.5 - r;
             let dy = row as f32 + 0.5 - r;
             let distance = (dx * dx + dy * dy).sqrt();
-            if distance > r {
+            let dist =
+                ((dx + r * 0.32).powi(2) + (n as f32 - row as f32 - 0.5 - r * 0.68).powi(2)).sqrt();
+            let dot = unread && dist <= r * 0.68;
+            if !dot && (distance > r || !(idle || failed)) {
                 continue;
             }
             let symbol = if failed {
@@ -111,7 +114,13 @@ unsafe fn badged(size: i32, failed: bool) -> Option<HICON> {
             } else {
                 (dx.abs() - 0.29 * r).abs() < 0.17 * r && dy.abs() < 0.44 * r
             };
-            let color: u32 = if distance > r - 1.0 || symbol {
+            let color: u32 = if dot {
+                if dist > r * 0.68 - 1.0 {
+                    0xffffffff
+                } else {
+                    0xff306eed
+                }
+            } else if distance > r - 1.0 || symbol {
                 0xffffffff
             } else if failed {
                 0xffd52f43
@@ -134,8 +143,9 @@ fn embedded_icons_load_at_all_shell_sizes_with_owned_status_variants() {
         for size in [16, 20, 24, 32, 40, 48, 64, 96, 128, 256] {
             let mut icons = vec![load(size).expect("missing icon group")];
             if size <= 64 {
+                icons.push(badged(size, false, false, true).expect("unread icon"));
                 for failure in [false, true] {
-                    icons.push(badged(size, failure).expect("invalid tray resource"));
+                    icons.push(badged(size, true, failure, false).expect("invalid tray resource"));
                 }
             }
             for icon in icons {

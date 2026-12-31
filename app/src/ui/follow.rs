@@ -1024,7 +1024,9 @@ impl Ui {
             }
         }
         let status = if self.model.ask.region.armed {
-            if self.model.asking() || !self.model.cfg.visionEnabled {
+            if self.model.ask.region.export.is_some() {
+                "拖动框选，松开即复制。Esc 取消"
+            } else if self.model.asking() || !self.model.cfg.visionEnabled {
                 "在画面上拖动框选，位置将写入文字草稿"
             } else {
                 "拖动框选局部，发送前可核对附件"

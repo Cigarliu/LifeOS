@@ -7,6 +7,7 @@ pub use crate::calendar_native::DayState;
 pub use lifeos_core::view::*;
 #[derive(Clone)]
 pub struct Model {
+    pub(super) tools: export::LocalTools,
     pub(super) about: about::About,
     pub(super) ask: AskState,
     pub(super) cfg: ConfigState,
@@ -42,6 +43,7 @@ pub struct Model {
 impl Default for Model {
     fn default() -> Self {
         Self {
+            tools: Default::default(),
             about: Default::default(),
             ask: Default::default(),
             cfg: Default::default(),
@@ -327,6 +329,7 @@ impl Model {
         matches!(
             self.sheet.as_str(),
             "line"
+                | "frameExport"
                 | "model"
                 | "watch"
                 | "about"
@@ -335,6 +338,7 @@ impl Model {
                 | "text"
                 | "confirm"
                 | "diag"
+                | "historyTools"
         )
     }
     pub fn moving(&self) -> bool {
@@ -739,6 +743,11 @@ impl Model {
                 repaint();
                 return;
             }
+            "historyTools" | "historyProgress" => {
+                self.historyMessage(j);
+                repaint();
+                return;
+            }
             "watch" => {
                 self.watchMessage(j);
                 repaint();
@@ -831,7 +840,7 @@ impl Model {
                     _ => (),
                 }
             }
-            "storageEstimate" if self.sheet=="privacy" => self.prefs.estimate=j["text"].str(),
+            "storageEstimate" if matches!(self.sheet.as_str(),"privacy"|"historyTools") => self.prefs.estimate=j["text"].str(),
             "move" => self.prefs.busy = j["busy"].boolean(),
             "target" if j["backup"] == true => self.ask(
                 format!("备份历史、对话和关注规则，保留原库。仅当前账户可恢复，请勿选共享目录。退出后可用 RESTORE.cmd 或 LifeOS Restore 恢复。\n{}",j["path"].str()),
@@ -1576,6 +1585,9 @@ impl Model {
         } else {
             op
         };
+        if self.tourAction(op) || self.frameAction(op) {
+            return;
+        }
         if self.sheet == "main" {
             self.sheet = std::mem::replace(&mut self.menuReturn, "-".into());
             self.statusLeft = false;
@@ -1585,6 +1597,10 @@ impl Model {
         }
         if self.probe.measuring && !matches!(op, "measure" | "diagCopy" | "copy") {
             self.stopProbe("已停止自测");
+        }
+        if self.sheet == "historyTools" || (self.sheet == "privacy" && op == "history/open") {
+            self.historyAction(op);
+            return;
         }
         if self.sheet == "about" || op.starts_with("about/") {
             self.aboutAction(op);
@@ -1630,13 +1646,17 @@ impl Model {
             let action = std::mem::take(&mut self.confirmAction);
             self.sheet = self.previousSheet.clone();
             if op == "confirm" {
-                if action == "backupApproved" {
+                if action == "discardNote" {
+                    self.historyAction("history/discard");
+                } else if action == "backupApproved" {
                     send(json!({"cmd":"moveApproved","backup":true}).to_string());
                 } else if action == "moveApproved" {
                     send(modelCommand(&action, ""));
                 } else {
                     send(action);
                 }
+            } else if self.sheet == "historyTools" && action != "discardNote" {
+                self.historyAction("history/cancelPreview");
             } else if matches!(action.as_str(), "moveApproved" | "backupApproved") {
                 send(modelCommand("moveCancel", ""));
             }

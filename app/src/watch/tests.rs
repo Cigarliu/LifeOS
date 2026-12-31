@@ -210,6 +210,40 @@ fn shadow_store_roundtrip_cooldown_expiry_and_erasure() {
     );
 }
 #[test]
+fn failed_interval_commit_rolls_back_attention_hits_and_cooldown() {
+    let mut db = Archive::open(Path::new(":memory:")).unwrap();
+    let mut b = setup();
+    b.apply(hit(2000), 2001);
+    b.store(&db).unwrap();
+    let app = db.label("Editor".into(), String::new).unwrap();
+    db.store(
+        &Sample {
+            m: 0,
+            t: 2000,
+            until: 3000,
+            app,
+            size: (128, 96),
+            hevc: false,
+        },
+        2000,
+        None,
+        &[1, 2, 3],
+    )
+    .unwrap();
+    let mut w = Watch::open(&db, 2500);
+    let plan = db.preview_cut(2000, 2200).unwrap();
+    db.db.exec("CREATE TRIGGER reject_cut BEFORE DELETE ON frames BEGIN SELECT RAISE(ABORT,'error'); END",&[]).unwrap();
+    assert!(w.erase_interval(&mut db, plan).is_err());
+    assert_eq!(Book::load(&db).unwrap().hits.len(), 1);
+    assert!(db.clip(0, 2300).is_ok());
+    db.db.exec("DROP TRIGGER reject_cut", &[]).unwrap();
+    w.erase_interval(&mut db, plan).unwrap();
+    let b = Book::load(&db).unwrap();
+    assert!(b.hits.is_empty());
+    assert_eq!(b.policies[0].last_hit[0], 0);
+    assert!(db.clip(0, 2300).is_err());
+}
+#[test]
 fn preparation_respects_process_screen_time_and_batch_limit() {
     let mut b = setup();
     let mut db = Archive::open(Path::new(":memory:")).unwrap();

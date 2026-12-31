@@ -57,7 +57,7 @@ fn html(book: &Book) -> String {
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>LifeOS · 静默验证</title>
 <style>body{{background:#eef2fa;color:#202f4b;font:15px/1.7 'Microsoft YaHei UI',sans-serif;margin:4vw auto;max-width:680px;padding:18px}}b{{color:#405dc9}}main{{background:white;padding:5%;border-radius:22px}}table{{width:100%;border-collapse:collapse;margin:16px 0}}th,td{{padding:11px 4px;border-bottom:1px solid #e6eaf4}}th{{text-align:right}}p{{color:#536883}}</style>
 <main><b>LifeOS 1.0.0-rc.1　 /　 本机统计</b><h1>后台关注 · 静默验证</h1>
-<p>仅统计判断结果。不会自动唤醒对话、执行工具或发出通知。</p><table>{rows}</table>
+<p>仅统计判断结果。通知遵循托盘设置，不会自动发送对话或执行工具。</p><table>{rows}</table>
 <p>命中和人工标注取最近 7 天内保留的最多 64 条。未标记的命中不参与准确率计算。未采集漏报真值，无法据此推断召回率。</p>
 <p>其余计数自首次使用或清空历史后累计。每批最多处理十个命题，画面判断失败计入失败批次。耗时取最近 {} 个已处理批次，从读取记录至完成处理，含画面解码和画面判断失败的批次，不含调度等待。重复计数随下次写入保存。</p></main></html>"#,
         ms.len()
@@ -101,6 +101,7 @@ fn export_never_formats_untrusted_strings() {
     b.service.key = "sensitive-key".into();
     b.propose(super::tests::draft()).unwrap();
     b.hits.push(Hit {
+        unread: false,
         id: 2,
         policy_id: 1,
         at: 123456789,

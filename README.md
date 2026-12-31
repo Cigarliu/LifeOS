@@ -19,17 +19,19 @@
   <sub>交互原型 · 拖动时间轴，切换双屏，搜索「山脊」回到 15:42:52</sub>
 </p>
 
-## 0.9.9 · Rust 原生预览
+## 1.0.0-rc.1 · Windows 候选版
+
+本分支用于测试，尚未发布正式版。托盘支持定时暂停和可选的命中提醒。回溯可复制或导出画面、编辑收藏备注、按时段清理历史和补建文字索引。Ask 提供记忆中心和工作回顾 Markdown 导出。
 
 回溯中可以跟随 Ask 查看画面、放大局部和核对多个时刻，手动操作可暂停。聊天保留模型在调用工具前公开给用户的说明。模型配置里可单独测试和授权 Jev 或兼容判断服务。跨会话记忆默认关闭，启用后在本机异步整理，可检查、拒绝、修改或清除。详见[使用指南](app/README.md)。
 
-上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-099) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
+上方下载链接保留 0.5.3 稳定版。[分支构建与测试包](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-v1-rc) · [配置与升级](app/README.md) · [验收清单](app/GATES.md)
 
 **这一版可以先试三件事。** 在双屏分别显示一段文字，按 Ctrl + Alt + Space 回看两边，再按 Ctrl + K 找到文字。打开 Ask 选择时间范围，从加号菜单选择「工作回顾」，核对范围再发送。右上角「本地历史」可以备份，退出后用绿色版的 RESTORE.cmd 或安装版的 LifeOS Restore 恢复至独立副本。
 
 **沿着证据追问。** 在相关时刻选择「从这里追问」，核对屏幕、时刻与草稿再发送。长检索可以展开查看细节，也可以中途补充条件。项目记忆和回顾关注命中均由你确认。
 
-**选择安装方式。** [分支构建](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-099) 提供 Windows x64 绿色包和当前用户安装包。进入「设置 → 关于 LifeOS」可核对版本和提交、查看更新内容和切换下载线路。默认检查并下载正式版，安装前请确认，也可单独开启空闲安装。模型设置分为连接、能力与上下文、隐私与偏好。
+**选择安装方式。** [分支构建](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Afeature%2Flifeos-v1-rc) 提供 Windows x64 绿色包和当前用户安装包。进入「设置 → 关于 LifeOS」可核对版本和提交、查看更新内容和切换下载线路。默认检查并下载正式版，安装前请确认，也可单独开启空闲安装。模型设置分为连接、能力与上下文、隐私与偏好。
 
 **后台关注，先静默试用。** 告诉 Ask 想持续关注什么，它可以起草规则。在「设置 → 后台关注 → d1 / Jev 设置」单独授权并启用规则后，后台才会检查新记录。逐条选择仅文字、按需附图或每次附图，命中可人工核对。每次附图另需服务授权，旧规则不会自动启用。本版不会主动打扰你。正常聊天始终直接使用完整 Agent。[了解数据发送范围](app/README.md)
 

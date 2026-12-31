@@ -156,16 +156,24 @@ pub fn estimate(db: &Archive, now: i64) -> Res<String> {
         return Ok("近 7 天暂无视频记录".into());
     }
     let size = bytes as f64 / 1073741824.;
-    if first > from + DAY {
+    let sample = (now - first).clamp(0, 7 * DAY);
+    if sample < DAY {
         return Ok(format!(
-            "近 7 天视频 {:.1} MiB，记录不足一周。",
+            "视频 {:.1} MiB · 记录不足一天，暂不预测",
             size * 1024.
         ));
     }
-    Ok(format!(
-        "近 7 天视频 {size:.1} GiB，按此估算 30 天约 {:.1} GiB。",
-        size * 30. / 7.
-    ))
+    let days = sample as f64 / DAY as f64;
+    let daily = size / days;
+    let available = (Retention::read(db)?.gib as f64 - db.bytes()? as f64 / 1073741824.).max(0.);
+    let margin = if available <= 0. {
+        "已达容量目标".to_string()
+    } else if available / daily > 365. {
+        "距容量目标超过一年".to_string()
+    } else {
+        format!("约 {:.1} 天达到容量目标", available / daily)
+    };
+    Ok(format!("近 {days:.1} 天视频日均 {:.1} MiB · 30 天约 {:.2} GiB\n{margin}（未扣自动清理，仅估视频增量）",daily*1024.,daily*30.))
 }
 
 fn file_digest(path: &Path) -> Res<Vec<u8>> {

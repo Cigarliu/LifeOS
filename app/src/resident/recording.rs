@@ -1,5 +1,6 @@
 //! Consent, encoder lifetime, late packets and maintenance deadlines.
 use super::*;
+use crate::notice::{Alert, Fault};
 impl State {
     pub(super) fn tray(&self) {
         update_tray(
@@ -157,6 +158,7 @@ impl State {
     }
     pub(super) fn maintain_history(&mut self) {
         if Instant::now() >= self.prune {
+            self.check_disk();
             let labels = self
                 .record
                 .as_ref()
@@ -178,6 +180,7 @@ impl State {
                 }
                 Err(e) => {
                     self.diag["历史维护异常"] = json!(e);
+                    self.refresh_notices(Some(Alert::Health(Fault::History)));
                     30
                 }
             };
@@ -194,7 +197,21 @@ impl State {
             return;
         }
         if self.idx.enabled && self.life.ready() {
+            self.check_ocr();
+            let prior = self.watch.head();
+            let failures = self.watch.failures();
             self.watch.tick(&self.db, &self.path, now());
+            let head = self.watch.head();
+            if head != prior || self.watch.failures() != failures {
+                let alert = if head.0 > prior.0 {
+                    Some(Alert::Hit(head.0))
+                } else if self.watch.failures() != failures {
+                    Some(Alert::Health(Fault::Watch))
+                } else {
+                    None
+                };
+                self.refresh_notices(alert);
+            }
         }
         if self.life.ready() && self.path.to_str() != Some(":memory:") {
             self.memory.tick(&self.root, &self.path, &self.watch);
@@ -207,6 +224,7 @@ impl State {
                 Ok(_) => 500,
                 Err(e) => {
                     self.diag["上次历史索引异常"] = json!(e);
+                    self.refresh_notices(Some(Alert::Health(Fault::History)));
                     60000
                 }
             };

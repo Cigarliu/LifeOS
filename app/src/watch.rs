@@ -157,6 +157,8 @@ impl Rule {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Hit {
+    #[serde(default)]
+    unread: bool,
     id: u64,
     policy_id: u64,
     at: i64,
@@ -326,7 +328,7 @@ impl Book {
                     && self.policies[pos].state != Status::Enabled
                     && self.policies.iter().filter(|r| r.active(now)).count() >= 10
                 {
-                    return Err("静默验证一次最多启用 10 条，请先暂停其他规则".into());
+                    return Err("后台验证一次最多启用 10 条，请先暂停其他规则".into());
                 }
                 let p = &mut self.policies[pos];
                 if verb == "pause" {
@@ -349,7 +351,18 @@ impl Book {
                 p.state = Status::Enabled;
                 p.since = now;
                 p.last_hit = [0; 2];
-                Ok("已开启静默验证，30 天内有效")
+                Ok("已开启后台验证，30 天内有效")
+            }
+            "read" | "readAll" => {
+                if !self.hits.iter().any(|h| h.id == id) {
+                    return Err("命中记录已失效".into());
+                }
+                for hit in &mut self.hits {
+                    if hit.id == id || (verb == "readAll" && hit.id <= id) {
+                        hit.unread = false;
+                    }
+                }
+                Ok("已标记为已读")
             }
             "feedback" => {
                 let val = v["feedback"]
@@ -362,6 +375,7 @@ impl Book {
                     .find(|h| h.id == id)
                     .ok_or("记录已失效")?;
                 h.feedback = val.to_owned();
+                h.unread = false;
                 Ok("反馈已保存在本机")
             }
             _ => Err("未知关注操作".into()),
@@ -379,7 +393,7 @@ impl Book {
             .collect();
         let hits:Vec<_>=self.hits.iter().filter_map(|h|{
        let p=self.policies.iter().find(|p|p.id==h.policy_id)?;
-       Some(json!({"id":h.id,"policy_id":p.id,"title":p.draft.title,"at":h.at,"lane":h.lane,
+       Some(json!({"id":h.id,"unread":h.unread,"policy_id":p.id,"title":p.draft.title,"at":h.at,"lane":h.lane,
        "app":h.app,"reason":if h.visual {"画面判断命中"}else{"文字与应用命中"},"feedback":h.feedback}))
     }).collect();
         json!({"base":self.service.base,"model":self.service.model,"hasKey":!self.service.key.is_empty(),

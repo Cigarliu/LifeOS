@@ -168,6 +168,7 @@ fn only_approved_frames_reach_worker_and_feedback_survives_reopen() {
     assert_eq!(Book::load(&db).unwrap().stats.per_display, [1, 0]);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["policy_id"], id);
+    assert_eq!(hits[0]["unread"], true);
     assert_eq!(hits[0]["at"], now - 8_000);
     assert_eq!(hits[0]["lane"], 0);
     let hit = hits[0]["id"].as_u64().unwrap();
@@ -192,6 +193,7 @@ fn only_approved_frames_reach_worker_and_feedback_survives_reopen() {
     let mut watch = Watch::open(&db, now + 400);
     let restored = watch.command(&db, &json!({"action":"list"}), now + 500);
     assert_eq!(restored["watch"]["hits"][0]["id"], hit);
+    assert_eq!(restored["watch"]["hits"][0]["unread"], false);
     assert_eq!(restored["watch"]["hits"][0]["feedback"], "incorrect");
     assert!(!restored.to_string().contains("synthetic-watch-key"));
     let paused = watch.command(&db, &json!({"action":"pause","id":id}), now + 600);
@@ -400,4 +402,38 @@ fn staggered_ocr_does_not_starve_the_second_screen() {
     assert_eq!(w.choose(&db, 604_080).unwrap().unwrap().lane, 0);
     w.started(1000, 1);
     assert!(w.choose(&db, 606_080).unwrap().is_none());
+}
+
+#[test]
+fn unread_watermark_survives_restart_and_never_acknowledges_a_newer_hit() {
+    let db = Archive::open(Path::new(":memory:")).unwrap();
+    let mut book = Book::default();
+    book.propose(super::super::tests::draft()).unwrap();
+    let mut legacy =
+        json!({"id":2,"policy_id":1,"at":2,"lane":0,"app":"editor","feedback":"","visual":false});
+    let old: Hit = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(!old.unread);
+    for id in 2..=5 {
+        legacy["unread"] = true.into();
+        legacy["id"] = id.into();
+        legacy["at"] = id.into();
+        book.hits
+            .insert(0, serde_json::from_value(legacy.clone()).unwrap());
+    }
+    book.next = 5;
+    book.store(&db).unwrap();
+    let mut w = Watch::open(&db, 100);
+    assert_eq!(w.unread(), 4);
+    let result = w.command(&db, &json!({"action":"read","id":3}), 100);
+    assert_eq!(result["watch"]["hits"][2]["unread"], false);
+    assert_eq!(w.unread(), 3);
+    let result = w.command(&db, &json!({"action":"readAll","id":6}), 100);
+    assert_eq!(result["error"], true);
+    assert_eq!(w.unread(), 3);
+    w.command(&db, &json!({"action":"readAll","id":4}), 100);
+    let mut w = Watch::open(&db, 100);
+    assert_eq!(w.unread(), 1);
+    assert_eq!(w.head(), (5, 4));
+    w.forget(&db, 5).unwrap();
+    assert_eq!(w.unread(), 0);
 }

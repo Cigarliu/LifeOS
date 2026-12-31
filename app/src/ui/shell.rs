@@ -1,6 +1,7 @@
 //! Own the window, tray and render loop on one STA. Messages contain opaque
 //! sequence numbers, never pointers supplied by other processes.
 use super::*;
+use crate::notice::Alert;
 use lifeos_win::{consent, protection, settings, tray_menu};
 use std::{
     mem::size_of,
@@ -299,6 +300,52 @@ impl Ui {
             "打开托盘菜单可中止。".into()
         }
     }
+    fn dismissAlert(&mut self) {
+        if self.notices.balloon.take().is_some()
+            && !self.host.is_invalid()
+            && self.testDir.is_empty()
+        {
+            let mut cancel = NOTIFYICONDATAW::default();
+            cancel.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            cancel.hWnd = self.host;
+            cancel.uID = 1;
+            cancel.uFlags = NIF_INFO;
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &cancel);
+            }
+        }
+    }
+    fn receiveAlert(&mut self, alert: Option<Alert>) {
+        // Never queue a replay for unlock or for the end of do-not-disturb.
+        let approved = alert.filter(|a| {
+            let permitted = !self.open
+                && !self.locked
+                && !self.dialogOpen
+                && !self.authorizing
+                && self.lab == 0
+                && self.testDir.is_empty()
+                && self.sessionReady
+                && self.recordingIssue != RecordingIssue::Privacy
+                && unsafe { SHQueryUserNotificationState() }
+                    .is_ok_and(|v| v == QUNS_ACCEPTS_NOTIFICATIONS)
+                && crate::privacy::check().is_ok();
+            self.notices.offer(*a, ticks(), permitted)
+        });
+        self.tray(false, approved.map(Alert::text));
+    }
+    fn openAlert(&mut self, target: Alert) {
+        if self.locked || self.welcoming || self.dialogOpen || self.changingArchive {
+            return;
+        }
+        if self.open && self.entered {
+            self.model.navigateNotice(target);
+        } else {
+            self.notices.opening = Some(target);
+            if !self.open {
+                self.launch()
+            }
+        }
+    }
     fn tray(&mut self, add: bool, balloon: Option<&str>) {
         if cfg!(test) || !self.testDir.is_empty() || self.host.is_invalid() {
             return;
@@ -308,7 +355,10 @@ impl Ui {
         } else if self.trayRegistration.retryAt != 0 && self.trayRegistration.retryAt > ticks() {
             return;
         }
-        let tip = if self.lab != 0 {
+        if add || balloon.is_some_and(|b| self.notices.balloon.map(Alert::text) != Some(b)) {
+            self.notices.balloon = None;
+        }
+        let mut tip = if self.lab != 0 {
             format!("LifeOS · 双屏对比中 · {}", self.labTip())
         } else if self.authorizing {
             "LifeOS · 等待记录方式确认，采集暂停".into()
@@ -317,7 +367,10 @@ impl Ui {
         } else if self.recordingIssue == RecordingIssue::Fault {
             "LifeOS · 采集异常，请打开硬件诊断".into()
         } else if self.paused {
-            "LifeOS · 已暂停".into()
+            self.notices.status.pause.deadline().map_or_else(
+                || "LifeOS · 已暂停".into(),
+                |at| format!("LifeOS · 暂停至 {}", clockLabel(at, true)),
+            )
         } else if self.open || self.locked {
             "LifeOS · 暂停采集".into()
         } else {
@@ -330,6 +383,14 @@ impl Ui {
                 }
             )
         };
+        let unread = self.notices.status.unread;
+        let badge = unread > 0 && !self.locked && self.recordingIssue != RecordingIssue::Privacy;
+        if badge {
+            tip.push_str(&format!(" · {unread} 条未读"));
+        }
+        if self.notices.status.quiet {
+            tip.push_str(" · 免打扰");
+        }
         unsafe {
             let i = &mut self.icon;
             if !i.hIcon.is_invalid() {
@@ -347,13 +408,18 @@ impl Ui {
                     || self.authorizing
                     || self.recordingIssue == RecordingIssue::Privacy,
                 self.recordingIssue == RecordingIssue::Fault,
+                badge,
             );
             label(&mut i.szTip, &tip);
             if let Some(b) = balloon {
                 i.uFlags |= NIF_INFO;
                 label(&mut i.szInfoTitle, "LifeOS · 时光回溯");
                 label(&mut i.szInfo, b);
-                i.dwInfoFlags = NIIF_INFO;
+                i.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+                if self.notices.balloon.is_some() {
+                    i.uFlags |= NIF_REALTIME;
+                    i.dwInfoFlags |= NIIF_NOSOUND;
+                }
             }
             self.trayRegistration.publish(ticks, |verb| {
                 !i.hIcon.is_invalid() && Shell_NotifyIconW(verb, i).as_bool()
@@ -431,6 +497,7 @@ impl Ui {
     pub fn drain(&mut self) {
         while let Some(effect) = COMMANDS.with_borrow_mut(|q| q.pop_front()) {
             match effect {
+                Effect::Export(job) => self.beginExport(job),
                 Effect::Send(cmd) => self.command(&cmd),
                 Effect::Request(cmd) => {
                     if self.isolated || !self.open || self.locked || self.welcoming {
@@ -598,6 +665,7 @@ impl Ui {
         self.welcoming = false;
         self.welcomeChoice = None;
         self.open = false;
+        self.notices.opening = None;
         self.entered = false;
         self.changingArchive = false;
         self.generation += 1;
@@ -656,6 +724,9 @@ impl Ui {
             self.model.update(&json!({"type":"enter","feedback":intro::feedback(),"ready":intro::ready(),"settings":self.wantSettings as i32}));
         }
         self.wantSettings = false;
+        if let Some(target) = self.notices.opening.take() {
+            self.model.navigateNotice(target);
+        }
         if !self.testDir.is_empty() {
             eprintln!(
                 "Entry {} ms, ready {} ms",
@@ -945,14 +1016,31 @@ impl Ui {
             self.render();
         }
         self.dialogOpen = true;
+        let n = self.notices.status;
+        let deadline = n.pause.deadline().filter(|_| self.paused);
+        let status = deadline.map_or_else(
+            || status.to_owned(),
+            |at| format!("暂停至 {}", clockLabel(at, true)),
+        );
+        let unread = if self.recordingIssue != RecordingIssue::Privacy && n.unread > 0 {
+            format!("{} 条未读", n.unread)
+        } else {
+            String::new()
+        };
         self.modal = Some(Modal::Menu(
             self.paused,
             self.welcoming,
             status,
             [self.bindings.text(0), self.bindings.text(1)],
+            tray_menu::Notices {
+                unread,
+                quiet: n.quiet,
+                alerts: n.alerts,
+                timed: deadline.is_some(),
+            },
         ));
     }
-    fn menuChoice(&mut self, choice: i32) {
+    fn menuChoice(&mut self, choice: i32, wasPaused: bool) {
         match choice {
             3 => unsafe { PostQuitMessage(0) },
             2 if self.welcoming => self.dismiss(0, true),
@@ -963,7 +1051,13 @@ impl Ui {
                 self.launch()
             }
             1 => self.launch(),
-            2 => self.notify(r#"{"cmd":"pause"}"#),
+            2 => self.submit(json!({"cmd":"pause","paused":!wasPaused})),
+            15 | 25 | 40 | 70 => self.submit(json!({"cmd":"pause","minutes":choice-10})),
+            7 => self.openAlert(Alert::Hit(0)),
+            8 => self
+                .submit(json!({"cmd":"notice","setting":"hits","on":!self.notices.status.alerts})),
+            9 => self
+                .submit(json!({"cmd":"notice","setting":"quiet","on":!self.notices.status.quiet})),
             _ => (),
         }
     }
@@ -983,6 +1077,7 @@ impl Ui {
                 self.resetMonitor()
             }
             self.model.update(j);
+            self.model.finishWatchQuestion();
             if !self.entered && self.opening.timeline < 0. && self.model.timeline.timelineReady {
                 self.opening.timeline = intro::elapsed()
             }
@@ -1033,11 +1128,15 @@ impl Ui {
         }
         self.locked = next;
         if next {
+            self.revokeExport();
+            self.dismissAlert();
+            self.notices.opening = None;
             if self.dialogOpen {
                 unsafe {
                     let _ = EndMenu();
                 }
                 settings::cancel_history_picker();
+                export::cancelPicker();
             }
             self.notify(r#"{"cmd":"lock"}"#);
             self.dismiss(0, false)
@@ -1258,6 +1357,17 @@ impl Ui {
             TRAY => match b.0 as u32 {
                 WM_LBUTTONUP => self.launch(),
                 WM_RBUTTONUP => self.menu(),
+                NIN_BALLOONUSERCLICK => {
+                    if let Some(target) = self.notices.click(ticks()) {
+                        if !self.locked
+                            && self.recordingIssue != RecordingIssue::Privacy
+                            && crate::privacy::check().is_ok()
+                        {
+                            self.openAlert(target);
+                        }
+                    }
+                }
+                NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT => self.notices.balloon = None,
                 _ => (),
             },
             STATUS => {
@@ -1265,15 +1375,31 @@ impl Ui {
                 let notify = issue == RecordingIssue::Fault && issue != self.recordingIssue;
                 self.paused = a.0 != 0;
                 self.recordingIssue = issue;
-                self.tray(
-                    false,
-                    notify.then_some("采集未就绪。请打开回溯，查看右上角的硬件诊断。"),
-                )
+                if issue == RecordingIssue::Privacy || self.paused {
+                    self.dismissAlert()
+                }
+                self.receiveAlert(notify.then_some(Alert::Health(crate::notice::Fault::Capture)))
             }
             SEND => {
                 let entry = delivery().pending.remove(&(b.0 as usize));
                 if let Some((page, j)) = entry {
                     match j {
+                        AppEvent::Notice(status, alert) => {
+                            let changed = self.notices.status != status;
+                            self.notices.status = status;
+                            if status.quiet
+                                || (matches!(self.notices.balloon, Some(Alert::Hit(_)))
+                                    && (!status.alerts || status.unread == 0))
+                            {
+                                self.dismissAlert();
+                            }
+                            if changed || alert.is_some() {
+                                self.receiveAlert(alert);
+                                if self.open && self.model.sheet == "watch" {
+                                    repaint();
+                                }
+                            }
+                        }
                         AppEvent::AskSignals(subscription)
                             if self.open
                                 && !self.locked
@@ -1516,21 +1642,25 @@ static DEFERRED:RefCell<VecDeque<(u32,WPARAM,LPARAM)>>=const{RefCell::new(VecDeq
 // Windows runs its own message pump during these calls. Drop the Ui
 // borrow before entering it so lock/disconnect is processed immediately.
 pub(super) enum Modal {
-    Menu(bool, bool, &'static str, [String; 2]),
+    Menu(bool, bool, String, [String; 2], tray_menu::Notices),
     Folder(bool),
+    Export(export::Job),
     Border(u32, Complete),
 }
 impl Modal {
     fn run(self, w: HWND, generation: i32) {
         let mut choice = None;
         let mut folder = None;
+        let mut export = None;
         unsafe {
             match self {
-                Modal::Menu(paused, welcome, status, keys) => {
-                    choice = Some(tray_menu::show(
-                        w, paused, welcome, status, &keys[0], &keys[1],
+                Modal::Menu(paused, welcome, status, keys, notices) => {
+                    choice = Some((
+                        tray_menu::show(w, paused, welcome, &status, &keys[0], &keys[1], &notices),
+                        paused,
                     ))
                 }
+                Modal::Export(job) => export = Some((job, export::choosePath(w, job))),
                 Modal::Folder(backup) => {
                     folder = Some((backup, settings::choose_history(w, backup)))
                 }
@@ -1542,10 +1672,13 @@ impl Modal {
             if ui.locked || ui.generation != generation {
                 return;
             }
-            if let Some(choice) = choice {
-                ui.menuChoice(choice)
+            if let Some((choice, was_paused)) = choice {
+                ui.menuChoice(choice, was_paused)
             }
             if ui.open {
+                if let Some((job, selection)) = export {
+                    ui.saveExport(job, selection);
+                }
                 match folder {
                     Some((backup, Ok(Some(path)))) if backup == (ui.model.sheet == "privacy") => {
                         if let Some(selection) = ui.selected {

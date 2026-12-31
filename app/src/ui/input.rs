@@ -141,7 +141,9 @@ impl Ui {
             .unwrap_or_default()
     }
     pub fn changedText(&mut self) {
-        if self.model.editingMirror() {
+        if self.model.historyField().is_some() {
+            self.model.cfg.maintenance.status.clear();
+        } else if self.model.editingMirror() {
             self.model.about.issue.clear();
         } else if self.model.editingProvider() {
             self.model.providerChanged();
@@ -180,6 +182,20 @@ impl Ui {
             m.composition.clear();
             m.matchApps();
             return;
+        }
+        if let Some(i) = m.historyField() {
+            text = text.trim_end_matches(['\r', '\n']);
+            let retained = if m.selecting {
+                0
+            } else {
+                utf16_len(m.editBuffer())
+            };
+            if retained + utf16_len(text) > if i == 2 { 120 } else { 24 }
+                || text.chars().any(char::is_control)
+            {
+                m.cfg.maintenance.status = "输入过长或包含换行符".into();
+                return;
+            }
         }
         if m.editingMirror() {
             // Reject the whole paste rather than silently changing the host.
@@ -255,6 +271,8 @@ impl Ui {
         };
         let name = if field >= 0 {
             format!("cfg/field{field}")
+        } else if m.historyField().is_some() {
+            m.focus.clone()
         } else if m.editingMirror() {
             "about/mirror".into()
         } else if m.resultsView.appsOpen {
@@ -298,7 +316,7 @@ impl Ui {
             } else {
                 &buffer[..byte_at(buffer, m.caret)]
             };
-            let pad = if field >= 0 || m.editingMirror() {
+            let pad = if field >= 0 || m.editingMirror() || m.historyField().is_some() {
                 12.
             } else {
                 0.
@@ -430,6 +448,14 @@ impl Ui {
             Some(i) => (i + if reverse { count - 1 } else { 1 }) % count,
         };
         m.focus = options[index].to_owned();
+        if m.sheet == "historyTools" {
+            m.selecting = false;
+            m.composition.clear();
+            m.pendingHigh = 0;
+            if m.historyField().is_some() {
+                m.caret = utf16_len(m.editBuffer())
+            }
+        }
         if m.sheet == "about" {
             m.selecting = false;
             m.composition.clear();
@@ -922,7 +948,23 @@ impl Ui {
                 return;
             }
         }
-        if m.sheet == "welcome" && matches!(key, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) {
+        if m.tools.tour != 0 && matches!(key, VK_LEFT | VK_RIGHT) {
+            if !keys.repeat {
+                m.act(
+                    if key == VK_LEFT {
+                        "tour/previous"
+                    } else {
+                        "tour/next"
+                    },
+                    0,
+                );
+            }
+            return;
+        }
+        if m.sheet == "welcome"
+            && m.tools.tour == 0
+            && matches!(key, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN)
+        {
             m.act(
                 if matches!(key, VK_LEFT | VK_UP) {
                     "mode3"
@@ -1073,6 +1115,15 @@ impl Ui {
             self.appFilterKey(w, key, keys);
             return true;
         }
+        if self.model.historyField().is_some() {
+            match key {
+                VK_TAB => self.panelKey(key, keys),
+                VK_RETURN if !keys.repeat => self.keyFocus(false),
+                VK_RETURN | VK_PRIOR | VK_NEXT | VK_UP | VK_DOWN => (),
+                _ => self.editorKey(w, key, keys),
+            }
+            return true;
+        }
         if self.model.editingMirror() {
             match key {
                 VK_TAB | VK_PRIOR | VK_NEXT | VK_UP | VK_DOWN => self.panelKey(key, keys),
@@ -1135,7 +1186,14 @@ impl Ui {
             IDC_SIZEWE
         } else if matches!(
             hover,
-            "query" | "appFilter" | "ask/input" | "ask/find" | "about/mirror"
+            "query"
+                | "appFilter"
+                | "ask/input"
+                | "ask/find"
+                | "about/mirror"
+                | "history/from"
+                | "history/until"
+                | "history/note"
         ) || hover.starts_with("cfg/field")
         {
             IDC_IBEAM
@@ -1369,12 +1427,14 @@ impl Ui {
         let m = &mut self.model;
         // Keep the horizontal offset until fieldCaret maps the click into
         // a scrolled mirror URL. Leaving the editor cancels its transient IME text.
-        if m.editingMirror() && id != "about/mirror" {
+        if (m.editingMirror() && id != "about/mirror")
+            || (m.historyField().is_some() && m.focus != id)
+        {
             m.selecting = false;
             m.composition.clear();
             m.pendingHigh = 0;
         }
-        if id != "about/mirror" {
+        if id != "about/mirror" && !(m.historyField().is_some() && m.focus == id) {
             m.focus.clear();
         }
         m.pointer.pressed = id;
@@ -1425,7 +1485,7 @@ impl Ui {
         if self.surface.dc.is_none() {
             return;
         }
-        let field = if self.model.editingMirror() {
+        let field = if self.model.editingMirror() || self.model.historyField().is_some() {
             -1
         } else {
             self.model.cfg.provider.field
@@ -1517,6 +1577,7 @@ impl Ui {
         let previous = if (self.model.editingProvider()
             && id == format!("cfg/field{}", self.model.cfg.provider.field))
             || (self.model.editingMirror() && id == "about/mirror")
+            || (self.model.historyField().is_some() && id == self.model.focus)
         {
             self.model.caret
         } else {
@@ -1532,6 +1593,7 @@ impl Ui {
         }
         if (self.model.editingProvider() && id.starts_with("cfg/field"))
             || (self.model.editingMirror() && id == "about/mirror")
+            || (self.model.historyField().is_some() && id == self.model.focus)
         {
             self.fieldCaret(id, x, y, previous);
             self.imePosition(w);

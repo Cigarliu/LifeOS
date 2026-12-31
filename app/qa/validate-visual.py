@@ -21,6 +21,8 @@ ask-table ask-scroll-hover ask-scroll-drag ask-long-scroll
 ask-retry-ready ask-reference-question ask-long-trace ask-trace-detail
 ask-rich ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
 ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-review-auto watch-review-direct watch-hits watch-service watch-d1 watch-official watch-chat-access watch-test-image memory-candidates memory-confirm memory-filter memory-unsaved
+history-storage history-tools history-cut history-ocr
+guide-search guide-playback guide-ask frame-export frame-region export-review
 ask-region ask-region-draft ask-region-correction ask-memory-sources ask-memory-review""".split()
 FOLLOW_FRAMES = (4, 15, 28, 40, 48, 57, 69, 76, 84, 105, 126, 147, 168, 179)
 SCENES.extend(f"follow-{i:03}" for i in FOLLOW_FRAMES)
@@ -31,6 +33,10 @@ INK = {
     **{name: (464, 202, 976, 661, 850) for name in SCENES if name.startswith("about")},
     **{name: (410, 150, 1030, 760, 800) for name in SCENES if name.startswith("watch-")},
     **{name: (951, 149, 1370, 635, 300) for name in SCENES if name.startswith("follow-")},
+    **{name: (440, 210, 1000, 700, 600) for name in SCENES if name.startswith("guide-")},
+    "history-tools": (420,190,1020,693,850),
+    "history-ocr": (420,190,1020,693,850),
+    "history-cut": (400,180,1040,760,400),
     "memory-filter": (423, 415, 1017, 695, 280),
     "memory-unsaved": (420, 776, 875, 817, 80),
     "memory-candidates": (420, 130, 1017, 766, 1400),
@@ -520,6 +526,11 @@ def main(root):
         ("watch-chat-access","watch-service",(408,466,1032,680),1100),
         ("watch-service","watch-test-image",(408,688,1032,728),300),
         ("ask-memory-sources","ask-memory-review",(970,270,1350,650),1500),
+        ("guide-search","guide-playback",(440,220,1000,682),600),
+        ("guide-playback","guide-ask",(440,220,1000,682),600),
+        ("history-tools","history-cut",(420,210,1020,700),800),
+        ("history-tools","history-ocr",(410,180,1030,752),250),
+        ("frame-export","frame-region",(0,0,1440,900),600),
         ("model-memory","memory-candidates",(422,126,1018,749),300),
         ("watch-rules", "watch-hits", (410, 180, 1030, 760), 1800),
         ("watch-rules", "watch-review", (410, 180, 1030, 760), 1800),

@@ -7,6 +7,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, Se
 #[derive(Clone, Default)]
 pub(super) struct Region {
     pub armed: bool,
+    pub(super) export: Option<Focus>,
     drag: Option<Drag>,
     pub crop: Option<Focus>,
 }
@@ -109,6 +110,9 @@ impl Model {
 impl Ui {
     pub(super) fn regionOverlay(&self, r: Rect, lane: i32) {
         let region = &self.model.ask.region;
+        if region.export.is_some_and(|f| f.lane != lane) {
+            return;
+        }
         let source = if let Some(drag) = region.drag {
             Some(drag.source)
         } else if self.model.ask.chatImage && !region.armed {
@@ -130,6 +134,7 @@ impl Ui {
     pub(super) fn cancelRegion(&mut self, w: HWND, release: bool) {
         let s = &mut self.model.ask.region;
         s.armed = false;
+        s.export = None;
         if s.drag.take().is_some() && release && !w.is_invalid() && unsafe { GetCapture() } == w {
             unsafe {
                 let _ = ReleaseCapture();
@@ -141,7 +146,13 @@ impl Ui {
         if !self.model.ask.region.armed {
             return false;
         }
-        if !self.model.canMarkRegion() || msg == WM_RBUTTONUP {
+        let output = self.model.ask.region.export;
+        if msg == WM_RBUTTONUP
+            || output.map_or_else(
+                || !self.model.canMarkRegion(),
+                |f| self.model.sheet != "-" || !self.exportReady(f),
+            )
+        {
             self.cancelRegion(w, true);
             return true;
         }
@@ -155,7 +166,9 @@ impl Ui {
                     || (b - t) as f32 * (end.frame.bottom - end.frame.top) < 55000.
                 {
                     self.model.tell("请拖动鼠标选中要查看的区域");
-                } else if self.followDisplayReady(end.source) {
+                } else if output.is_some() && self.exportReady(end.source) {
+                    export::request(export::Job::Copy(end.source));
+                } else if output.is_none() && self.followDisplayReady(end.source) {
                     self.model.applyRegion(end.source, end.live);
                 } else {
                     self.model.tell("画面已变化，请重新圈选");
@@ -169,6 +182,10 @@ impl Ui {
         }
         let id = self.controlAt(x, y);
         if id == "ask/region" {
+            if output.is_some() {
+                self.cancelRegion(w, true);
+                return true;
+            }
             return false;
         }
         if !matches!(id.as_str(), "video0" | "video1") {
@@ -176,6 +193,11 @@ impl Ui {
             return false;
         }
         let lane = i32::from(id == "video1");
+        if output.is_some_and(|f| f.lane != lane) {
+            self.model.tell("请在指定的屏幕上框选");
+            repaint();
+            return true;
+        }
         let at = self.model.player.pos;
         let start = self.model.frameAt(lane, at);
         let source = Focus {

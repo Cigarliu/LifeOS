@@ -106,6 +106,34 @@ impl Watch {
         book.propose(proposal)?;
         self.save(db, book)
     }
+    pub(crate) fn erase_interval(&mut self, db: &mut Archive, cut: crate::archive::Cut) -> Res<()> {
+        self.interrupt();
+        if self.blocked {
+            return Err("关注数据不可读，未执行删除".into());
+        }
+        let mut book = self.book.clone();
+        let inside =
+            |lane: usize, t: i64| t >= cut.from && cut.end.get(lane).is_some_and(|end| t < *end);
+        book.hits.retain(|h| !inside(h.lane as usize, h.at));
+        for policy in &mut book.policies {
+            for (m, t) in policy.last_hit.iter_mut().enumerate() {
+                if inside(m, *t) {
+                    *t = 0;
+                }
+            }
+        }
+        if let Err(error) = db.apply_cut(cut, |a| book.store(a)) {
+            // A committed deletion may have been followed by a failed
+            // application-label refresh. Do not re-save removed hits later.
+            match Book::load(db) {
+                Ok(stored) => self.book = stored,
+                Err(_) => self.blocked = true,
+            }
+            return Err(error);
+        }
+        self.book = book;
+        Ok(())
+    }
     pub(crate) fn forget(&mut self, db: &Archive, from: i64) -> Res<()> {
         self.interrupt();
         if self.blocked {
@@ -158,7 +186,7 @@ impl Watch {
             book.edit(v, now).and_then(|note| {
                 let active_before = self.book.can_run(now);
                 self.save(db, book.clone())?;
-                if v["action"] != "feedback" {
+                if !matches!(v["action"].as_str(), Some("feedback" | "read" | "readAll")) {
                     self.status.clear();
                 }
                 if !active_before && self.book.can_run(now) {
@@ -337,6 +365,23 @@ impl Watch {
 mod tests;
 
 impl Watch {
+    pub(crate) fn unread(&self) -> usize {
+        if self.blocked {
+            return 0;
+        }
+        self.book.hits.iter().filter(|h| h.unread).count()
+    }
+    // Compare the committed head only. A draft, failed store, or pruning
+    // can never be promoted to a new notification.
+    pub(crate) fn head(&self) -> (u64, usize) {
+        (
+            self.book.hits.first().map_or(0, |h| h.id),
+            self.book.hits.len(),
+        )
+    }
+    pub(crate) fn failures(&self) -> (bool, u64) {
+        (self.blocked, self.book.stats.failures)
+    }
     pub(crate) fn ask_allowed(&self) -> bool {
         !self.blocked && self.book.service.ask
     }

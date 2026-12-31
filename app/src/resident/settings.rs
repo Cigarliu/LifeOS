@@ -148,6 +148,21 @@ impl State {
                 let all = v["all"].as_bool().ok_or("缺少删除范围")?;
                 self.replay = None;
                 self.idx.reset();
+                let preview = self.history_tools.preview.take();
+                if v.get("until").is_some() || v.get("ticket").is_some() {
+                    let (ticket, plan) = preview.ok_or("请重新预览删除范围")?;
+                    if all
+                        || v["from"] != plan.from
+                        || v["until"] != plan.until
+                        || v["ticket"] != ticket
+                        || self.record.is_some()
+                    {
+                        return Err("删除范围与预览不一致".into());
+                    }
+                    crate::ask::with_archive(|| self.watch.erase_interval(&mut self.db, plan))?;
+                    self.finish_archive("已清理指定时段及其依赖画面", post);
+                    return Ok(());
+                }
                 let cut = match (all, v.get("from")) {
                     (true, None) => 0,
                     (false, None) => now() - 900000,

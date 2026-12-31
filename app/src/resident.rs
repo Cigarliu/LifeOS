@@ -7,6 +7,7 @@ mod assistant;
 mod history;
 mod inbox;
 mod memory;
+mod notices;
 mod recording;
 mod session;
 mod settings;
@@ -103,6 +104,8 @@ fn folder_selected(p: &[u16], backup: bool) {
     }
 }
 struct State {
+    notices: crate::notice::Status,
+    low_disk: bool,
     memory: memory::Idle,
     updates: crate::updater::Updates,
     watch: crate::watch::Watch,
@@ -114,6 +117,7 @@ struct State {
     db: Archive,
     root: PathBuf,
     path: PathBuf,
+    history_tools: history::Tools,
     pending_dir: Option<(PathBuf, bool)>,
     retention: Retention,
     life: Lifecycle,
@@ -143,7 +147,14 @@ impl State {
         // A cleanup error is reported separately and retried during idle time.
         let gap = db.recover_gap(now());
         let cleanup = db.prune(now(), retention.days, retention.gib);
-        let paused = db.option(1, 0)? != 0;
+        let pause = crate::notice::Pause(db.option(1, 0)?);
+        let paused = pause.0 != 0;
+        let notices = crate::notice::Status {
+            pause,
+            alerts: db.option(crate::notice::HIT_ALERTS, 0)? == 1,
+            quiet: db.option(crate::notice::QUIET, 0)? != 0,
+            ..Default::default()
+        };
         let enabled = db.option(2, 0)? == 0;
         let package = unsafe { has_identity() } == 1;
         let pref = db.option(Border::key(package), 0)?;
@@ -160,6 +171,8 @@ impl State {
             diag["上次采集中断标记异常"] = json!(e);
         }
         Ok(Self {
+            notices,
+            low_disk: false,
             memory: memory::Idle::default(),
             watch: crate::watch::Watch::open(&db, now()),
             updates: crate::updater::Updates::new(&root, update_event),
@@ -183,6 +196,7 @@ impl State {
             },
             picking: false,
             pending_dir: None,
+            history_tools: Default::default(),
             armed: false,
             report: None,
             diag,
@@ -218,12 +232,31 @@ impl State {
         self.handle(action, v)
     }
     fn handle(&mut self, cmd: Action, v: &Value) -> Res<()> {
+        if matches!(
+            cmd,
+            Action::Hide
+                | Action::Lock
+                | Action::Show
+                | Action::MoveApproved
+                | Action::Ocr
+                | Action::Privacy
+                | Action::Retention
+                | Action::Text
+                | Action::Pause
+                | Action::Erase
+        ) {
+            self.stop_backfill();
+            if cmd != Action::Erase {
+                self.history_tools.preview = None;
+            }
+        }
         if matches!(cmd, Action::Erase | Action::MoveApproved) {
             if let Some(page) = v["page"].as_u64().filter(|p| *p > 0) {
                 PAGE.store(page, Ordering::Release);
             }
         }
         match cmd {
+            Action::Notice if !self.life.locked => return self.notice_settings(v),
             Action::OcrReady
             | Action::Start
             | Action::Consent
@@ -240,12 +273,23 @@ impl State {
                 .updates
                 .command(v, || post_event(AppEvent::FinishUpgrade, 0)),
             Action::Watch if v["action"] == "probe" => self.test_decision(v),
-            Action::Watch => post(self.watch.command(&self.db, v, now())),
+            Action::Watch => {
+                let mut response = self.watch.command(&self.db, v, now());
+                self.refresh_notices(None);
+                if v["action"] != "read" || response["error"] == true {
+                    if response["watch"].is_object() {
+                        response["watch"]["alerts"] = json!(self.notices.alerts);
+                        response["watch"]["quiet"] = json!(self.notices.quiet);
+                    }
+                    post(response)
+                }
+            }
             Action::ModelConfig
             | Action::ModelSave
             | Action::ModelList
             | Action::ModelTest
             | Action::Ask => return self.assistant_action(cmd, v),
+            Action::HistoryTools => self.history_tools_action(v)?,
             Action::Window | Action::Ready | Action::Clip | Action::Star | Action::Text => {
                 return self.history_action(cmd, v)
             }
@@ -331,7 +375,11 @@ impl State {
                 post(result.unwrap_or_else(|e| json!({"type":"frame","id":f.id,"error":e})));
             }
             AppCommand::Control(action, v) => {
-                if let Err(e) = self.handle(action, &v) {
+                let result = self.handle(action, &v);
+                if action == Action::Erase {
+                    self.refresh_notices(None);
+                }
+                if let Err(e) = result {
                     match action {
                         Action::Text => post(json!({"type":"text","id":v["id"],"text":e})),
                         Action::Ready => fatal(&e),
@@ -348,6 +396,9 @@ impl State {
     fn serve(&mut self, rx: Receiver<AppCommand>) {
         let mut next_index = Instant::now() + Duration::from_secs(3);
         loop {
+            if self.notices.pause.deadline().is_some() {
+                self.expire_pause(now());
+            }
             // Regular recording is never interrupted by an idle upgrade. Session
             // lock and manual pause drain encoders on this same owner thread.
             let safe = self.life.started
@@ -380,6 +431,11 @@ impl State {
                 )
             } else {
                 Duration::from_secs(3600)
+            };
+            let delay = if self.notices.pause.deadline().is_some() {
+                self.notices.pause.wait(now(), delay)
+            } else {
+                delay
             };
             match rx.recv_timeout(self.updates.wait(delay)) {
                 Ok(AppCommand::Control(Action::Exit, _)) => break,
@@ -461,6 +517,7 @@ impl Startup {
         }
         if self.pause {
             state.life.paused = true;
+            state.notices.pause = crate::notice::Pause(1);
             state.db.set_option(1, 1)?;
         }
         if self.started {

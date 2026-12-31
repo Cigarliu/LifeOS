@@ -42,7 +42,13 @@ impl Ui {
         } else {
             self.text(
                 rect(692., 105., 288., 36.),
-                "仅记录命中，不发送通知",
+                if self.notices.status.quiet {
+                    "已开启免打扰"
+                } else if self.notices.status.alerts {
+                    "命中时提醒，隐藏详细内容"
+                } else {
+                    "命中提醒已关闭，可从托盘开启"
+                },
                 13.,
                 450,
                 MUTED,
@@ -93,6 +99,14 @@ impl Ui {
             self.hit(r, id, true);
             self.text(r, label, 14., 570, if active { INDIGO } else { MUTED }, 1);
         }
+        if hits && self.model.watch.rows().iter().any(|r| r["unread"] == true) {
+            self.button(
+                rect(700., 182., 113., 36.),
+                "watch/readAll",
+                "全部已读",
+                false,
+            );
+        }
         self.button(rect(821., 182., 67., 36.), "watch/refresh", "刷新", false);
         self.button(
             rect(896., 182., 136., 36.),
@@ -102,7 +116,7 @@ impl Ui {
         );
         let w = &self.model.watch;
         let hint = if hits {
-            "点击记录查看原画面，再标记正确或误报。命中记录最多保留 7 天。"
+            "点击查看原画面。「询问 Ask」只准备草稿。命中记录最多保留 7 天。"
         } else if !w.ready() && w.data["allowAsk"] == true {
             if w.data["allowAskImages"] == true {
                 "Ask 已启用图文判断。后台规则尚未授权。"
@@ -297,9 +311,12 @@ impl Ui {
             &format!("watch/seek/{id}"),
             true,
         );
+        if row["unread"] == true {
+            self.round(rect(414., y + 22., 6., 6.), 3., INDIGO, 0.);
+        }
         let at = row["at"].num(0);
         let lane = row["lane"].num(0) + 1;
-        let app = self.fitLabel(process(row), 238., 12.5, 450);
+        let app = self.fitLabel(process(row), 163., 12.5, 450);
         let meta = format!(
             "{} {}  ·  屏幕 {lane}  ·  {app}",
             dayLabel(at),
@@ -321,7 +338,20 @@ impl Ui {
             INK,
             0,
         );
-        self.text(rect(426., y + 68., 480., 24.), &meta, 12.5, 450, MUTED, 0);
+        self.text(
+            rect(426., y + 68., 401., 24.),
+            &self.fitLabel(&meta, 399., 12.5, 450),
+            12.5,
+            450,
+            MUTED,
+            0,
+        );
+        self.button(
+            rect(838., y + 64., 81., 32.),
+            &format!("watch/question/{id}"),
+            "询问 Ask",
+            false,
+        );
         self.text(
             rect(916., y + 65., 99., 30.),
             "查看原画面  ›",

@@ -20,6 +20,9 @@ pub(super) struct WatchState {
     pub data: Value,
     pub pending: bool,
     pub locating: Option<u64>,
+    opening: Option<u64>,
+    question: bool,
+    pendingQuestion: Option<(i32, i64)>,
     pub fromHits: bool,
     pub returnAt: Option<(i32, i64)>,
     pub probe_result: String,
@@ -88,6 +91,82 @@ impl WatchState {
 }
 
 impl Model {
+    pub(super) fn navigateNotice(&mut self, target: crate::notice::Alert) {
+        if self.sheet != "-"
+            || self.asking()
+            || self.restoringChat()
+            || !self.composition.is_empty()
+        {
+            self.tell("请先完成当前操作，再从托盘进入");
+            return;
+        }
+        if self.ask.chatOpen {
+            self.askAction("toggle");
+        }
+        self.player.large = false;
+        self.player.playing = false;
+        match target {
+            crate::notice::Alert::Health(_) => self.act("diag", 0),
+            crate::notice::Alert::Hit(id) => {
+                self.watch = WatchState {
+                    page: WatchPage::Hits,
+                    opening: (id != 0).then_some(id),
+                    ..Default::default()
+                };
+                self.sheet = "watch".into();
+                self.watch.submit(json!({"action":"list"}));
+            }
+        }
+        repaint();
+    }
+
+    // Opening Ask may first restore a saved draft and provider settings.
+    // Only pin to a clean composer after both have arrived. No hit content
+    // or screenshot is forwarded and the generated draft requires review.
+    pub(super) fn finishWatchQuestion(&mut self) {
+        let Some((lane, at)) = self.watch.pendingQuestion.take() else {
+            return;
+        };
+        if self.sheet != "-"
+            || !self.ask.chatOpen
+            || (self.player.lane, self.player.pos) != (lane, at)
+        {
+            return;
+        }
+        if self.ask.chatLoad != 0 || !self.cfg.providerLoaded {
+            self.watch.pendingQuestion = Some((lane, at));
+            return;
+        }
+        if self.asking()
+            || self.restoringChat()
+            || self.ask.chatEdit != 0
+            || !self.ask.chatDraft.is_empty()
+            || !self.composition.is_empty()
+            || self.ask.chatAttached
+            || self.ask.chatImage
+            || !self.ask.chatPop.is_empty()
+        {
+            self.tell("已保留当前对话。请先处理草稿或正在进行的操作");
+            return;
+        }
+        if !self.cfg.historyTools || self.needsModel() {
+            self.tell("询问前请配置模型并开启历史检索");
+            return;
+        }
+        if self.referenceKnownMissing(lane, at, at) {
+            self.tell("原画面已不可用，未添加到提问");
+            return;
+        }
+        self.askAction("new");
+        self.askAction("attach");
+        self.askAction("pin");
+        if self.ask.chatAttached {
+            self.setDraft("请核对这个时刻附近的文字，说明能确认的情况和仍需核实的地方。");
+            self.ask.chatReviewDraft = true;
+            self.tell("已定位原画面，仅准备文字问题，尚未发送");
+        }
+    }
+
     pub(super) fn watchService(&self) -> bool {
         self.sheet == "watch" && self.watch.page == WatchPage::Service
     }
@@ -122,6 +201,7 @@ impl Model {
         w.failed = j["error"].boolean() || !j["watch"].is_object();
         w.message = j["message"].str();
         if w.failed {
+            w.opening = None;
             if w.message.is_empty() {
                 w.message = "操作未完成，请重试。".into();
             }
@@ -156,6 +236,15 @@ impl Model {
         }
         w.index = w.index.min(w.pages() - 1);
         self.resetWatchEditor();
+        if let Some(id) = self.watch.opening.take() {
+            if let Some(index) = self.watch.rows().iter().position(|h| h["id"] == id) {
+                self.watch.index = index / WatchState::ROWS;
+                self.watchAction(&format!("watch/seek/{id}"));
+            } else {
+                self.watch.failed = true;
+                self.watch.message = "命中记录已失效，未跳转。".into();
+            }
+        }
     }
 
     // A hit can outlive its source. Request a fresh timeline window before
@@ -179,6 +268,8 @@ impl Model {
                     .segment(lane, at)
                     .is_some_and(|s| row["app"] == s.app.trim())
             {
+                let unread = row["unread"] == true;
+                let question = self.watch.question;
                 self.watch = WatchState {
                     page: WatchPage::Hits,
                     index: self.watch.index,
@@ -192,7 +283,16 @@ impl Model {
                 forgetFrames();
                 self.player.lane = lane;
                 self.moveTo(at);
-                self.tell("按 Esc 返回命中记录");
+                if unread {
+                    send(json!({"cmd":"watch","action":"read","id":id}).to_string());
+                }
+                if question {
+                    self.watch.pendingQuestion = Some((lane, at));
+                    self.askAction("toggle");
+                    self.finishWatchQuestion();
+                } else {
+                    self.tell("按 Esc 返回命中记录");
+                }
                 return;
             }
         }
@@ -455,6 +555,11 @@ impl Model {
         }
         w.message.clear();
         match op {
+            "watch/readAll" if w.page == Hits => {
+                if let Some(id) = w.rows().iter().filter_map(|r| r["id"].as_u64()).max() {
+                    w.submit(json!({"action":"readAll","id":id}));
+                }
+            }
             "watch/rules" | "watch/hits" => {
                 w.page = if op == "watch/rules" { Rules } else { Hits };
                 w.index = 0;
@@ -486,13 +591,14 @@ impl Model {
                         w.limit = -1;
                         w.page = Delete(id);
                     }
-                    (Hits, "watch/seek") => {
+                    (Hits, "watch/seek" | "watch/question") => {
                         let at = row["at"].num(-1);
                         if at < 0 || !(0..=1).contains(&row["lane"].num(-1)) {
                             w.failed = true;
                             w.message = "原画面已不可用，未跳转。".into();
                             return;
                         }
+                        w.question = action == "watch/question";
                         w.locating = Some(id);
                         self.requestWindow(at);
                     }
@@ -832,5 +938,71 @@ mod tests {
         m.act("esc", 0);
         assert_eq!(command().unwrap(), json!({"cmd":"watch","action":"list"}));
         assert!(m.sheet == "watch" && m.watch.page == WatchPage::Hits);
+    }
+
+    #[test]
+    fn notice_refreshes_by_id_and_never_redirects_to_a_different_hit() {
+        COMMANDS.with_borrow_mut(VecDeque::clear);
+        let mut m = Model {
+            sheet: "-".into(),
+            ..Default::default()
+        };
+        m.navigateNotice(crate::notice::Alert::Health(crate::notice::Fault::Capture));
+        assert_eq!(m.sheet, "diag");
+        m.sheet = "-".into();
+        m.navigateNotice(crate::notice::Alert::Hit(8));
+        assert_eq!(command().unwrap()["action"], "list");
+        m.update(&reply(true, false));
+        assert!(m.watch.failed && m.watch.locating.is_none());
+        assert!(command().is_none());
+        m.act("watch/readAll", 0);
+        assert_eq!(
+            command().unwrap(),
+            json!({"cmd":"watch","action":"readAll","id":7})
+        );
+    }
+
+    #[test]
+    fn question_from_hit_rechecks_source_and_only_prepares_a_reviewable_draft() {
+        for existing in ["", "保留草稿"] {
+            let mut m = open(true, false);
+            m.update(
+                &json!({"type":"timeline","runs":[[100,200,0,"original"]],"times":[[100],[]]}),
+            );
+            m.cfg.historyTools = true;
+            m.cfg.providerLoaded = true;
+            m.ask.chatLoaded = true;
+            m.setDraft(existing);
+            m.watch.data["hits"][0] =
+                json!({"id":7,"at":30,"lane":1,"app":"editor","title":"sensitive","unread":true});
+            m.act("watch/hits", 0);
+            m.act("watch/question/7", 0);
+            let ticket = m.timeline.windowId;
+            let Some(Effect::Send(request)) = COMMANDS.with_borrow_mut(VecDeque::pop_front) else {
+                panic!("missing window request")
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(&request).unwrap(),
+                json!({"cmd":"window","id":ticket,"at":30})
+            );
+            m.update(&json!({"type":"timeline","windowId":ticket,"times":[[30],[30]],"runs":[[20,100,0,"editor"],[20,100,1,"editor"],[100,200,0,"original"]]}));
+            assert!(m.ask.chatOpen && !m.ask.chatImage && !m.asking());
+            assert!(matches!(
+                COMMANDS.with_borrow_mut(VecDeque::pop_front),
+                Some(Effect::Forget)
+            ));
+            assert_eq!(
+                command().unwrap(),
+                json!({"cmd":"watch","action":"read","id":7})
+            );
+            if existing.is_empty() {
+                assert!(m.ask.chatAttached && m.ask.chatNearbyText && m.ask.chatReviewDraft);
+                assert_eq!((m.ask.imageLane, m.ask.imageAt), (1, 30));
+                assert!(!m.ask.chatDraft.contains("sensitive"));
+            } else {
+                assert!(!m.ask.chatAttached);
+                assert_eq!(m.ask.chatDraft, existing);
+            }
+        }
     }
 }

@@ -422,6 +422,11 @@ impl Archive {
                 } else if breaks.stop(&self.db, t, r.n(3))? <= t.max(from) {
                     return Ok(());
                 }
+                let note = if star && !text_only {
+                    self.raw_note(m, t).unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 let mut best = None;
                 let mut marks = vec![];
                 for which in 0..2 {
@@ -437,6 +442,13 @@ impl Archive {
                         }
                         (t, r.n(2))
                     };
+                    if !note.is_empty()
+                        && candidates.contains_key(&app)
+                        && note.to_lowercase().contains(&q)
+                    {
+                        best = Some((format!("备注 · {note}"), which, String::new(), app));
+                        break;
+                    }
                     if let Some((text, found, line)) = matched(which, at, app)? {
                         if best.is_none() || (marks.is_empty() && !found.is_empty()) {
                             best = Some((text, which, line, app));

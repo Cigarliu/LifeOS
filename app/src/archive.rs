@@ -1,5 +1,7 @@
 pub(crate) const UNIDENTIFIED_APP: &str = "桌面";
 mod identity;
+mod interval;
+pub(crate) use interval::Cut;
 mod watch;
 pub(crate) use access::{ocr_preview, visible_source};
 mod access;
