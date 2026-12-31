@@ -6,6 +6,16 @@ use lifeos::Res;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
+/// Advisory observations for one already approved acquisition. The switch
+/// time uses the same wall clock as the archive. A missing observation never
+/// establishes inactivity. Regions correspond to the newer sample.
+#[derive(Default)]
+pub struct Signals {
+    pub regions: [Option<u64>; 2],
+    pub foreground: Vec<(i64, usize, String)>,
+    pub complete: bool,
+}
+
 /// A push source needs a bounded pump between samples. For a pull source the
 /// host can sleep until the next sampling / output deadline.
 pub trait Capture: Media {
@@ -16,6 +26,10 @@ pub trait Capture: Media {
     fn pump_budget(display: &Self::Display) -> Option<Duration>;
     fn pump(display: &Self::Display, wait: Duration) -> Res<()>;
     fn guard() -> Res<u64>;
+    fn track(_display: &Self::Display, _enabled: bool) {}
+    fn signals(_display: &Self::Display, _from: i64, _until: i64) -> Signals {
+        Signals::default()
+    }
     fn cancelled() -> bool;
     fn foreground(lane: usize) -> Self::Foreground;
     fn save_app(db: &mut Archive, foreground: Self::Foreground) -> Res<i64>;

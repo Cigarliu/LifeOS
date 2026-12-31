@@ -136,7 +136,7 @@ fn wide_string(name: &[u16]) -> String {
 
 // A locked or switched desktop ends the run. Never change desktops or
 // privilege levels to continue capturing.
-fn active_desktop() -> Result<()> {
+pub(crate) fn active_desktop() -> Result<()> {
     const UNAVAILABLE: &str = "Desktop unavailable or locked";
     step("OpenInputDesktop");
     unsafe {
@@ -926,6 +926,17 @@ impl Capture {
             .metrics
             .get(i)
             .map_or([0; 13], Metrics::values)
+    }
+    // Only the desktop duplication path has validated rectangle metadata.
+    // WGC returns no hint, including when its tile counters are populated.
+    pub fn track_regions(&self, enabled: bool) {
+        for output in &mut self.0.borrow_mut().duplicate {
+            output.track_regions(enabled);
+        }
+    }
+    pub fn region_masks(&self) -> [Option<u64>; 2] {
+        let desktop = self.0.borrow();
+        std::array::from_fn(|i| desktop.duplicate.get(i).and_then(|o| o.region_mask()))
     }
     pub fn ready(&self) -> bool {
         let d = self.0.borrow();

@@ -450,6 +450,7 @@ impl<M: Capture + Telemetry> Session<M> {
         }
     }
     pub fn privacy_cut(&self, db: &Archive, at: i64) -> Res<()> {
+        M::track(&self.desktop, false);
         db.commit_batch(|| {
             for (i, stream) in self.streams.iter().enumerate() {
                 if let Some(t) = stream.stored.previous {
@@ -532,12 +533,17 @@ impl<M: Capture + Telemetry> Session<M> {
         let cpu0 = capture.then(crate::budget::thread_ms).flatten();
         let mut frames = [(false, None); 2];
         let mut foreground = [None, None];
+        let mut permission = 0;
         if capture {
             self.guarded = false;
             let identity = match scope {
                 Some(value) => value,
                 None => guard_state::<M>()?,
             };
+            if identity == 0 && !lab {
+                permission = crate::continuity::generation();
+            }
+            M::track(&self.desktop, permission % 2 == 1);
             // Keep potentially slow window/process lookups out of the gap
             // between the two snapshots. Both labels stay inside the guard.
             let first = M::instant();
@@ -600,6 +606,7 @@ impl<M: Capture + Telemetry> Session<M> {
         if !capture || M::cancelled() {
             return result;
         }
+        let prior = self.previous;
         self.previous = t;
         self.lag = self
             .lag
@@ -668,6 +675,14 @@ impl<M: Capture + Telemetry> Session<M> {
             self.pair_extensions += u64::from(tails.iter().all(Option::is_some));
         }
         result.and(write)?;
+        // The existing deadline, two privacy checks and both lane writes must
+        // all succeed. No alternate wakeups or extra texture copies.
+        if permission % 2 == 1 && !M::cancelled() && permission == crate::continuity::generation() {
+            let signals = M::signals(&self.desktop, prior, t);
+            if prior != 0 {
+                crate::continuity::record(permission, prior, t, signals);
+            }
+        }
         self.samples += 1;
         self.latencies
             .push_back(M::instant().saturating_duration_since(before).as_secs_f64() * 1000.);
@@ -727,6 +742,7 @@ impl<M: Capture + Telemetry> Session<M> {
         })
     }
     pub fn finish(&mut self, db: &Archive, diag: &mut Value) -> Res<()> {
+        M::track(&self.desktop, false);
         if !self.guarded {
             return Err(crate::privacy::BLOCKED.to_owned());
         }

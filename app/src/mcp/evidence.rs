@@ -12,6 +12,7 @@ use std::{
 };
 
 mod schema;
+mod sequence;
 pub use schema::tools;
 // Validate calls in both processes without constructing the schema trees.
 pub const NAMES: [&str; 8] = [
@@ -321,6 +322,12 @@ impl Session {
     }
 
     pub fn call(&mut self, path: &Path, scope: &Scope, name: &str, args: &Value) -> Res<Value> {
+        if name == "get_timeline" && args["strategy"] == "sequence" {
+            if args["include_clues"] == true {
+                return Err(DENIED.into());
+            }
+            return self.sequence(path, scope, args, |_, _, _| Err(DENIED.into()));
+        }
         let view = View::new(scope)?;
         let v = match name {
             "get_status" => {

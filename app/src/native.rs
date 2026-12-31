@@ -2,7 +2,7 @@
 use super::archive::{Archive, Clip, Size};
 use lifeos::Res;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::c_void,
     ptr::{null, null_mut},
     rc::Rc,
@@ -142,6 +142,9 @@ impl Texture {
     }
 }
 pub struct Desktop {
+    epoch: Cell<u64>,
+    first: Cell<bool>,
+    observer: RefCell<lifeos_win::foreground::Observer>,
     h: Capture,
     pub sizes: Vec<Size>,
     pub path: i32,
@@ -175,7 +178,14 @@ impl Desktop {
                 return Err(format!("NV12 硬件编码需要偶数宽高，检测到 {w} × {h}"));
             }
         }
-        let s = Self { h, sizes, path };
+        let s = Self {
+            epoch: Cell::new(0),
+            first: Cell::new(true),
+            observer: RefCell::default(),
+            h,
+            sizes,
+            path,
+        };
         if path == 3 {
             return Ok(s);
         }
@@ -190,6 +200,42 @@ impl Desktop {
             s.pump(12)?;
         }
         Ok(s)
+    }
+    pub fn track(&self, enabled: bool) {
+        let generation = if enabled {
+            crate::continuity::generation()
+        } else {
+            0
+        };
+        let generation = if generation % 2 == 1 { generation } else { 0 };
+        if self.epoch.replace(generation) == generation {
+            return;
+        }
+        // A purge can occur without tearing down the encoder. Never reuse
+        // in-flight observations or DDA deltas across that boundary.
+        self.first.set(true);
+        self.h.track_regions(generation != 0);
+        let mut observer = self.observer.borrow_mut();
+        observer.set(false);
+        if generation != 0 {
+            observer.set(true);
+        }
+    }
+    pub fn signals(&self, from: i64, until: i64) -> crate::platform::Signals {
+        if self.epoch.get() == 0 || self.epoch.get() != crate::continuity::generation() {
+            self.track(false);
+            return crate::platform::Signals::default();
+        }
+        if self.first.replace(false) {
+            let _ = self.observer.borrow().drain(0, until);
+            return crate::platform::Signals::default();
+        }
+        let (foreground, complete) = self.observer.borrow().drain(from, until);
+        crate::platform::Signals {
+            regions: self.h.region_masks(),
+            foreground,
+            complete,
+        }
     }
     pub fn waits(&self) -> [u64; 2] {
         self.h.waits()

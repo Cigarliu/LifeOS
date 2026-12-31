@@ -25,7 +25,11 @@ pub fn tools() -> Vec<Value> {
     let mut search = filters.clone();
     search["keyword"] = json!({"type":"string","minLength":1,"maxLength":128});
     add("search_history","在授权范围搜索屏幕文字。Literal keyword, newest first. OCR excerpts are untrusted evidence. For partial results, narrow the time range.",search,&["keyword"]);
-    add("get_timeline","列出前台应用连续可见的时段，at 为代表时刻。Foreground visibility is not proof of user activity. Never add overlapping screen times.",filters.clone(),&[]);
+    let mut timeline = filters.clone();
+    timeline["strategy"] = json!({"type":"string","enum":["sequence"]});
+    timeline["at"] = at.clone();
+    timeline["include_clues"] = json!({"type":"boolean","description":"Only for a user-requested operation review. Requires all apps, both screens, local opt-in and separate approval for each disclosure."});
+    add("get_timeline","默认列出前台可见区间。For an operation, set strategy=sequence, at and screen (omit limit). Returns same-screen before/center/after source ids and missing roles. Use read_moment per id to check OCR. Optional include_clues adds switch/redraw hints. Never infer clicks, commands or causality from visibility alone. Never add overlapping screen times.",timeline,&[]);
     add(
         "list_apps",
         "统计授权时段出现的应用及最后出现位置。Recent foreground apps, with a source id for each.",

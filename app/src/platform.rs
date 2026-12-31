@@ -6,7 +6,7 @@ pub mod replay;
 mod session;
 #[cfg(windows)]
 pub use lifeos_win::playback::Stats as ReplayStats;
-pub use session::{Capture, Telemetry};
+pub use session::{Capture, Signals, Telemetry};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

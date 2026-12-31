@@ -19,7 +19,7 @@ actions! {
     Start=>"start", Show=>"show", Hide=>"hide", Lock=>"lock", Unlock=>"unlock",
     Pause=>"pause", Notice=>"notice", DisplayChanged=>"displayChanged", Exit=>"exit", Ready=>"ready",
     Privacy=>"privacy", Backend=>"backend", RequestBorder=>"requestBorder",
-    KeepBorder=>"keepBorder", Ocr=>"ocr", Startup=>"startup", Transparency=>"transparency",
+    KeepBorder=>"keepBorder", Continuity=>"continuity", Ocr=>"ocr", Startup=>"startup", Transparency=>"transparency",
     HistoryTools=>"historyTools", StorageEstimate=>"storageEstimate", Retention=>"retention", MoveCancel=>"moveCancel", MoveApproved=>"moveApproved", Erase=>"erase",
     LabRun=>"labRun", LabOpen=>"labOpen", Clip=>"clip", Star=>"star", Text=>"text",
     Window=>"window", CancelFind=>"cancelFind", Ask=>"ask", ChatStore=>"chatStore",

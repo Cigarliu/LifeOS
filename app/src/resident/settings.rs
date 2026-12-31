@@ -135,6 +135,35 @@ impl State {
                 self.timeline()?;
                 post(json!({"message":"下次采集将保留系统黄边"}))
             }
+            Action::Continuity => {
+                let on = v["enabled"].as_bool().ok_or("请确认是否开启操作线索")?;
+                if on {
+                    if v["confirm"] != true
+                        || self.path.to_str() == Some(":memory:")
+                        || self.record.is_some()
+                        || self.backend == 0
+                        || self.life.paused
+                        || self.life.locked
+                        || !self.life.shown
+                        || !self.life.started
+                    {
+                        return Err("请恢复记录后重新确认操作线索".into());
+                    }
+                    if !crate::privacy::rules()?.is_empty() {
+                        return Err("已设置排除应用，操作线索保持关闭".into());
+                    }
+                    if !crate::continuity::enable_if(v["generation"].as_u64().ok_or("请重新确认")?)
+                    {
+                        return Err("授权已变化，请重新确认".into());
+                    }
+                } else {
+                    crate::continuity::configure(false);
+                }
+                self.opening = None;
+                post(
+                    json!({"type":"continuity","enabled":on,"message":if on{"已开启本次操作线索，退出回溯后生效"}else{"操作线索已关闭，缓存已清除"}}),
+                );
+            }
             Action::Ocr => {
                 self.db.set_option(2, self.idx.enabled as _)?;
                 self.idx.reset();

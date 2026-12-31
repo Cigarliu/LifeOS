@@ -1,4 +1,4 @@
-# LifeOS 1.2.0
+# LifeOS 1.3.0
 
 Copyright © 2026 Cigarliu and LifeOS contributors.
 

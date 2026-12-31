@@ -174,6 +174,45 @@ fn require_capacity<T>(bytes: u32, buffer: &[T]) -> WinResult<()> {
 struct Regions {
     moves: Vec<DXGI_OUTDUPL_MOVE_RECT>,
     dirty: Vec<RECT>,
+    enabled: bool,
+    mask: Option<u64>,
+}
+
+// A bit is a possible desktop repaint, not a click or an OCR instruction.
+// Bit zero is the top-left 1/8 x 1/8 cell. Use half-open source rectangles.
+// Keep the optional pass independent of the existing adaptive bitrate policy.
+fn coarse(dirty: &[RECT], moved: &[DXGI_OUTDUPL_MOVE_RECT], w: u32, h: u32) -> Option<u64> {
+    if w == 0 || h == 0 || dirty.len().saturating_add(moved.len()) > 256 {
+        return None;
+    }
+    let mut bits = 0u64;
+    let span = |a: i32, b: i32, n: u32| {
+        if a < 0 || b <= a || b as u32 > n {
+            return None;
+        }
+        Some((a as u64 * 8 / n as u64, (b as u64 * 8 - 1) / n as u64))
+    };
+    for m in moved {
+        let r = m.DestinationRect;
+        let source = m.SourcePoint;
+        if source.x < 0
+            || source.y < 0
+            || source.x as i64 + r.right as i64 - r.left as i64 > w as i64
+            || source.y as i64 + r.bottom as i64 - r.top as i64 > h as i64
+        {
+            return None;
+        }
+    }
+    // A move writes its destination. The old source need not have changed.
+    for r in dirty.iter().chain(moved.iter().map(|m| &m.DestinationRect)) {
+        let (x, end) = span(r.left, r.right, w)?;
+        let (y, bottom) = span(r.top, r.bottom, h)?;
+        let line = ((1u64 << (end - x + 1)) - 1) << x;
+        for row in y..=bottom {
+            bits |= line << (8 * row);
+        }
+    }
+    (bits != 0).then_some(bits)
 }
 
 impl Regions {
@@ -187,6 +226,7 @@ impl Regions {
         w: u32,
         h: u32,
     ) -> WinResult<u32> {
+        self.mask = None;
         let result = self.collect(api, info, stats, w, h);
         // Retain ordinary scratch space, even on failure, but never pin
         // multi-MiB vectors after an unusually large desktop change.
@@ -232,7 +272,12 @@ impl Regions {
         }
         stats.moves += (m / MOVE) as u64;
         let remaining = size - m;
+        let exact = !info.RectsCoalesced.as_bool() && !info.ProtectedContentMaskedOut.as_bool();
+        let moved = &self.moves[..(m / MOVE) as usize];
         if remaining == 0 {
+            if self.enabled && exact {
+                self.mask = coarse(&[], moved, w, h);
+            }
             return Ok(Some(0));
         }
         let boxes = remaining.div_ceil(BOX) as usize;
@@ -245,13 +290,14 @@ impl Regions {
         }
         let count = (n / BOX) as usize;
         stats.rects += count as u64;
-        Ok(Some(
-            if info.RectsCoalesced.as_bool() || info.ProtectedContentMaskedOut.as_bool() {
-                0
-            } else {
-                damage_floor(&self.dirty[..count], w, h)
-            },
-        ))
+        if self.enabled && exact && n == remaining {
+            self.mask = coarse(&self.dirty[..count], moved, w, h);
+        }
+        Ok(Some(if exact {
+            damage_floor(&self.dirty[..count], w, h)
+        } else {
+            0
+        }))
     }
 }
 
@@ -362,12 +408,22 @@ impl<A: Output> DdaSession<A> {
         })
     }
 
+    pub fn track_regions(&mut self, enabled: bool) {
+        self.regions.enabled = enabled;
+        self.regions.mask = None;
+    }
+
+    pub fn region_mask(&self) -> Option<u64> {
+        self.regions.mask
+    }
+
     pub fn damage(&self) -> u32 {
         self.damage
     }
 
     pub fn take(&mut self, target: Option<&ID3D11Texture2D>, stats: &mut Metrics) -> Result<i32> {
         self.damage = 0;
+        self.regions.mask = None;
         stats.age = 0;
         let result = self.acquire(target, stats).and_then(|action| {
             // CopyResource cannot report a device reset. Check the owning
@@ -379,6 +435,7 @@ impl<A: Output> DdaSession<A> {
         if result.is_err() {
             self.seeded = false;
             self.damage = 0;
+            self.regions.mask = None;
         }
         result
     }
@@ -422,6 +479,8 @@ impl<A: Output> DdaSession<A> {
             .read(&self.api, &info, stats, self.width, self.height)?;
         if self.seeded {
             self.damage = damage;
+        } else {
+            self.regions.mask = None;
         }
         step("DDA / validate surface");
         let (Some(raw), Some(target)) = (raw, target) else {
@@ -635,6 +694,7 @@ pub mod qa {
         pointer: Cell<bool>,
         timestamp: Cell<bool>,
         metadata: Cell<bool>,
+        coalesced: Cell<bool>,
         owned: Cell<bool>,
         wait: Cell<u32>,
         releases: Cell<u32>,
@@ -651,6 +711,7 @@ pub mod qa {
                 pointer: Cell::new(false),
                 timestamp: Cell::new(true),
                 metadata: Cell::new(true),
+                coalesced: Cell::new(true),
                 owned: Cell::new(false),
                 wait: Cell::new(0),
                 releases: Cell::new(0),
@@ -703,7 +764,7 @@ pub mod qa {
                 }
                 info.TotalMetadataBufferSize = if self.metadata.get() { BOX } else { 0 };
                 info.AccumulatedFrames = 3;
-                info.RectsCoalesced = true.into();
+                info.RectsCoalesced = self.coalesced.get().into();
             }
             Ok(Some(self.image.borrow().cast()?))
         }
@@ -997,6 +1058,123 @@ pub mod qa {
     }
 
     #[test]
+    fn optional_region_grid_half_open_moves_and_limits() {
+        let corner = RECT {
+            left: 0,
+            top: 0,
+            right: 10,
+            bottom: 10,
+        };
+        let far = RECT {
+            left: 70,
+            top: 70,
+            right: 80,
+            bottom: 80,
+        };
+        let moving = DXGI_OUTDUPL_MOVE_RECT {
+            DestinationRect: far,
+            ..Default::default()
+        };
+        assert_eq!(coarse(&[corner], &[], 80, 80), Some(1));
+        assert_eq!(coarse(&[corner], &[moving], 80, 80), Some(1 | (1u64 << 63)));
+        assert_eq!(coarse(&[], &[moving], 80, 80), Some(1u64 << 63));
+        let mut invalid = moving;
+        invalid.SourcePoint.x = 71;
+        assert_eq!(coarse(&[corner], &[invalid], 80, 80), None);
+        assert_eq!(
+            coarse(
+                &[RECT {
+                    right: 11,
+                    bottom: 11,
+                    ..corner
+                }],
+                &[],
+                80,
+                80
+            ),
+            Some(0x303)
+        );
+        assert_eq!(
+            coarse(
+                &[RECT {
+                    right: 81,
+                    ..corner
+                }],
+                &[],
+                80,
+                80
+            ),
+            None
+        );
+        assert_eq!(
+            coarse(
+                &[RECT {
+                    right: 80,
+                    bottom: 80,
+                    ..corner
+                }],
+                &[],
+                80,
+                80
+            ),
+            Some(u64::MAX)
+        );
+        assert_eq!(coarse(&[corner; 257], &[], 80, 80), None);
+        assert_eq!(coarse(&[corner], &[], 0, 80), None);
+        assert_eq!(coarse(&[], &[], 80, 80), None);
+    }
+
+    #[test]
+    fn optional_hints_never_change_damage_or_reuse_stale_masks() {
+        let mut regions = Regions::default();
+        let mut source = Source {
+            rect: BOX,
+            ..Default::default()
+        };
+        let mut info = DXGI_OUTDUPL_FRAME_INFO {
+            TotalMetadataBufferSize: BOX,
+            ..Default::default()
+        };
+        let mut stats = Metrics::default();
+        assert_eq!(
+            regions.read(&source, &info, &mut stats, 100, 100).unwrap(),
+            560
+        );
+        assert!(regions.mask.is_none());
+        regions.enabled = true;
+        assert_eq!(
+            regions.read(&source, &info, &mut stats, 100, 100).unwrap(),
+            560
+        );
+        assert!(regions.mask.is_some());
+        info.RectsCoalesced = true.into();
+        assert_eq!(
+            regions.read(&source, &info, &mut stats, 100, 100).unwrap(),
+            0
+        );
+        assert!(regions.mask.is_none());
+        info.RectsCoalesced = false.into();
+        info.ProtectedContentMaskedOut = true.into();
+        assert_eq!(
+            regions.read(&source, &info, &mut stats, 100, 100).unwrap(),
+            0
+        );
+        assert!(regions.mask.is_none());
+        info.ProtectedContentMaskedOut = false.into();
+        assert_eq!(
+            regions.read(&source, &info, &mut stats, 100, 100).unwrap(),
+            560
+        );
+        assert!(regions.mask.is_some());
+        source.code = DXGI_ERROR_MORE_DATA;
+        assert_eq!(
+            regions.read(&source, &info, &mut stats, 100, 100).unwrap(),
+            0
+        );
+        assert!(regions.mask.is_none());
+    }
+
+    #[test]
     fn any_desktop_signal_prevents_pointer_reuse() {
         let mut info = DXGI_OUTDUPL_FRAME_INFO {
             LastMouseUpdateTime: 1,
@@ -1053,6 +1231,31 @@ pub mod qa {
             };
             let small = alloc(4, 4);
             assert_eq!(textures(&device, &small, &alloc(4, 4)).unwrap(), 0);
+            // Same WARP surface and synthetic metadata in both arms. The
+            // optional mask must not cause a texture copy or survive reuse.
+            for enabled in [false, true] {
+                let events = Events::new(&small);
+                events.coalesced.set(false);
+                let dst = alloc(4, 4);
+                let mut stats = Metrics::default();
+                let mut stream =
+                    DdaSession::bind(events.clone(), &device, 4, 4, &mut [0; 2], &mut stats)
+                        .unwrap();
+                stream.track_regions(enabled);
+                assert_eq!(stream.take(Some(&dst), &mut stats).unwrap(), 1);
+                assert_eq!(stream.region_mask(), None);
+                assert_eq!(stream.take(Some(&dst), &mut stats).unwrap(), 1);
+                assert_eq!(stream.region_mask(), enabled.then_some(u64::MAX));
+                events.pointer.set(true);
+                assert_eq!(stream.take(Some(&dst), &mut stats).unwrap(), 0);
+                assert_eq!(stream.region_mask(), None);
+                events.pointer.set(false);
+                assert_eq!(stream.take(Some(&dst), &mut stats).unwrap(), 1);
+                assert_eq!(stream.region_mask(), enabled.then_some(u64::MAX));
+                stream.track_regions(false);
+                assert_eq!(stream.region_mask(), None);
+                assert_eq!((stats.frames, stats.copies, stats.pointer), (4, 3, 1));
+            }
             let mut stats = Metrics::default();
             let mut other = DdaSession::bind(
                 Events::new(&small),

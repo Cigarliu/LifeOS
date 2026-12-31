@@ -44,9 +44,25 @@ pub(super) fn message(command: AppCommand) {
                 }
                 _ => (),
             }
+            // Invalidate pending reads before the serial worker services the
+            // command. A stale confirmation cannot enable a later generation.
+            if action == Continuity {
+                if v["enabled"] == true {
+                    v["generation"] = json!(crate::continuity::generation());
+                } else {
+                    crate::continuity::configure(false);
+                }
+            } else if matches!(action, Privacy | MoveApproved | ModelSave | Exit) {
+                crate::continuity::configure(false);
+            } else if matches!(action, Lock | Erase | DisplayChanged | Retention | Backend)
+                || (action == Pause && v["paused"] != false)
+            {
+                crate::continuity::clear();
+            }
             if matches!(
                 action,
                 Lock | Unlock
+                    | Continuity
                     | Exit
                     | Erase
                     | Privacy
@@ -88,7 +104,7 @@ pub(super) fn message(command: AppCommand) {
             let destructive = matches!(action, Lock | Exit | Erase | MoveApproved | Retention);
             if destructive
                 || (action == Watch && v["action"] == "save")
-                || matches!(action, Ask | CancelAsk | Privacy | ModelSave)
+                || matches!(action, Ask | CancelAsk | Privacy | ModelSave | Continuity)
                 || (action == ChatStore
                     && matches!(
                         v["op"].as_str(),

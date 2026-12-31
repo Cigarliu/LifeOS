@@ -99,6 +99,7 @@ impl State {
         v["diag"] = self.diag.clone();
         v["paused"] = json!(self.life.paused);
         v["ocr"] = json!(self.idx.enabled);
+        v["continuity"] = json!(crate::continuity::enabled());
         if self.error == crate::privacy::BLOCKED {
             v["privacyBlocked"] = json!(true);
             v["diag"]["隐私保护"] = json!(crate::privacy::BLOCKED);

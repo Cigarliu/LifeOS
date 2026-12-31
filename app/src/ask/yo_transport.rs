@@ -233,6 +233,38 @@ impl StreamProvider for Transport {
         {
             return Err(fail());
         }
+        let mut with_clues = false;
+        for message in config.messages.iter_mut().rev() {
+            let Message::ToolResult {
+                tool_name,
+                content,
+                is_error,
+                ..
+            } = message
+            else {
+                break;
+            };
+            if tool_name != "sample_timeline" || *is_error {
+                continue;
+            }
+            let [Content::Text { text }] = content.as_mut_slice() else {
+                return Err(fail());
+            };
+            let mut page = serde_json::from_str::<serde_json::Value>(text).map_err(|_| fail())?;
+            if page["strategy"] != "sequence" {
+                continue;
+            }
+            if eyes.s.project_sequence(&mut page).map_err(|_| fail())? {
+                with_clues = true;
+                *text = page.to_string();
+            }
+        }
+        if cancel.is_cancelled()
+            || eyes.s.check().is_err()
+            || (with_clues && eyes.s.discovery.clue_generation != crate::continuity::generation())
+        {
+            return Err(fail());
+        }
         let response = OpenAiCompatProvider.stream(config, tx, cancel).await;
         let reply = match response {
             Ok(message) => message,

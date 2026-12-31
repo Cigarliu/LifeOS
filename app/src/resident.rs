@@ -307,6 +307,7 @@ impl State {
             | Action::RequestBorder
             | Action::KeepBorder
             | Action::Ocr
+            | Action::Continuity
             | Action::Erase => return self.settings_action(cmd, v),
             _ => {}
         }
@@ -377,6 +378,14 @@ impl State {
             }
             AppCommand::Control(action, v) => {
                 let result = self.handle(action, &v);
+                if self.life.shown
+                    && matches!(
+                        action,
+                        Action::Privacy | Action::MoveApproved | Action::ModelSave
+                    )
+                {
+                    post(json!({"type":"continuity","enabled":crate::continuity::enabled()}));
+                }
                 if let Some(ticket) = v["mcpEpoch"].as_u64() {
                     self.mcp_state(ticket);
                     crate::mcp::handled();
@@ -458,6 +467,11 @@ impl State {
             };
             let delay = if self.notices.pause.deadline().is_some() {
                 self.notices.pause.wait(now(), delay)
+            } else {
+                delay
+            };
+            let delay = if !active && crate::continuity::enabled() {
+                crate::continuity::expire_wait(now(), delay)
             } else {
                 delay
             };

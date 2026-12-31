@@ -1,4 +1,8 @@
-# LifeOS 1.2.0 · Windows 架构
+# LifeOS 1.3.0 · Windows 架构
+
+## 1.3 · 操作前后
+
+`archive/sequence.rs` 在同屏索引两侧有界查找，裁切授权和中断，给 Ask 与 MCP 提供相同的前中后语义。原有图像读取通道继续独立验权。`continuity.rs` 仅接收完成隐私校验和双屏提交的采样间隔。关闭时不注册 WinEvent，开启后使用可停止的消息线程。DDA 只复用已有更新矩形。区域、进程名和时间在有上限的内存队列中按需投影，不增加历史表。采集线程在缓存竞争时跳过可选写入。授权代次变化、时间断档、事件过载时舍弃不确定内容。
 
 交付物仍是一个 Windows EXE。生产入口为 `app/Cargo.toml`。仓库根目录的原型不参与此构建。
 
@@ -105,4 +109,4 @@ flowchart TD
 
 ---
 
-LifeOS 1.2.0 · Copyright © 2026 Cigarliu and LifeOS contributors.
+LifeOS 1.3.0 · Copyright © 2026 Cigarliu and LifeOS contributors.

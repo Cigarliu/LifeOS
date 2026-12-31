@@ -509,6 +509,7 @@ impl Model {
             }
             self.prefs.paused = j["paused"].boolean();
             self.prefs.ocr = j["ocr"].num(1) != 0;
+            self.prefs.continuity = j["continuity"].boolean();
             self.prefs.report = j["report"].boolean();
             self.prefs.backend = j["backend"].num(3) as i32;
             self.prefs.border = if j["border"]["pending"].boolean() {
@@ -778,6 +779,7 @@ impl Model {
                 send("close");
                 return;
             }
+            "continuity" => self.prefs.continuity = j["enabled"].boolean(),
             "privacy" => self.prefs.excludedCount = rows_of(&j["excluded"]).len() as i32,
             "ask" => {
                 self.readAsk(j);
@@ -1659,7 +1661,10 @@ impl Model {
             let action = std::mem::take(&mut self.confirmAction);
             self.sheet = self.previousSheet.clone();
             if op == "confirm" {
-                if action == "discardNote" {
+                if action.contains("\"cmd\":\"continuity\"") {
+                    self.cancelAsk();
+                    send(action);
+                } else if action == "discardNote" {
                     self.historyAction("history/discard");
                 } else if action == "backupApproved" {
                     send(json!({"cmd":"moveApproved","backup":true}).to_string());
@@ -1919,6 +1924,19 @@ impl Model {
                 -3 => (),
                 _ => send(modelCommand("startup", "")),
             },
+            "continuity" if self.sheet == "privacy" && !self.prefs.busy => {
+                if self.prefs.continuity {
+                    self.cancelAsk();
+                    send(json!({"cmd":"continuity","enabled":false}).to_string());
+                } else if self.prefs.excludedCount > 0 || self.prefs.privacyBlocked {
+                    self.tell("启用排除保护时不收集操作线索");
+                } else if self.prefs.backend == 0 || self.prefs.paused {
+                    self.tell("请先确认记录方式并恢复记录");
+                } else {
+                    self.ask("仅本次运行，允许记录前台应用名、切换时间和 DDA 变化区域。仅在内存中保留近 30 分钟。暂停或锁屏清空，恢复后继续。Ask 可按需发送给当前模型，回答可能保存在对话中。外部助手每次读取需另行确认。不会增加截图。",
+                    json!({"cmd":"continuity","enabled":true,"confirm":true}).to_string());
+                }
+            }
             "backup" if self.sheet == "privacy" && !self.prefs.busy => send("chooseFolder"),
             "choose" | "folder" if !self.prefs.busy => send("chooseFolder"),
             "access" | "requestBorder" | "keepBorder" => {
@@ -2283,6 +2301,38 @@ mod tests {
         );
         assert_eq!(m.resultsView.results[0].line, "完整");
         assert_eq!(m.resultsView.results[0].marks[0].at, 70);
+    }
+
+    #[test]
+    fn operation_clues_are_off_and_require_fresh_consent() {
+        COMMANDS.with_borrow_mut(VecDeque::clear);
+        let mut m = Model {
+            sheet: "privacy".into(),
+            ..Default::default()
+        };
+        assert!(!m.prefs.continuity);
+        m.act("continuity", 0);
+        assert_eq!((m.sheet.as_str(), m.focus.as_str()), ("confirm", "cancel"));
+        m.act("esc", 0);
+        assert!(COMMANDS.with_borrow(VecDeque::is_empty));
+        m.prefs.excludedCount = 1;
+        m.act("continuity", 0);
+        assert_ne!(m.sheet, "confirm");
+        m.prefs.excludedCount = 0;
+        m.act("continuity", 0);
+        m.act("confirm", 0);
+        let Some(Effect::Send(text)) = COMMANDS.with_borrow_mut(VecDeque::pop_front) else {
+            panic!("missing opt-in")
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"cmd":"continuity","enabled":true,"confirm":true})
+        );
+        assert!(!m.prefs.continuity);
+        m.update(&json!({"type":"continuity","enabled":true}));
+        assert!(m.prefs.continuity);
+        m.act("continuity", 0);
+        assert!(COMMANDS.with_borrow_mut(|cmds|cmds.drain(..).any(|cmd|matches!(cmd,Effect::Send(text) if text.contains("continuity") && text.contains("false")))));
     }
 
     #[test]

@@ -26,7 +26,7 @@ def run(name, sha):
     out.mkdir(parents=True)
     subprocess.run([str(folder / "LifeOS-QA.exe"), "--stress"], cwd=out,
                    timeout=360, check=True)
-    report = "LifeOS-120-stress.html" if name == "candidate" else "LifeOS-099-stress.html"
+    report = "LifeOS-130-stress.html" if name == "candidate" else "LifeOS-099-stress.html"
     html = (out / report).read_text(encoding="utf-8-sig")
     if not all(s in html for s in ("合成 1080p AVC 双轨，每屏 930 帧", "回放循环 0 次",
                                    "双屏均变化的拖动步数</td><td>40 / 40",

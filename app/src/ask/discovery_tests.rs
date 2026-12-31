@@ -1607,3 +1607,144 @@ fn bookmark_anchors_are_distinct_live_and_do_not_expand_authority() {
     assert!(f.0.verified("收藏【来源:1】", "mock", None).is_err());
     f.close()
 }
+
+#[test]
+fn sequence_loopback_delivers_ordered_ids_and_ocr_only_after_an_explicit_read() {
+    let mut f = fixture();
+    for (at, text) in [(3300, "编译失败"), (3350, "重试中"), (3400, "编译成功")] {
+        add_discovery_frame(&mut f, 0, at, "Project", text);
+        add_discovery_frame(&mut f, 1, at, "Hidden", "OTHER_LANE");
+    }
+    let (ep, server) = provider(
+        true,
+        vec![
+            call(
+                "context",
+                "sample_timeline",
+                json!({"strategy":"sequence","at":3360,"screen":1}),
+            ),
+            call(
+                "verify",
+                "read_moment",
+                json!({"ats":[3300,3360,3400],"screen":1}),
+            ),
+            reply("先失败，重试后成功，无法确认重试由谁触发【来源:4,5,6】"),
+        ],
+    );
+    let query = json!({"q":"编译前后发生了什么","scope":"all","lane":0,"consent":true});
+    let done = run(&f.0, Some(ep), &query, |_| {}).unwrap();
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0]["tools"].to_string().contains("sequence"));
+    let result = |i: usize| {
+        let message = requests[i]["messages"].as_array().unwrap().last().unwrap();
+        serde_json::from_str::<Value>(message["content"].as_str().unwrap()).unwrap()
+    };
+    let meta = result(1);
+    assert_eq!(meta["missing"], json!([]));
+    assert_eq!(meta["items"][0]["role"], "before");
+    assert_eq!(meta["items"][1]["at"], 3360);
+    assert_eq!(meta["items"][2]["role"], "after");
+    assert!(!meta.to_string().contains("编译失败"));
+    assert!(meta.get("clues").is_none());
+    let read = result(2);
+    for (i, text) in ["编译失败", "重试中", "编译成功"].iter().enumerate() {
+        assert_eq!(read["items"][i]["ocr"], *text);
+        assert_eq!(done["refs"][i]["text"], *text);
+    }
+    for body in requests {
+        let raw = body.to_string();
+        assert!(!raw.contains("OTHER_LANE") && !raw.contains("image_url"));
+    }
+    f.close()
+}
+
+// Keep this in its own process: the resident's collector is process-scoped.
+// The protocol fixture chooses the calls, the real transport controls disclosure.
+#[test]
+#[ignore = "requires an isolated collector"]
+fn sequence_clues_isolated() {
+    use crate::continuity;
+    let mut f = fixture();
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        - 10_000;
+    let app = f.1.label("Editor".into(), String::new).unwrap();
+    for start in [t - 2000, t, t + 2000] {
+        f.1.store(
+            &Sample {
+                m: 0,
+                t: start,
+                until: start + 2000,
+                app,
+                size: (128, 96),
+                hevc: false,
+            },
+            start,
+            None,
+            &[1],
+        )
+        .unwrap();
+    }
+    f.0.scope = Scope {
+        now: t + 5000,
+        from: t - 2000,
+        until: t + 5001,
+        focus: Some(t + 50),
+        lane: -1,
+        cursor_lane: 0,
+    };
+    let args = json!({"strategy":"sequence","at":t+50,"screen":1,"include_clues":true});
+    let old = timeline::SampleTimeline(f.0.clone());
+    continuity::configure(true);
+    continuity::record(
+        continuity::generation(),
+        t,
+        t + 2000,
+        crate::platform::Signals {
+            complete: true,
+            regions: [Some(1), None],
+            foreground: vec![
+                (t + 100, 0, "EphemeralTerminal.exe".into()),
+                (t + 250, 0, "Editor.exe".into()),
+                (t + 450, 1, "SecondarySecret.exe".into()),
+            ],
+        },
+    );
+    let mut expired = old.sample(&args, || false).unwrap();
+    assert!(!old.0.project_sequence(&mut expired).unwrap());
+    assert!(expired.get("clues").is_none());
+    f.0.discovery = discovery::Access::default();
+    let current = timeline::SampleTimeline(f.0.clone());
+    let mut plain = args.clone();
+    plain.as_object_mut().unwrap().remove("include_clues");
+    let mut ordinary = current.sample(&plain, || false).unwrap();
+    assert!(!current.0.project_sequence(&mut ordinary).unwrap());
+    let (ep, server) = provider(
+        true,
+        vec![
+            call("sequence", "sample_timeline", args.clone()),
+            call("read", "read_moment", json!({"at":t+50,"screen":1})),
+            reply("编辑器之间出现前台变化，无法确认执行命令【来源:1】"),
+        ],
+    );
+    let query = json!({"q":"这段操作有什么经过","consent":true,"scope":"all","lane":2});
+    let done = run(&f.0, Some(ep), &query, |_| {}).unwrap();
+    let wire = server.join().unwrap();
+    assert_eq!(wire.len(), 3);
+    assert!(!wire[0].to_string().contains("EphemeralTerminal.exe"));
+    assert!(wire[1].to_string().contains("EphemeralTerminal.exe"));
+    assert!(!wire[2].to_string().contains("EphemeralTerminal.exe"));
+    assert!(!wire
+        .iter()
+        .any(|v| v.to_string().contains("SecondarySecret.exe")));
+    assert!(!done.to_string().contains("EphemeralTerminal.exe"));
+    let mut revoked = current.sample(&args, || false).unwrap();
+    continuity::configure(false);
+    assert!(!current.0.project_sequence(&mut revoked).unwrap());
+    assert!(revoked.get("clues").is_none());
+    println!("Sequence transport: A→B→A visible for one request, no secondary, previous grant or late disclosure");
+    f.close();
+}

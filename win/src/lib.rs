@@ -12,6 +12,7 @@ pub mod decode;
 pub mod desktop;
 pub mod duplication;
 pub mod encode;
+pub mod foreground;
 pub mod intro;
 #[cfg(all(feature = "acceptance", feature = "playback"))]
 pub mod measure;

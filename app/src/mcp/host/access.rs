@@ -177,6 +177,27 @@ impl Session {
             valid(ticket)?;
             let out = if matches!(name, "get_screenshot" | "open_moment") {
                 self.visual(ticket, client, &g, &path, name, args)?
+            } else if name == "get_timeline" && args["include_clues"] == true {
+                let cancel = self.cancel.clone();
+                let page = self.sources.sequence(&path, &g.scope(), args, |lane, from, until| {
+                    let time = |at| {
+                        let t = crate::calendar_native::ui_clock(at);
+                        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+                            t.year, t.month, t.day, t.hour, t.minute, t.second, at % 1000)
+                    };
+                    prompt(ticket, &format!(
+                        "{} 请求读取 {} 至 {} 之间的系统前台应用切换及屏幕 {} 的变化区域。\n可能包含两次采样间短暂出现的应用名，可能发送至外部模型。仅允许本次？",
+                        label(client), time(from), time(until - 1), lane + 1
+                    ), &cancel)
+                })?;
+                if page["items"][0]["from"]
+                    .as_i64()
+                    .is_some_and(|t| t < g.scope().from)
+                    || self.cancel.is_cancelled()
+                {
+                    return Err(DENIED.into());
+                }
+                output(page)
             } else {
                 output(self.sources.call(&path, &g.scope(), name, args)?)
             };

@@ -42,7 +42,8 @@ fn windows_end_to_end() {
     fs::create_dir(&home).unwrap();
     fs::write(home.join("isolated"), "").unwrap();
     let path = root.join("history.db");
-    crate::mcp::tests::seed(&path, now() - 8000);
+    let t = now() - 8000;
+    crate::mcp::tests::seed(&path, t);
     initialize(&root, &path);
     assert!(!current(epoch()));
     let scope = json!({"minutes":60,"screen":1,"ocr":true,"bookmarks":false,"app":"Code"});
@@ -87,6 +88,46 @@ fn windows_end_to_end() {
     assert!(payload(call("list_apps", json!({})))
         .to_string()
         .contains("Code"));
+    let query = json!({"strategy":"sequence","at":t+100,"screen":1});
+    let mut hints = query.clone();
+    hints["include_clues"] = true.into();
+    assert_eq!(call("get_timeline", hints.clone())["isError"], true);
+    let mut both = scope.clone();
+    both["screen"] = 0.into();
+    both["app"] = "".into();
+    apply("grant", "workbuddy", &both);
+    crate::continuity::configure(true);
+    crate::continuity::record(
+        crate::continuity::generation(),
+        t,
+        t + 2000,
+        crate::platform::Signals {
+            regions: [Some(2), None],
+            foreground: vec![
+                (t + 100, 0, "Terminal.exe".into()),
+                (t + 350, 0, "Code.exe".into()),
+                (t + 720, 1, "PRIVATECANARY.exe".into()),
+            ],
+            complete: true,
+        },
+    );
+    let plain = payload(call("get_timeline", query.clone()));
+    assert_eq!(plain["items"].as_array().unwrap().len(), 3);
+    assert!(!plain.to_string().contains("Terminal.exe"));
+    let ui = approve(true);
+    let extra = payload(call("get_timeline", hints.clone()));
+    ui.join().unwrap();
+    assert_eq!(extra["clues"]["foreground"][0]["app"], "Terminal.exe");
+    assert_eq!(extra["clues"]["foreground"][1]["app"], "Code.exe");
+    assert_eq!(extra["clues"]["regions"][0]["at"], t + 2000);
+    let ui = approve(false);
+    assert_eq!(call("get_timeline", hints)["isError"], true);
+    ui.join().unwrap();
+    crate::continuity::configure(false);
+    apply("grant", "workbuddy", &scope);
+    // Preserve the production three-second rejection cooldown.
+    std::thread::sleep(Duration::from_millis(3100));
+    println!("Passed sequence, old grant isolation, one-time optional clue approval and refusal");
     let results = payload(call("search_history", json!({"keyword":"LIFEOS120"})));
     let id = &results["items"][0]["id"];
     assert!(payload(call("read_moment", json!({"id":id})))

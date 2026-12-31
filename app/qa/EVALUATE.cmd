@@ -11,21 +11,21 @@ echo image input and access to history images are enabled for the model.
 echo No desktop, personal history, custom instructions or preferences.
 echo Stops after 90 minutes or 1.5M reported tokens between prompts.
 echo Reported usage may be missing. This is not a billing cap.
-echo This run will replace LifeOS-120-Eval.json in this folder.
+echo This run will replace LifeOS-130-Eval.json in this folder.
 choice /C YN /N /M "Send these synthetic prompts and test images now? [Y/N] "
 if errorlevel 2 exit /b 1
 if not errorlevel 1 exit /b 1
 set "LIFEOS_EVAL_APPROVED=SYNTHETIC_200"
-if exist LifeOS-120-Eval.json del /Q LifeOS-120-Eval.json
-if exist LifeOS-120-Eval.json exit /b 2
+if exist LifeOS-130-Eval.json del /Q LifeOS-130-Eval.json
+if exist LifeOS-130-Eval.json exit /b 2
 echo Running. Report saved after each group of 10. Do not run two copies.
 start "" /wait "%~dp0LifeOS-QA.exe" --agent-eval
 set "code=%errorlevel%"
-if not exist LifeOS-120-Eval.json (
+if not exist LifeOS-130-Eval.json (
  echo Missing report. Verify write access and test package version.
  pause
  exit /b 2
 )
-start "" notepad.exe "%~dp0LifeOS-120-Eval.json"
+start "" notepad.exe "%~dp0LifeOS-130-Eval.json"
 popd
 exit /b %code%

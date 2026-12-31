@@ -53,15 +53,17 @@ fn strict_stdio_lifecycle_and_redaction() {
 }
 pub(super) fn seed(path: &Path, t: i64) {
     let mut db = Archive::open(path).unwrap();
-    for (m, app, text) in [
-        (0, "Code", "BUILD LIFEOS120 passed"),
-        (1, "Chat", "PRIVATECANARY"),
+    for (m, start, stop, app, text) in [
+        (0, t - 2000, t, "Code", "BUILD started"),
+        (0, t, t + 4000, "Code", "BUILD LIFEOS120 passed"),
+        (0, t + 4000, t + 6000, "Code", "DEPLOY queued"),
+        (1, t, t + 4000, "Chat", "PRIVATECANARY"),
     ] {
         let app = db.label(app.into(), || "private-icon".into()).unwrap();
         let frame = Sample {
             m,
-            t,
-            until: t + 4000,
+            t: start,
+            until: stop,
             app,
             size: (128, 96),
             hevc: false,
@@ -70,11 +72,11 @@ pub(super) fn seed(path: &Path, t: i64) {
         let bytes = crate::native::integration::idr(62);
         #[cfg(not(windows))]
         let bytes = [0, 0, 1, 101, 1];
-        db.store(&frame, t, None, &bytes).unwrap();
-        if m == 0 {
+        db.store(&frame, start, None, &bytes).unwrap();
+        if m == 0 && start == t {
             db.star(m, t + 100, true).unwrap();
         }
-        db.annotate(m, t, text).unwrap();
+        db.annotate(m, start, text).unwrap();
     }
 }
 

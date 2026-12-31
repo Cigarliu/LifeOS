@@ -15,6 +15,10 @@ impl State {
         }
     }
     pub(super) fn interrupt(&mut self, reason: i64) {
+        // Opening Rewind stops the source. Retain prior approved ticks for Ask.
+        if reason != 1 {
+            crate::continuity::clear();
+        }
         memory::revoke();
         self.watch.interrupt();
         if reason != 1 {

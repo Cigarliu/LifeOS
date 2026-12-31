@@ -168,6 +168,10 @@ impl Archive {
                 Ok(())
             })?;
         }
+        // Never retain evidence for frames removed under space pressure.
+        if !remove.is_empty() && before == protected && crate::continuity::enabled() {
+            crate::continuity::clear();
+        }
         // Publish cursor and cache changes only after COMMIT.
         for id in deleted {
             self.apps.remove(&id);

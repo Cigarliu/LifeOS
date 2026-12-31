@@ -101,11 +101,14 @@ def run_client(cli, home, folder, cwd):
 
 STATUS = 'mcp__lifeos__get_status'
 SEARCH = 'mcp__lifeos__search_history'
+TIMELINE = 'mcp__lifeos__get_timeline'
 PLAN = [
-    ('ToolSearch', {'queries': ['lifeos get_status', 'lifeos search_history']}),
+    ('ToolSearch', {'queries': ['lifeos get_status', 'lifeos search_history', 'lifeos get_timeline']}),
     ('DeferExecuteTool', {'toolName': STATUS, 'params': {}}),
     ('DeferExecuteTool', {'toolName': SEARCH, 'params': {'keyword': 'LIFEOS120'}}),
     ('DeferExecuteTool', {'toolName': SEARCH, 'params': {'keyword': 'PRIVATECANARY', 'screen': 2}}),
+    ('DeferExecuteTool', {'toolName': TIMELINE, 'params': {'strategy': 'sequence', 'screen': 1}}),
+    ('DeferExecuteTool', {'toolName': TIMELINE, 'params': {'strategy': 'sequence', 'screen': 1, 'include_clues': True}}),
 ]
 
 
@@ -132,15 +135,23 @@ class ScriptedEndpoint(http.server.BaseHTTPRequestHandler):
             # model*. Never trust claimed success in prose or print any text.
             try:
                 status, results = (json.loads(v) for v in replies[1:3])
+                sequence = json.loads(replies[4])
                 self.server.verified = (
                     'available' in status and 'indexing_enabled' in status
                     and any('BUILD LIFEOS120' in row.get('text', '') for row in results['items'])
-                    and '超出本次授权' in replies[3] and 'PRIVATECANARY' not in replies[3])
+                    and '超出本次授权' in replies[3] and 'PRIVATECANARY' not in replies[3]
+                    and [row['role'] for row in sequence['items']] == ['before', 'center', 'after']
+                    and not sequence['missing'] and 'clues' not in sequence
+                    and all(row['screen'] == 1 and 'text' not in row for row in sequence['items'])
+                    and '超出本次授权' in replies[5] and 'PRIVATECANARY' not in replies[5])
             except (TypeError, KeyError, ValueError):
                 self.server.verified = False
         delta = {'role': 'assistant', 'content': 'ok'}
         if call:
             name, params = PLAN[step]
+            if params.get('toolName') == TIMELINE:
+                center = json.loads(replies[2])['items'][0]['at']
+                params = dict(params, params=dict(params['params'], at=center))
             delta.update(content=None, tool_calls=[{
                 'index': 0, 'id': f'call_{step}', 'type': 'function',
                 'function': {'name': name, 'arguments': json.dumps(params)}}])
@@ -173,11 +184,11 @@ def check_calls(cli, home, original, work):
         (folder / 'models.json').write_text(json.dumps({'models': [model]}), encoding='utf-8')
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            # No built-in shell, file or browser tools. Only two read-only MCP
+            # No built-in shell, file or browser tools. Only three read-only MCP
             # actions can be selected by our fixed, synthetic chat endpoint.
             args = ['--model', 'qa-model', '--output-format', 'stream-json', '--verbose',
-                    '--max-turns', '6', '--allowedTools', 'ToolSearch', 'DeferExecuteTool',
-                    STATUS, SEARCH, '--tools', 'ToolSearch,DeferExecuteTool', '-p',
+                    '--max-turns', '8', '--allowedTools', 'ToolSearch', 'DeferExecuteTool',
+                    STATUS, SEARCH, TIMELINE, '--tools', 'ToolSearch,DeferExecuteTool', '-p',
                     'Check the connection and test scoped LifeOS search.']
             result = client(cli, home, folder, work, args)
             require(not server.leaked, 'Unexpected LifeOS grant in model request')
@@ -185,7 +196,7 @@ def check_calls(cli, home, original, work):
                     f'WorkBuddy scoped tool calls not verified (exit {result.returncode})')
         finally:
             server.shutdown()
-    print('WorkBuddy real MCP calls passed: status, scoped OCR and denied secondary screen '
+    print('WorkBuddy real MCP calls passed: status, scoped OCR, sequence, denied ungranted hints and secondary screen '
           'without sending pairing grant to scripted localhost model (synthetic data)')
 
 

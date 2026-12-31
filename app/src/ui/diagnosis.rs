@@ -166,7 +166,7 @@ impl Ui {
     pub fn diagnosticPanel(&mut self) {
         let (x, y, w, h) = (893., 70., 478., 740.);
         let (px, pw) = (x + 14., w - 28.);
-        self.panelShell(rect(x, y, w, h), "硬件诊断", "LifeOS  1.2.0");
+        self.panelShell(rect(x, y, w, h), "硬件诊断", "LifeOS  1.3.0");
         let mut at = y + 56.;
         self.panelAction(px, at, pw, "lab", "双屏采集对比", "A / B / C", 0x155ecbff);
         at += 40.;
@@ -258,7 +258,7 @@ impl Ui {
         let cursor = pos > 0 && pos >= self.model.timeline.first && pos <= self.model.timeline.last;
         let extent = if cursor { 39. } else { 0. };
         self.panelShell(
-            rect(993., 70., 378., 430. + extent),
+            rect(993., 70., 378., 544. + extent),
             if self.model.prefs.restored {
                 "本地历史 · 恢复核对"
             } else {
@@ -345,6 +345,28 @@ impl Ui {
         self.paragraph(
             rect(1017., 439. + extent, 330., 48.),
             "手动删除会移除范围内的收藏。局部清理后，已有对话和个人偏好中的文字仍会保留。",
+            12.5,
+            false,
+        );
+        let top = 493. + extent;
+        let on = self.model.prefs.continuity;
+        self.round(rect(1017., top, 330., 1.), 0., 0x354b741f, 0.);
+        self.panelAction(
+            1005.,
+            top + 6.,
+            354.,
+            "continuity",
+            "操作线索 · 仅本次运行",
+            if on { "关闭并清除" } else { "开启…" },
+            if on { 0x253853ff } else { 0x155ecbff },
+        );
+        self.paragraph(
+            rect(1017., top + 51., 330., 56.),
+            if on {
+                "已开启。仅缓存近 30 分钟的切换和局部变化。暂停或锁屏清空，恢复后继续。"
+            } else {
+                "按需补充前台切换和画面变化。即使关闭，仍能用已有画面查询操作前后。"
+            },
             12.5,
             false,
         );

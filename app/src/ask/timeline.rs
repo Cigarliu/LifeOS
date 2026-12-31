@@ -1,6 +1,7 @@
 //! Sparse, scope-bound timeline exploration. Read only the covering index
 //! and application labels. The separate image tools authorize pixel access.
 use super::*;
+use crate::archive::sequence;
 use std::collections::HashSet;
 
 pub(super) struct SampleTimeline(pub(super) Search);
@@ -171,6 +172,29 @@ impl Probe<'_> {
     fn choose(&mut self, strategy: &str, at: i64, count: usize) -> Res<Vec<Frame>> {
         // Identical scan limits for unknown apps and names that exist
         // only on an unauthorized screen or date.
+        if strategy == "sequence" {
+            let rules = crate::privacy::rules()?;
+            let mut rows = self
+                .db
+                .operation_sequence(self.lane, self.lo..self.hi, at, |app| {
+                    let name = self.db.ask_app(app).unwrap_or_default();
+                    Ok(self.apps.contains(&app) && allowed(name, &rules))
+                })?;
+            // A nearly exhausted budget must not leave only two neighbors.
+            // Reserve the actual center before issuing and ordering the rest.
+            rows.sort_by_key(|r| r.role != "center");
+            return Ok(rows
+                .into_iter()
+                .map(|r| Frame {
+                    lane: self.lane,
+                    t: r.key,
+                    start: r.from,
+                    stop: r.until,
+                    app: r.app,
+                    reason: r.role,
+                })
+                .collect());
+        }
         if strategy == "changes" {
             return self.changes(count);
         }
@@ -254,8 +278,17 @@ impl SampleTimeline {
         if fields.iter().any(|(key, v)| match key.as_str() {
             "strategy" => !matches!(
                 v.as_str(),
-                Some("around" | "earliest" | "latest" | "uniform" | "diverse" | "changes")
+                Some(
+                    "around"
+                        | "earliest"
+                        | "latest"
+                        | "uniform"
+                        | "diverse"
+                        | "changes"
+                        | "sequence"
+                )
             ),
+            "include_clues" => !v.is_boolean(),
             "app" => v.as_str().is_none_or(|s| s.chars().count() > 96),
             "screen" => !matches!(v.as_i64(), Some(1 | 2)),
             "count" => !matches!(v.as_i64(), Some(1..=8)),
@@ -276,22 +309,33 @@ impl SampleTimeline {
             } else {
                 "uniform"
             });
-        let center = if strategy == "around" {
+        let sequence = strategy == "sequence";
+        if !sequence && fields.contains_key("include_clues") {
+            return Err("仅 sequence 支持查询操作线索".into());
+        }
+        let center = if sequence || strategy == "around" {
             Some(
                 args["at"]
                     .as_i64()
                     .or(search.scope.focus)
                     .filter(|t| (lo..hi).contains(t))
-                    .ok_or("around 需要授权范围内的 at 或当前选中的时刻")?,
+                    .ok_or("around 或 sequence 需要授权范围内的 at 或当前选中的时刻")?,
             )
         } else {
             if fields.contains_key("at") {
-                return Err("at 仅用于 around".into());
+                return Err("at 仅用于 around 或 sequence".into());
             }
             None
         };
         let count = args["count"].as_u64().unwrap_or(3) as usize;
         let app = string(args, "app").to_lowercase();
+        let include = args["include_clues"] == true;
+        if sequence && (lane < 0 || count != 3) {
+            return Err("sequence 请指定一个屏幕，省略 count 或设为 3".into());
+        }
+        if include && (search.scope.lane != -1 || !app.is_empty()) {
+            return Err("操作线索仅限双屏授权且不筛选应用，可省略 include_clues 查同屏记录".into());
+        }
         let db = Archive::read_snapshot(&search.path).map_err(|_| "无法读取时间轴")?;
         let apps = db.ask_matching_apps(&app);
         let mut probe = Probe {
@@ -342,6 +386,9 @@ impl SampleTimeline {
                 refs.push(source);
                 refs.len()
             } else {
+                if sequence && row.reason == "center" {
+                    return Err("来源已满，请使用现有来源".into());
+                }
                 probe.partial = true;
                 continue;
             };
@@ -350,6 +397,8 @@ impl SampleTimeline {
             item["reused"] = json!(reused);
             if strategy == "changes" {
                 item["candidate"] = json!(row.reason);
+            } else if sequence {
+                item["role"] = json!(row.reason);
             }
             if let Some(target) = center {
                 item["coversAt"] = json!(at == target);
@@ -366,12 +415,111 @@ impl SampleTimeline {
         }
         search.completed.fetch_add(1, Ordering::Relaxed);
         search.observe_first("sample", &items, &refs);
+        if sequence {
+            items.sort_by_key(|item| item["from"].as_i64());
+            let missing = sequence::missing(&items);
+            return Ok(json!({
+                "strategy":"sequence","from":lo,"until":hi,"items":items,"missing":missing,
+                "evidence":"foreground_sample","coverage":search.scope.coverage(lo,hi,args,&items),
+                "remaining":remaining,"partial":probe.partial,"note":sequence::NOTE,
+                "include_clues":include
+            }));
+        }
         Ok(
             json!({"strategy":strategy,"from":lo,"until":hi,"items":items,
             "evidence":"foreground_sample","coverage":search.scope.coverage(lo,hi,args,&items),
             "note":"仅抽样，不是完整前台记录。没抽到不能判定未打开，请用 list_apps 核对时段。",
             "remaining":remaining,"partial":probe.partial,"resume":probe.resume}),
         )
+    }
+}
+
+fn allowed(name: &str, rules: &[String]) -> bool {
+    if foreground::label(name).is_empty() {
+        return false;
+    }
+    if rules.is_empty() {
+        return true;
+    }
+    let normalized = name.trim().to_lowercase();
+    normalized != crate::archive::UNIDENTIFIED_APP
+        && !rules
+            .iter()
+            .any(|e| e == &normalized || e.strip_suffix(".exe") == Some(normalized.as_str()))
+}
+
+impl Search {
+    // Reopen the current archive, checking the complete visible span and every
+    // source. Add system observations only to this outgoing copy, never the
+    // tool ledger, activity notebook, saved chat or later tool rounds.
+    pub(super) fn project_sequence(&self, page: &mut Value) -> Res<bool> {
+        const GONE: &str = "操作记录已变化，请重新核对";
+        self.check()?;
+        let rows = page["items"].as_array().ok_or(GONE)?;
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        let rules = crate::privacy::rules()?;
+        let sources = {
+            let ids = self.ids.lock().map_err(|_| GONE)?;
+            rows.iter()
+                .map(|r| {
+                    r["id"]
+                        .as_u64()
+                        .and_then(|i| i.checked_sub(1))
+                        .and_then(|i| ids.get(i as usize))
+                        .filter(|s| s["pending"] != true && s["discarded"] != true)
+                        .cloned()
+                        .ok_or_else(|| GONE.to_owned())
+                })
+                .collect::<Res<Vec<_>>>()?
+        };
+        let db = Archive::cursor_snapshot(&self.path)?;
+        let (lane, _) = self.location(&sources[0])?;
+        let from = rows[0]["from"].as_i64().ok_or(GONE)?;
+        let mut until = from;
+        for (source, row) in sources.iter().zip(rows) {
+            let (m, at) = self.location(source)?;
+            let end = row["until"].as_i64().ok_or(GONE)?;
+            if m != lane
+                || row["screen"] != lane + 1
+                || row["from"] != until
+                || row["at"] != at
+                || !(until..end).contains(&at)
+                || until < self.scope.from
+                || end > self.scope.until
+            {
+                return Err(GONE.into());
+            }
+            let (frame, app, _) = db.ask_frame_at(lane, at)?;
+            if frame.start > until
+                || frame.stop < end
+                || db.ask_visible_until(lane, frame.start, end)? != end
+                || source["start"] != frame.start
+                || source["appKey"] != foreground::identity(&db, frame.app)?
+                || row["app"] != foreground::label(&app)
+                || !allowed(&app, &rules)
+            {
+                return Err(GONE.into());
+            }
+            until = end;
+        }
+        db.end_snapshot()?;
+        self.check()?;
+        if rules != crate::privacy::rules()? {
+            return Err(GONE.into());
+        }
+        if page["include_clues"] == true
+            && self.scope.lane == -1
+            && rules.is_empty()
+            && page["partial"] == false
+            && self.discovery.clue_generation == crate::continuity::generation()
+        {
+            page["clues"] =
+                crate::continuity::clues(lane, from, until, false).unwrap_or(Value::Null);
+            return Ok(!page["clues"].is_null());
+        }
+        Ok(false)
     }
 }
 
@@ -384,11 +532,12 @@ impl HostTool for SampleTimeline {
         "探索时间轴"
     }
     fn description(&self) -> &str {
-        "无需 OCR，按时间探索已记录的画面。仅返回来源 id、应用、屏幕、有效区间 [from,until)，时间均为 Unix 毫秒。app 为子串。默认均匀抽取 3 帧，diverse 优先不同应用和屏幕。changes 优先最近的应用、文字索引、索引覆盖和间断后变化候选，record 仅为画面记录，均未比较像素。around 取 at 或当前选中时刻附近，coversAt 标明是否正好覆盖该点。向前查用 latest 且 until 设为上一帧的 from，向后用 earliest 且 from 设为上一帧的 until。partial 表示触及扫描或来源上限，可按 resume 缩小范围。抽样不能证明首次出现或完整覆盖。"
+        "无需 OCR，按时间探索已记录的画面。仅返回来源 id、应用、屏幕、有效区间 [from,until)，时间均为 Unix 毫秒。app 为子串。默认均匀抽取 3 帧，diverse 优先不同应用和屏幕。changes 优先最近的应用、文字索引、索引覆盖和间断后变化候选，record 仅为画面记录，均未比较像素。around 取 at 或当前选中时刻附近，coversAt 标明是否正好覆盖该点。sequence 按 at 和一个 screen 取同屏前中后，固定最多三条，不跨缺口。需要操作经过时可加 include_clues=true，仅双屏授权且无 app 过滤时可用。向前查用 latest 且 until 设为上一帧的 from，向后用 earliest 且 from 设为上一帧的 until。partial 表示触及扫描或来源上限，可按 resume 缩小范围。抽样不能证明首次出现或完整覆盖。"
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","properties":{
-            "strategy":{"type":"string","enum":["uniform","diverse","earliest","latest","around","changes"]},
+            "strategy":{"type":"string","enum":["uniform","diverse","earliest","latest","around","changes","sequence"]},
+            "include_clues":{"type":"boolean"},
             "count":{"type":"integer","minimum":1,"maximum":8},
             "app":{"type":"string","maxLength":96},"screen":{"type":"integer","enum":[1,2]},
             "at":{"type":"integer"},"from":{"type":"integer"},"until":{"type":"integer"}
@@ -405,7 +554,9 @@ impl HostTool for SampleTimeline {
                 "已达到本轮检索上限"
                 | "来源已满，请使用现有来源"
                 | "屏幕超出授权范围"
-                | "around 需要授权范围内的 at 或当前选中的时刻" => e,
+                | "sequence 请指定一个屏幕，省略 count 或设为 3"
+                | "操作线索仅限双屏授权且不筛选应用，可省略 include_clues 查同屏记录"
+                | "around 或 sequence 需要授权范围内的 at 或当前选中的时刻" => e,
                 _ => "无法探索，请检查时间和授权范围".into(),
             })
         })?;
@@ -418,15 +569,15 @@ mod tests {
     use super::*;
     use crate::archive::Sample;
 
-    struct Fixture {
-        tool: SampleTimeline,
+    pub(super) struct Fixture {
+        pub(super) tool: SampleTimeline,
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.tool.0.path);
         }
     }
-    fn fixture(lane: i64) -> Fixture {
+    pub(super) fn fixture(lane: i64) -> Fixture {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "lifeos-seek-{}-{}-{}.db",
@@ -772,5 +923,72 @@ mod tests {
         assert_eq!(check["items"][0]["coversAt"], false);
         let after = f.tool.sample(&json!({"from":500}), || false).unwrap();
         assert_eq!(after["items"], json!([]));
+    }
+}
+
+#[cfg(test)]
+mod sequence_tests {
+    use super::tests::fixture;
+    use super::*;
+
+    #[test]
+    fn sequence_limits_candidates_and_rechecks_before_transport() {
+        let f = fixture(-1);
+        let ask = &f.tool;
+        let mut page = ask.sample(&json!({"strategy":"sequence","screen":1,"at":511,"from":470,"until":600,"include_clues":true}), ||false).unwrap();
+        let items = &page["items"];
+        assert_eq!(items[0]["from"], 470);
+        assert_eq!(items[1]["at"], 511);
+        assert_eq!(items[2]["until"], 600);
+        assert!(page.get("clues").is_none());
+        assert!(!ask.0.project_sequence(&mut page).unwrap());
+        assert!(!page.to_string().contains("private-ocr"));
+        let db = Archive::open(&ask.0.path).unwrap();
+        db.test_break(580, 600).unwrap();
+        assert!(ask.0.project_sequence(&mut page).is_err());
+        let args = json!({"strategy":"sequence","screen":1,"at":511});
+        let mut changed = ask.sample(&args, || false).unwrap();
+        assert_eq!(changed["missing"], json!(["after"]));
+        ask.0.epoch.store(2, Ordering::Release);
+        assert!(ask.0.project_sequence(&mut changed).is_err());
+    }
+
+    #[test]
+    fn sequence_must_not_replace_a_missing_center_or_expand_old_permissions() {
+        let f = fixture(0);
+        let ask = &f.tool;
+        for args in [
+            json!({"strategy":"sequence","at":340}),
+            json!({"strategy":"sequence","at":340,"app":"Canvas"}),
+            json!({"strategy":"sequence","at":150,"app":"Canvas"}),
+        ] {
+            let result = ask.sample(&args, || false).unwrap();
+            assert_eq!(result["items"], json!([]));
+            assert_eq!(result["missing"], json!(["before", "center", "after"]));
+        }
+        for args in [
+            json!({"strategy":"sequence","at":511,"screen":2}),
+            json!({"strategy":"sequence","at":511,"count":2}),
+            json!({"strategy":"sequence","at":511,"include_clues":true}),
+            json!({"strategy":"around","at":511,"include_clues":true}),
+        ] {
+            assert!(ask.sample(&args, || false).is_err());
+        }
+        assert!(ask.0.ids.lock().unwrap().is_empty());
+        let two = fixture(-1);
+        assert!(two
+            .tool
+            .sample(&json!({"strategy":"sequence","at":511}), || false)
+            .is_err());
+        assert!(two.tool.sample(&json!({"strategy":"sequence","at":511,"screen":1,"app":"Canvas","include_clues":true}),||false).is_err());
+        let held = two
+            .tool
+            .sample(&json!({"strategy":"sequence","at":511,"screen":2}), || {
+                false
+            })
+            .unwrap();
+        assert_eq!(held["items"].as_array().unwrap().len(), 1);
+        assert_eq!(held["items"][0]["role"], "center");
+        assert_eq!(held["missing"], json!(["before", "after"]));
     }
 }

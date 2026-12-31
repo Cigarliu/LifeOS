@@ -50,6 +50,12 @@ impl Capture for System {
     fn guard() -> Res<u64> {
         crate::privacy::check()
     }
+    fn track(display: &Self::Display, enabled: bool) {
+        display.track(enabled);
+    }
+    fn signals(display: &Self::Display, from: i64, until: i64) -> crate::platform::Signals {
+        display.signals(from, until)
+    }
     fn cancelled() -> bool {
         crate::cancelled()
     }

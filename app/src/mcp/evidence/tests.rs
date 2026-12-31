@@ -397,3 +397,98 @@ fn overlong_and_ambiguous_filter_inputs_are_denied() {
         .unwrap()
         .allows(crate::archive::UNIDENTIFIED_APP));
 }
+
+#[test]
+fn sequence_gets_same_screen_ids_then_ocr_and_crops_only_under_live_grants() {
+    let (_dir, path, db, mut grant, mut session) = history();
+    grant.until = 4500;
+    let args = json!({"strategy":"sequence","screen":1,"at":2200});
+    grant.text = false;
+    let result = session.call(&path, &grant, "get_timeline", &args).unwrap();
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(result["missing"], json!([]));
+    assert!(result.get("clues").is_none());
+    for secret in [
+        "Chat",
+        "private-icon",
+        "BUILD",
+        "私聊",
+        "stamp",
+        "start",
+        "payload",
+    ] {
+        assert!(!result.to_string().contains(secret));
+    }
+    for (i, row) in items.iter().enumerate() {
+        assert_eq!(row["screen"], 1);
+        assert_eq!(row["role"], ["before", "center", "after"][i]);
+        assert_eq!(row["from"], [1500, 2000, 3500][i]);
+        assert_eq!(row["until"], [2000, 3500, 4500][i]);
+        let id = json!({"id":row["id"]});
+        assert!(session.call(&path, &grant, "read_moment", &id).is_err());
+        assert!(session
+            .resolve(&path, &grant, "get_screenshot", &id)
+            .is_ok());
+        assert!(session.call(&path, &grant, "get_screenshot", &id).is_err());
+    }
+    assert_eq!(items[1]["at"], 2200);
+    let center = json!({"id":items[1]["id"]});
+    grant.text = true;
+    let text = session.call(&path, &grant, "read_moment", &center).unwrap();
+    assert_eq!(text["text"], "BUILD 乙");
+    grant.app = "Code.exe".into();
+    let result = session.call(&path, &grant, "get_timeline", &args).unwrap();
+    assert_eq!(result["missing"], json!(["after"]));
+    assert!(!result.to_string().contains("CodeHelper"));
+    let mut events = args.clone();
+    events["include_clues"] = json!(true);
+    assert!(session
+        .sequence(&path, &grant, &events, |_, _, _| panic!("restricted"))
+        .is_err());
+    grant.app.clear();
+    assert!(session
+        .call(&path, &grant, "get_timeline", &events)
+        .is_err());
+    grant.lane = 0;
+    assert!(session
+        .sequence(&path, &grant, &events, |_, _, _| panic!("restricted"))
+        .is_err());
+    db.test_break(2100, 2150).unwrap();
+    assert!(session
+        .resolve(&path, &grant, "get_screenshot", &center)
+        .is_err());
+    let interrupted = session.call(&path, &grant, "get_timeline", &args).unwrap();
+    assert_eq!(interrupted["items"], json!([]));
+    assert_eq!(interrupted["missing"], json!(["before", "center", "after"]));
+}
+
+#[test]
+fn sequence_schema_and_invalid_query_cannot_expand_an_existing_mcp_grant() {
+    let (_dir, path, _db, mut grant, mut session) = history();
+    grant.lane = 0;
+    let tool = tools()
+        .into_iter()
+        .find(|tool| tool["name"] == "get_timeline")
+        .unwrap();
+    let params = &tool["inputSchema"]["properties"];
+    assert_eq!(params["strategy"]["enum"], json!(["sequence"]));
+    assert_eq!(params["include_clues"]["type"], "boolean");
+    for args in [
+        json!({"at":2200,"screen":1}),
+        json!({"strategy":"sequence","at":2200}),
+        json!({"strategy":"sequence","screen":1}),
+        json!({"strategy":"sequence","at":2200,"screen":2}),
+        json!({"strategy":"sequence","at":3000,"screen":1}),
+        json!({"strategy":"sequence","at":1499,"screen":1}),
+        json!({"strategy":"sequence","at":2200,"screen":1,"limit":1}),
+        json!({"strategy":"sequence","at":2200,"screen":1,"include_clues":1}),
+        json!({"strategy":"sequence","at":2200,"screen":1,"include_clues":true,"consent":true}),
+    ] {
+        assert!(
+            session.call(&path, &grant, "get_timeline", &args).is_err(),
+            "{args}"
+        );
+    }
+    assert!(session.issued.is_empty());
+}

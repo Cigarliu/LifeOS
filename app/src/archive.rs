@@ -15,6 +15,7 @@ mod prune;
 mod qa;
 mod recovery;
 mod replay;
+pub(crate) mod sequence;
 pub(crate) mod storage;
 mod window;
 use crate::db::Db;

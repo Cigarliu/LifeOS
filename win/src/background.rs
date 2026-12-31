@@ -101,7 +101,7 @@ impl Run {
 <title>LifeOS · 后台占用实测</title>
 <style>body{max-width:940px;margin:32px auto;padding:0 18px;font:15px/1.7 system-ui,'Microsoft YaHei';color:#182940;background:#f6f8fc;font-variant-numeric:tabular-nums}
 h1{font-size:25px}h2,summary{font-weight:600;font-size:18px}small,p{color:#53667c}table{border-collapse:collapse;width:100%;background:white}th,td{padding:8px;border-bottom:1px solid #e3eaf2;text-align:right}th:first-child,td:first-child{text-align:left}th{background:#eaf0f7;position:sticky;top:0}svg{width:100%;background:white}text{fill:#53667c;font-size:12px}details{overflow:auto}summary{cursor:pointer}strong{color:#086f63}em,.over td:nth-child(4){color:#b14423;font-style:normal;font-weight:bold}</style>
-<h1>LifeOS 1.2.0 · 后台占用实测</h1>
+<h1>LifeOS 1.3.0 · 后台占用实测</h1>
 <p>这里只测同目录进程的资源占用。请核实每轮双屏都在记录、文字索引开启、回溯关闭。暂停或中断时的低占用不能作为验收结果。</p>"#);
         }
         if round > 0 {
@@ -333,9 +333,9 @@ pub(crate) mod native {
             return false;
         }
         let name = if office {
-            "LifeOS-120-office.html"
+            "LifeOS-130-office.html"
         } else {
-            "LifeOS-120-background.html"
+            "LifeOS-130-background.html"
         };
         let target = folder.join(name);
         let temp = folder.join(format!("{name}.tmp-{}", std::process::id()));

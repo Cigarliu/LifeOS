@@ -1,4 +1,8 @@
-# LifeOS 1.2.0 · 如何核对一条记录
+# LifeOS 1.3.0 · 如何核对一条记录
+
+## 操作顺序与动作证据
+
+`sample_timeline` 与 `get_timeline` 接受 `strategy=sequence`。查询只为已有记录分配来源，不凭空产生两秒间隔内的图片。每个来源的区间均为左闭右开。先后顺序与前台变化只说明可见状态。点击位置、键入内容、提交人和因果需另有证据。当前时刻位于缺口时不会改用最近一张代替。
 
 时间轴上的画面、OCR 命中的文字和 Ask 的回答有不同的来源。要确认一件事，先打开引用的原画面，再检查屏幕、时间和前后文。看到一句「已经完成」，只能证明这几个字出现在屏幕上。
 
@@ -40,4 +44,4 @@
 
 ---
 
-LifeOS 1.2.0 · Copyright © 2026 Cigarliu and LifeOS contributors.
+LifeOS 1.3.0 · Copyright © 2026 Cigarliu and LifeOS contributors.

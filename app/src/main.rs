@@ -16,6 +16,10 @@ mod calendar_native;
 mod capture;
 #[cfg(any(windows, test))]
 mod chat_store;
+#[cfg(any(windows, test))]
+mod continuity;
+#[cfg(test)]
+mod continuity_tests;
 #[cfg(all(windows, feature = "acceptance"))]
 mod coverage;
 #[cfg(any(windows, test))]

@@ -43,6 +43,7 @@ fn issue(refs: &mut Vec<Value>, limit: usize, row: Value) -> Option<(usize, bool
 #[derive(Clone)]
 pub(super) struct Access {
     pub(super) notebook: work::Notebook,
+    pub(super) clue_generation: u64,
     pub(super) activity_guards: Arc<Mutex<Vec<Value>>>,
     pub(super) trace: Arc<Mutex<super::trace::Trace>>,
     pub(super) pictures: Arc<sight::PictureGate>,
@@ -64,6 +65,7 @@ impl Access {
     pub(super) fn new(available_tokens: u32, memories: Option<Vec<String>>) -> Self {
         Self {
             notebook: Default::default(),
+            clue_generation: crate::continuity::generation(),
             activity_calls: Default::default(),
             activity_guards: Default::default(),
             pages: Default::default(),

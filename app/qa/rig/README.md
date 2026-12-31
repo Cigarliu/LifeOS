@@ -1,4 +1,4 @@
-# LifeOS 1.2.0 · Rig adapter contract tests
+# LifeOS 1.3.0 · Rig adapter contract tests
 
 From the app directory on Linux, run the following with Python 3, Rust 1.97.1 or newer, pkg-config, OpenSSL and SQLite development files.
 
@@ -44,4 +44,4 @@ The Rig adapter keeps whole pairs within a conservative byte allowance and prese
 
 ---
 
-LifeOS 1.2.0 · Copyright © 2026 Cigarliu and LifeOS contributors.
+LifeOS 1.3.0 · Copyright © 2026 Cigarliu and LifeOS contributors.

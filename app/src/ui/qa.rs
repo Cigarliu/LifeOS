@@ -1199,6 +1199,22 @@ impl Ui {
                     &json!({"type":"storageEstimate","text":"视频 0.1 MiB · 记录不足一天，暂不预测"}),
                 );
                 self.snap("privacy", false);
+                assert!(self.hasHit("continuity"));
+                let prefs = self.model.prefs.clone();
+                self.model.prefs.paused = false;
+                self.model.prefs.excludedCount = 0;
+                self.model.prefs.privacyBlocked = false;
+                self.model.prefs.backend = 3;
+                self.fixtureAct("continuity", 0);
+                assert_eq!(self.model.sheet, "confirm");
+                self.snap("continuity-permission", false);
+                self.fixtureAct("cancel", 0);
+                assert_eq!(self.model.sheet, "privacy");
+                self.model
+                    .update(&json!({"type":"continuity","enabled":true}));
+                self.snap("continuity-active", false);
+                self.model.prefs = prefs;
+                self.native(1.);
                 assert!(self.hasHit("backup"));
                 self.model.update(&json!({"type":"target","path":r"D:\LifeOS\备份\2026-12-30\history.db","backup":true}));
                 self.snap("privacy-backup", false);

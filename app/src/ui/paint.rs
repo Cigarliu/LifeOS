@@ -2926,6 +2926,9 @@ impl Ui {
                 "historyTools" => self.historyPanel(),
                 "confirm" => {
                     let (title, action) = match self.model.confirmAction.as_str() {
+                        cmd if cmd.contains("\"cmd\":\"continuity\"") => {
+                            ("开启本次操作线索", "允许并开启")
+                        }
                         "discardNote" => ("放弃备注修改", "放弃修改"),
                         "backupApproved" => ("备份本地历史", "开始备份"),
                         "moveApproved" => ("迁移本地历史", "确认迁移"),

@@ -13,7 +13,7 @@ if not exist ".\LifeOS-QA.exe" (
 ".\LifeOS-QA.exe" --quick-coverage
 set "result=%errorlevel%"
 if "%result%"=="0" (
-  if /i not "%~1"=="--quiet" start "" ".\LifeOS-120-quick.html"
+  if /i not "%~1"=="--quiet" start "" ".\LifeOS-130-quick.html"
 ) else (
   echo Test stopped with code %result%. Code 4 means LifeOS is still running.
   echo 5: need two displays. 6: canceled. 7: display error. 8: interrupted capture. 9: report failed.

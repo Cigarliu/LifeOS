@@ -1,4 +1,4 @@
-"""Real Windows 0.9.1 / 0.9.2 / 0.9.7 / 0.9.8 / 0.9.9 / 1.0.0 / 1.1.0 -> 1.2.0 upgrade gate on a clean hosted runner.
+"""Real Windows 0.9.1 / 0.9.2 / 0.9.7 / 0.9.8 / 0.9.9 / 1.0.0 / 1.1.0 / 1.2.0 -> 1.3.0 upgrade gate on a clean hosted runner.
 
 Run from app/ after installer/verify.ps1. Download the two x64 artifacts of
 one pinned run to target/previous/{installer,portable} and check out
@@ -67,8 +67,14 @@ PREVIOUS = {
         "Setup": "a46f9ce7ec7165780b4c3781205b17fb176e4760e003a2c3c50a6257ef303d8d",
         "Portable": "7299cf8d5d30d3d450ae22d64d0152aac2578eea5b5fd48f0094532e56419414",
     },
+    "1.2.0": {
+        "version": "1.2.0", "run": 52921258875,
+        "commit": "36db3a0e44782abbe82614a61b33d8bf35de4072",
+        "Setup": "f6227efbf518704539c311187e7c443a3b598d1ad47b6326e1f8e3b4ef2388d4",
+        "Portable": "a7d2ab9e080a9d926423e9b4fa4f918dc51865bc3182abeb71b1adbc9549adc9",
+    },
 }
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 # Use a disposable key only on the loopback upgrade fixture.
 MIRROR_VERSION = VERSION.split("-")[0]
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\LifeOS.Rewind_is1"
@@ -94,7 +100,7 @@ def artifact(path, commit, pin=None, version=VERSION):
     require(sidecar == [actual, path.name] and (not pin or actual == pin), f"Wrong SHA256: {path}")
     if path.name == "LifeOS.exe":
         marker = f"{version} · {commit[:8]}".encode()
-        if version in (VERSION, "0.9.9", "1.0.0", "1.1.0"):
+        if version in (VERSION, "0.9.9", "1.0.0", "1.1.0", "1.2.0"):
             # The packaging gate verified the ID twice, before compression and
             # after unpacking. Bind that evidence to this exact packed payload.
             info = json.loads(path.with_name("UPX.json").read_text("utf-8"))
@@ -123,7 +129,7 @@ def build_driver(source, temp, previous, public_key):
     target = temp / "app/src/updater/upgrade-protocol.rs"
     shutil.copyfile(protocol, target)
     tests_to_check = ["seed", "transfer", "reopen"]
-    if version in ("0.9.8", "0.9.9", "1.0.0", "1.1.0"):
+    if version in ("0.9.8", "0.9.9", "1.0.0", "1.1.0", "1.2.0"):
         # Use the pinned release's real settings implementation from the
         # installed path, in the same test build that exercises its updater.
         with target.open("ab") as f:
@@ -357,7 +363,7 @@ def seed_login(exe, work, env, version):
     import winreg
 
     require(login_value() is None, "Legacy install enabled startup without opt-in")
-    if version in ("0.9.8", "0.9.9", "1.0.0", "1.1.0"):
+    if version in ("0.9.8", "0.9.9", "1.0.0", "1.1.0", "1.2.0"):
         driver(exe, "login", work, env)
         source = f"pinned {version} startup_setting"
     else:

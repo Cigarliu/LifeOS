@@ -54,8 +54,16 @@ def tool(name,parameters,rid):
     assert "PRIVATECANARY" not in str(r) and "LIFEOS_MCP_GRANT" not in str(r)
     return r
 
+def page(result):
+    # App Server releases can wrap the MCP result under "result".
+    payload = result.get("result", result)
+    for part in payload.get("content", []):
+        if part.get("type") == "text":
+            return json.loads(part["text"])
+    raise RuntimeError("Missing textual MCP result")
+
 try:
-    rpc("initialize",{"clientInfo":{"name":"lifeos_qa","title":"LifeOS QA","version":"1.2.0"},"capabilities":{"experimentalApi":True}},1)
+    rpc("initialize",{"clientInfo":{"name":"lifeos_qa","title":"LifeOS QA","version":"1.3.0"},"capabilities":{"experimentalApi":True}},1)
     rpc("initialized",{})
     tid=rpc("thread/start",{"cwd":str(home),"ephemeral":True,"approvalPolicy":"never","sandbox":"read-only"},2)["thread"]["id"]
     expected={"get_status","list_apps","get_timeline","search_history","read_moment","list_bookmarks","get_screenshot","open_moment"}
@@ -72,7 +80,17 @@ try:
     assert "BUILD LIFEOS120" in str(found),list(found)
     denied=tool("search_history",{"keyword":"PRIVATECANARY","screen":2},53)
     assert "isError" in str(denied) and denied.get("isError",denied.get("result",{}).get("isError")) is True,list(denied)
-    print("Codex real calls passed: status, scoped OCR, denied secondary screen")
+    center = page(found)["items"][0]["at"]
+    request = dict(strategy="sequence", screen=1, at=center)
+    sequence = page(tool("get_timeline", request, 54))
+    assert [row["role"] for row in sequence["items"]] == ["before","center","after"]
+    assert sequence["missing"] == [] and "clues" not in sequence
+    assert all(row["screen"] == 1 and "text" not in row for row in sequence["items"])
+    follow = page(tool("read_moment", {"id":sequence["items"][2]["id"]}, 55))
+    assert "DEPLOY queued" in follow["text"]
+    deny_clues = tool("get_timeline", dict(request, include_clues=True), 56)
+    assert deny_clues.get("result", deny_clues).get("isError") is True
+    print("Codex real calls passed: status, scoped OCR, ordered sequence, follow-up, denied secondary and ungranted clues")
 finally:
     proc.stdin.close()
     try:proc.wait(timeout=6)
