@@ -11,7 +11,7 @@ APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP / "installer"))
 from manifest import create, Ed25519PrivateKey, b64
 
-version = tomllib.loads((APP / "Cargo.toml").read_text("utf8"))["package"]["version"]
+version = tomllib.loads((APP / "Cargo.toml").read_text("utf8"))["package"]["version"].split("-")[0]  # isolated future stable manifest
 with tempfile.TemporaryDirectory() as temp:
     folder = Path(temp)
     for kind, source in zip(["Portable", "Setup"], sys.argv[1:], strict=True):

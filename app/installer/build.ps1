@@ -5,7 +5,7 @@ param([string]$FixtureDirectory)
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'Use Windows x64 with Inno Setup 6.3+.' }
 $root = Split-Path -Parent $PSScriptRoot
-$version = (Select-String -LiteralPath "$root/Cargo.toml" -Pattern '^version = "(\d+\.\d+\.\d+)"$').Matches[0].Groups[1].Value
+$version = (Select-String -LiteralPath "$root/Cargo.toml" -Pattern '^version = "(\d+\.\d+\.\d+(?:-rc\.[1-9]\d*)?)"$').Matches[0].Groups[1].Value
 if (!$version) { throw 'Missing Cargo version.' }
 $directory = Join-Path $root 'target/installer'
 if ($FixtureDirectory) {
@@ -28,12 +28,13 @@ if ([BitConverter]::ToUInt16($image, 0) -ne 0x5a4d -or
 }
 $output = (New-Item -ItemType Directory -Force -Path $directory).FullName
 $setup = Join-Path $output "LifeOS-$version-Setup-x64.exe"
-& $iscc '/Qp' "/DAppVersion=$version" "/O$output" "$PSScriptRoot/LifeOS.iss"
+$resourceVersion = ($version -split '-')[0] + '.0'
+& $iscc '/Qp' "/DResourceVersion=$resourceVersion" "/DAppVersion=$version" "/O$output" "$PSScriptRoot/LifeOS.iss"
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $setup -PathType Leaf)) {
     throw "Inno Setup compilation failed ($LASTEXITCODE)."
 }
 $resource = [Diagnostics.FileVersionInfo]::GetVersionInfo($setup)
-if ("$($resource.FileMajorPart).$($resource.FileMinorPart).$($resource.FileBuildPart).$($resource.FilePrivatePart)" -ne "$version.0") {
+if ("$($resource.FileMajorPart).$($resource.FileMinorPart).$($resource.FileBuildPart).$($resource.FilePrivatePart)" -ne $resourceVersion) {
     throw 'Unexpected setup version resource.'
 }
 Write-Host "Built $setup SHA256 $((Get-FileHash -LiteralPath $setup).Hash)"

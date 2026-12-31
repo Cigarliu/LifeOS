@@ -10,7 +10,7 @@ echo Test did not produce a report. Error code %result%.
 pause
 goto end
 :report
-start "" notepad.exe "%~dp0LifeOS-099-HEVC.json"
+start "" notepad.exe "%~dp0LifeOS-100-rc1-HEVC.json"
 :end
 popd
 exit /b %result%

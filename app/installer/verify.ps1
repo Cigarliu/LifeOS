@@ -4,8 +4,8 @@
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use x64 pwsh on Windows.' }
 $root = Split-Path -Parent $PSScriptRoot
-$version = (Select-String -LiteralPath "$root/Cargo.toml" -Pattern '^version = "(\d+\.\d+\.\d+)"$').Matches[0].Groups[1].Value
-if ([version]$version -le [version]'0.9.0') { throw 'Expected a version newer than the fixture.' }
+$version = (Select-String -LiteralPath "$root/Cargo.toml" -Pattern '^version = "(\d+\.\d+\.\d+(?:-rc\.[1-9]\d*)?)"$').Matches[0].Groups[1].Value
+if ([version](($version -split '-')[0]) -le [version]'0.9.0') { throw 'Expected a version newer than the fixture.' }
 $setup = (Resolve-Path -LiteralPath "$root/target/installer/LifeOS-$version-Setup-x64.exe").Path
 $fixture = Join-Path $env:TEMP ("LifeOS-setup-" + [guid]::NewGuid().ToString('N'))
 $previous = Join-Path $fixture 'LifeOS-0.9.0-Setup-x64.exe'

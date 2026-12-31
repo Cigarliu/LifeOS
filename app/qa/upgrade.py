@@ -1,4 +1,4 @@
-"""Real Windows 0.9.1 / 0.9.2 / 0.9.7 / 0.9.8 -> 0.9.9 upgrade gate on a clean hosted runner.
+"""Real Windows 0.9.1 / 0.9.2 / 0.9.7 / 0.9.8 / 0.9.9 -> 1.0 RC upgrade gate on a clean hosted runner.
 
 Run from app/ after installer/verify.ps1. Download the two x64 artifacts of
 one pinned run to target/previous/{installer,portable} and check out
@@ -49,8 +49,17 @@ PREVIOUS = {
         "Setup": "479c772ea5b0ddada306c50ead65c79d968cd6ec29722518d3936f39476da960",
         "Portable": "daebdf5ed85565406e9f0eaaa210d5e1127167392e911e0f2389705c8f833870",
     },
+    "0.9.9": {
+        "version": "0.9.9", "run": 52771145322,
+        "commit": "5f1fa7821c5cb92805e43d9881c3f930fb2dc3b9",
+        "Setup": "639820c590ae4e384a660a7db499ab7f92345e0dc7073c5d921ea1849d772b42",
+        "Portable": "75b16400c69975c356a8bb95fcae7756792612e2efb2bd76301f02e3d1d0a3cf",
+    },
 }
-VERSION = "0.9.9"
+VERSION = "1.0.0-rc.1"
+# Prior clients only accept stable manifests. Mirror the actual RC bytes
+# under the future stable name on loopback, using a disposable key only.
+MIRROR_VERSION = VERSION.split("-")[0]
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\LifeOS.Rewind_is1"
 RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
@@ -74,7 +83,7 @@ def artifact(path, commit, pin=None, version=VERSION):
     require(sidecar == [actual, path.name] and (not pin or actual == pin), f"Wrong SHA256: {path}")
     if path.name == "LifeOS.exe":
         marker = f"{version} · {commit[:8]}".encode()
-        if version == VERSION:
+        if version in (VERSION, "0.9.9"):
             # The packaging gate verified the ID twice, before compression and
             # after unpacking. Bind that evidence to this exact packed payload.
             info = json.loads(path.with_name("UPX.json").read_text("utf-8"))
@@ -103,7 +112,7 @@ def build_driver(source, temp, previous, public_key):
     target = temp / "app/src/updater/upgrade-protocol.rs"
     shutil.copyfile(protocol, target)
     tests_to_check = ["seed", "transfer", "reopen"]
-    if version == "0.9.8":
+    if version in ("0.9.8", "0.9.9"):
         # Use the pinned release's real settings implementation from the
         # installed path, in the same test build that exercises its updater.
         with target.open("ab") as f:
@@ -146,8 +155,8 @@ def sign_fixture(temp, assets):
     folder = temp / "signed"
     folder.mkdir()
     for kind, path in assets.items():
-        shutil.copyfile(path, folder / f"LifeOS-{VERSION}-{kind}-x64.exe")
-    create(folder, VERSION, (APP / "installer/notes.md").read_text("utf8"), key, public)
+        shutil.copyfile(path, folder / f"LifeOS-{MIRROR_VERSION}-{kind}-x64.exe")
+    create(folder, MIRROR_VERSION, (APP / "installer/notes.md").read_text("utf8"), key, public)
     return public, (folder / "latest.json").read_bytes()
 
 
@@ -161,20 +170,20 @@ def local_release(assets, manifest):
         tampered["payload"] += " "
         bodies["/corrupt" + location] = json.dumps(tampered).encode()
         for kind, path in assets.items():
-            location = prefix + f"download/v{VERSION}/LifeOS-{VERSION}-{kind}-x64.exe"
+            location = prefix + f"download/v{MIRROR_VERSION}/LifeOS-{MIRROR_VERSION}-{kind}-x64.exe"
             content = path.read_bytes()
             bodies["/valid" + location] = content
             bodies["/corrupt" + location] = content[:-1] + bytes([content[-1] ^ 1])
     else:
         bodies = {}
-        meta = {"draft": False, "prerelease": False, "tag_name": f"v{VERSION}", "assets": []}
+        meta = {"draft": False, "prerelease": False, "tag_name": f"v{MIRROR_VERSION}", "assets": []}
         for kind, path in assets.items():
-            name = f"LifeOS-{VERSION}-{kind}-x64.exe"
+            name = f"LifeOS-{MIRROR_VERSION}-{kind}-x64.exe"
             bodies["/" + name] = path.read_bytes()
             meta["assets"].append({
                 "name": name, "size": path.stat().st_size, "state": "uploaded",
                 "digest": "sha256:" + digest(path),
-                "browser_download_url": f"https://github.com/Cigarliu/LifeOS/releases/download/v{VERSION}/{name}",
+                "browser_download_url": f"https://github.com/Cigarliu/LifeOS/releases/download/v{MIRROR_VERSION}/{name}",
             })
         bodies["/latest"] = json.dumps(meta).encode()
 
@@ -337,9 +346,9 @@ def seed_login(exe, work, env, version):
     import winreg
 
     require(login_value() is None, "Legacy install enabled startup without opt-in")
-    if version == "0.9.8":
+    if version in ("0.9.8", "0.9.9"):
         driver(exe, "login", work, env)
-        source = "pinned 0.9.8 startup_setting"
+        source = f"pinned {version} startup_setting"
     else:
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN, 0, winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, f'"{exe}"')
@@ -535,7 +544,7 @@ def exercise(kind, harness, temp, old_setup, old_exe, assets, hashes, previous, 
     extra = {}
     if legacy:
         image = Path((work / "legacy-image.txt").read_text("utf8"))
-        name = rf"LifeOS-{re.escape(VERSION)}-{parent}-[0-9]+\.exe"
+        name = rf"LifeOS-{re.escape(MIRROR_VERSION)}-{parent}-[0-9]+\.exe"
         require(image.parent == root / "Updates" and re.fullmatch(name, image.name),
                 "Unexpected legacy updater image")
         launcher, wizard = inno_processes(parent, image)
@@ -602,7 +611,7 @@ def main():
     commit = os.environ["GITHUB_SHA"]
     hashes = {kind: artifact(path, commit) for kind, path in assets.items()}
     require(all(hashes[k] != previous[k] for k in assets), "Stale payload")
-    report = {"previous": previous, "target": {"version": VERSION, "commit": commit, **hashes}}
+    report = {"loopback_tag": MIRROR_VERSION, "previous": previous, "target": {"version": VERSION, "commit": commit, **hashes}}
     with tempfile.TemporaryDirectory(prefix="upgrade-") as tmp:
         temp = Path(tmp)
         public, manifest = "", None

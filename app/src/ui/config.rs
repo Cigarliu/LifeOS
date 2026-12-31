@@ -48,6 +48,7 @@ pub struct ProviderEdit {
     pub memoEdit: i64,
     pub memoConfirm: i64,
     pub memoPage: usize,
+    pub memoFilter: usize,
     pub notes: Vec<(i64, String)>,
     pub soulPage: bool,
     pub soulEdited: bool,
@@ -101,6 +102,7 @@ impl Default for ProviderEdit {
             memoEdit: 0,
             memoConfirm: 0,
             memoPage: 0,
+            memoFilter: 0,
             notes: Vec::new(),
             soulPage: false,
             soulEdited: false,
@@ -141,6 +143,42 @@ impl Drop for ProviderEdit {
     }
 }
 impl ProviderEdit {
+    // Keep original indices in hit IDs even when a filter hides some rows.
+    pub(super) fn memoryRows(&self) -> (usize, Vec<usize>) {
+        let pending = if self.memoFilter <= 1 {
+            self.candidates.len()
+        } else {
+            0
+        };
+        let saved = self
+            .notes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (id, _))| {
+                match self.memoFilter {
+                    0 => true,
+                    2 => !self.automatic.contains(id),
+                    3 => self.automatic.contains(id),
+                    _ => false,
+                }
+                .then_some(i)
+            })
+            .collect();
+        (pending, saved)
+    }
+    fn memoryPages(&self) -> usize {
+        let (pending, notes) = self.memoryRows();
+        (pending + notes.len()).saturating_sub(1) / 4
+    }
+    fn memoDirty(&self) -> bool {
+        if self.memoEdit == 0 {
+            return !self.input[6].is_empty();
+        }
+        self.notes
+            .iter()
+            .find(|(id, _)| *id == self.memoEdit)
+            .is_none_or(|(_, text)| text != &self.input[6])
+    }
     fn visibleField(&self, field: i32) -> bool {
         if self.soulPage {
             field == 5
@@ -566,7 +604,10 @@ impl Model {
             c.input[6].clear();
             c.field = -1;
             c.memoEdit = 0;
-            c.memoPage = 0;
+            if matches!(op, "remember" | "acceptCandidate" | "clearMemories") {
+                c.memoFilter = 0;
+                c.memoPage = 0;
+            }
             c.note(
                 if matches!(op, "remember" | "acceptCandidate") {
                     "已保存到本机"
@@ -576,9 +617,7 @@ impl Model {
                 false,
             );
         }
-        c.memoPage = c
-            .memoPage
-            .min((c.notes.len() + c.candidates.len()).saturating_sub(1) / 4);
+        c.memoPage = c.memoPage.min(c.memoryPages());
         repaint();
         true
     }
@@ -606,8 +645,23 @@ impl Model {
             }
             return;
         }
+        if c.memoDirty()
+            && (action.starts_with("memoItem")
+                || action.starts_with("memoDrop")
+                || action.starts_with("memoKeep")
+                || action.starts_with("memoSkip")
+                || action == "memoClear")
+        {
+            c.note("请先保存或取消当前编辑。", true);
+            return;
+        }
         match action {
             "esc" | "cancel" | "memoBack" => {
+                if c.memoDirty() && confirm != -2 {
+                    c.memoConfirm = -2;
+                    c.note("编辑尚未保存，再次返回将放弃修改。", true);
+                    return;
+                }
                 c.memoryPage = false;
                 c.field = -1;
                 self.composition.clear();
@@ -617,7 +671,12 @@ impl Model {
                 c.candidates.clear();
                 c.memoEdit = 0;
                 c.input[6].clear();
-                self.focus = "cfg/memory".into();
+                self.focus = if c.page == ProviderPage::Privacy {
+                    "cfg/memory"
+                } else {
+                    "cfg/center"
+                }
+                .into();
                 c.note("访问权限和摘要设置在保存模型后生效。", false);
                 return;
             }
@@ -655,11 +714,17 @@ impl Model {
                     c.note("最多可输入 512 个字符", true);
                     return;
                 }
+                let mut body = json!({"id":c.memoEdit,"text":c.input[6]});
+                if c.memoEdit != 0 {
+                    let Some((_, prior)) = c.notes.iter().find(|(id, _)| *id == c.memoEdit) else {
+                        c.note("记忆已移除，请取消编辑后重试。", true);
+                        return;
+                    };
+                    body["prior"] = json!(prior);
+                }
                 c.memoryBusy = true;
-                chatStore(
-                    "remember",
-                    &format!("\"id\":{},\"text\":{}", c.memoEdit, quote(&c.input[6])),
-                );
+                let body = body.to_string();
+                chatStore("remember", &body[1..body.len() - 1]);
                 return;
             }
             _ => {}
@@ -669,10 +734,18 @@ impl Model {
         self.composition.clear();
         match action {
             "memoPrev" if c.memoPage > 0 => c.memoPage -= 1,
-            "memoNext" if (c.memoPage + 1) * 4 < c.notes.len() + c.candidates.len() => {
-                c.memoPage += 1
+            a if matches!(a, "memoAll" | "memoPending" | "memoManual" | "memoAutoOnly") => {
+                c.memoFilter = match a {
+                    "memoPending" => 1,
+                    "memoManual" => 2,
+                    "memoAutoOnly" => 3,
+                    _ => 0,
+                };
+                c.memoPage = 0;
             }
+            "memoNext" if c.memoPage < c.memoryPages() => c.memoPage += 1,
             "memoReset" => {
+                c.note("", false);
                 c.input[6].clear();
                 c.memoEdit = 0;
             }
@@ -711,7 +784,7 @@ impl Model {
                     c.memoConfirm = *id;
                 } else {
                     c.memoryBusy = true;
-                    chatStore("forget", &format!("\"id\":{id}"));
+                    chatStore("forget", &format!("\"id\":{id},\"prior\":{}", quote(body)));
                 }
             }
             _ => {}
@@ -848,7 +921,7 @@ impl Model {
         if self.sheet != "model" || c.saving {
             return;
         }
-        if action == "memory"
+        if matches!(action, "memory" | "center")
             && !c.memoryPage
             && !c.soulPage
             && c.loaded
@@ -856,6 +929,8 @@ impl Model {
             && c.popup.is_empty()
         {
             c.memoryPage = true;
+            c.memoFilter = 0;
+            c.memoConfirm = 0;
             c.memoReview = 0;
             c.memoryBusy = true;
             c.field = -1;

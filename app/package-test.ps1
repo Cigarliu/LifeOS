@@ -1,6 +1,6 @@
 # Run from app/ in a Windows SDK 26100+ developer environment.
 $ErrorActionPreference = 'Stop'
-$version = (Select-String -Path Cargo.toml -Pattern '^version = "([0-9.]+)"$').Matches[0].Groups[1].Value
+$version = (Select-String -Path Cargo.toml -Pattern '^version = "([0-9.]+(?:-rc\.[1-9]\d*)?)"$').Matches[0].Groups[1].Value
 if (!$version) { throw 'Missing version' }
 function New-TestMsix([string] $Stage, [string] $Application, [string] $Output) {
     $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
@@ -33,7 +33,7 @@ function New-TestMsix([string] $Stage, [string] $Application, [string] $Output) 
  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
  IgnorableNamespaces="uap uap11 desktop rescap">
- <Identity Name="LifeOS.Rewind.Test" Publisher="CN=LifeOS, OID.2.25.311729368913984317654407730594956997722=1" Version="$version.0" ProcessorArchitecture="x64" />
+ <Identity Name="LifeOS.Rewind.Test" Publisher="CN=LifeOS, OID.2.25.311729368913984317654407730594956997722=1" Version="$(($version -split '-')[0]).0" ProcessorArchitecture="x64" />
  <Properties>
   <DisplayName>LifeOS</DisplayName>
   <PublisherDisplayName>LifeOS</PublisherDisplayName>

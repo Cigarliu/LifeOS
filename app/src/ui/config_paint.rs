@@ -421,14 +421,7 @@ impl Ui {
 impl Ui {
     fn memoryEditor(&mut self) {
         self.sparkle(436., 88., 24.);
-        self.text(
-            rect(460., 65., 340., 43.),
-            "偏好、项目备忘与摘要",
-            20.,
-            620,
-            INK,
-            0,
-        );
+        self.text(rect(460., 65., 340., 43.), "记忆中心", 20., 620, INK, 0);
         self.closeButton(rect(984., 70., 33., 33.), "esc");
         self.round(rect(423., 119., 594., 1.), 0., 0x3e58871a, 0.);
         let c = &self.model.cfg.provider;
@@ -545,13 +538,16 @@ impl Ui {
         }
         self.round(rect(423., 312., 594., 1.), 0., 0x3e58871a, 0.);
         let c = &self.model.cfg.provider;
-        let pending = c.candidates.len();
-        let n = c.notes.len() + pending;
+        let (pending, saved) = c.memoryRows();
+        let n = saved.len() + pending;
+        let total = c.notes.len() + c.candidates.len();
+        let filter = c.memoFilter;
+        let dirty = !c.input[6].is_empty();
         let page = c.memoPage;
         let editing = c.memoEdit != 0;
         self.text(
             rect(423., 321., 125., 30.),
-            &format!("本机记忆  ·  {n}"),
+            &format!("本机记忆  ·  {total}"),
             15.,
             580,
             INK,
@@ -563,8 +559,10 @@ impl Ui {
                 "将清空笔记、建议、摘要和待整理内容".into()
             } else {
                 format!(
-                    "待确认 {pending}  ·  摘要 {}  ·  待整理 {}",
-                    c.memoSummaries, c.memoPending
+                    "待确认 {}  ·  摘要 {}  ·  待整理 {}",
+                    c.candidates.len(),
+                    c.memoSummaries,
+                    c.memoPending
                 )
             },
             13.,
@@ -572,7 +570,7 @@ impl Ui {
             MUTED,
             0,
         );
-        if n != 0 || c.memoSummaries > 0 || c.memoPending > 0 {
+        if total != 0 || c.memoSummaries > 0 || c.memoPending > 0 {
             let clear = rect(900., 321., 117., 30.);
             let confirm = c.memoConfirm == -1;
             self.text(
@@ -602,7 +600,11 @@ impl Ui {
                 if self.model.cfg.provider.memoryBusy {
                     "正在读取…"
                 } else {
-                    "还没有保存偏好或项目备忘"
+                    if filter == 0 {
+                        "还没有保存偏好或项目备忘"
+                    } else {
+                        "此分类暂无记忆"
+                    }
                 },
                 14.,
                 450,
@@ -646,7 +648,7 @@ impl Ui {
                 self.round(rect(433., y + 52., 584., 1.), 0., 0x3e588712, 0.);
                 continue;
             }
-            let i = i - pending;
+            let i = saved[i - pending];
             let (key, body) = &c.notes[i];
             let body = if c.automatic.contains(key) {
                 format!("自动保存  ·  {body}")
@@ -680,9 +682,32 @@ impl Ui {
             self.hit(del, &format!("cfg/memoDrop{i}"), false);
             self.round(rect(433., y + 46., 584., 1.), 0., 0x3e588712, 0.);
         }
-        if editing {
+        for (k, (id, label)) in [
+            ("cfg/memoAll", "全部"),
+            ("cfg/memoPending", "待确认"),
+            ("cfg/memoManual", "已确认"),
+            ("cfg/memoAutoOnly", "自动保存"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = rect(423. + 70. * k as f32, 659., 70., 34.);
+            if filter == k || self.surface.hover == id {
+                self.round(r, 10., 0xdde9ffa0, 0.);
+            }
+            self.text(
+                r,
+                label,
+                13.,
+                500,
+                if filter == k { INDIGO } else { MUTED },
+                1,
+            );
+            self.hit(r, id, false);
+        }
+        if editing || dirty {
             self.button(
-                rect(423., 659., 107., 34.),
+                rect(710., 659., 103., 34.),
                 "cfg/memoReset",
                 "取消编辑",
                 false,
@@ -696,7 +721,7 @@ impl Ui {
         }
         self.text(
             rect(423., 704., 594., 25.),
-            "本机加密保存。确认后存为长期记忆，清空对话仍保留手动确认的记忆。",
+            "点击已保存的记忆可编辑。记忆在本机加密保存，清空对话仍保留手动确认的内容。",
             13.,
             430,
             MUTED,
@@ -1311,6 +1336,15 @@ impl Ui {
             INK,
             2,
         );
+        if c.loaded && c.page != ProviderPage::Privacy {
+            self.button(
+                rect(624., 70., 112., 33.),
+                "cfg/center",
+                "记忆中心  ›",
+                false,
+            );
+        }
+        let c = &self.model.cfg.provider;
         self.configSwitch(rect(800., 66., 167., 41.), "cfg/enabled", c.enabled);
         self.closeButton(rect(984., 70., 33., 33.), "esc");
 

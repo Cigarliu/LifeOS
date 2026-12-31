@@ -9,7 +9,7 @@ fn login() {
         std::env::var("RUNNER_ENVIRONMENT").unwrap(),
         "github-hosted"
     );
-    assert_eq!(env!("UPGRADE_VERSION"), "0.9.8");
+    assert!(matches!(env!("UPGRADE_VERSION"), "0.9.8" | "0.9.9"));
     assert!(profile().join("upgrade-fixture").is_file());
     assert_eq!(
         std::env::current_exe().unwrap().file_name().unwrap(),

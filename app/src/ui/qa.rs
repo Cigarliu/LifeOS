@@ -643,6 +643,32 @@ impl Ui {
         self.resizeFixture(1440, 900);
         self.snap("model-editor", false);
         checkPage(self, ProviderPage::Connection);
+        let before_center = self.model.clone();
+        self.fixtureClick("cfg/center");
+        self.configuration(json!({"type":"chatStore","op":"memories","memories":[
+        {"id":13,"text":"项目最近一次集成使用双屏工作站。"},
+        {"id":9,"text":"每周复盘先列出待确认项。","automatic":true},
+        {"id":8,"text":"尺寸统一用毫米。","automatic":true}]}));
+        self.native(1.);
+        self.fixtureClick("cfg/memoAutoOnly");
+        self.snap("memory-filter", false);
+        assert!(!self.hasHit("cfg/memoDrop0") && self.hasHit("cfg/memoDrop1"));
+        self.fixtureClick("cfg/memoItem1");
+        assert_eq!(self.model.cfg.provider.memoEdit, 9);
+        self.model.cfg.provider.input[6] = "请先列出日期。".into();
+        self.native(1.);
+        self.fixtureClick("cfg/memoDrop2");
+        assert_eq!(self.model.cfg.provider.memoConfirm, 0);
+        self.native(1.);
+        self.fixtureClick("cfg/memoBack");
+        self.snap("memory-unsaved", false);
+        assert!(self.model.cfg.provider.memoryPage);
+        self.fixtureClick("cfg/memoReset");
+        self.native(1.);
+        self.fixtureClick("cfg/memoBack");
+        assert!(!self.model.cfg.provider.memoryPage && self.model.cfg.provider.input[6].is_empty());
+        self.model = before_center;
+        self.native(1.);
         self.fixtureClick("cfg/field2");
         assert_eq!(self.model.cfg.provider.field, 2);
         self.fixtureClick("cfg/tabCapabilities");

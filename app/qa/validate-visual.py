@@ -20,7 +20,7 @@ ask-setup ask-empty ask-review-draft ask-review-menu ask-rate-limit ask-restored
 ask-table ask-scroll-hover ask-scroll-drag ask-long-scroll
 ask-retry-ready ask-reference-question ask-long-trace ask-trace-detail
 ask-rich ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
-ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-review-auto watch-review-direct watch-hits watch-service watch-d1 watch-official watch-chat-access watch-test-image memory-candidates memory-confirm
+ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-review-auto watch-review-direct watch-hits watch-service watch-d1 watch-official watch-chat-access watch-test-image memory-candidates memory-confirm memory-filter memory-unsaved
 ask-region ask-region-draft ask-region-correction ask-memory-sources ask-memory-review""".split()
 FOLLOW_FRAMES = (4, 15, 28, 40, 48, 57, 69, 76, 84, 105, 126, 147, 168, 179)
 SCENES.extend(f"follow-{i:03}" for i in FOLLOW_FRAMES)
@@ -31,6 +31,8 @@ INK = {
     **{name: (464, 202, 976, 661, 850) for name in SCENES if name.startswith("about")},
     **{name: (410, 150, 1030, 760, 800) for name in SCENES if name.startswith("watch-")},
     **{name: (951, 149, 1370, 635, 300) for name in SCENES if name.startswith("follow-")},
+    "memory-filter": (423, 415, 1017, 695, 280),
+    "memory-unsaved": (420, 776, 875, 817, 80),
     "memory-candidates": (420, 130, 1017, 766, 1400),
     "ask-memory-sources": (951,145,1370,635,450),
     "ask-memory-review": (972,310,1350,645,500),
@@ -569,12 +571,12 @@ def main(root):
                 problems.append(f"{b}: no meaningful control change from {a}, {changed} pixels")
     data = {"screens": evidence, "changed_pixels": changes, "failures": problems}
     (root/"visual-checks.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
-    html = """<!doctype html><meta charset=utf-8><title>LifeOS 0.9.9 · Native QA</title>
+    html = """<!doctype html><meta charset=utf-8><title>LifeOS 1.0.0-rc.1 · Native QA</title>
     <style>body{font:15px 'Segoe UI',sans-serif;margin:4%;color:#182744;background:#f5f8ff}
     main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:24px}
     a{color:inherit;text-decoration:none}img{display:block;width:100%;border-radius:12px;margin-bottom:8px}
     pre{color:#923d25;white-space:pre-wrap}</style>
-    <h1>LifeOS 0.9.9 · 原生回溯</h1>
+    <h1>LifeOS 1.0.0-rc.1 · 原生回溯</h1>
     <p>使用两路 128 × 96 合成 AVC 录像，检查画面比例、双屏区分、文字对比度及控件状态变化。点击图片查看原图。</p>
     <p>跟随序列使用两路 1920 × 1080 合成素材，按每秒 12 帧采样原生画面，覆盖同帧放大、换屏、手动接管、回放和返回。此项只验证交互与绘制，真实历史性能需单独验收。</p>"""
     if (root / "live-follow.mp4").is_file():

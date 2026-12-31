@@ -32,7 +32,7 @@ $bytes = (Get-Item $exe).Length
 if ($Packed) {
   $commit = $env:GITHUB_SHA
   if ($commit -cnotmatch '^[0-9a-f]{40}$' -or (Get-Content -Raw 'release/COMMIT').Trim() -cne $commit) {throw 'Missing or stale build commit'}
-  $version = (Select-String -LiteralPath 'Cargo.toml' -Pattern '^version = "(\d+\.\d+\.\d+)"$').Matches[0].Groups[1].Value
+  $version = (Select-String -LiteralPath 'Cargo.toml' -Pattern '^version = "(\d+\.\d+\.\d+(?:-rc\.[1-9]\d*)?)"$').Matches[0].Groups[1].Value
   if (!$version) {throw 'Missing Cargo version'}
   $buildId = "$version · $($commit.Substring(0,8))"
   Assert-LifeOSBuild $exe $commit $buildId

@@ -1040,6 +1040,22 @@ fn load(db: &Db, v: &Value, out: &mut Value) -> Res<()> {
     Ok(())
 }
 
+// Check the displayed value inside the same write transaction as the edit.
+// Legacy local requests do not carry a snapshot.
+fn check_note(db: &Db, v: &Value, id: i64) -> Res<()> {
+    if let Some(prior) = v.get("prior") {
+        let mut matches = false;
+        db.query("SELECT body FROM chat_notes WHERE id=?", &[id], |r| {
+            matches = prior.is_string() && unseal("note", id, r.bytes(0))? == *prior;
+            Ok(())
+        })?;
+        if !matches {
+            return Err("记忆已变更，请重新打开记忆中心核对。".into());
+        }
+    }
+    Ok(())
+}
+
 fn remember(db: &Db, v: &Value) -> Res<()> {
     let text = s(v, "text").trim();
     if text.is_empty() || text.chars().count() > 512 {
@@ -1055,6 +1071,7 @@ fn remember(db: &Db, v: &Value) -> Res<()> {
     } else if db.one("SELECT 1 FROM chat_notes WHERE id=?", &[id])? == 0 {
         return Err("记忆已删除".into());
     }
+    check_note(db, v, id)?;
     learning::manual(db, id)?;
     db.put(
         "UPDATE chat_notes SET body=?2 WHERE id=?1",
@@ -1136,6 +1153,7 @@ pub fn handle(path: &Path, v: &Value) -> Res<Value> {
             "remember" => remember(&db, v),
             "forget" => {
                 let id = positive(n(v, "id"))?;
+                check_note(&db, v, id)?;
                 learning::manual(&db, id)?;
                 db.exec("DELETE FROM chat_notes WHERE id=?", &[id])
             }
@@ -1411,6 +1429,24 @@ mod tests {
         f.cmd(json!({"op":"forget","id":id}));
         assert!(recall(&f.0, "").unwrap().is_empty());
         assert!(handle(&f.0, &json!({"op":"remember","text":"x".repeat(513)})).is_err());
+    }
+
+    #[test]
+    fn stale_memory_editor_cannot_remove_or_replace_a_correction() {
+        let f = TestDb::new();
+        let a = f.cmd(json!({"op":"remember","text":"project A"}));
+        let id = &a["memories"][0]["id"];
+        f.cmd(json!({"op":"remember","id":id,"prior":"project A","text":"project B"}));
+        for op in ["forget", "remember"] {
+            assert!(handle(
+                &f.0,
+                &json!({"op":op,"id":id,"prior":"project A","text":"lost"})
+            )
+            .is_err());
+        }
+        assert_eq!(recall(&f.0, "").unwrap(), ["project B"]);
+        f.cmd(json!({"op":"forget","id":id,"prior":"project B"}));
+        assert!(recall(&f.0, "").unwrap().is_empty());
     }
 
     #[test]

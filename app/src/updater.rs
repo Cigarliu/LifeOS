@@ -197,7 +197,15 @@ fn release_after(data: &Value, installed: bool, current: &str) -> Res<Option<Rel
     }
     let tag = data["tag_name"].as_str().ok_or(INVALID)?;
     let v = tag.strip_prefix('v').unwrap_or(tag);
-    if version(v)? <= version(current)? {
+    // Only the locally installed build may be an RC. Keep the remote
+    // parser stable-only, and allow 1.0.0 to supersede 1.0.0-rc.N.
+    let (base, candidate) = match current.split_once("-rc.") {
+        Some((base, n)) if n.parse::<u32>().is_ok_and(|n| n > 0) => (base, true),
+        _ => (current, false),
+    };
+    let next = version(v)?;
+    let local = version(base)?;
+    if next < local || (next == local && !candidate) {
         return Ok(None);
     }
     let package = if installed { "Setup" } else { "Portable" };

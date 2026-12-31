@@ -58,7 +58,16 @@ fn versions_are_numeric_and_only_new_stable_releases_are_offered() {
     ] {
         assert!(version(text).is_err(), "{text}");
     }
-    for tag in ["0.0.0", env!("CARGO_PKG_VERSION")] {
+    assert!(release_after(&fixture(), false, "42.10.1-rc.2")
+        .unwrap()
+        .is_some());
+    assert!(release_after(&fixture(), false, "42.10.1")
+        .unwrap()
+        .is_none());
+    assert!(release_after(&fixture(), false, "42.10.2-rc.1")
+        .unwrap()
+        .is_none());
+    for tag in ["0.0.0", "0.9.9"] {
         let mut data = fixture();
         data["tag_name"] = json!(format!("v{tag}"));
         assert!(release(&data, false).unwrap().is_none());
@@ -466,10 +475,17 @@ fn signed_release_assets() {
     let meta = authenticated(&data, key.trim()).unwrap();
     for setup in [true, false] {
         let r = release_after(&meta, setup, "0.9.1").unwrap().unwrap();
-        assert_eq!(r.version, env!("CARGO_PKG_VERSION"));
+        let (base, rc) = env!("CARGO_PKG_VERSION")
+            .split_once('-')
+            .unwrap_or((env!("CARGO_PKG_VERSION"), ""));
+        assert_eq!(r.version, base);
         let name = r.url.rsplit('/').next().unwrap();
         verify(fs::File::open(dir.join(name)).unwrap(), &r).unwrap();
-        assert!(signed(&data, key.trim(), setup).unwrap().is_none());
+        assert_eq!(
+            signed(&data, key.trim(), setup).unwrap().is_some(),
+            !rc.is_empty()
+        );
+        assert!(release_after(&meta, setup, base).unwrap().is_none());
         println!("Verified {name} {} {}", r.bytes, r.sha);
     }
     let mut bad: Value = serde_json::from_slice(&data).unwrap();
