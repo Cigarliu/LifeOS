@@ -1,0 +1,73 @@
+name: RC2 Ask scroll paired replay
+on:
+  push:
+    branches: [qa/lifeos-rc2-ask-scroll]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: windows-2025
+    timeout-minutes: 38
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [ABBA, BAAB]
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      LIFEOS_FOLLOW_CAPTURE: '1'
+      RUSTFLAGS: '-C target-feature=+crt-static'
+      LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY || 'EBRx0IunWetpec6pyEGEdagk363vzE1z19c/KdHxNxA=' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bb34e4d2e7fe5bf0b3a5f95b0eef79b68ae7e2e4
+          path: A
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: a287f0afec55a57cca633f565185df3298157c41
+          path: B
+          persist-credentials: false
+      - name: Prepare both unmodified native test binaries
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check imageio-ffmpeg pillow numpy
+          if ($LASTEXITCODE) {exit 1}
+          $env:CARGO_TARGET_DIR = Join-Path $pwd 'build'
+          foreach ($rev in @('A','B')) {
+            Push-Location "$rev/app"
+            python qa/prepare-scenes.py
+            if ($LASTEXITCODE) {exit 1}
+            cargo test --locked --release --features acceptance --bin lifeos --no-run --message-format=json-render-diagnostics > compiled.jsonl
+            if ($LASTEXITCODE) {exit 1}
+            $bins = @(Get-Content compiled.jsonl | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.executable -and $_.target.name -eq 'lifeos' -and $_.profile.test })
+            if ($bins.Count -ne 1) {throw 'Missing native Rust test executable'}
+            Copy-Item $bins[0].executable target/paired.exe
+            Get-FileHash target/paired.exe
+            Pop-Location
+          }
+      - name: Paired Windows native UI and long text draw probes
+        shell: pwsh
+        run: |
+          $out = (New-Item -ItemType Directory evidence).FullName
+          $step = 0
+          foreach ($rev in '${{ matrix.order }}'.ToCharArray()) {
+            $step++
+            Push-Location "$rev/app"
+            $p = 'target/evidence/ask-scroll.json'
+            if (Test-Path $p) {Remove-Item $p}
+            ./target/paired.exe native_ui_roundtrip --ignored --nocapture
+            if ($LASTEXITCODE -or !(Test-Path $p)) {throw "Missing fresh scroll sample for $rev"}
+            $data = Get-Content $p -Raw | ConvertFrom-Json
+            if ($data.frames -ne 32 -or $data.blocks -ne 320 -or $data.reparses -or $data.newLayouts -or $data.newPanelBrushes) {throw 'Cache or workload mismatch'}
+            Copy-Item $p "$out/$step-$rev.json"
+            Write-Host "Sample $step $rev P50 $($data.nativeDrawP50us) P95 $($data.nativeDrawP95us)"
+            Pop-Location
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ask-pair-${{ matrix.order }}
+          path: evidence/*.json
+          if-no-files-found: error
