@@ -28,6 +28,12 @@ fn operation(id: &str) -> &'static str {
 }
 
 impl Ui {
+    // Keep permission details at native size on smaller displays when the
+    // 640 px panel fits with a 24 px margin on each side.
+    pub(in crate::ui) fn assistantZoom(&self) -> f32 {
+        let fit = (self.surface.width.min(self.surface.height) as f32 / 688.).min(1.);
+        (fit / self.surface.scale).max(1.)
+    }
     fn assistantToggle(&mut self, r: Rect, id: &str, on: bool, enabled: bool) {
         let x = r.right - 42.;
         let y = (r.top + r.bottom - 25.) / 2.;
@@ -195,7 +201,7 @@ impl Ui {
                     ("已配置 · 等待首次访问".into(), BLUE)
                 }
             } else if other {
-                ("复制指令，交给 AI 配置".into(), GRAY)
+                ("每次连接需确认".into(), GRAY)
             } else {
                 ("未配置".into(), GRAY)
             };
@@ -301,7 +307,7 @@ impl Ui {
         self.text(
             rect(428., 188., 584., 27.),
             if other {
-                "把配置指令发给你的助手。每次新会话仍需在本机确认访问。"
+                "请把复制的指令发给助手。每次新连接需在本机确认，10 分钟后需重新确认。"
             } else if configured {
                 "修改后请保存。断开访问会撤销该助手的权限。"
             } else {
@@ -315,7 +321,7 @@ impl Ui {
         self.text(
             rect(428., 230., 580., 28.),
             &format!(
-                "允许查询最近 {} 的应用活动  ·  范围随时间滚动",
+                "查询最近 {} 的应用活动  ·  范围随时间滚动",
                 RANGES[d.range].1
             ),
             15.,
@@ -344,7 +350,7 @@ impl Ui {
         }
         self.text(rect(428., 375., 211., 41.), "仅限应用", 14., 550, INK, 0);
         let field = self.fieldFrame(
-            rect(644., 375., 368., 41.),
+            rect(644., 375., APP_WIDTH, 41.),
             "mcp/app",
             self.model.editingAssistant(),
             active,
@@ -424,7 +430,7 @@ impl Ui {
         let a = &self.model.cfg.links;
         self.text(
             rect(428., 188., 584., 26.),
-            "只展示访问时间、助手、用途和结果。此处不显示查询内容。",
+            "显示本次运行最近 32 条访问，不显示查询内容。退出 LifeOS 后清空。",
             13.5,
             450,
             GRAY,
@@ -480,7 +486,13 @@ impl Ui {
                 let ok = row["ok"] == true;
                 self.text(
                     rect(917., y + 10., 76., 36.),
-                    if ok { "成功" } else { "未完成" },
+                    if !ok {
+                        "未完成"
+                    } else if row["tool"] == "open_moment" {
+                        "已提交"
+                    } else {
+                        "成功"
+                    },
                     13.,
                     550,
                     if ok { 0x16745cff } else { RED },

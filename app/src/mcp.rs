@@ -79,7 +79,7 @@ impl Wire {
             "tools/list" => json!({"tools":evidence::tools()}),
             "tools/call" => {
                 let name = p["name"].as_str().unwrap_or_default();
-                if !evidence::tools().iter().any(|t| t["name"] == name) {
+                if !evidence::NAMES.contains(&name) {
                     return Some(fault(id, -32602, "Unknown tool"));
                 }
                 let empty = json!({});

@@ -73,6 +73,8 @@ def client(cli, home, folder, cwd, args):
     copy = {'systemroot', 'windir', 'comspec', 'pathext', 'path', 'os', 'programfiles',
             'programfiles(x86)', 'systemdrive', 'processor_architecture', 'number_of_processors'}
     env = {k: v for k, v in os.environ.items() if k.lower() in copy}
+    # The desktop launcher directs its bundled runtime to the WorkBuddy
+    # profile through both variables. Bare CLI defaults to CodeBuddy.
     env.update(HOME=str(home), USERPROFILE=str(home), LANG='en_US.UTF-8',
                TEMP=str(cwd), TMP=str(cwd), TMPDIR=str(cwd),
                APPDATA=str(home / 'AppData' / 'Roaming'), LOCALAPPDATA=str(home / 'AppData' / 'Local'),
@@ -115,7 +117,13 @@ class ScriptedEndpoint(http.server.BaseHTTPRequestHandler):
         if self.path != '/v1/chat/completions' or int(self.headers['content-length']) > 1024 * 1024:
             self.send_error(400)
             return
-        data = json.loads(self.rfile.read(int(self.headers['content-length'])))
+        body = self.rfile.read(int(self.headers['content-length']))
+        if any(x in body or x in self.headers.as_bytes() for x in
+               (self.server.grant, b'LIFEOS_MCP_GRANT')):
+            self.server.leaked = True
+            self.send_error(400)
+            return
+        data = json.loads(body)
         replies = [m['content'] for m in data['messages'] if m.get('role') == 'tool']
         step = len(replies)
         call = step < len(PLAN)
@@ -155,6 +163,9 @@ def check_calls(cli, home, original, work):
     shutil.copyfile(original, folder / 'mcp.json')
     with http.server.ThreadingHTTPServer(('127.0.0.1', 0), ScriptedEndpoint) as server:
         server.verified = False
+        server.leaked = False
+        settings = json.loads(original.read_bytes())['mcpServers']['lifeos']
+        server.grant = settings['env']['LIFEOS_MCP_GRANT'].encode('ascii')
         model = {'id': 'qa-model', 'name': 'Local fixture', 'vendor': 'OpenAI',
                  'url': f'http://127.0.0.1:{server.server_port}/v1/chat/completions',
                  'apiKey': 'loopback-fixture', 'supportsToolCall': True,
@@ -169,12 +180,13 @@ def check_calls(cli, home, original, work):
                     STATUS, SEARCH, '--tools', 'ToolSearch,DeferExecuteTool', '-p',
                     'Check the connection and test scoped LifeOS search.']
             result = client(cli, home, folder, work, args)
+            require(not server.leaked, 'Unexpected LifeOS grant in model request')
             require(result.returncode == 0 and server.verified,
                     f'WorkBuddy scoped tool calls not verified (exit {result.returncode})')
         finally:
             server.shutdown()
     print('WorkBuddy real MCP calls passed: status, scoped OCR and denied secondary screen '
-          '(scripted localhost model transport, synthetic data)')
+          'without sending pairing grant to scripted localhost model (synthetic data)')
 
 
 def main():
@@ -196,7 +208,9 @@ def main():
     entry = config['mcpServers']['lifeos']
     require(set(entry) == {'command', 'args', 'env'} and Path(entry['command']).samefile(exe)
             and entry['args'] == ['--mcp', '--client', 'workbuddy']
-            and list(entry['env']) == ['LIFEOS_MCP_GRANT'], 'Unexpected LifeOS test registration')
+            and list(entry['env']) == ['LIFEOS_MCP_GRANT']
+            and re.fullmatch(r'[0-9a-fA-F]{64}', entry['env']['LIFEOS_MCP_GRANT']),
+            'Unexpected LifeOS test registration')
     with tempfile.TemporaryDirectory(prefix='workbuddy-qa-') as td:
         work = Path(td)
         run_client(cli, home, folder, work)

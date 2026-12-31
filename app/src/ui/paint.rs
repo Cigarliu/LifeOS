@@ -1661,7 +1661,7 @@ impl Ui {
         }
         if matches!(name, "settings" | "expanded" | "warning") || name.starts_with("hotkey") {
             if t.starts_with("历史保存在本机，") {
-                t = "本机保存，清理时保留收藏。".into();
+                t = "本机保存，自动清理保留收藏。".into();
             }
             if id == "pathNote" {
                 t = if m.prefs.backend == 0 {
@@ -3256,6 +3256,8 @@ impl Ui {
         let mut z = 0.98 + 0.02 * show.clamp(0., 1.);
         if name == "about" {
             z *= self.aboutZoom();
+        } else if name == "mcp" {
+            z *= self.assistantZoom();
         }
         let transform =
             Mat::scale_around(z, z, anchor) * Mat::translation(dx, dy) * self.surface.base;

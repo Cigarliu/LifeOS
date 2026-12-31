@@ -1,6 +1,6 @@
 use super::*;
 use crate::archive::{Archive, Sample};
-use std::{fs, path::Path};
+use std::path::Path;
 
 #[test]
 fn strict_stdio_lifecycle_and_redaction() {

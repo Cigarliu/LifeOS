@@ -55,8 +55,31 @@ impl Ui {
         key(self, VK_TAB);
         assert_eq!(self.model.focus, "mcp/ocr");
         key(self, VK_SPACE);
+        assert_eq!(self.model.focus, "mcp/ocr");
+        key(self, VK_TAB);
+        assert_eq!(self.model.focus, "mcp/stars");
+        key(self, VK_RETURN);
+        assert!(self.model.cfg.links.draft.bookmarks);
+        key(self, VK_SPACE);
         assert!(self.model.cfg.links.draft.ocr && !self.model.cfg.links.draft.bookmarks);
         self.snap("mcp-scope", false);
+        self.resizeFixture(1024, 768);
+        self.native(1.);
+        let r = self
+            .surface
+            .hits
+            .iter()
+            .find(|h| h.id == "mcp/app")
+            .unwrap()
+            .r;
+        assert!(((r.right - r.left) * self.surface.scale - APP_WIDTH).abs() < 1.);
+        self.fixtureClick("mcp/app");
+        assert!(self.model.editingAssistant());
+        key(self, VK_HOME);
+        assert_eq!(self.model.caret, 0);
+        key(self, VK_END);
+        assert_eq!(self.model.caret, 8);
+        key(self, VK_TAB);
         self.resizeFixture(1366, 768);
         self.snap("mcp-scope-768", false);
         self.fixtureClick("mcp/save");

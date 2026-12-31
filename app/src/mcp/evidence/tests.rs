@@ -67,6 +67,10 @@ fn history() -> (Sandbox, PathBuf, Archive, Scope, Session) {
 fn strict_tools_metadata_and_indexed_query_are_separate() {
     let (_tmp, p, _db, mut s, mut c) = history();
     let schemas = tools();
+    assert_eq!(schemas.len(), NAMES.len());
+    assert!(NAMES
+        .iter()
+        .all(|name| schemas.iter().any(|s| s["name"] == *name)));
     assert_eq!(schemas.len(), 8);
     let names: std::collections::HashSet<_> = schemas
         .iter()

@@ -1,37 +1,38 @@
-name: LifeOS installer regression on candidate fixture
+name: Compare LifeOS 1.1 vs 1.2 on paired Windows machines
 on:
   push:
     branches: [qa/lifeos-120-install]
 permissions:
-  actions: read
   contents: read
+  actions: read
 jobs:
-  installer:
+  paired:
     runs-on: windows-2025
-    timeout-minutes: 12
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [AB1, BA1, AB2, BA2, AB3, BA3]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: LifeOS-1.2.0-Windows-x64
-          path: app/release
-          run-id: 52916740371
+          name: LifeOS-1.1.0-Hardware-QA
+          run-id: 52905226363
           github-token: ${{ github.token }}
-      - name: Build and test a per-user install, busy refusal, upgrade and uninstall
-        working-directory: app
-        shell: pwsh
-        run: |
-          $ErrorActionPreference='Stop'
-          if ((Get-Content release/COMMIT).Trim() -ne '203648c18f42bc1709958efa3a4b5619cdcc41a3') { throw 'Commit mismatch' }
-          if ((Get-FileHash release/LifeOS.exe).Hash -ne ((Get-Content release/SHA256SUMS) -split ' ')[0]) { throw 'Unexpected portable binary' }
-          if (!(Test-Path "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe")) {
-            choco install innosetup --version=6.4.3 --yes --no-progress --allow-downgrade
-            if ($LASTEXITCODE) { throw 'Missing Inno Setup 6' }
-          }
-          ./installer/build.ps1
-          ./installer/verify.ps1
-          Copy-Item release/COMMIT,release/README.md,release/CHECK-STARTUP.cmd,release/Check-Startup.ps1 target/installer
-          $setup=Get-Item target/installer/LifeOS-1.2.0-Setup-x64.exe
-          "$((Get-FileHash $setup).Hash.ToLowerInvariant())  $($setup.Name)" | Set-Content -Encoding ascii target/installer/SHA256SUMS
+          path: kit/base
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-1.2.0-Hardware-QA
+          run-id: 52918570401
+          github-token: ${{ github.token }}
+          path: kit/candidate
+      - run: python -X utf8 compare-pair.py ${{ matrix.order }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Paired-${{ matrix.order }}
+          path: reports/**/*.html
+          if-no-files-found: error

@@ -25,6 +25,7 @@ const RANGES: [(i64, &str); 7] = [
 ];
 const SCREENS: [&str; 3] = ["双屏", "主屏", "副屏"];
 const PER_PAGE: usize = 7;
+pub(super) const APP_WIDTH: f32 = 368.;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
@@ -406,6 +407,11 @@ impl Ui {
             self.assistantOpening = Some((lane, at, start, ticket));
             self.launch();
         } else if self.entered && self.model.canSeekFromAssistant() {
+            // A confirmed request may have come from another foreground app.
+            // A newly opened player is already activated by intro::enter.
+            if unsafe { GetForegroundWindow() } != self.host {
+                let _ = unsafe { SetForegroundWindow(self.host) };
+            }
             self.model.requestWindow(at);
             self.model.cfg.links.locating = Some(Seek {
                 start,

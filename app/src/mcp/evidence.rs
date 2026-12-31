@@ -13,6 +13,17 @@ use std::{
 
 mod schema;
 pub use schema::tools;
+// Validate calls in both processes without constructing the schema trees.
+pub const NAMES: [&str; 8] = [
+    "get_status",
+    "search_history",
+    "get_timeline",
+    "list_apps",
+    "list_bookmarks",
+    "read_moment",
+    "get_screenshot",
+    "open_moment",
+];
 #[cfg(test)]
 mod tests;
 
