@@ -1,6 +1,6 @@
-# LifeOS 1.0.0 · Windows A–F 实验
+# LifeOS 1.1.0 · Windows A–F 实验
 
-这是单独维护的历史基准工具，工具自身保留原版本号。测量 1.0 正式客户端请使用 [Windows 验收指南](../../app/README.md)。
+这是单独维护的历史基准工具，工具自身保留原版本号。测量 1.1 正式客户端请使用 [Windows 验收指南](../../app/README.md)。
 
 ## 只诊断 Windows 脏区域
 
@@ -48,4 +48,4 @@ CI 另执行 `--smoke` 验证 JPEG 编解码和对比图，并用 `--wgc --no-op
 
 ---
 
-LifeOS 1.0.0 · Copyright © 2026 Cigarliu and LifeOS contributors.
+LifeOS 1.1.0 · Copyright © 2026 Cigarliu and LifeOS contributors.

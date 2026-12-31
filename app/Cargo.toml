@@ -6,7 +6,7 @@ exclude = ["win", "vendor/qppocr-kernels"]
 [package]
 default-run = "lifeos"
 name = "lifeos"
-version = "1.0.0"
+version = "1.1.0"
 authors = ["Cigarliu and LifeOS contributors"]
 repository = "https://github.com/Cigarliu/LifeOS"
 edition = "2021"

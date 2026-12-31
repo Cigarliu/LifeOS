@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/cover.webp">
-    <img src="docs/assets/lifeos.svg" width="100%" alt="LifeOS 1.0 · 回到你看到它的那一秒">
+    <img src="docs/assets/lifeos.svg" width="100%" alt="LifeOS 1.1 · 回到你看到它的那一秒">
   </picture>
 </p>
 
@@ -11,15 +11,21 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Cigarliu/LifeOS/releases/download/v1.0.0/LifeOS-1.0.0-Windows-x64.zip"><strong>↓ 下载便携版</strong></a>
-  &emsp; <a href="https://github.com/Cigarliu/LifeOS/releases/download/v1.0.0/LifeOS-1.0.0-Setup-x64.exe"><strong>↓ 安装到 Windows</strong></a>
-  &emsp; <a href="https://github.com/Cigarliu/LifeOS/releases/download/v1.0.0/LifeOS-1.0.0-Demo.html"><strong>▶ 交互演示</strong></a>
+  <a href="https://github.com/Cigarliu/LifeOS/releases/download/v1.1.0/LifeOS-1.1.0-Windows-x64.zip"><strong>↓ 下载便携版</strong></a>
+  &emsp; <a href="https://github.com/Cigarliu/LifeOS/releases/download/v1.1.0/LifeOS-1.1.0-Setup-x64.exe"><strong>↓ 安装到 Windows</strong></a>
+  &emsp; <a href="https://github.com/Cigarliu/LifeOS/releases/download/v1.1.0/LifeOS-1.1.0-Demo.html"><strong>▶ 交互演示</strong></a>
   &emsp; <a href="app/README.md">使用指南</a>
-  &emsp; <a href="https://github.com/Cigarliu/LifeOS/releases/tag/v1.0.0">更新说明</a>
+  &emsp; <a href="https://github.com/Cigarliu/LifeOS/releases/tag/v1.1.0">更新说明</a>
 </p>
 
 > [!IMPORTANT]
-> **从 0.9.9 或 1.0 RC 升级，请手动安装一次。** 1.0 使用新的更新签名公钥。内置旧公钥的客户端会拒绝新签名。请先在「本地历史」备份并校验，从托盘退出旧版，再从 GitHub 正式发行页下载同一安装方式的包。无需删除历史或关闭验签。
+> **从 1.0.0 升级**可在「设置 → 关于 LifeOS」检查更新。1.1 沿用 1.0 正式版的更新签名公钥。从 0.9.9 或 1.0 RC 升级，请先在「本地历史」备份并校验，再从托盘退出旧版，手动安装同类型的包。
+
+### 1.1 更新
+
+- **双屏同一秒，也能分清来源。** 回答里的小编号和下方卡片对应。悬停查看时间和屏幕，点一下回到原画面。
+- **从这一帧继续问。** 其他来源失效时，仍能核实保存完好的画面。追问成功后自动移除本次引用。
+- **长回答更容易读。** 标题、列表和段落留出间距，长段中文按句换行。复制与导出保留原文。
 
 ## “刚才主屏那篇文章写的是哪里？副屏又说了什么？”
 
@@ -33,7 +39,7 @@
   <sub>Windows 原生交互回放 · 合成双屏桌面与脚本回答 · 点图看大图</sub>
 </p>
 
-**试着自己拖一拖。** 下载 [8 秒交互演示](https://github.com/Cigarliu/LifeOS/releases/download/v1.0.0/LifeOS-1.0.0-Demo.html)，用浏览器打开，拖动播放头或点选证据。演示使用内置样本，不读取你的屏幕或历史。已下载仓库的用户也可以直接打开 [docs/demo.html](docs/demo.html)。
+**试着自己拖一拖。** 下载 [8 秒交互演示](https://github.com/Cigarliu/LifeOS/releases/download/v1.1.0/LifeOS-1.1.0-Demo.html)，用浏览器打开，拖动播放头或点选证据。演示使用内置样本，不读取你的屏幕或历史。已下载仓库的用户也可以直接打开 [docs/demo.html](docs/demo.html)。
 
 <details>
 <summary><strong>01　只记得「山脊」两个字？点开看如何找回原网页</strong></summary>
@@ -65,7 +71,7 @@
 <details>
 <summary><strong>03　把今天的工作整理成一份有出处的回顾</strong></summary>
 
-在 Ask 里选「今天」，点「＋ → 工作回顾」。补一句「只整理青松计划，列出已完成、待确认和证据时刻」。核对草稿再发送，逐个点击时间引用，最后导出 Markdown。
+在 Ask 里选「今天」，点「＋ → 工作回顾」。补一句「只整理青松计划，列出已完成、待确认和证据时刻」。核对草稿再发送，逐个点击正文的来源编号，最后导出 Markdown。
 
 | 从回答回到证据 | 管理跨对话记忆 |
 | :---: | :---: |
@@ -76,8 +82,8 @@
 
 ## 第一次使用
 
-1. **选择一种安装方式。** 便携版完整解压到本机可写目录，运行 `LifeOS.exe`。安装版安装到当前 Windows 账户。需要系统媒体组件、支持 D3D11 视频处理的显卡、一块屏幕或两块扩展屏幕。当前面向 SDR。
-2. **先看示例。** 欢迎页点「快速体验」，不必开启记录。确认有权记录桌面、设置好排除应用后，再点「开始记录」。
+1. **选择一种安装方式。** 便携版完整解压到本机可写目录，运行 `LifeOS.exe`。安装版安装到当前 Windows 账户，完成页默认勾选启动 LifeOS。需要系统媒体组件、支持 D3D11 视频处理的显卡、一块屏幕或两块扩展屏幕。当前面向 SDR。
+2. **先看示例。** 首次启动会展示搜索、回放和 Ask 三步示例，可跳过。引导期间不会录屏。确认有权记录桌面、设置好排除应用后，再点「开始记录」。
 3. **试一次离线搜索。** 在记事本用大字写下「青松计划周五验收」，停留十几秒。呼出回溯，搜索「青松计划」。找到后按 <kbd>F</kbd> 收藏，可以补一条备注。
 
 > [!IMPORTANT]
@@ -116,7 +122,7 @@ cargo build --release --locked
 
 未压缩程序位于 `app/target/release/lifeos.exe`。根目录的 GPUI 原型及 `tools/bench` 的独立实验工具不参与正式客户端构建。
 
-在下载目录运行 `Get-FileHash -Algorithm SHA256 .\LifeOS-1.0.0-Windows-x64.zip`，对照 [SHA256SUMS](https://github.com/Cigarliu/LifeOS/releases/download/v1.0.0/SHA256SUMS)。应用内更新使用独立的签名清单校验。Windows Authenticode 代码签名尚未配置。
+在下载目录运行 `Get-FileHash -Algorithm SHA256 .\LifeOS-1.1.0-Windows-x64.zip`，对照 [SHA256SUMS](https://github.com/Cigarliu/LifeOS/releases/download/v1.1.0/SHA256SUMS)。应用内更新使用独立的签名清单校验。Windows Authenticode 代码签名尚未配置。
 </details>
 
 [构建记录](https://github.com/Cigarliu/LifeOS/actions/workflows/rewind.yml?query=branch%3Amain) · [架构](app/ARCHITECTURE.md) · [平台边界](app/PLATFORM.md) · [更新机制](app/installer/UPDATES.md) · [验收与已知表现](app/GATES.md) · [反馈问题](https://github.com/Cigarliu/LifeOS/issues)
@@ -125,4 +131,4 @@ cargo build --release --locked
 
 ---
 
-LifeOS 1.0.0 · [Copyright © 2026 Cigarliu and LifeOS contributors](COPYRIGHT.md) · [第三方声明](app/model/NOTICE.txt) · [相关许可](app/model/LICENSE.txt)
+LifeOS 1.1.0 · [Copyright © 2026 Cigarliu and LifeOS contributors](COPYRIGHT.md) · [第三方声明](app/model/NOTICE.txt) · [相关许可](app/model/LICENSE.txt)

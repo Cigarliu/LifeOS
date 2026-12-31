@@ -341,7 +341,7 @@ fn report(db: Archive, events: Vec<Event>, stats: Value) -> Res<()> {
     let out = format!(
         r#"<!doctype html><html lang=zh-CN><meta charset=utf-8><title>LifeOS · 双屏记录与检索</title>
 <style>body{{max-width:780px;margin:6vh auto;color:#162538;font:16px/1.7 "Segoe UI",sans-serif;padding:12px}}h2{{color:#1450ad}}table{{width:100%;text-align:left;border-collapse:collapse}}td,th{{padding:8px;border-bottom:1px solid #dbe1eb}}p{{color:#42526b}}</style>
-<h1>双屏记录与检索 · {verdict}</h1><p>LifeOS 1.0.0 · {} · DDA · {codec} · 双屏同时切换 {rounds} 轮，每轮 8 秒</p>
+<h1>双屏记录与检索 · {verdict}</h1><p>LifeOS 1.1.0 · {} · DDA · {codec} · 双屏同时切换 {rounds} 轮，每轮 8 秒</p>
 <h2>画面正确 {a} / {total}　·　可检索 {b} / {total}</h2>
 <p>主屏 {} / {rounds} 与 {} / {rounds}　·　副屏 {} / {rounds} 与 {} / {rounds}。{note}</p>
 <p>提交 {sent} 帧，入库 {committed} 帧，复用 {reused} 次。采样提交 P95 {submit}，最大晚到 {lag}。</p>
@@ -358,9 +358,9 @@ fn report(db: Archive, events: Vec<Event>, stats: Value) -> Res<()> {
     let path = std::env::current_exe()
         .map_err(|_| "path")?
         .with_file_name(if quick {
-            "LifeOS-100-quick.html"
+            "LifeOS-110-quick.html"
         } else {
-            "LifeOS-100-coverage.html"
+            "LifeOS-110-coverage.html"
         });
     std::fs::write(path, out).map_err(|_| "file".into())
 }

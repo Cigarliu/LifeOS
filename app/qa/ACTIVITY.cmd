@@ -6,14 +6,14 @@ if not exist ".\LifeOS-QA.exe" goto missing
 echo Read the latest 8 hours of your LifeOS history in a read-only snapshot.
 echo Only aggregate counts, durations and query timings are saved in this folder.
 echo No app names, timestamps, OCR text or images are exported. No network calls.
-echo This will replace any existing LifeOS-100-Activity.html in this folder.
+echo This will replace any existing LifeOS-110-Activity.html in this folder.
 "%SystemRoot%\System32\choice.exe" /C YN /N /M "Run the local activity check? [Y/N] "
 if errorlevel 2 goto declined
 if not errorlevel 1 goto declined
 rem Only open a newly written report, even when Windows cannot start the EXE.
-if exist ".\LifeOS-100-Activity.html\" goto blocked
-if exist ".\LifeOS-100-Activity.html" del /q ".\LifeOS-100-Activity.html"
-if exist ".\LifeOS-100-Activity.html" goto blocked
+if exist ".\LifeOS-110-Activity.html\" goto blocked
+if exist ".\LifeOS-110-Activity.html" del /q ".\LifeOS-110-Activity.html"
+if exist ".\LifeOS-110-Activity.html" goto blocked
 start "" /wait ".\LifeOS-QA.exe" --activity-check
 set "result=%ERRORLEVEL%"
 if "%result%"=="0" goto report
@@ -26,11 +26,11 @@ pause
 goto done
 
 :report
-if not exist ".\LifeOS-100-Activity.html" goto missingReport
+if not exist ".\LifeOS-110-Activity.html" goto missingReport
 if "%result%"=="3" echo The scan reached its limit. Results are partial.
 if "%result%"=="5" echo No usable history in the selected interval.
-echo Saved LifeOS-100-Activity.html
-start "" ".\LifeOS-100-Activity.html"
+echo Saved LifeOS-110-Activity.html
+start "" ".\LifeOS-110-Activity.html"
 goto done
 
 :missing

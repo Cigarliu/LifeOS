@@ -1,26 +1,23 @@
-## LifeOS 1.0.0 · Windows x64
+## LifeOS 1.1.0 · Windows x64
 
-**从 0.9.9 或 1.0 RC 升级，请手动安装一次。** 1.0 使用新的更新签名公钥。内置旧公钥的客户端会拒绝新签名。请先在「本地历史」备份并校验，从托盘退出旧版，再从 GitHub 正式发行页下载同一安装方式的包。无需删除历史或关闭验签。
+这次更新集中在引用追问、长回答阅读和首次使用。
 
-给桌面加一条能搜索的时间轴。记得当时屏幕上的几个字，就能找回那一刻的两个窗口。
+### Ask LifeOS
 
-- **回看**　按 Ctrl + Alt + 空格呼出，Ctrl + K 搜文字、应用或日期。Tab 切换双屏，F 收藏并可添加备注。
-- **提取**　复制整帧、框选局部或保存 PNG。历史支持按时段清理、文字补建和容量估算。
-- **追问**　Ctrl + J 打开 Ask，跟随回答回看证据，导出 Markdown 工作回顾。跨对话记忆、后台关注和提醒按需启用。
-- **暂停**　按 Ctrl + Alt + P 手动暂停，或从托盘选择 5、15、30、60 分钟。可排除敏感应用。
+- **同一秒，两块屏幕。** 正文中的小编号对应下方来源卡。悬停查看时间和屏幕，点击回看原画面。完全相同的来源只显示一张卡。
+- **从这里追问。** 修复一条来源过期导致其他有效引用无法使用的问题。发送前会重新核实所选画面，仍会拒绝已删除、越权或身份不符的来源。追问成功后自动解除本次引用，失败时可保留原引用重试。
+- **长回答排版。** 加大标题和列表间距，长段中文按句换行，复制和导出保留原文。
 
-想先看效果，可以下载 `LifeOS-1.0.0-Demo.html`，在浏览器里拖动进度条，逐帧看 Ask 怎样从主屏网页定位到副屏对话。演示使用合成内容，可离线打开。
+### 安装与首次使用
 
-### 安装与升级
+安装向导默认勾选启动 LifeOS，可取消。首次启动先看搜索、回放和 Ask 的三个本地示例，可直接跳过。点「开始记录」后才会采集。已授权的用户沿用原有设置，未暂停时会恢复记录。登录启动开关保持原样。
 
-Windows 11 24H2 及以上，x64，支持一块或两块扩展屏幕。选择 Setup 安装到当前账户，或解压 Windows-x64.zip 后运行 LifeOS.exe。两种版本共用历史。已授权且未暂停时会继续记录。
+- **已安装 1.0.0**　打开「设置 → 关于 LifeOS」检查更新。沿用原更新公钥。
+- **首次安装**　下载 [安装版](https://github.com/Cigarliu/LifeOS/releases/download/v1.1.0/LifeOS-1.1.0-Setup-x64.exe) 或 [便携版](https://github.com/Cigarliu/LifeOS/releases/download/v1.1.0/LifeOS-1.1.0-Windows-x64.zip)。需要 Windows 11 24H2 或更高版本，x64。
+- **从 0.9.9 或 1.0 RC 升级**　先备份历史并校验，再从托盘退出旧版，手动安装同类型的包。
 
-记录和文字检索可离线使用。Ask 需要自行连接模型，启用后可能向所选服务发送授权范围内的内容。导出文件为明文。
+更新清单使用 Ed25519 签名。Windows Authenticode 代码签名尚未配置。
 
-### 已知表现
-
-Windows 云端复测中，长回答连续滚动偶有慢帧，双屏随机定位尾部耗时较 0.9.9 基线增加。实际体验取决于桌面负载和显卡。未配置 Windows Authenticode 代码签名。
-
-[使用指南](https://github.com/Cigarliu/LifeOS/blob/v1.0.0/app/README.md) · [反馈问题](https://github.com/Cigarliu/LifeOS/issues)
+[使用指南](https://github.com/Cigarliu/LifeOS/blob/v1.1.0/app/README.md) · [离线演示](https://github.com/Cigarliu/LifeOS/releases/download/v1.1.0/LifeOS-1.1.0-Demo.html) · [反馈问题](https://github.com/Cigarliu/LifeOS/issues)
 
 © 2026 Cigarliu and LifeOS contributors

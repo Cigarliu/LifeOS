@@ -1,6 +1,6 @@
-# LifeOS 1.0.0 · 平台接口与移植边界
+# LifeOS 1.1.0 · 平台接口与移植边界
 
-| 层 | 1.0 入口 | 行为 |
+| 层 | 1.1 入口 | 行为 |
 | --- | --- | --- |
 | 媒体与硬件 | `src/platform.rs` 的 Media | 设备、显示器、原生帧表面、编码器、解码器和借用的输出包按平台关联类型绑定。不能要求纹理跨线程传递 |
 | Windows 适配 | `src/platform/windows.rs` | 原生 D3D11 纹理保持在引擎线程。采集及送编之间不增加像素回读。编解码协商、关键帧、动态质量结果、重启与排空通过接口传递 |
@@ -20,4 +20,4 @@
 
 ---
 
-LifeOS 1.0.0 · Copyright © 2026 Cigarliu and LifeOS contributors.
+LifeOS 1.1.0 · Copyright © 2026 Cigarliu and LifeOS contributors.
