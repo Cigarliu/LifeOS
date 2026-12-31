@@ -151,10 +151,16 @@ fn windows_end_to_end() {
         .iter()
         .any(|e| e["client"] == "codex" && e["ok"] == true && e["tool"] == "search_history"));
     apply("disconnect", "workbuddy", &Value::Null);
+    assert!(!host().audit.last.contains_key("workbuddy"));
     assert!(call("get_status", json!({}))["isError"] == true);
     apply("disconnect_all", "", &Value::Null);
     assert!(!current(epoch()));
     assert!(Profile::load(&root).unwrap().grants.is_empty());
+    assert!(host().audit.last.is_empty());
+    fs::write(root.join(BLOCK), []).unwrap();
+    assert!(Profile::load(&root).is_err());
+    apply("disable", "", &Value::Null);
+    assert!(!Profile::load(&root).unwrap().enabled);
     assert!(pipe::Bridge::new("workbuddy", grant)
         .unwrap()
         .call("get_status", &json!({}))

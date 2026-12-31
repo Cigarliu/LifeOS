@@ -20,14 +20,26 @@ fn valid(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
+fn local(path: &Path) -> bool {
+    #[cfg(windows)]
+    if !matches!(path.components().next(),Some(std::path::Component::Prefix(x)) if matches!(x.kind(),std::path::Prefix::Disk(_)))
+    {
+        return false;
+    }
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|v| matches!(v, std::path::Component::ParentDir))
+}
+
 fn command(path: &Path) -> Res<&str> {
     path.to_str()
-        .filter(|s| path.is_absolute() && !s.chars().any(char::is_control) && !s.contains("${"))
+        .filter(|s| local(path) && !s.chars().any(char::is_control) && !s.contains("${"))
         .ok_or_else(|| "请使用本机程序的完整路径。".into())
 }
 
 fn entry(exe: &Path, id: &str, grant: &str) -> Res<Value> {
-    if !matches!(id, "codex" | "workbuddy" | "claude" | "cursor" | "other") || !valid(grant) {
+    if !matches!(id, "codex" | "workbuddy" | "claude" | "cursor") || !valid(grant) {
         return Err("请重新连接客户端。".into());
     }
     let mut v = json!({"command":command(exe)?,"args":["--mcp","--client",id],"env":{"LIFEOS_MCP_GRANT":grant}});
@@ -35,15 +47,6 @@ fn entry(exe: &Path, id: &str, grant: &str) -> Res<Value> {
         v["type"] = json!("stdio");
     }
     Ok(v)
-}
-
-/// Private local configuration, for pasting into a settings editor only.
-pub fn instruction(exe: &Path, id: &str, grant: &str) -> Res<String> {
-    let v = entry(exe, id, grant)?;
-    if id == "codex" {
-        return Ok(edit::block(&v));
-    }
-    Ok(json!({"mcpServers":{"lifeos":v}}).to_string())
 }
 
 /// Text safe to give to an agent. No grant goes through the model.
@@ -75,15 +78,7 @@ fn target(home: &Path, id: &str) -> Res<PathBuf> {
         "cursor" => home.join(".cursor/mcp.json"),
         _ => return Err(BAD.into()),
     };
-    if !p.is_absolute()
-        || p.components()
-            .any(|v| matches!(v, std::path::Component::ParentDir))
-    {
-        return Err(IO.into());
-    }
-    #[cfg(windows)]
-    if !matches!(p.components().next(),Some(std::path::Component::Prefix(x)) if matches!(x.kind(),std::path::Prefix::Disk(_)))
-    {
+    if !local(&p) {
         return Err(IO.into());
     }
     Ok(p)

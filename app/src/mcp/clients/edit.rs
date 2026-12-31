@@ -13,30 +13,69 @@ fn ours(exe: &Path, id: &str, v: &Value) -> bool {
     let Some(grant) = v["env"]["LIFEOS_MCP_GRANT"].as_str() else {
         return false;
     };
-    old.file_name() == exe.file_name() && entry(old, id, grant).is_ok_and(|expected| expected == *v)
+    let Ok(mut expected) = entry(old, id, grant) else {
+        return false;
+    };
+    // WorkBuddy normalizes every existing entry when another server is added.
+    if id == "workbuddy" && v.get("type").is_some() {
+        expected["type"] = json!("stdio");
+    }
+    old.file_name() == exe.file_name() && expected == *v
 }
 
-const START: &str = "# LifeOS MCP begin\n";
-const END: &str = "# LifeOS MCP end\n";
-pub(super) fn block(v: &Value) -> String {
-    format!("{START}[mcp_servers.lifeos]\ncommand = {}\nargs = {}\nenv = {{ LIFEOS_MCP_GRANT = {} }}\n{END}",v["command"],v["args"],v["env"]["LIFEOS_MCP_GRANT"])
+// Match the representation written by "codex mcp add". The CLI rewrites
+// existing tables on unrelated edits, strips comments and uses literal
+// strings for Windows paths. A comment alone must never establish ownership.
+const HEADER: &str = "[mcp_servers.lifeos]";
+const ENV: &str = "[mcp_servers.lifeos.env]";
+const ARGS: &str = r#"args = ["--mcp", "--client", "codex"]"#;
+const GRANT: &str = "LIFEOS_MCP_GRANT = ";
+fn block(v: &Value) -> String {
+    format!(
+        "{HEADER}\ncommand = {}\n{ARGS}\n\n{ENV}\n{GRANT}{}\n",
+        v["command"], v["env"]["LIFEOS_MCP_GRANT"]
+    )
 }
-fn owned_block(part: &str, exe: &Path) -> Res<()> {
-    let mut lines = part.lines().skip(2);
-    let Some(cmd) = lines.next().and_then(|s| s.strip_prefix("command = ")) else {
-        return Err(CONFLICT.into());
-    };
-    let p: String = serde_json::from_str(cmd).map_err(|_| CONFLICT)?;
-    let grant = lines
-        .nth(1)
-        .and_then(|s| s.strip_prefix("env = { LIFEOS_MCP_GRANT = \""))
-        .and_then(|s| s.strip_suffix("\" }"))
-        .ok_or(CONFLICT)?;
-    let v = entry(Path::new(&p), "codex", grant).map_err(|_| CONFLICT)?;
-    if !ours(exe, "codex", &v) || part != block(&v) {
+fn owned_block(part: &str, exe: &Path) -> Res<usize> {
+    let mut lines = part.lines();
+    if lines.next() != Some(HEADER) {
         return Err(CONFLICT.into());
     }
-    Ok(())
+    let cmd = lines
+        .next()
+        .and_then(|x| x.strip_prefix("command = "))
+        .ok_or(CONFLICT)?;
+    let p: String = if let Some(literal) = cmd.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+    {
+        if literal.contains('\'') {
+            return Err(CONFLICT.into());
+        }
+        literal.into()
+    } else {
+        serde_json::from_str(cmd).map_err(|_| CONFLICT)?
+    };
+    if lines.next() != Some(ARGS) || lines.next() != Some("") || lines.next() != Some(ENV) {
+        return Err(CONFLICT.into());
+    }
+    let grant = lines
+        .next()
+        .and_then(|x| x.strip_prefix(GRANT))
+        .ok_or(CONFLICT)?;
+    let grant: String = serde_json::from_str(grant).map_err(|_| CONFLICT)?;
+    let v = entry(Path::new(&p), "codex", &grant).map_err(|_| CONFLICT)?;
+    if !ours(exe, "codex", &v) {
+        return Err(CONFLICT.into());
+    }
+    // An unrecognized setting below .env would be silently reassigned to a
+    // different section if we removed these six lines. Refuse the whole edit.
+    if lines
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .is_some_and(|l| !l.starts_with('['))
+    {
+        return Err(CONFLICT.into());
+    }
+    Ok(part.split_inclusive('\n').take(6).map(str::len).sum())
 }
 
 // This is deliberately not a TOML writer. Never rewrite hand-authored TOML.
@@ -83,27 +122,14 @@ fn conflict(text: &str) -> bool {
 
 pub(super) fn toml(input: &str, exe: &Path, new: Option<&Value>) -> Res<String> {
     let mut s = input.to_string();
-    let begin = START.trim_end();
-    if let Some(i) = s.find(begin) {
+    if let Some(i) = s.find(HEADER) {
         if i > 0 && s.as_bytes()[i - 1] != b'\n' {
             return Err(CONFLICT.into());
         }
-        let end = END.trim_end();
-        let tail = &s[i..];
-        let mut j = i + tail.find(end).ok_or(CONFLICT)? + end.len();
-        let suffix = &s[j..];
-        if suffix.starts_with("\r\n") {
-            j += 2
-        } else if suffix.starts_with('\n') {
-            j += 1
-        } else if !suffix.is_empty() {
-            return Err(CONFLICT.into());
-        }
-        let old = s[i..j].replace("\r\n", "\n");
-        owned_block(&old, exe)?;
-        s.replace_range(i..j, "");
+        let size = owned_block(&s[i..], exe)?;
+        s.replace_range(i..i + size, "");
     }
-    if s.contains(begin) || s.contains(END.trim_end()) || conflict(&s) {
+    if conflict(&s) {
         return Err(CONFLICT.into());
     }
     if let Some(v) = new {
@@ -195,7 +221,12 @@ pub(super) fn json(input: &str, exe: &Path, id: &str, new: Option<&Value>) -> Re
         let field = &list[i];
         let current = &servers[field.value.clone()];
         let v: Value = serde_json::from_str(current).map_err(|_| BAD)?;
-        if !ours(exe, id, &v) || fields(current)?.len() != v.as_object().ok_or(BAD)?.len() {
+        let keys = fields(current)?;
+        let env = keys.iter().find(|f| f.key == "env").ok_or(CONFLICT)?;
+        if !ours(exe, id, &v)
+            || keys.len() != v.as_object().ok_or(BAD)?.len()
+            || fields(&current[env.value.clone()])?.len() != 1
+        {
             return Err(CONFLICT.into());
         }
         if let Some(new) = new {

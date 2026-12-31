@@ -19,6 +19,7 @@ use std::{
 mod access;
 pub(super) use access::Session;
 const STORE: &str = "无法保存本机授权，AI 访问已关闭。";
+const BLOCK: &str = "mcp-disabled";
 const BAD: &str = "请核对助手、时间范围和读取权限。";
 #[derive(Clone, Serialize, Deserialize)]
 struct Grant {
@@ -80,6 +81,9 @@ struct Profile {
 }
 impl Profile {
     fn load(root: &Path) -> Res<Self> {
+        if root.join(BLOCK).try_exists().map_err(|_| STORE)? {
+            return Err(STORE.into());
+        }
         let db = Db::open(&root.join("location.db"))?;
         db.exec(
             "CREATE TABLE IF NOT EXISTS mcp_policy(id INTEGER PRIMARY KEY,data BLOB NOT NULL)",
@@ -241,16 +245,34 @@ fn config(action: &str, id: &str, v: &Value, home: &Path, exe: &Path) -> Res<Str
     };
     let root = host().root.clone();
     listen(profile.enabled)?;
-    if profile.save(&root).is_err() {
+    let marker = root.join(BLOCK);
+    if profile.save(&root).is_err()
+        || marker.try_exists().unwrap_or(true) && std::fs::remove_file(&marker).is_err()
+    {
         let _ = listen(false);
+        // If a database error prevented revocation, never reload stale grants
+        // after a restart. The marker holds no secrets.
+        let failure = if std::fs::write(marker, []).is_ok() {
+            STORE
+        } else {
+            "授权无法保存。本次访问已关闭，重启可能恢复旧权限，请检查存储后重试。"
+        };
         let mut h = host();
         h.profile = Profile::default();
-        h.failure = STORE.into();
-        return Err(STORE.into());
+        h.audit.last.clear();
+        h.failure = failure.into();
+        return Err(failure.into());
     }
     {
         let mut h = host();
         h.profile = profile;
+        match action {
+            "connect" | "copy" | "disconnect" => {
+                h.audit.last.remove(id);
+            }
+            "disconnect_all" => h.audit.last.clear(),
+            _ => {}
+        }
         h.failure.clear();
     }
     // Always revoke on the server first, even if a client changed its file.

@@ -71,10 +71,15 @@ impl Ui {
         };
         self.surface.hits.clear();
         let first = self.model.sheet == "welcome";
-        let title = if first && step == 1 {
-            "欢迎使用 LifeOS"
+        let title = match (first, step) {
+            (true, 1) => "欢迎使用 LifeOS",
+            (true, 3) => "选择你的 AI 助手",
+            _ => title,
+        };
+        let footer = if first && step == 3 {
+            "选择助手只会打开设置。连接 Codex、WorkBuddy 等需另行授权。"
         } else {
-            title
+            footer
         };
         self.card(rect(436., 221., 568., 458.), title, true);
         for i in 0..3 {

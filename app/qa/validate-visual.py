@@ -452,7 +452,7 @@ def main(root):
             if name.startswith("mcp-"):
                 # Measure the actual controls at the native resolution. A config
                 # entry does not imply that a successful query took place.
-                scale = min(wanted[0]/1440, wanted[1]/900)
+                scale = max(min(wanted[0]/1440, wanted[1]/900), min(min(wanted)/688, 1.))
                 offset = ((wanted[0]-1440*scale)/2, (wanted[1]-900*scale)/2)
                 def ink_at(box, minimum):
                     bounds = tuple(round(offset[i%2]+v*scale) for i,v in enumerate(box))

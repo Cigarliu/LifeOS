@@ -264,6 +264,16 @@ impl Ui {
         }
     }
 
+    fn editFieldScale(&self, r: Rect) -> f32 {
+        if self.model.editingMirror() {
+            (r.right - r.left) / 578.
+        } else if self.model.editingAssistant() {
+            (r.right - r.left) / assistant::APP_WIDTH
+        } else {
+            1.
+        }
+    }
+
     pub fn imePosition(&mut self, w: HWND) {
         let m = &self.model;
         if !m.editingText() || self.surface.dc.is_none() {
@@ -331,11 +341,7 @@ impl Ui {
                 0.
             };
             let inset = if matches!(field, 1 | 2) { 46. } else { 15. };
-            let scale = if m.editingMirror() {
-                (r.right - r.left) / 578.
-            } else {
-                1.
-            };
+            let scale = self.editFieldScale(r);
             (
                 (r.right - inset * scale)
                     .min(r.left + (pad + self.measure(text, 14., 400)) * scale),
@@ -1013,7 +1019,17 @@ impl Ui {
             self.keyFocus(key == VK_UP);
         } else if matches!(key, VK_RETURN | VK_SPACE) && !keys.repeat {
             if !m.focus.is_empty() {
-                m.act(&m.focus.clone(), 0);
+                let focused = m.focus.clone();
+                m.act(&focused, 0);
+                // A scope can require several keyboard selections in a row.
+                // Keep the next Tab adjacent instead of going back to Close.
+                if m.sheet == "mcp"
+                    && (focused.starts_with("mcp/range/")
+                        || focused.starts_with("mcp/screen/")
+                        || matches!(focused.as_str(), "mcp/ocr" | "mcp/stars" | "mcp/power"))
+                {
+                    m.focus = focused;
+                }
             } else if m.sheet == "time" {
                 m.jump();
             }
@@ -1533,11 +1549,7 @@ impl Ui {
                 &mut caret,
             );
         }
-        let scale = if self.model.editingMirror() {
-            (r.right - r.left) / 578.
-        } else {
-            1.
-        };
+        let scale = self.editFieldScale(r);
         let width = (r.right - r.left) / scale
             - if field == 2 && !self.model.watchService() {
                 54.

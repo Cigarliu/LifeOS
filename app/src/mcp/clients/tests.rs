@@ -28,12 +28,19 @@ fn all_client_profiles_can_pair_relocate_rotate_and_revoke() {
     let first = "0".repeat(64);
     let second = "1".repeat(64);
     let moved = h.0.join("Moved/LifeOS.exe");
-    for id in ["workbuddy", "cursor", "claude", "codex"] {
+    let previous = std::env::var_os("LIFEOS_MCP_GRANT");
+    for (id, expected) in [
+        ("workbuddy", ".workbuddy/mcp.json"),
+        ("cursor", ".cursor/mcp.json"),
+        ("claude", ".claude.json"),
+        ("codex", ".codex/config.toml"),
+    ] {
         let p = target(&h.0, id).unwrap();
-        assert!(p.starts_with(&h.0));
+        assert_eq!(p, h.0.join(expected));
         remove(&h.0, &h.app(), id).unwrap();
         assert!(!p.exists());
         install(&h.0, &h.app(), id, &first).unwrap();
+        assert!(std::env::var_os("LIFEOS_MCP_GRANT") == previous);
         let before = fs::read_to_string(&p).unwrap();
         assert!(before.contains("用户 目录"));
         assert!(!before.contains("--grant"));
@@ -52,6 +59,7 @@ fn all_client_profiles_can_pair_relocate_rotate_and_revoke() {
             );
         }
         remove(&h.0, &moved, id).unwrap();
+        assert!(std::env::var_os("LIFEOS_MCP_GRANT") == previous);
         let gone = fs::read_to_string(&p).unwrap();
         assert!(!gone.contains("LIFEOS_MCP_GRANT"));
         assert!(!gone.contains("lifeos"));
@@ -85,6 +93,34 @@ fn reject_duplicate_foreign_or_customized_names_and_corrupt_json() {
     fs::write(&p, &raw).unwrap();
     assert!(remove(&h.0, &h.app(), "claude").is_err());
     assert_eq!(fs::read_to_string(&p).unwrap(), raw);
+    let mut hand = entry(&h.app(), "claude", &grant).unwrap();
+    hand["env"] = Value::Null;
+    let raw = json!({"mcpServers":{"lifeos":hand}}).to_string().replace(
+        "null",
+        &format!(r#"{{"LIFEOS_MCP_GRANT":"custom","LIFEOS_MCP_GRANT":"{grant}"}}"#),
+    );
+    fs::write(&p, &raw).unwrap();
+    assert!(install(&h.0, &h.app(), "claude", &grant).is_err());
+    assert_eq!(fs::read_to_string(&p).unwrap(), raw);
+}
+
+#[test]
+fn workbuddy_accepts_native_stdio_normalization_only() {
+    let h = Home::new();
+    let grant = "5".repeat(64);
+    let mut native = entry(&h.app(), "workbuddy", &grant).unwrap();
+    let other = json!({"command":"other.exe","type":"stdio"});
+    for kind in ["stdio", "sse", "http"] {
+        native["type"] = json!(kind);
+        let s = json!({"mcpServers":{"lifeos":native,"unrelated":other}}).to_string();
+        let out = edit::json(&s, &h.app(), "workbuddy", None);
+        if kind == "stdio" {
+            let kept: Value = serde_json::from_str(&out.unwrap()).unwrap();
+            assert_eq!(kept["mcpServers"], json!({"unrelated":other}));
+        } else {
+            assert!(out.is_err());
+        }
+    }
 }
 
 #[test]
@@ -112,6 +148,18 @@ fn codex_respects_existing_comments_servers_and_manual_opt_out() {
     let s = edit::toml(base, &app, Some(&entry)).unwrap();
     assert!(s.starts_with(base));
     assert_eq!(edit::toml(&s, &app, None).unwrap(), base);
+    // Codex will reserialize a Windows path as a TOML literal after an
+    // unrelated 'codex mcp add' or 'codex mcp remove'.
+    let normalized = s.replace(
+        &format!("command = {}", json!(app)),
+        &format!("command = '{}'", app.display()),
+    );
+    let foreign = "\r\n[mcp_servers.third]\r\ncommand = \"npx\"\r\n";
+    assert_eq!(
+        edit::toml(&(normalized.clone() + foreign), &app, None).unwrap(),
+        format!("{base}{foreign}")
+    );
+    assert!(edit::toml(&(normalized + "CUSTOM = 'other'\r\n"), &app, None).is_err());
     let changed = s.replace("args = ", "enabled = false\r\nargs = ");
     assert!(edit::toml(&changed, &app, None).is_err());
     for other in [
@@ -121,7 +169,7 @@ fn codex_respects_existing_comments_servers_and_manual_opt_out() {
         "[mcp_servers]\nlifeos = {enabled=false}",
         "mcp_servers = { lifeos = {} }",
         "mcp_servers.lifeos.enabled = false",
-        "# LifeOS MCP begin\nincomplete",
+        "[mcp_servers.lifeos.env]\nincomplete",
         "[mcp_servers.\"life\\u006fs\"]",
     ] {
         assert!(edit::toml(other, &app, Some(&entry)).is_err(), "{other}");
@@ -134,14 +182,16 @@ fn model_setup_text_does_not_disclose_a_pairing_grant() {
     let a = "a".repeat(64);
     let prompt = setup_prompt(&h.app(), "other").unwrap();
     assert!(!prompt.contains("LIFEOS_MCP_GRANT") && !prompt.contains(&a));
-    let copy = instruction(&h.app(), "other", &a).unwrap();
-    let v: Value = serde_json::from_str(&copy).unwrap();
-    assert_eq!(v["mcpServers"]["lifeos"]["env"]["LIFEOS_MCP_GRANT"], a);
-    assert!(instruction(Path::new("relative.exe"), "codex", &a).is_err());
-    assert!(instruction(&h.app(), "arbitrary", &a).is_err());
-    assert!(instruction(&h.app(), "cursor", "bad").is_err());
+    assert!(prompt.contains(r#"["--mcp","--client","other"]"#));
+    assert!(entry(Path::new("relative.exe"), "codex", &a).is_err());
+    assert!(entry(&h.app(), "arbitrary", &a).is_err());
+    assert!(entry(&h.app(), "cursor", "bad").is_err());
     assert!(install(&h.0, &h.app(), "other", &a).is_err());
     assert!(remove(&h.0, &h.app(), "other").is_ok());
+    assert!(setup_prompt(&h.0.join("${VAR}/LifeOS.exe"), "other").is_err());
+    assert!(setup_prompt(&h.0.join("../LifeOS.exe"), "other").is_err());
+    #[cfg(windows)]
+    assert!(setup_prompt(Path::new(r"\\server\share\LifeOS.exe"), "other").is_err());
 }
 
 #[cfg(unix)]

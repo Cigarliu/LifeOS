@@ -34,7 +34,7 @@ fn prompt(ticket: u64, description: &str, cancel: &tokio_util::sync::Cancellatio
     valid(ticket)?;
     let start = Instant::now();
     let body = HSTRING::from(format!(
-        "{description}\n\n仅允许这次请求？请核对当前操作。60 秒后同意无效。"
+        "{description}\n\n请核对当前操作。60 秒后自动拒绝。"
     ));
     let tid = unsafe { GetCurrentThreadId() };
     let (finish, rx) = std::sync::mpsc::channel::<()>();
@@ -168,7 +168,7 @@ impl Session {
             .ok_or(DENIED)?;
         let name = request["name"]
             .as_str()
-            .filter(|v| evidence::tools().iter().any(|t| t["name"] == *v))
+            .filter(|v| evidence::NAMES.contains(v))
             .ok_or(BAD)?;
         let args = &request["args"];
         let grant = request["grant"].as_str().unwrap_or_default();
@@ -186,7 +186,7 @@ impl Session {
         let mut h = host();
         if h.profile.grants.contains_key(client) {
             let at = now();
-            if result.is_ok() {
+            if result.is_ok() && current(ticket) {
                 h.audit.last.insert(client.to_string(), at);
             }
             h.audit
@@ -234,7 +234,7 @@ impl Session {
         prompt(
             ticket,
             &format!(
-                "{} 请求{target}。\n\n{time} · {screen}\n请确保其中没有不希望分享的内容。",
+                "{} 请求{target}。\n\n{time} · {screen}\n请确认没有敏感内容。仅允许这次请求？",
                 label(id)
             ),
             &self.cancel,

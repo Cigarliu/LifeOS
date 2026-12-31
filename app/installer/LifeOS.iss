@@ -94,7 +94,7 @@ function WinResetEvent(Handle: THandle): Integer;
   external 'ResetEvent@kernel32.dll stdcall';
 function WinCloseHandle(Handle: THandle): Integer;
   external 'CloseHandle@kernel32.dll stdcall';
-function WinRegGetValue(Root: HKEY; Key, Name: String; Flags: Cardinal;
+function WinRegGetValue(Root: THandle; Key, Name: String; Flags: Cardinal;
   var Kind: Cardinal; Data: String; var Size: Cardinal): Integer;
   external 'RegGetValueW@advapi32.dll stdcall';
 function WinExpand(Source, Dest: String; Size: Cardinal): Cardinal;
@@ -117,24 +117,23 @@ var
   Probe: TFileStream;
   I: Integer;
 begin
-  Result := False;
+  Exe := ExpandConstant('{app}\LifeOS.exe');
+  Result := not FileExists(Exe);
+  if Result then exit;
   if UpgradeHandle = 0 then
     UpgradeHandle := WinCreateEvent(0, 1, 0, UpgradeEvent);
   if (UpgradeHandle = 0) or (WinSetEvent(UpgradeHandle) = 0) then exit;
-  Exe := ExpandConstant('{app}\LifeOS.exe');
-  if FileExists(Exe) then begin
-    for I := 1 to 75 do begin
-      try
-        // fmOpenWrite | fmShareDenyNone. Open an existing image, never truncate.
-        Probe := TFileStream.Create(Exe, $0041);
-        Probe.Free;
-        Result := True;
-        exit;
-      except
-        Sleep(40);
-      end;
+  for I := 1 to 75 do begin
+    try
+      // fmOpenWrite | fmShareDenyNone. Open an existing image, never truncate.
+      Probe := TFileStream.Create(Exe, $0041);
+      Probe.Free;
+      Result := True;
+      exit;
+    except
+      Sleep(40);
     end;
-  end else Result := True;
+  end;
 end;
 
 procedure DeinitializeSetup;
@@ -149,7 +148,7 @@ end;
 
 // Read type and raw data together. RRF_NOEXPAND keeps %variables% verbatim.
 // Kind 0 means no Path value. Refuse unsupported types or malformed strings.
-function ReadPath(Root: HKEY; Key: String; var Raw: String; var Kind: Cardinal): Boolean;
+function ReadPath(Root: THandle; Key: String; var Raw: String; var Kind: Cardinal): Boolean;
 var
   Size: Cardinal;
   Status: Integer;
@@ -237,7 +236,7 @@ procedure ConfigurePath(Selected: Boolean);
 var
   Target, Marker, OldValue, NewValue, SystemValue: String;
   Kind, SystemKind: Cardinal;
-  At: Integer;
+  TokenPos: Integer;
   Owned: Boolean;
 begin
   Target := ExpandConstant('{app}');
@@ -246,18 +245,21 @@ begin
   // supplied its separator. Never save a copy of the user's entire PATH.
   Marker := '';
   Owned := RegQueryStringValue(HKCU, OwnerKey, OwnerName, Marker);
-  if Owned and (Copy(Marker, 3, Length(Marker)) <> Target) then exit;
+  if Owned then begin
+    if Copy(Marker, 3, Length(Marker)) <> Target then exit;
+    if (Pos(Marker[1], '012') = 0) or (Pos(Marker[2], ';-') = 0) then exit;
+  end;
   if (not Selected) and (not Owned) then exit;
   if not ReadPath(HKCU, UserEnv, OldValue, Kind) then exit;
   if Owned then begin
-    At := PathIndex(OldValue, Target, True);
-    if At < 0 then exit;
-    if At > 0 then begin
+    TokenPos := PathIndex(OldValue, Target, True);
+    if TokenPos < 0 then exit;
+    if TokenPos > 0 then begin
       if Selected then exit;
       NewValue := OldValue;
-      Delete(NewValue, At, Length(Target));
-      if (At > 1) and (Marker[2] = ';') then Delete(NewValue, At - 1, 1)
-      else if At <= Length(NewValue) then Delete(NewValue, At, 1);
+      Delete(NewValue, TokenPos, Length(Target));
+      if (TokenPos > 1) and (Marker[2] = ';') then Delete(NewValue, TokenPos - 1, 1)
+      else if TokenPos <= Length(NewValue) then Delete(NewValue, TokenPos, 1);
       if not WritePath(OldValue, NewValue, Kind, (Marker[1] = '0') and (NewValue = '')) then exit;
     end;
     ForgetPath;
@@ -332,12 +334,12 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Command: String;
 begin
-  if CurUninstallStep = usUninstall then begin
+  if CurUninstallStep = usUninstall then
     if not BeginUpgrade then Log('Could not release the LifeOS image before uninstall.');
+  if CurUninstallStep = usPostUninstall then begin
     ConfigurePath(False);
-  end;
-  if CurUninstallStep = usPostUninstall then
     if RegQueryStringValue(HKCU, RunKey, RunName, Command) then
       if CompareText(Command, '"' + ExpandConstant('{app}\LifeOS.exe') + '"') = 0 then
         RegDeleteValue(HKCU, RunKey, RunName);
+  end;
 end;
