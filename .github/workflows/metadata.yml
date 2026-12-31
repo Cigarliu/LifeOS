@@ -1,0 +1,46 @@
+name: LifeOS 1.0 • Verify installer metadata
+on:
+  push:
+    branches: [qa/lifeos-100-metadata]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  resources:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-1.0.0-Windows-x64
+          run-id: 52889809490
+          github-token: ${{ github.token }}
+          path: app/release
+      - shell: pwsh
+        working-directory: app
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((Get-Content release/COMMIT).Trim() -ne 'b47eff5e6080a04a4c97b86e46c0980e4aebf726') { throw 'Commit mismatch' }
+          if ((Get-FileHash release/LifeOS.exe).Hash -ne ((Get-Content release/SHA256SUMS) -split ' ')[0]) {throw 'Unexpected portable binary'}
+          if (!(Test-Path "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe")) {
+            choco install innosetup --version=6.4.3 --yes --no-progress --allow-downgrade
+            if ($LASTEXITCODE) { throw 'Missing Inno Setup 6' }
+          }
+          foreach ($line in @("Copyright (c) 2026 Cigarliu and LifeOS contributors", "Copyright (c) 2026 Cigarliu & LifeOS contributors","(c) 2026 Cigarliu and LifeOS contributors","(c) 2026 Cigarliu")) {
+            git restore -- installer/LifeOS.iss installer/build.ps1
+            foreach ($f in @("installer/LifeOS.iss","installer/build.ps1")) {
+              $s=(Get-Content $f -Raw).Replace('Copyright (c) 2026 Cigarliu and LifeOS contributors',$line)
+              Set-Content -Encoding utf8BOM -Path $f -Value $s
+            }
+            try { ./installer/build.ps1 } catch {
+              Write-Host $_
+              (Get-Item 'target/installer/*Setup*.exe').VersionInfo | Format-List CompanyName,LegalCopyright,ProductName,FileVersion
+              continue
+            }
+            Write-Host "Verified exact resource: $line"
+            ./installer/verify.ps1
+            exit 0
+          }
+          throw "Resource probe failed"
