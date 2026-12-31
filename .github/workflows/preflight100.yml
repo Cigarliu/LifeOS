@@ -1,0 +1,27 @@
+name: Check LifeOS 1.0 release prerequisites
+on:
+  push:
+    branches: [release/lifeos-100-preflight]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'Cigarliu/LifeOS'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check release signing readiness without loading key material into the runner
+        env:
+          CONFIGURED: ${{ secrets.LIFEOS_UPDATE_SIGNING_KEY != '' }}
+          MATCHING: ${{ !vars.LIFEOS_UPDATE_PUBLIC_KEY || vars.LIFEOS_UPDATE_PUBLIC_KEY == 'EBRx0IunWetpec6pyEGEdagk363vzE1z19c/KdHxNxA=' }}
+        run: |
+          test "$MATCHING" = "true" || exit 1
+          if [ "$CONFIGURED" = true ]; then echo "Signing configured"; else echo "Offline signing required"; fi
+      - name: Verify prior public release and available target
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view v0.9.9 --repo Cigarliu/LifeOS --json tagName,isDraft,isPrerelease
+          gh release download v0.9.9 --repo Cigarliu/LifeOS --pattern update-key.txt
+          echo 'be0ead4d99ca450bef5b399d94771cae3d44f6bf4d2b2ebe378caa67d05f2e44  update-key.txt' | sha256sum --check
+          test "$(gh api repos/Cigarliu/LifeOS/git/matching-refs/tags/v1.0.0 --jq 'length')" = 0
