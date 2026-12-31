@@ -1,5 +1,7 @@
 """Ensure the current version and the README resources ship together."""
 from pathlib import Path
+import base64
+import hashlib
 import re
 import tomllib
 from urllib.parse import unquote
@@ -27,6 +29,13 @@ for doc in docs:
         target = ((root / doc).parent / unquote(match.partition("#")[0])).resolve()
         if not target.is_relative_to(root) or not target.exists():
             raise ValueError(f"Missing reference in {doc}: {match}")
+key = read("app/installer/update-key.txt").strip()
+fingerprint = hashlib.sha256(base64.b64decode(key, validate=True)).hexdigest()
+if fingerprint not in read("app/installer/UPDATES.md"):
+    raise ValueError("Wrong update key fingerprint")
+pins = re.findall(r"^ +LIFEOS_UPDATE_PUBLIC_KEY: (.+)$", read(".github/workflows/rewind.yml"), re.M)
+if not pins or any(v != repr(key) for v in pins):
+    raise ValueError("Update verification keys do not match")
 readme = read("README.md")
 for asset in ("Windows-x64.zip","Setup-x64.exe","Demo.html"):
     if f'/download/v{stable}/LifeOS-{stable}-{asset}' not in readme:
