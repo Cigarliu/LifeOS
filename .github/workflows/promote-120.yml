@@ -1,0 +1,132 @@
+name: Publish verified LifeOS v1.2.0
+on:
+  push:
+    branches: [release/lifeos-120-publish]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: release-lifeos-120
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'Cigarliu/LifeOS' && github.ref == 'refs/heads/release/lifeos-120-publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      GH_REPO: Cigarliu/LifeOS
+      TARGET: '36db3a0e44782abbe82614a61b33d8bf35de4072'
+      BUILD: '52918570401'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '36db3a0e44782abbe82614a61b33d8bf35de4072'
+          persist-credentials: false
+      - name: Check main, previous trust root and all required jobs on the exact revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$TARGET" ]]
+          [[ "$(gh api repos/$GH_REPO/commits/main --jq .sha)" == "$TARGET" ]]
+          [[ "$(gh api repos/$GH_REPO/git/ref/heads/feature/lifeos-120-mcp --jq .object.sha)" == "$TARGET" ]]
+          [[ "$(gh api repos/$GH_REPO/git/matching-refs/tags/v1.2.0 --jq length)" == 0 ]]
+          [[ "$(gh api repos/$GH_REPO/releases/latest --jq .tag_name)" == v1.1.0 ]]
+          gh release download v1.1.0 -p update-key.txt --dir previous
+          cmp previous/update-key.txt app/installer/update-key.txt
+          python3 -I - <<'PY'
+          from pathlib import Path as P
+          from hashlib import sha256
+          import subprocess, os, json, zipfile, tomllib
+          def api(path):
+              return subprocess.check_output(['gh','api','repos/'+os.environ['GH_REPO']+'/'+path])
+          sha=os.environ['TARGET']
+          run='actions/runs/'+os.environ['BUILD']
+          meta=json.loads(api(run))
+          assert meta['head_sha']==sha and meta['head_branch']=='feature/lifeos-120-mcp' and meta['conclusion']=='success'
+          assert meta['event']=='push' and meta['path']=='.github/workflows/rewind.yml'
+          assert tomllib.loads(P('app/Cargo.toml').read_text())['package']['version']=='1.2.0'
+          jobs=json.loads(api(run+'/jobs?per_page=100'))['jobs']
+          assert len(jobs)==26 and all(j['head_sha']==sha and j['conclusion']==('skipped' if j['name']=='publish' else 'success') for j in jobs)
+          names={j['name'] for j in jobs}
+          assert names>={'Codex and WorkBuddy • packaged MCP','windows','hardware','installer','windows-tests','portable','revisions (ABC)','revisions (BCA)','revisions (CAB)','compare (AB)','compare (BA)','Interactive setup opens LifeOS on a clean profile'}
+          for version in ('0.9.1','0.9.2','0.9.7','0.9.8','0.9.9','1.0.0','1.1.0'):
+              assert any(n.startswith('upgrade ('+version+',') for n in names)
+          artifacts=json.loads(api(run+'/artifacts?per_page=100'))['artifacts']
+          out=P('out')
+          out.mkdir()
+          pins={"LifeOS-1.2.0-Demo":"sha256:883fc196a44a9def815e0008f9eb684abd335f19757050ccbc85c1210e4e9351","LifeOS-1.2.0-Windows-x64":"sha256:534dda0e0ea3034ad3e359b0d660b73902450a6de18965a40fca0a2d5612e8a2","LifeOS-1.2.0-Installer-x64":"sha256:f1d89dcb471b4d227349f9b1db7535b9356c1c839af7800c7c1b4a31ae41be62"}
+          for part in ('Installer-x64','Windows-x64','Demo'):
+              name='LifeOS-1.2.0-'+part
+              a,=[a for a in artifacts if a['name']==name and not a['expired']]
+              raw=api('actions/artifacts/'+str(a['id'])+'/zip')
+              assert 'sha256:'+sha256(raw).hexdigest()==a['digest']==pins[name]
+              path=(P() if part=='Demo' else out)/(name+'.zip')
+              path.write_bytes(raw)
+              with zipfile.ZipFile(path) as z:
+                  assert z.testzip() is None
+                  if part=='Demo':
+                      html=z.read(name+'.html')
+                      assert b'data:video/mp4;base64,' in html and b'@@VIDEO@@' not in html and b'1.2.0' in html
+                      (out/(name+'.html')).write_bytes(html)
+                      continue
+                  assert z.read('COMMIT').decode().strip()==sha
+                  assert z.read('README.md').decode('utf-8-sig').replace('\r\n','\n')==P('app/README.md').read_text()
+                  portable=part=='Windows-x64'
+                  filename='LifeOS.exe' if portable else 'LifeOS-1.2.0-Setup-x64.exe'
+                  exe=z.read(filename)
+                  digest=sha256(exe).hexdigest()
+                  assert exe[:2]==b'MZ' and z.read('SHA256SUMS').decode('utf-8-sig').split()==[digest,filename]
+                  if portable:
+                      u=json.loads(z.read('UPX.json'))
+                      assert u['version']=='1.2.0' and u['commit']==sha and u['packed_sha256']==digest
+                      assert u['restored_build_id']=='1.2.0 · '+sha[:8]
+                      filename='LifeOS-1.2.0-Portable-x64.exe'
+                  (out/filename).write_bytes(exe)
+          print('Verified target, full test suite, version and all candidate package hashes')
+          PY
+      - name: Install release dependency
+        run: python3 -m pip install --disable-pip-version-check "cryptography>=42"
+      - name: Sign with the pinned production updater key in Actions
+        env:
+          LIFEOS_UPDATE_SIGNING_KEY: ${{ secrets.LIFEOS_UPDATE_SIGNING_KEY }}
+          LIFEOS_UPDATE_PUBLIC_KEY: 'gihx87PdcCsIQwYqsKAeMKwm8bXWdbvHbwY22bi9WL8='
+        run: |
+          set -euo pipefail
+          if [[ -z "$LIFEOS_UPDATE_SIGNING_KEY" ]]; then echo "::error::Missing production signer"; exit 1; fi
+          if ! python3 -I app/installer/manifest.py out 1.2.0 app/installer/notes.md >/dev/null 2>&1; then
+            echo "::error::Production signing did not match the pinned public key"
+            exit 1
+          fi
+          unset LIFEOS_UPDATE_SIGNING_KEY
+          cmp previous/update-key.txt out/update-key.txt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+      - name: Verify both signed EXEs with Rust and reject tampering
+        working-directory: app
+        run: |
+          set -euo pipefail
+          export LIFEOS_REHEARSAL="$GITHUB_WORKSPACE/out"
+          python3 qa/test-gate.py --bin lifeos updater::tests::signed_release_assets -- --exact --ignored --nocapture
+      - name: Publish latest from tested main and re-download all public assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd out && sha256sum LifeOS-* latest.json update-key.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+          [[ "$(gh api repos/$GH_REPO/commits/main --jq .sha)" == "$TARGET" ]]
+          [[ "$(gh api repos/$GH_REPO/git/matching-refs/tags/v1.2.0 --jq length)" == 0 ]]
+          [[ "$(gh api repos/$GH_REPO/releases/latest --jq .tag_name)" == v1.1.0 ]]
+          gh release create v1.2.0 --repo "$GH_REPO" --target "$TARGET" --latest --title 'LifeOS 1.2.0' --notes-file app/installer/notes.md out/*
+          for i in {1..12}; do
+            if [[ "$(gh api repos/$GH_REPO/releases/latest --jq .tag_name)" == v1.2.0 ]]; then break; fi
+            sleep 5
+          done
+          [[ "$(gh api repos/$GH_REPO/git/ref/tags/v1.2.0 --jq .object.sha)" == "$TARGET" ]]
+          [[ "$(gh api repos/$GH_REPO/releases/latest --jq .tag_name)" == v1.2.0 ]]
+          gh release view v1.2.0 --json url,tagName,isDraft,isPrerelease
+          mkdir public
+          gh release download v1.2.0 --dir public
+          diff -qr out public
+          (cd public && sha256sum -c SHA256SUMS)
