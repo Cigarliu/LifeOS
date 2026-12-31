@@ -251,7 +251,40 @@ impl Ui {
             first > 0. && self.inlineSourceRow("ask/ref1") > first,
             "both inline sources resolved on distinct lines"
         );
+        let original = self.model.turn().unwrap().clone();
         let t = self.model.turnMut().unwrap();
+        t.mid = center;
+        t.refStarts = vec![center, center];
+        t.refs[1].t = center;
+        t.q = "两块屏幕同时打开，能确认什么？".into();
+        t.answer="两个窗口都在显示航拍资料。\n\n## 可以确认\n- **主屏**打开了《山脊之上》，画面是多洛米蒂山脉。\n- **副屏**显示影像小组发来的素材预览。\n\n## 还不能确认\n两个窗口同时可见，无法据此判断你是否下载了原片。".into();
+        let end = |s: &str| utf16_len(&t.answer[..t.answer.find(s).unwrap() + s.len()]);
+        t.anchors = vec![
+            (end("航拍资料。"), 0),
+            (end("航拍资料。"), 1),
+            (end("山脉。"), 0),
+            (end("素材预览。"), 1),
+        ];
+        t.remeasure = true;
+        self.snap("ask-citations", false);
+        for i in 0..2 {
+            let id = format!("ask/ref{i}");
+            let numbers: Vec<_> = self
+                .surface
+                .hits
+                .iter()
+                .filter(|h| h.id == id && h.r.right - h.r.left < 32.)
+                .collect();
+            assert_eq!(
+                numbers.len(),
+                2,
+                "both references to the same moment must be clickable"
+            );
+            assert!(self.hasHit(&format!("ask/continue/{i}")));
+        }
+        let t = self.model.turnMut().unwrap();
+        *t = original;
+        t.remeasure = true;
         t.activity = [
             "沿时间轴查找  ·  3 个时刻  ·  8 ms",
             "查看历史画面  ·  2 张  ·  54 ms",

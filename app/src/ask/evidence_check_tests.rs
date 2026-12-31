@@ -311,3 +311,79 @@ async fn denied_or_partial_visual_reservations_never_consume_a_frame_slot() {
     assert_eq!(discovery::used(&f.0.ids.lock().unwrap()), 6);
     f.close();
 }
+
+#[test]
+fn pin_uses_only_the_live_source_when_a_second_display_expires() {
+    let mut f = fixture();
+    let ep = Endpoint::new("http://127.0.0.1:1/v1".into(), "anchor".into(), "local".into()).unwrap();
+    let mut first = json!({"q":"回顾今天","cid":20,"mid":21,"scope":"all","lane":2});
+    f.0.scope = Scope::new(&first, 3999).unwrap();
+    prepare(&mut f.0, &mut first, &ep.profile).unwrap();
+    for (word, screen) in [("forbidden", 2), ("visible", 1)] {
+        f.0.lookup(&json!({"keyword":word,"screen":screen}), || false).unwrap();
+    }
+    let mut out = f.0.verified("旧回答【来源:1】【来源:2】", "anchor", None).unwrap();
+    assert_eq!(out["refs"][0]["lane"], 1);
+    assert_eq!(out["refs"][1]["lane"], 0);
+    // Simulate a changed application at an otherwise identical source position.
+    out["sourceGuards"]["refs"][0] = json!("obsolete-app");
+    crate::chat_store::append(&f.0.path, &first, &out).unwrap();
+    let rows = crate::chat_store::history(&f.0.path, 20, 0, 1).unwrap();
+    assert_eq!(rows[0]["expired"], true);
+    assert_eq!(rows[0]["refs"].as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["refs"][0]["lane"], 0);
+    assert_eq!(rows[0]["anchors"][0]["ref"], 0);
+    for lane in [0,1] {
+        let mut v = json!({"q":"请从这条引用核实，当时能确认什么，哪些还不能确定？","cid":20,"mid":22,
+            "referenceMid":21,"referenceStart":2000,"lane":lane,"cursorLane":lane,"scope":"all","at":2000,"textOnly":true});
+        f.0.scope = Scope::new(&v,5000).unwrap();
+        let checked = prepare(&mut f.0, &mut v, &ep.profile);
+        if lane == 0 {
+            checked.unwrap();
+            assert!(history(&v,&ep.profile,&f.0.scope).iter().all(|p| p.answer.is_empty()));
+        } else {
+            assert!(checked.is_err());
+        }
+    }
+    f.close()
+}
+
+#[test]
+fn today_pin_reopens_only_the_chosen_display_and_cites_a_fresh_read() {
+    let mut f = fixture();
+    let day = Local::day(1_785_000_000_000, 0).unwrap();
+    let now = day + 12 * 3600_000;
+    let at = day + (3600 + 34 * 60 + 41) * 1000;
+    add_discovery_frame(&mut f, 0, at, "Editor", "ZX42 primary");
+    add_discovery_frame(&mut f, 1, at, "Calendar", "ZX42 other-screen");
+    let (ep,server) = provider(true,vec![
+        call("verify","read_moment",json!({"at":at,"screen":1})),
+        reply("可见 ZX42 primary【来源:1】"),
+    ]);
+    let mut first=json!({"cid":now-2,"mid":now-1,"scope":"today","lane":2,"cursorLane":2,"at":at,"q":"回顾今天"});
+    f.0.scope=Scope::new(&first,now).unwrap();
+    prepare(&mut f.0,&mut first,&ep.profile).unwrap();
+    f.0.lookup(&json!({"keyword":"ZX42","screen":1}), ||false).unwrap();
+    f.0.lookup(&json!({"keyword":"ZX42","screen":2}), ||false).unwrap();
+    let out=f.0.verified("过往推断【来源:1】【来源:2】","anchor",None).unwrap();
+    crate::chat_store::append(&f.0.path,&first,&out).unwrap();
+    f.0.ids.lock().unwrap().clear();
+    let mut request=json!({"q":"请从这条引用核实，当时能确认什么，哪些还不能确定？",
+        "cid":now-2,"mid":now+1,"referenceMid":now-1,"referenceStart":at,"lane":0,"cursorLane":0,
+        "scope":"today","at":at,"textOnly":true,"consent":true});
+    f.0.scope=Scope::new(&request,now+1).unwrap();
+    prepare(&mut f.0,&mut request,&ep.profile).unwrap();
+    let mut tomorrow=request.clone();
+    f.0.scope=Scope::new(&tomorrow,now+86_400_000).unwrap();
+    assert!(prepare(&mut f.0,&mut tomorrow,&ep.profile).is_err());
+    f.0.scope=Scope::new(&request,now+1).unwrap();
+    let answer=run(&f.0,Some(ep),&request,|_|{}).unwrap();
+    let wire=server.join().unwrap();
+    assert_eq!(wire.len(),2);
+    let text=wire[1]["messages"].to_string();
+    assert!(text.contains("ZX42 primary"));
+    assert!(!text.contains("other-screen") && !text.contains("过往推断") && !text.contains("image_url"));
+    assert_eq!(answer["refs"][0]["at"],at);
+    assert_eq!(answer["refs"][0]["lane"],0);
+    f.close()
+}

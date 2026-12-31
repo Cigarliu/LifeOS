@@ -2048,7 +2048,22 @@ impl Model {
         if t.committed() {
             self.ask.chatParent = None;
         }
+        // A reference belongs to a single question. Preserve it on errors
+        // for retry, and never clear a replacement attachment or a new draft.
         if t.done
+            && t.reference.is_some()
+            && self.ask.chatReference == t.reference
+            && self.ask.imageAt == t.at
+            && self.ask.imageLane == t.lane
+            && !self.ask.chatImage
+            && self.ask.chatDraft.is_empty()
+        {
+            self.ask.chatReference = None;
+            self.ask.chatAttached = false;
+            self.ask.chatNearbyText = false;
+        }
+        if t.done
+            && t.reference.is_none()
             && t.scope == 1
             && self.cfg.historyTools
             && !self.ask.chatAttached
@@ -2174,15 +2189,32 @@ impl Model {
         for r in j["refs"].as_array().into_iter().flatten() {
             let m = r["lane"].num(-1);
             let at = r["at"].num(-1);
-            if !(0..=1).contains(&m)
-                || !(self.timeline.first..=self.timeline.last).contains(&at)
-                || t.refs.len() >= 8
-            {
+            if !(0..=1).contains(&m) || !(self.timeline.first..=self.timeline.last).contains(&at) {
                 slots.push(-1);
                 continue;
             }
             let m = m as i32;
-            self.resolveThumb(m, at, r["start"].num(-1));
+            let start = r["start"].num(-1);
+            // Different screens and different instants in one held frame are
+            // both meaningful. Only merge identical targets in this turn.
+            if let Some(i) = t.refs.iter().enumerate().position(|(i, old)| {
+                start > 0
+                    && old.lane == m
+                    && old.t == at
+                    && t.refStarts.get(i) == Some(&start)
+                    && r["app"].as_str() == Some(old.app.as_str())
+            }) {
+                slots.push(i as i32);
+                if t.refs[i].text.is_empty() {
+                    t.refs[i].text = r["text"].str();
+                }
+                continue;
+            }
+            if t.refs.len() >= 8 {
+                slots.push(-1);
+                continue;
+            }
+            self.resolveThumb(m, at, start);
             let mut item = SearchResult {
                 lane: m,
                 t: at,
@@ -2203,7 +2235,7 @@ impl Model {
                 }
             }
             slots.push(t.refs.len() as i32);
-            t.refStarts.push(r["start"].num(-1));
+            t.refStarts.push(start);
             t.refs.push(item);
         }
         let answer: Vec<u16> = t.answer.encode_utf16().collect();
@@ -2218,6 +2250,9 @@ impl Model {
                     .get(pos)
                     .is_some_and(|c| (0xdc00..=0xdfff).contains(c))
             {
+                continue;
+            }
+            if t.anchors.contains(&(pos, id)) {
                 continue;
             }
             t.anchors.push((pos, id));

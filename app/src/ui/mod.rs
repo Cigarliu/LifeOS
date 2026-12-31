@@ -276,6 +276,7 @@ struct Ui {
     consent: Option<Complete>,
     selected: Option<Picked>,
     welcoming: bool,
+    tourShown: bool,
     welcomeChoice: Option<(i32, i32)>,
     wantSettings: bool,
     dialogOpen: bool,

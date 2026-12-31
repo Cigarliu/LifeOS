@@ -1,7 +1,7 @@
 //! Bind an explicit follow-up to the original stored turn. The UI may supply
 //! coordinates, never its own excerpt or account identity.
 use super::*;
-const MISSING: &str = "原引用已失效或不在当前授权范围，请重新选择。";
+const MISSING: &str = "找不到这条引用的原始记录，请重新检索。";
 pub(super) fn check_reference(
     s: &Search,
     v: &Value,
@@ -16,7 +16,10 @@ pub(super) fn check_reference(
         .as_i64()
         .filter(|n| *n > 0)
         .ok_or(MISSING)?;
-    let at = s.scope.focus.ok_or(MISSING)?;
+    let at = s
+        .scope
+        .focus
+        .ok_or("引用不在本次选择的时间或屏幕范围内，请核对查找范围。")?;
     let lane = s.scope.lane;
     if !ep.tools || !(0..=1).contains(&lane) || v["cursorLane"] != lane || at < start {
         return Err(MISSING.into());
@@ -25,11 +28,16 @@ pub(super) fn check_reference(
     // chat_store has already checked the persisted frame and appKey in its
     // read snapshot. Never accept a sibling branch or skip an account change.
     for row in rows.iter().rev() {
-        grants.previous(row).ok_or(MISSING)?;
+        grants
+            .previous(row)
+            .ok_or("对话的模型或账号已变更，请切回原配置或重新检索。")?;
         if row["mid"] != mid {
             continue;
         }
-        if row["expired"] == true || row["tools"] != true {
+        // Expiry of an activity summary, cursor or sibling blocks replay
+        // of the old answer in history(). check_sources has already removed
+        // every dead link. Only accept the exact surviving link below.
+        if row["tools"] != true {
             return Err(MISSING.into());
         }
         let issued = row["issued"]

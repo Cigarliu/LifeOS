@@ -1466,7 +1466,7 @@ impl Ui {
         if help {
             for (title,note) in [
                 ("本机搜索与对话","Ctrl + K 在本机搜索。Ctrl + J 呼出或收起对话。历史与草稿保存在本机，可搜索、跟进或删除。"),
-                ("查找历史","启用工具后可在所选范围内检索。点引用时间回看画面。检索时左侧同步定位。拖动时间轴可接管，也可关闭标题栏的「跟随画面」。"),
+                ("查找历史","启用工具后可在所选范围内检索。点正文编号回看画面。检索时左侧同步定位。拖动时间轴可接管，也可关闭标题栏的「跟随画面」。"),
                 ("文字发送","模型可能收到问题、授权范围内的相关上下文、匹配的文字与应用名。可在设置里的模型配置中恢复逐次确认。"),
                 ("画面权限","模型可按设置请求查看历史画面和局部。展开活动可核对来源。加号里的手动截图仍逐次确认，附近文字只查文字。")
             ]{
@@ -2374,6 +2374,10 @@ impl Ui {
                     true,
                     Some(item),
                 );
+                let badge = rect(l + 6., a + 5., 20., 19.);
+                self.round(badge, 9., 0xffffffff, 2.);
+                self.round(badge, 9., INDIGO, 0.);
+                self.text(badge, &(i + 1).to_string(), 11.5, 600, 0xffffffff, 1);
                 let app = Model::title(&item.app);
                 let when = clockLabel(item.t, true);
                 let today = dateLabel(item.t) == dateLabel(now_ms());

@@ -88,8 +88,12 @@ if (Select-String -LiteralPath "$PSScriptRoot/LifeOS.iss" -Pattern '^\s*\[(Unins
 
 $scriptText = Get-Content "$PSScriptRoot/LifeOS.iss" -Raw
 $runs = [regex]::Matches($scriptText, '(?ims)^\[Run\]\s*(.+?)(?=^\[|\z)')
-if ($runs.Count -ne 1 -or $runs[0].Groups[1].Value.Trim() -ne 'Filename: "{app}\LifeOS.exe"; WorkingDir: "{app}"; Flags: nowait runascurrentuser; Check: UpdateRequested') {
-    throw 'Only the guarded in-app restart is allowed.'
+$expected = @(
+    'Filename: "{app}\LifeOS.exe"; WorkingDir: "{app}"; Flags: nowait runascurrentuser; Check: UpdateRequested'
+    'Filename: "{app}\LifeOS.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,LifeOS}"; Flags: nowait postinstall skipifsilent runascurrentuser; Check: ManualLaunch'
+)
+if ($runs.Count -ne 1 -or ($runs[0].Groups[1].Value.Trim() -split '\r?\n' -join "`n") -cne ($expected -join "`n")) {
+    throw 'Expected an update restart and an optional checked launch for interactive installs only.'
 }
 
 $historyHash = $null

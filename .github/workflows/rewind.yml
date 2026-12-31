@@ -1,7 +1,7 @@
 name: LifeOS 1.0.0 • Rust native parity
 on:
   push:
-    branches: [main, feature/lifeos-099, fix/ask-live-099, feature/lifeos-events, perf/lifeos-replay, feature/lifeos-v1-rc]
+    branches: [main, feature/lifeos-099, fix/ask-live-099, feature/lifeos-events, perf/lifeos-replay, feature/lifeos-v1-rc, fix/lifeos-101-ask-welcome]
     tags: ["v*.*.*"]
   workflow_dispatch:
 # Pin the 1.x verifier to the same value as app/installer/update-key.txt.
@@ -403,6 +403,23 @@ jobs:
           name: LifeOS-1.0.0-Installer-x64
           path: app/target/installer/*
           if-no-files-found: error
+
+  launch:
+    name: Interactive setup opens LifeOS on a clean profile
+    needs: installer
+    runs-on: windows-2025
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-1.0.0-Installer-x64
+          path: candidate
+      - name: Accept the default Finish action and check the native first-run window
+        shell: pwsh
+        run: ./app/installer/verify-launch.ps1 -Directory candidate
 
   rehearsal:
     name: Verify signed manifest against both candidate binaries

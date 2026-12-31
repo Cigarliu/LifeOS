@@ -58,6 +58,7 @@ Name: "{userprograms}\LifeOS"; Filename: "{app}\LifeOS.exe"; WorkingDir: "{app}"
 
 [Run]
 Filename: "{app}\LifeOS.exe"; WorkingDir: "{app}"; Flags: nowait runascurrentuser; Check: UpdateRequested
+Filename: "{app}\LifeOS.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,LifeOS}"; Flags: nowait postinstall skipifsilent runascurrentuser; Check: ManualLaunch
 
 [Code]
 // Pascal Script supports constants at script scope only.
@@ -69,7 +70,7 @@ var
   LegacyUpgrade: Boolean;
 
 // The 0.9.1 updater passes exactly these two flags and shows the wizard.
-// Ordinary manual installation and quiet deployment must not start recording.
+// Manual installations offer a checked launch box. Unattended deployments stay quiet.
 procedure InitializeWizard;
 var
   ExistingVersion: String;
@@ -90,6 +91,11 @@ end;
 function UpdateRequested: Boolean;
 begin
   Result := LegacyUpgrade or (ExpandConstant('{param:LIFEOSUPDATE|0}') = '1');
+end;
+
+function ManualLaunch: Boolean;
+begin
+  Result := not UpdateRequested;
 end;
 
 // AppMutex covers setup and uninstall at startup. A portable copy might

@@ -1058,10 +1058,25 @@ impl Ui {
             self.qa.index += 1;
             send(r#"{"cmd":"ready"}"#);
             send(r#"{"cmd":"backend","path":3}"#);
-            match std::env::var("LIFEOS_TEST_WELCOME")
-                .unwrap_or_default()
-                .as_str()
-            {
+            assert_eq!(self.model.tools.tour, 1, "first launch must show the tour");
+            assert!(!self.hasHit("start") && !self.hasHit("cancel"));
+            let mode = std::env::var("LIFEOS_TEST_WELCOME").unwrap_or_default();
+            if mode == "dda" {
+                for next in [2, 3, 0] {
+                    self.model.act("tour/next", 0);
+                    assert_eq!(self.model.tools.tour, next);
+                }
+            } else if mode == "escape" {
+                unsafe {
+                    self.handle(self.host, WM_KEYDOWN, WPARAM(27), LPARAM(0));
+                }
+            } else {
+                self.model.act("tour/close", 0);
+            }
+            assert_eq!(self.model.tools.tour, 0);
+            assert_eq!(self.model.sheet, "welcome");
+            assert!(self.welcoming && self.welcomeChoice.is_none());
+            match mode.as_str() {
                 mode @ ("dda" | "wgc") => {
                     self.model
                         .act(if mode == "dda" { "mode3" } else { "mode2" }, 0);

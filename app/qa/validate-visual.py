@@ -19,7 +19,7 @@ conflict typed welcome compatible diag privacy gap wide portrait hover highlight
 ask-setup ask-empty ask-review-draft ask-review-menu ask-rate-limit ask-restored-draft privacy-backup privacy-range ask-greeting ask-permission ask-answer ask-history ask-desktop ask-settings model-editor model-capabilities model-privacy model-direct model-list model-effort ask-image ask-image-permission
 ask-table ask-scroll-hover ask-scroll-drag ask-long-scroll
 ask-retry-ready ask-reference-question ask-long-trace ask-trace-detail
-ask-rich ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
+ask-rich ask-citations ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
 ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-review-auto watch-review-direct watch-hits watch-service watch-d1 watch-official watch-chat-access watch-test-image memory-candidates memory-confirm memory-filter memory-unsaved
 history-storage history-tools history-cut history-ocr diag-alerts
 guide-search guide-playback guide-ask frame-export frame-region export-review
@@ -57,6 +57,7 @@ INK = {
     "model-soul": (420, 130, 1017, 766, 1050),
     "ask-code": (950, 163, 1350, 557, 600),
     "ask-rich": (950, 160, 1350, 589, 670),
+    "ask-citations": (950, 160, 1350, 589, 670),
     "ask-stream": (950, 145, 1350, 480, 300),
     "ask-wait": (950, 145, 1350, 480, 130),
     "ask-attachments": (950, 483, 1350, 700, 320),

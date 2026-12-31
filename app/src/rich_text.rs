@@ -2,6 +2,7 @@
 //! DirectWrite and the host's verified source offsets use the same indices.
 type Text = Vec<u16>;
 const REF: u16 = 0xfdd0;
+pub const SOURCE_WIDTH: f32 = 24.;
 const fn mark(c: u16) -> bool {
     c >= REF && c < REF + 8
 }
@@ -88,7 +89,7 @@ pub fn table_widths(blocks: &[Block], width: f32) -> Vec<Vec<f32>> {
                 let mut size = 16.0_f32;
                 for &c in cell.value.iter().take(64) {
                     size += match c {
-                        0xfffc => 74.,
+                        0xfffc => SOURCE_WIDTH,
                         32 => 4.,
                         0..=127 => 7.6,
                         0xdc00..=0xdfff => 0.,
@@ -103,9 +104,6 @@ pub fn table_widths(blocks: &[Block], width: f32) -> Vec<Vec<f32>> {
                             .all(|j| (48..=57).contains(&v[j]))
                 }) {
                     floor[i] = floor[i].max(82_f32.min(equal));
-                }
-                if cell.spans.iter().any(|s| s.style == Style::Source) {
-                    floor[i] = floor[i].max(94_f32.min(equal));
                 }
                 want[i] = want[i].max(size.min(242.));
             }
@@ -176,6 +174,65 @@ fn anchored(input: &[u16], anchors: &[(usize, i32)]) -> Text {
     out
 }
 impl Cell {
+    // The sidebar fits about 27 CJK characters per line. Break dense prose
+    // at sentence boundaries, after any closing quotes and source markers.
+    // This runs on display cells only. Keep the original Markdown for export.
+    fn wrap_sentences(&mut self) {
+        if self.value.len() < 108 {
+            return;
+        }
+        let mut cuts = Vec::new();
+        let mut start = 0;
+        let mut i = 0;
+        while i + 24 < self.value.len() {
+            let c = self.value[i];
+            i += 1;
+            if i - start < 55 || !matches!(c, 0x3002 | 0xff1b | 0xff01 | 0xff1f) {
+                continue;
+            }
+            while self
+                .value
+                .get(i)
+                .is_some_and(|c| matches!(c, 0xfffc | 0x201d | 0x2019 | 0x300d | 0xff09 | 32))
+            {
+                i += 1;
+            }
+            if i + 24 > self.value.len() {
+                break;
+            }
+            cuts.push(i);
+            start = i;
+        }
+        if cuts.is_empty() {
+            return;
+        }
+        for span in &self.spans {
+            if span.style == Style::Mono {
+                let lo = cuts.partition_point(|&i| i <= span.start as usize);
+                let hi = cuts.partition_point(|&i| i < (span.start + span.len) as usize);
+                // Leave mixed code/prose intact when a cut would divide code.
+                if lo < hi {
+                    return;
+                }
+            }
+        }
+        let mut text = Vec::with_capacity(self.value.len() + cuts.len());
+        let mut prev = 0;
+        for &i in &cuts {
+            text.extend_from_slice(&self.value[prev..i]);
+            text.push(10);
+            prev = i;
+        }
+        text.extend_from_slice(&self.value[prev..]);
+        self.value = text;
+        for span in &mut self.spans {
+            let before = cuts.partition_point(|&i| i <= span.start as usize);
+            let through = cuts.partition_point(|&i| i < (span.start + span.len) as usize);
+            span.start += before as u32;
+            span.len += (through - before) as u32;
+        }
+    }
+
     fn push(&mut self, c: u16) {
         if mark(c) {
             self.spans.push(Span {
@@ -315,13 +372,13 @@ pub fn parse(input: &[u16], anchors: &[(usize, i32)]) -> Vec<Block> {
             let gap = if out.is_empty() || kind == Row {
                 0
             } else if kind == Heading {
-                12
+                16
             } else if blank {
-                9
+                12
             } else if kind == Bullet {
-                5
+                9
             } else {
-                4
+                6
             };
             out.push(Block {
                 kind,
@@ -434,13 +491,11 @@ pub fn parse(input: &[u16], anchors: &[(usize, i32)]) -> Vec<Block> {
         } else {
             0
         };
-        add(
-            kind,
-            s.to_vec(),
-            label,
-            vec![Cell::from(trim(&s[prefix..]))],
-            indent,
-        );
+        let mut cell = Cell::from(trim(&s[prefix..]));
+        if matches!(kind, Body | Bullet) {
+            cell.wrap_sentences();
+        }
+        add(kind, s.to_vec(), label, vec![cell], indent);
     }
     out
 }
@@ -453,6 +508,26 @@ mod tests {
     }
     fn value(s: &[u16]) -> String {
         String::from_utf16(s).unwrap()
+    }
+    #[test]
+    fn long_cjk_bullets_keep_adjacent_sources_and_utf16_styles() {
+        let first = format!("- {}。", "证据".repeat(34));
+        let i = first.encode_utf16().count();
+        let text = format!("{first}**副屏**{}", "核对".repeat(22));
+        let rows = read(&text, &[(i, 0), (i, 1), (i + 6, 2)]);
+        let c = &rows[0].cells[0];
+        assert!(value(&c.value).contains("。\u{fffc}\u{fffc}\n副屏\u{fffc}"));
+        for span in &c.spans {
+            let p = span.start as usize;
+            if span.style == Style::Source {
+                assert_eq!(c.value[p], 0xfffc);
+            }
+            if span.style == Style::Strong {
+                assert_eq!(value(&c.value[p..p + span.len as usize]), "副屏");
+            }
+        }
+        let code = format!("`{}。{}`", "甲".repeat(65), "乙".repeat(65));
+        assert!(!read(&code, &[])[0].cells[0].value.contains(&10));
     }
     #[test]
     fn native_markup_and_partial_stream() {

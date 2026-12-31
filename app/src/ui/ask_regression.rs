@@ -660,6 +660,28 @@ fn ask_from_source_pins_the_selected_frame_without_copying_or_sending_private_te
     }
     assert_eq!(retry["cid"], 50);
     assert_eq!(m.conversation().unwrap().len(), 3);
+    finish_turn(&mut m, &retry, "done", false);
+    assert!(m.ask.chatReference.is_none() && !m.ask.chatAttached);
+    m.setDraft("明天有什么安排？");
+    let next = submit(&mut m);
+    assert!(next.get("referenceMid").is_none() && next.get("referenceStart").is_none());
+    assert_eq!(next["scope"], "week");
+}
+
+#[test]
+fn duplicates_merge_without_collapsing_screens_or_losing_anchor_positions() {
+    let mut data = quoted_turns();
+    let mut refs = data[0]["refs"].as_array().unwrap().clone();
+    refs.insert(1, refs[0].clone());
+    refs[0]["text"] = json!("");
+    data[0]["refs"] = json!(refs);
+    data[0]["anchors"] = json!([{"offset":2,"ref":0},{"offset":2,"ref":1},{"offset":2,"ref":2},{"offset":4,"ref":1}]);
+    let m = open_chat(data, false, false);
+    let turn = m.chatTurn(100).unwrap();
+    assert_eq!(turn.refs.len(), 2);
+    assert_eq!(turn.refs[0].text, "first");
+    assert_eq!(turn.refs[1].lane, 1);
+    assert_eq!(turn.anchors, [(2, 0), (2, 1), (4, 0)]);
 }
 
 #[test]

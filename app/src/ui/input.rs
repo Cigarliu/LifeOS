@@ -1363,6 +1363,7 @@ impl Ui {
         if self.surface.hover != id || hover || m.pointer.hoverTime >= 0 {
             m.pointer.hoverTime = if hover { at } else { -1 };
             m.pointer.hoverX = x;
+            self.surface.hoverPoint = (x, y);
             m.pointer.hoverLane = if m.player.lane == 2 {
                 i32::from(y > rail + 25.)
             } else {

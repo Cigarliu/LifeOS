@@ -772,6 +772,12 @@ impl Ui {
             self.notify(r#"{"cmd":"ready"}"#)
         } else {
             self.model.sheet = "welcome".into();
+            // Only a profile without a recording choice asks for this screen.
+            // Reopening settings from the tray should go straight to consent.
+            if !self.tourShown {
+                self.model.act("tour", 0);
+                self.tourShown = true;
+            }
             self.keyState(-1);
         }
         self.beginDevice();

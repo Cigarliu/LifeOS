@@ -243,12 +243,12 @@ impl Ui {
 
     fn mdLayout(&mut self, c: &mut ShapedCell, kind: Kind) -> f32 {
         let (size, line, weight) = match kind {
-            Kind::Heading => (16.5, 26., 600),
+            Kind::Heading => (16.5, 28., 600),
             Kind::Code => (13., 20., 400),
             Kind::Head => (13.5, 21., 600),
             Kind::Row => (13.5, 21., 400),
             Kind::Quote => (14., 24., 400),
-            _ => (14.5, 24., 400),
+            _ => (14.5, 25., 400),
         };
         if c.value.is_empty() {
             return line;
@@ -310,7 +310,7 @@ impl Ui {
                     }
                     Style::Source => {
                         let token: IDWriteInlineObject = AskToken {
-                            width: if c.w < 78. { 24. } else { 74. },
+                            width: rich_text::SOURCE_WIDTH,
                         }
                         .into();
                         run.SetInlineObject(&token, r).expect("inline citation");
@@ -494,30 +494,24 @@ impl Ui {
                 let hover = self.surface.hover == id;
                 self.round(
                     tag,
-                    6.,
-                    if hover {
-                        0xd7e4ffff
-                    } else if picked {
-                        0xdfe9ffff
-                    } else {
-                        0xeaf0fcff
-                    },
+                    8.,
+                    if hover || picked { INDIGO } else { 0xe6edffff },
                     0.,
                 );
-                let label = if c.w < 78. {
-                    (source + 1).to_string()
-                } else {
-                    clockLabel(r.t, true)
-                };
+                let label = (source + 1).to_string();
                 self.text(
                     tag,
                     &label,
                     11.5,
-                    500,
-                    if hover { 0x234cc5ff } else { 0x4264a8ff },
+                    600,
+                    if hover || picked {
+                        0xffffffff
+                    } else {
+                        0x355dbbff
+                    },
                     1,
                 );
-                self.hit(tag, &id, false);
+                self.hit(rect(x + m.left, tag.top - 2., m.width, 22.), &id, false);
             }
         }
     }

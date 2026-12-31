@@ -97,6 +97,7 @@ pub struct Surface {
     pub hits: Vec<Hit>,
     pub hover: String,
     pub tipId: String,
+    pub hoverPoint: (f32, f32),
     pub tipDue: f64,
     pub windowOwner: HWND,
     pub width: i32,
@@ -140,6 +141,7 @@ impl Default for Surface {
             hits: Vec::new(),
             hover: String::new(),
             tipId: String::new(),
+            hoverPoint: (0., 0.),
             tipDue: 0.,
             windowOwner: HWND::default(),
             width: 0,
@@ -3063,8 +3065,25 @@ impl Ui {
             .strip_prefix("ask/at/")
             .and_then(|s| s.split_once('/'))
             .map(|(_, key)| format!("ask/{key}"));
-        let label = Self::tipLabel(lookup.as_deref().unwrap_or(hover));
+        let key = lookup.as_deref().unwrap_or(hover);
         let m = &self.model;
+        let reference = key.strip_prefix("ask/ref").and_then(|n| {
+            let index = n.parse::<usize>().ok()?;
+            let t = if let Some(rest) = hover.strip_prefix("ask/at/") {
+                m.chatTurn(rest.split_once('/')?.0.parse().ok()?)?
+            } else {
+                m.turn()?
+            };
+            let source = t.refs.get(index)?;
+            let screen = if source.lane == 0 { "主屏" } else { "副屏" };
+            Some(format!(
+                "{}  ·  {screen}    {}  {}    点击回看",
+                index + 1,
+                dayLabel(source.t),
+                clockLabel(source.t, true)
+            ))
+        });
+        let label = reference.as_deref().or_else(|| Self::tipLabel(key));
         if m.sheet != "-"
             || m.player.large
             || !m.pointer.pressed.is_empty()
@@ -3090,7 +3109,16 @@ impl Ui {
         if ms() < self.surface.tipDue {
             return;
         }
-        let Some(hit) = self.surface.hits.iter().find(|hit| hit.id == *hover) else {
+        // Repeated citations and their card share an action id. Anchor the
+        // tooltip to the specific inline number under the pointer.
+        let (px, py) = self.surface.hoverPoint;
+        let Some(hit) = self.surface.hits.iter().rev().find(|hit| {
+            hit.id == *hover
+                && (reference.is_none()
+                    || (hit.r.right - hit.r.left < 40.
+                        && (hit.r.left..hit.r.right).contains(&px)
+                        && (hit.r.top..hit.r.bottom).contains(&py)))
+        }) else {
             return;
         };
         let label = match hover.as_str() {
