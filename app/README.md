@@ -2,6 +2,12 @@
 
 LifeOS 在本机记录一块或两块屏幕。你可以按时间回看，按应用和屏幕文字查找，也可以把选定范围内的问题交给 Ask。**记录、回溯和文字搜索可离线使用，无需配置模型。**
 
+[项目主页](https://github.com/Cigarliu/LifeOS) · [正式发行](https://github.com/Cigarliu/LifeOS/releases/tag/v1.0.0) · [核对原始记录](https://github.com/Cigarliu/LifeOS/blob/v1.0.0/app/EVIDENCE.md)
+
+## 先看双屏演示
+
+从正式发行页下载 `LifeOS-1.0.0-Demo.html`，用浏览器打开。点右侧四个时刻，或按 1 至 4 跳转。空格控制播放，左右方向键逐帧查看。演示来自原生 Windows 验收场景，桌面和回答使用合成内容。它不会读取你的记录或联网。
+
 ## 首次使用
 
 **启动前请先关闭敏感窗口和通知。** 已有旧版的用户，请先从托盘退出并备份重要数据。此前已授权且未暂停的设备会直接进入托盘并继续录制，不再显示首次欢迎页。
@@ -189,3 +195,11 @@ LifeOS 在本机记录一块或两块屏幕。你可以按时间回看，按应�
 - **单版本画面和回放。** 退出托盘后，用 `QUICK.cmd` 或 `COVERAGE.cmd` 测数字卡。`STRESS.cmd` 和 `HEVC.cmd` 使用合成素材。**`RUN.cmd` 会在屏幕上展示真实历史**，先停止投屏和会议共享。`ACTIVITY.cmd`、`WATCH.cmd` 在本机汇总活动和关注统计。
 - **判断实验。** 运行 `DECISIONS.cmd`，直接回车只跑 A 本地规则。选 2 加测 B（支持 `json_schema` 的 OpenAI 兼容模型），选 3 加测 C（官方 Jev），选 4 同测三组。核对目的地后输入 Y 才发送，每个服务最多 40 次合成请求，可能计费。查看 `LifeOS-100-Decisions.html`。
 - **Ask 测评。** `AGENT.cmd` 和 `EVALUATE.cmd` 经确认后使用已配置的模型发送合成问题。扩展测评有 200 题，可能产生数百次请求，请先核对权限和费用上限。
+
+## 版本与版权
+
+在「设置 → 关于 LifeOS」核对版本和提交。Windows 文件属性中的产品版本为 1.0.0。离线识别相关第三方声明与许可证见目录内的 NOTICE.txt 和 LICENSE.txt。
+
+---
+
+LifeOS 1.0.0 · Copyright © 2026 Cigarliu and LifeOS contributors.

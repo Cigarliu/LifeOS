@@ -17,3 +17,7 @@
 5. 复用 SQLite 兼容性、取消、工具调用和媒体协商测试，再验证本平台的 GPU 直通、能耗、视觉一致性和授权撤销。Linux 上运行核心测试、Apple Silicon 上做编译检查均不能证明存在可用的桌面客户端。
 
 目前唯一可运行的桌面后端是 Windows x64。后续 macOS 可以评估 ScreenCaptureKit、VideoToolbox 及 Metal，Linux 可以评估桌面门户、PipeWire 及 VA-API。它们尚未接入。
+
+---
+
+LifeOS 1.0.0 · Copyright © 2026 Cigarliu and LifeOS contributors.

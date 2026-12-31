@@ -45,3 +45,7 @@ cargo build --locked --release
 ```
 
 CI 另执行 `--smoke` 验证 JPEG 编解码和对比图，并用 `--wgc --no-open` 验证便携程序输出的诊断报告。便携程序只选择真实硬件适配器，托管机没有可用显卡时会在报告中明确说明。WARP 只用于测试，不能代替实机的硬件性能数据。
+
+---
+
+LifeOS 1.0.0 · Copyright © 2026 Cigarliu and LifeOS contributors.

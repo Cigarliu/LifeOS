@@ -37,7 +37,7 @@ $resource = [Diagnostics.FileVersionInfo]::GetVersionInfo($setup)
 if ("$($resource.FileMajorPart).$($resource.FileMinorPart).$($resource.FileBuildPart).$($resource.FilePrivatePart)" -ne $resourceVersion) {
     throw 'Unexpected setup version resource.'
 }
-if ($resource.LegalCopyright -ne 'Copyright (c) 2026 Cigarliu and LifeOS contributors' -or $resource.CompanyName -ne 'Cigarliu') {
+if ($resource.LegalCopyright.TrimEnd() -ne 'Copyright (c) 2026 Cigarliu and LifeOS contributors' -or $resource.CompanyName.TrimEnd() -ne 'Cigarliu') {
     throw 'Unexpected publisher or copyright in installer metadata.'
 }
 Write-Host "Built $setup SHA256 $((Get-FileHash -LiteralPath $setup).Hash)"

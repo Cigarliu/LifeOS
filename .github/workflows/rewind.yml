@@ -43,6 +43,8 @@ jobs:
           if (Test-Path ui/index.html) {throw 'Legacy UI present'}
           $matchesFound=Get-ChildItem native,src,build.rs,Cargo.toml -Recurse -File | Select-String 'WebView2|window.chrome.webview|WebView2Loader'
           if ($matchesFound) { $matchesFound; throw 'Unexpected browser dependency' }
+          python qa/check-docs.py
+          if ($LASTEXITCODE) {exit 1}
           python qa/check-architecture.py
           if ($LASTEXITCODE) {exit 1}
           cargo fmt --all --check
@@ -76,6 +78,13 @@ jobs:
           if ($LASTEXITCODE) {exit 1}
           python -X utf8 qa/validate-visual.py target/evidence
           if ($LASTEXITCODE) {exit 1}
+          python -X utf8 qa/build-demo.py target/evidence/live-follow.mp4 target/LifeOS-1.0.0-Demo.html
+          if ($LASTEXITCODE) {exit 1}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LifeOS-1.0.0-Demo
+          path: app/target/LifeOS-1.0.0-Demo.html
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: Ask-Live-Follow
@@ -590,6 +599,10 @@ jobs:
         with:
           name: LifeOS-1.0.0-Installer-x64
           path: installer
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-1.0.0-Demo
+          path: demo
       - name: Install signing dependency
         run: python -m pip install --disable-pip-version-check "cryptography>=42"
       - name: Publish stable assets only from the exact version tag
@@ -609,6 +622,7 @@ jobs:
             (cd "$d" && tr -d '\r' < SHA256SUMS | sha256sum -c -)
           done
           mkdir out
+          cp "demo/LifeOS-$v-Demo.html" out/
           (cd portable && zip -q -9 "../out/LifeOS-$v-Windows-x64.zip" ./*)
           cp portable/LifeOS.exe "out/LifeOS-$v-Portable-x64.exe"
           cp "installer/LifeOS-$v-Setup-x64.exe" out/

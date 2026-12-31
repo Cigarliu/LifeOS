@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src data: 'self' file:; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>LifeOS 1.0 · 双屏回溯体验</title>
+<style>
+*{box-sizing:border-box}
+html{color-scheme:dark;--fg:#f4f7ff;--dim:#a9b5d4;--light:#91e7ff;background:#080e21}
+body{margin:0;min-height:100vh;background:radial-gradient(95% 72% at 35% 4%,#1b2956,transparent),radial-gradient(65% 55% at 93% 39%,#241a52,transparent);color:var(--fg);font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{width:min(1280px,94%);margin:auto;padding:24px 0}
+header,footer,.controls,.heading,.mark{display:flex;align-items:center;gap:14px}
+header,footer{justify-content:space-between}
+.mark{font-size:25px;font-weight:720;letter-spacing:-1px;gap:9px}
+small,.sub,footer{font-size:13px;color:var(--dim);letter-spacing:.02em}
+small{border:1px solid #baccff42;padding:2px 11px;border-radius:16px}
+h1{font-size:clamp(24px,3.3vw,44px);letter-spacing:-.025em;line-height:1.26;margin:22px 0 8px}
+p{margin:0;color:#b8c4e1}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(258px,25%);gap:24px;margin-top:24px}
+.player{align-self:start;background:#101934;box-shadow:0 18px 80px #0003;border-radius:18px;border:1px solid #bedaff2e;overflow:hidden}
+video{display:block;width:100%;aspect-ratio:1.6;cursor:pointer;background:#141e3a}
+.controls{padding:15px 18px}
+button,input{cursor:pointer;font:inherit}
+button{color:inherit;border:0;background:none}
+button:focus-visible,input:focus-visible,video:focus-visible{outline:3px solid #98eeff;outline-offset:-3px}
+#toggle{width:74px;min-width:58px;background:#e9f0ff;color:#15244b;line-height:36px;font-weight:650;border-radius:20px;font-size:14px}
+#toggle:hover{background:#acf1ff}
+input{flex:1;min-width:20px;height:6px;appearance:none;border-radius:3px;margin:0;background:linear-gradient(90deg,#70dbfb,#a99afe var(--pct,0%),#374260 var(--pct,0%))}
+input::-webkit-slider-thumb{appearance:none;width:15px;height:15px;border-radius:100%;background:#fff;box-shadow:0 0 15px #67cbff}
+output{white-space:nowrap;font:13px ui-monospace,Consolas,monospace}
+#full{font-size:21px;padding:2px}
+aside{display:flex;flex-direction:column;gap:9px;min-width:0}
+.heading{font-size:12px;letter-spacing:.12em;color:var(--dim);margin-bottom:4px}
+nav{display:grid;gap:6px}
+nav button{display:flex;gap:14px;text-align:left;align-items:start;border-radius:14px;padding:14px 10px;border:1px solid transparent}
+nav button:hover{background:#becbff0e}
+nav button[aria-current=true]{border-color:#98adfb54;background:linear-gradient(110deg,#65a2ff30,#a585ff19)}
+nav b{font:13px/1.8 ui-monospace,Consolas,monospace;color:var(--light)}
+nav strong{display:block;font-size:16px}
+nav i{display:block;font-size:13px;font-style:normal;line-height:1.6;color:var(--dim);margin-top:5px}
+#caption{margin:16px 2px 0;color:#d2deff;min-height:27px}
+footer{border-top:1px solid #d0e1ff23;padding:16px 0 0;margin-top:26px;flex-wrap:wrap}
+kbd{background:#c4ceff13;border-radius:4px;padding:1px 6px;color:#d1dcf8;font:12px monospace}
+@media(max-width:870px){.grid{grid-template-columns:1fr;gap:13px}nav{grid-template-columns:1fr 1fr}nav button{padding:10px;gap:7px}nav strong{font-size:14px}.controls{gap:10px;padding:12px}main{padding:15px 0}.heading{display:none}header>.sub{font-size:11px}#caption{font-size:14px}footer{font-size:12px}h1{margin-top:16px}}
+@media(max-width:520px){.grid{margin-top:15px}nav b{display:none}nav i{font-size:12px}nav button{display:block}.mark{font-size:20px}small{font-size:11px}.intro{font-size:13px}#full{padding:0}.controls{padding:10px}.keys{display:none}}
+</style>
+<main>
+<header><div class="mark"><svg aria-hidden="true" width="34" height="30" viewBox="0 0 32 26"><path fill="#60c4ff" d="M13.3 2a2.8 2.8 0 0 1 4.5 2.2v17.6a2.8 2.8 0 0 1-4.5 2.2L1.7 15.3a2.9 2.9 0 0 1 0-4.6z"/><path fill="#977bff" d="M26 2a2.8 2.8 0 0 1 4.5 2.2v17.6a2.8 2.8 0 0 1-4.5 2.2l-11.6-8.7a2.9 2.9 0 0 1 0-4.6z"/></svg>LifeOS <small>1.0.0</small></div><span class="sub">双屏回溯　/　离线演示</span></header>
+<h1>“刚才那句话，在哪块屏幕上？”</h1>
+<p class="intro">点选一个时刻，或拖动进度条，跟着 Ask 从网页找到对话里的原句。</p>
+<div class="grid">
+<div>
+<div class="player">
+<video muted playsinline preload="auto" aria-label="Windows 原生界面演示，点击播放或暂停" src="assets/ask.mp4"></video>
+<div class="controls">
+<button id="toggle" type="button">播放</button><input id="seek" type="range" min="0" max="95" step="1" value="0" aria-label="按帧定位"><output>0.0 / 8.0 s</output><button id="full" title="全屏查看" aria-label="全屏查看">⛶</button>
+</div></div>
+<p id="caption"></p>
+</div>
+<aside><div class="heading">选择证据时刻</div><nav aria-label="片段"></nav></aside>
+</div>
+<footer><div class="keys"><kbd>空格</kbd> 播放或暂停　<kbd>←</kbd> <kbd>→</kbd> 逐帧　<kbd>1</kbd>–<kbd>4</kbd> 跳转</div><span>合成画面与本机模拟回答 · 无需联网或桌面权限</span><span>© 2026 Cigarliu and LifeOS contributors</span></footer>
+</main>
+<script>
+const $=s=>document.querySelector(s),v=$("video"),slider=$("#seek"),btn=$("#toggle"),out=$("output");
+const steps=[
+[0,0,"从主屏提问","找出文章地点，再看看副屏。","主屏　·　问题交给 Ask 后，左边保留着浏览时的画面。"],
+[6,24,"放大网页标题","核对「山脊之上」的副标题。","主屏　·　标题下方的小字写着 Dolomites, Italy。"],
+[30,39,"切到另一块屏幕","沿着引用找到聊天记录。","副屏　·　绿色气泡里提到拖动和回放。"],
+[48,91,"追问一句原话","放大绿色气泡，逐字确认。","副屏　·　「再看一下拖动和回放的效果。」"]
+];
+const links=steps.map(([start,t,title,desc],i)=>{
+ const b=document.createElement("button");b.innerHTML='<b>0'+(i+1)+'</b><span><strong>'+title+'</strong><i>'+desc+'</i></span>';
+ b.onclick=()=>seek(t);$("nav").append(b);return b;
+});
+let frame=0,request=null,queued=null;
+function draw(){
+ frame=queued??Math.min(95,Math.floor(v.currentTime*12+.001));
+ slider.value=frame;slider.style.setProperty("--pct",frame/95*100+"%");
+ out.value=(queued==null?v.currentTime:frame/12).toFixed(1)+" / 8.0 s";
+ let i=steps.findLastIndex(s=>s[0]<=frame);
+ links.forEach((b,n)=>b.setAttribute("aria-current",n===i));
+ $("#caption").textContent=steps[i][4];
+ btn.textContent=v.ended?"重播":v.paused?"播放":"暂停";
+ cancelAnimationFrame(request);if(!v.paused)request=requestAnimationFrame(draw);
+}
+function commit(){if(!v.seeking&&queued!==null){let to=queued;queued=null;v.currentTime=to/12}draw()}
+function seek(i){v.pause();queued=Math.max(0,Math.min(95,i));commit()}
+v.onseeked=commit;
+function toggle(){if(v.paused){if(v.ended||frame===95)v.currentTime=0;v.play().catch(()=>{v.controls=true})}else v.pause()}
+v.onplay=v.onpause=v.onended=v.onloadeddata=draw;
+v.onclick=btn.onclick=toggle;
+slider.oninput=()=>seek(+slider.value);
+$("#full").onclick=()=>{if(v.requestFullscreen){v.controls=true;v.requestFullscreen().catch(()=>{v.controls=false})}else if(v.webkitEnterFullscreen)v.webkitEnterFullscreen()};
+document.onfullscreenchange=()=>v.controls=!!document.fullscreenElement;
+document.onkeydown=e=>{
+ if(e.metaKey||e.ctrlKey||e.altKey||document.fullscreenElement)return;
+ if(e.code==="Space"&&!e.target.closest("button")){e.preventDefault();toggle()}
+ if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();seek(frame+(e.key==="ArrowLeft"?-1:1))}
+ if(/^[1-4]$/.test(e.key))links[+e.key-1].click()
+};
+draw()
+</script>
+</html>

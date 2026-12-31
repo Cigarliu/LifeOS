@@ -41,3 +41,7 @@ Each command requests a separate run. Quick uses eight generated questions. Eval
 ## Scope of this proof
 
 The Rig adapter keeps whole pairs within a conservative byte allowance and preserves separate user supplements. Rig streams response events internally. The adapter publishes tool progress and the final answer only. No desktop runtime switch is installed. A production swap would still require equivalent image consent, long-lived session behavior, interactive updates and Windows performance testing.
+
+---
+
+LifeOS 1.0.0 · Copyright © 2026 Cigarliu and LifeOS contributors.
