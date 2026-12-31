@@ -1,0 +1,133 @@
+name: Promote verified LifeOS 1.0.0
+on:
+  push:
+    branches: [release/lifeos-100-publish]
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: release-lifeos-100
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'Cigarliu/LifeOS'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_REPO: Cigarliu/LifeOS
+      TARGET: "1a87d8f5e2079683fa492cdcc0426babb5bb3690"
+      BUILD: "52892808958"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: "1a87d8f5e2079683fa492cdcc0426babb5bb3690"
+          persist-credentials: false
+      - name: Check exact main, completed CI, versions and artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$TARGET" ]]
+          [[ "$(gh api repos/$GH_REPO/commits/main --jq .sha)" == "$TARGET" ]]
+          [[ "$(gh api repos/$GH_REPO/git/matching-refs/tags/v1.0.0 --jq 'length')" == 0 ]]
+          python3 - <<'PY'
+          from pathlib import Path as P
+          from hashlib import sha256
+          import subprocess, os, json, zipfile, tomllib
+          def api(path):
+              return subprocess.check_output(['gh','api','repos/'+os.environ['GH_REPO']+'/'+path])
+          sha=os.environ['TARGET']
+          run='actions/runs/'+os.environ['BUILD']
+          meta=json.loads(api(run))
+          assert meta['head_sha']==sha and meta['head_branch']=='main' and meta['conclusion']=='success'
+          assert meta['event']=='push' and meta['path']=='.github/workflows/rewind.yml'
+          assert tomllib.loads(P('app/Cargo.toml').read_text())['package']['version']=='1.0.0'
+          jobs=json.loads(api(run+'/jobs?per_page=100'))['jobs']
+          assert len(jobs)==22 and all(j['head_sha']==sha and j['conclusion']==('skipped' if j['name']=='publish' else 'success') for j in jobs)
+          assert {j['name'] for j in jobs}>={'windows','hardware','installer','windows-tests','portable','revisions (ABC)','revisions (BCA)','revisions (CAB)'}
+          artifacts=json.loads(api(run+'/artifacts?per_page=100'))['artifacts']
+          out=P('out')
+          out.mkdir()
+          for part in ('Installer-x64','Windows-x64','Demo'):
+              name='LifeOS-1.0.0-'+part
+              a,=[a for a in artifacts if a['name']==name and not a['expired']]
+              raw=api('actions/artifacts/'+str(a['id'])+'/zip')
+              assert 'sha256:'+sha256(raw).hexdigest()==a['digest']
+              path=(P() if part=='Demo' else out)/(name+'.zip')
+              path.write_bytes(raw)
+              with zipfile.ZipFile(path) as z:
+                  assert z.testzip() is None
+                  if part=='Demo':
+                      html=z.read(name+'.html')
+                      assert b'data:video/mp4;base64,' in html and b'@@VIDEO@@' not in html
+                      (out/(name+'.html')).write_bytes(html)
+                      continue
+                  assert z.read('COMMIT').decode().strip()==sha
+                  portable=part=='Windows-x64'
+                  filename='LifeOS.exe' if portable else 'LifeOS-1.0.0-Setup-x64.exe'
+                  exe=z.read(filename)
+                  digest=sha256(exe).hexdigest()
+                  assert exe[:2]==b'MZ' and z.read('SHA256SUMS').decode('utf-8-sig').split()==[digest,filename]
+                  if portable:
+                      u=json.loads(z.read('UPX.json'))
+                      assert u['version']=='1.0.0' and u['commit']==sha and u['packed_sha256']==digest
+                      assert u['restored_build_id']=='1.0.0 · '+sha[:8]
+                      filename='LifeOS-1.0.0-Portable-x64.exe'
+                  (out/filename).write_bytes(exe)
+          PY
+      - name: Verify offline Ed25519 signature against build key and both executables
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,base64,hashlib,subprocess
+          from pathlib import Path as P
+          out=P("out")
+          manifest=base64.b64decode('eyJwYXlsb2FkIjogIntcImFzc2V0c1wiOlt7XCJicm93c2VyX2Rvd25sb2FkX3VybFwiOlwiaHR0cHM6Ly9naXRodWIuY29tL0NpZ2FybGl1L0xpZmVPUy9yZWxlYXNlcy9kb3dubG9hZC92MS4wLjAvTGlmZU9TLTEuMC4wLVBvcnRhYmxlLXg2NC5leGVcIixcImRpZ2VzdFwiOlwic2hhMjU2OjlkNmE3YTlmNzhiMWY2N2U3OGM0ZGEyZTZlZDNiZjYwZDIwZTM5NWUyYmMyYmZhNDc2ODhiMTdlNDk0YjhmMDBcIixcIm5hbWVcIjpcIkxpZmVPUy0xLjAuMC1Qb3J0YWJsZS14NjQuZXhlXCIsXCJzaXplXCI6NTMxOTE2OCxcInN0YXRlXCI6XCJ1cGxvYWRlZFwifSx7XCJicm93c2VyX2Rvd25sb2FkX3VybFwiOlwiaHR0cHM6Ly9naXRodWIuY29tL0NpZ2FybGl1L0xpZmVPUy9yZWxlYXNlcy9kb3dubG9hZC92MS4wLjAvTGlmZU9TLTEuMC4wLVNldHVwLXg2NC5leGVcIixcImRpZ2VzdFwiOlwic2hhMjU2OjdmMTgwMzkzMzExY2U4NTA5NGIwNjUwN2MxNzkwZGYwNjljNzE1ZjMyZmJhMzc1MDgyNzUxNWIwMGM3MTAyYWVcIixcIm5hbWVcIjpcIkxpZmVPUy0xLjAuMC1TZXR1cC14NjQuZXhlXCIsXCJzaXplXCI6NzU3MDQyMixcInN0YXRlXCI6XCJ1cGxvYWRlZFwifV0sXCJib2R5XCI6XCIjIyBMaWZlT1MgMS4wLjAgwrcgV2luZG93cyB4NjRcXG5cXG4qKuS7jiAwLjkuOSDmiJYgMS4wIFJDIOWNh+e6p++8jOivt+aJi+WKqOWuieijheS4gOasoeOAgioqIDEuMCDkvb/nlKjmlrDnmoTmm7TmlrDnrb7lkI3lhazpkqXjgILlhoXnva7ml6flhazpkqXnmoTlrqLmiLfnq6/kvJrmi5Lnu53mlrDnrb7lkI3jgILor7flhYjlnKjjgIzmnKzlnLDljoblj7LjgI3lpIfku73lubbmoKHpqozvvIzku47miZjnm5jpgIDlh7rml6fniYjvvIzlho3ku44gR2l0SHViIOato+W8j+WPkeihjOmhteS4i+i9veWQjOS4gOWuieijheaWueW8j+eahOWMheOAguaXoOmcgOWIoOmZpOWOhuWPsuaIluWFs+mXremqjOetvuOAglxcblxcbue7meahjOmdouWKoOS4gOadoeiDveaQnOe0oueahOaXtumXtOi9tOOAguiusOW+l+W9k+aXtuWxj+W5leS4iueahOWHoOS4quWtl++8jOWwseiDveaJvuWbnumCo+S4gOWIu+eahOS4pOS4queql+WPo+OAglxcblxcbi0gKirlm57nnIsqKuOAgOaMiSBDdHJsICsgQWx0ICsg56m65qC85ZG85Ye677yMQ3RybCArIEsg5pCc5paH5a2X44CB5bqU55So5oiW5pel5pyf44CCVGFiIOWIh+aNouWPjOWxj++8jEYg5pS26JeP5bm25Y+v5re75Yqg5aSH5rOo44CCXFxuLSAqKuaPkOWPlioq44CA5aSN5Yi25pW05bin44CB5qGG6YCJ5bGA6YOo5oiW5L+d5a2YIFBOR+OAguWOhuWPsuaUr+aMgeaMieaXtuautea4heeQhuOAgeaWh+Wtl+ihpeW7uuWSjOWuuemHj+S8sOeul+OAglxcbi0gKirov73pl64qKuOAgEN0cmwgKyBKIOaJk+W8gCBBc2vvvIzot5/pmo/lm57nrZTlm57nnIvor4Hmja7vvIzlr7zlh7ogTWFya2Rvd24g5bel5L2c5Zue6aG+44CC6Leo5a+56K+d6K6w5b+G44CB5ZCO5Y+w5YWz5rOo5ZKM5o+Q6YaS5oyJ6ZyA5ZCv55So44CCXFxuLSAqKuaaguWBnCoq44CA5oyJIEN0cmwgKyBBbHQgKyBQIOaJi+WKqOaaguWBnO+8jOaIluS7juaJmOebmOmAieaLqSA144CBMTXjgIEzMOOAgTYwIOWIhumSn+OAguWPr+aOkumZpOaVj+aEn+W6lOeUqOOAglxcblxcbuaDs+WFiOeci+aViOaenO+8jOWPr+S7peS4i+i9vSBgTGlmZU9TLTEuMC4wLURlbW8uaHRtbGDvvIzlnKjmtY/op4jlmajph4zmi5bliqjov5vluqbmnaHvvIzpgJDluKfnnIsgQXNrIOaAjuagt+S7juS4u+Wxj+e9kemhteWumuS9jeWIsOWJr+Wxj+WvueivneOAgua8lOekuuS9v+eUqOWQiOaIkOWGheWuue+8jOWPr+emu+e6v+aJk+W8gOOAglxcblxcbiMjIyDlronoo4XkuI7ljYfnuqdcXG5cXG5XaW5kb3dzIDExIDI0SDIg5Y+K5Lul5LiK77yMeDY077yM5pSv5oyB5LiA5Z2X5oiW5Lik5Z2X5omp5bGV5bGP5bmV44CC6YCJ5oupIFNldHVwIOWuieijheWIsOW9k+WJjei0puaIt++8jOaIluino+WOiyBXaW5kb3dzLXg2NC56aXAg5ZCO6L+Q6KGMIExpZmVPUy5leGXjgILkuKTnp43niYjmnKzlhbHnlKjljoblj7LjgILlt7LmjojmnYPkuJTmnKrmmoLlgZzml7bkvJrnu6fnu63orrDlvZXjgIJcXG5cXG7orrDlvZXlkozmloflrZfmo4DntKLlj6/nprvnur/kvb/nlKjjgIJBc2sg6ZyA6KaB6Ieq6KGM6L+e5o6l5qih5Z6L77yM5ZCv55So5ZCO5Y+v6IO95ZCR5omA6YCJ5pyN5Yqh5Y+R6YCB5o6I5p2D6IyD5Zu05YaF55qE5YaF5a6544CC5a+85Ye65paH5Lu25Li65piO5paH44CCXFxuXFxuIyMjIOW3suefpeihqOeOsFxcblxcbldpbmRvd3Mg5LqR56uv5aSN5rWL5Lit77yM6ZW/5Zue562U6L+e57ut5rua5Yqo5YG25pyJ5oWi5bin77yM5Y+M5bGP6ZqP5py65a6a5L2N5bC+6YOo6ICX5pe26L6DIDAuOS45IOWfuue6v+WinuWKoOOAguWunumZheS9k+mqjOWPluWGs+S6juahjOmdoui0n+i9veWSjOaYvuWNoeOAguacqumFjee9riBXaW5kb3dzIEF1dGhlbnRpY29kZSDku6PnoIHnrb7lkI3jgIJcXG5cXG5b5L2/55So5oyH5Y2XXShodHRwczovL2dpdGh1Yi5jb20vQ2lnYXJsaXUvTGlmZU9TL2Jsb2IvdjEuMC4wL2FwcC9SRUFETUUubWQpIMK3IFvlj43ppojpl67pophdKGh0dHBzOi8vZ2l0aHViLmNvbS9DaWdhcmxpdS9MaWZlT1MvaXNzdWVzKVxcblxcbsKpIDIwMjYgQ2lnYXJsaXUgYW5kIExpZmVPUyBjb250cmlidXRvcnNcIixcImRyYWZ0XCI6ZmFsc2UsXCJwcmVyZWxlYXNlXCI6ZmFsc2UsXCJyZXBvc2l0b3J5XCI6XCJDaWdhcmxpdS9MaWZlT1NcIixcInNjaGVtYVwiOjEsXCJ0YWdfbmFtZVwiOlwidjEuMC4wXCJ9IiwgInNpZ25hdHVyZSI6ICI4OTgrV2tmR1hWbDNjVmV6RjZGWWVSVE1UV0dtbnZ2ZjBLMTN5ZWRxWEZKMHU2SjNheVNvU2kyamFSb2hwL0o1b1NhTkw2cGtDYkdUNmN4NmcxeFpCQT09In0=',validate=True)
+          envelope=json.loads(manifest)
+          payload=envelope['payload'].encode('utf-8')
+          pub=P('app/installer/update-key.txt').read_text().strip()
+          raw=base64.b64decode(pub,validate=True)
+          assert hashlib.sha256(raw).hexdigest()=='841bcfd89b5e6a37243019fbcdc64a9879f1db729ef29a7a64a80401ca09629c'
+          P('key.der').write_bytes(bytes.fromhex('302a300506032b6570032100')+raw)
+          P('payload').write_bytes(payload)
+          P('signature').write_bytes(base64.b64decode(envelope['signature'],validate=True))
+          subprocess.run(['openssl','pkeyutl','-verify','-pubin','-inkey','key.der','-keyform','DER','-rawin','-in','payload','-sigfile','signature'],check=True)
+          info=json.loads(payload)
+          assert info['schema']==1 and info['repository']=='Cigarliu/LifeOS' and info['tag_name']=='v1.0.0'
+          assert info['draft'] is False and info['prerelease'] is False
+          assert info['body']==P('app/installer/notes.md').read_text().strip()
+          assert len(info['assets'])==2 and {a['name'] for a in info['assets']}=={'LifeOS-1.0.0-Portable-x64.exe','LifeOS-1.0.0-Setup-x64.exe'}
+          for item in info['assets']:
+              name=item['name']
+              content=(out/name).read_bytes()
+              assert item['state']=='uploaded' and item['size']==len(content)
+              assert item['digest']=='sha256:'+hashlib.sha256(content).hexdigest()
+              assert item['browser_download_url']=='https://github.com/Cigarliu/LifeOS/releases/download/v1.0.0/'+name
+          (out/'latest.json').write_bytes(manifest)
+          (out/'update-key.txt').write_text(pub+'\n')
+          assert {f.name:hashlib.sha256(f.read_bytes()).hexdigest() for f in out.iterdir()}=={"LifeOS-1.0.0-Demo.html": "ca0f489ce04de7364f720b90b0cc1084c3adc1d4e45ddc9afecb0397abf7c8ac", "LifeOS-1.0.0-Installer-x64.zip": "ffcb200c072bc6913c0dac39c9d5cad50e43d1dd065d78a2bca01d9278c9deed", "LifeOS-1.0.0-Portable-x64.exe": "9d6a7a9f78b1f67e78c4da2e6ed3bf60d20e395e2bc2bfa47688b17e494b8f00", "LifeOS-1.0.0-Setup-x64.exe": "7f180393311ce85094b06507c1790df069c715f32fba3750827515b00c7102ae", "LifeOS-1.0.0-Windows-x64.zip": "5274cb8e8dc8e672f8ba9734232d1b54b542756d37f7e55ef863af4aacfcd260", "latest.json": "aef485b889fdac86a62dc64131e3c4dd5b35de5079bf1d65c402517a7453aef1", "update-key.txt": "133e485ffe81e1ba7b085a93419a117743e3f5258ae8c8ddfb22bcb5b362a724"}
+          PY
+      - name: Publish exact main as latest stable and verify public download bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd out && sha256sum * > ../checksums && mv ../checksums SHA256SUMS && sha256sum --check SHA256SUMS)
+          [[ "$(gh api repos/$GH_REPO/commits/main --jq .sha)" == "$TARGET" ]]
+          [[ "$(gh api repos/$GH_REPO/git/matching-refs/tags/v1.0.0 --jq 'length')" == 0 ]]
+          [[ "$(gh api repos/$GH_REPO/releases/latest --jq .tag_name)" == v0.9.9 ]]
+          gh release create v1.0.0 --repo "$GH_REPO" --target "$TARGET" --latest --title 'LifeOS 1.0.0' --notes-file app/installer/notes.md out/*
+          for i in {1..10}; do
+            if [[ "$(gh api repos/$GH_REPO/releases/latest --jq .tag_name)" == v1.0.0 ]]; then break; fi
+            sleep 5
+          done
+          [[ "$(gh api repos/$GH_REPO/git/ref/tags/v1.0.0 --jq .object.sha)" == "$TARGET" ]]
+          [[ "$(gh api repos/$GH_REPO/releases/latest --jq .tag_name)" == v1.0.0 ]]
+          gh release view v1.0.0 --json url,tagName,isDraft,isPrerelease
+          mkdir public
+          gh release download v1.0.0 --dir public
+          diff -qr out public
+          (cd public && sha256sum -c SHA256SUMS)
