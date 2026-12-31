@@ -1,0 +1,161 @@
+name: LifeOS 1.0 isolated rehearsal - disposable key only
+on:
+  push:
+    branches: [qa/lifeos-100-isolated-rehearsal]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    if: github.repository == 'Cigarliu/LifeOS' && github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      TARGET: 1a87d8f5e2079683fa492cdcc0426babb5bb3690
+      SOURCE_RUN: '52892808958'
+      GH_REPO: Cigarliu/LifeOS
+      TAG: v1.0.0
+    steps:
+      - name: Read the tagged release and approved main artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q
+          git fetch -q --depth=1 https://github.com/Cigarliu/LifeOS.git "refs/tags/$TAG"
+          git checkout --detach -q "$TARGET"
+          [[ "$(git rev-parse HEAD)" == "$TARGET" ]]
+          [[ "$(gh api repos/$GH_REPO/commits/main --jq .sha)" == "$TARGET" ]]
+          [[ "$(gh api repos/$GH_REPO/commits/$TAG --jq .sha)" == "$TARGET" ]]
+          echo 'c27fd94edc3af72bf683d062ee68258aa7cc3610337ebdfd7f7cd7c74aacca22  app/installer/manifest.py' | sha256sum -c -
+          echo '16e3685addc80b16be24f24c80355b2ec8793afc0b17c8ef095404914ec765d9  .github/workflows/rewind.yml' | sha256sum -c -
+          gh api repos/$GH_REPO/releases/latest > before.json
+          gh api repos/$GH_REPO/git/matching-refs/tags/ --jq 'map([.ref,.object.sha])' > tags.before
+          gh release download "$TAG" --dir published
+          (cd published && sha256sum -c SHA256SUMS)
+          echo 'aef485b889fdac86a62dc64131e3c4dd5b35de5079bf1d65c402517a7453aef1  published/latest.json' | sha256sum -c -
+          python3 -I - <<'PY'
+          import json, os, subprocess, zipfile, io, hashlib, pathlib as pl
+          def api(path):
+              return subprocess.check_output(['gh','api','repos/Cigarliu/LifeOS/actions/'+path])
+          rel=json.load(open('before.json'))
+          assert rel['tag_name']=='v1.0.0' and not rel['draft'] and not rel['prerelease']
+          assert len(rel['assets'])==8
+          run='runs/'+os.environ['SOURCE_RUN']
+          meta=json.loads(api(run))
+          assert meta['head_sha']==os.environ['TARGET'] and meta['head_branch']=='main' and meta['conclusion']=='success'
+          arts=json.loads(api(run+'/artifacts?per_page=100'))['artifacts']
+          for part,dest,expected in [
+              ('Windows-x64','portable','5274cb8e8dc8e672f8ba9734232d1b54b542756d37f7e55ef863af4aacfcd260'),
+              ('Installer-x64','installer','ffcb200c072bc6913c0dac39c9d5cad50e43d1dd065d78a2bca01d9278c9deed'),
+              ('Demo','demo','bedabba622fb32b6b01969d160d5891d47993e8d0eb3bea61438e81fdad411c6')]:
+              a,=[x for x in arts if x['name']=='LifeOS-1.0.0-'+part and not x['expired']]
+              data=api('artifacts/'+str(a['id'])+'/zip')
+              assert a['digest']=='sha256:'+expected and hashlib.sha256(data).hexdigest()==expected
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  assert z.testzip() is None
+                  z.extractall(dest)
+              print('CHECK trusted artifact',part)
+          PY
+      - name: Stage the tag publisher inputs and verify both EXEs before signing
+        run: |
+          set -euo pipefail
+          v=$(python3 -c 'import tomllib; print(tomllib.load(open("app/Cargo.toml","rb"))["package"]["version"])')
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$TAG" == "v$v" ]]
+          for d in portable installer; do
+            [[ "$(tr -d '\r\n' < "$d/COMMIT")" == "$TARGET" ]]
+            (cd "$d" && tr -d '\r' < SHA256SUMS | sha256sum -c -)
+          done
+          mkdir out
+          cp "demo/LifeOS-$v-Demo.html" out/
+          (cd portable && zip -q -9 "../out/LifeOS-$v-Windows-x64.zip" ./*)
+          cp portable/LifeOS.exe "out/LifeOS-$v-Portable-x64.exe"
+          cp "installer/LifeOS-$v-Setup-x64.exe" out/
+          for file in out/*.exe out/*.html; do cmp "$file" "published/${file##*/}"; done
+          cmp app/installer/update-key.txt published/update-key.txt
+          echo 'CHECK production input parity OK'
+          /usr/bin/python3 -I -c 'from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey; assert hasattr(Ed25519PublicKey, "public_bytes_raw")' || (sudo apt-get update -qq && sudo apt-get install -y python3-cryptography)
+      - name: Rehearse production signing with an ephemeral key only
+        run: |
+          set -euo pipefail
+          mkdir disposable
+          cp out/*.exe disposable/
+          /usr/bin/python3 -I - <<'PY'
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+          from pathlib import Path
+          import base64, json, os, subprocess, sys
+          key=Ed25519PrivateKey.generate()
+          pub=key.public_key()
+          encode=lambda x:base64.b64encode(x).decode()
+          assert encode(pub.public_bytes_raw())!=Path('published/update-key.txt').read_text().strip()
+          args=[sys.executable,'-I','app/installer/manifest.py','disposable','1.0.0','app/installer/notes.md']
+          env=dict(os.environ,LIFEOS_UPDATE_SIGNING_KEY=encode(key.private_bytes_raw()),LIFEOS_UPDATE_PUBLIC_KEY=encode(pub.public_bytes_raw()))
+          subprocess.run(args,env=env,check=True)
+          e=json.load(open('disposable/latest.json'))
+          prod=json.load(open('published/latest.json'))
+          assert e['payload']==prod['payload'] and e['signature']!=prod['signature']
+          pub.verify(base64.b64decode(e['signature']),e['payload'].encode())
+          env['LIFEOS_UPDATE_PUBLIC_KEY']=Path('published/update-key.txt').read_text().strip()
+          wrong=subprocess.run(args,env=env,capture_output=True)
+          assert wrong.returncode and b'Signing key does not match' in wrong.stderr
+          print('CHECK disposable signer generated identical payload; production key mismatch rejected')
+          PY
+          cp published/{latest.json,update-key.txt} out/
+          echo 'CHECK real signature taken only from the published 1.0.0 baseline'
+      - name: Verify the staged files and publication arguments without submitting anything
+        run: |
+          set -euo pipefail
+          (cd out && sha256sum LifeOS-* latest.json update-key.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+          python3 -I - <<'PY'
+          from pathlib import Path as P
+          import zipfile, json, hashlib, base64, subprocess
+          prod=P('.github/workflows/rewind.yml').read_text()
+          command=next(line.strip() for line in prod.splitlines() if line.strip().startswith('gh release create '))
+          assert command=='gh release create "$GITHUB_REF_NAME" --verify-tag --latest --notes-file app/installer/notes.md --title "LifeOS $v" out/*'
+          def contents(root):
+              with zipfile.ZipFile(P(root)/'LifeOS-1.0.0-Windows-x64.zip') as z:
+                  return {f:hashlib.sha256(z.read(f)).hexdigest() for f in z.namelist()}
+          assert contents('published')==contents('out')
+          def assets(root):return {f.name for f in P(root).iterdir()}
+          assert assets('out')==assets('published')-{'LifeOS-1.0.0-Installer-x64.zip'}
+          print('CHECK staged 7 assets; standalone Setup included; additional manual installer ZIP absent')
+          env=json.loads(P('out/latest.json').read_bytes())
+          data=env['payload'].encode()
+          d=json.loads(data)
+          assert d['repository']=='Cigarliu/LifeOS' and d['tag_name']=='v1.0.0' and not d['draft'] and not d['prerelease']
+          assert d['body']==P('app/installer/notes.md').read_text().strip()
+          assert len(d['assets'])==2
+          for f in d['assets']:
+              b=(P('out')/f['name']).read_bytes()
+              assert f['digest']=='sha256:'+hashlib.sha256(b).hexdigest() and f['size']==len(b)
+              assert f['browser_download_url']=='https://github.com/Cigarliu/LifeOS/releases/download/v1.0.0/'+f['name']
+          P('key.der').write_bytes(bytes.fromhex('302a300506032b6570032100')+base64.b64decode(P('app/installer/update-key.txt').read_bytes()))
+          P('signature').write_bytes(base64.b64decode(env['signature'],validate=True))
+          for text,ok in [(data,True),(data+b' ',False)]:
+              P('payload').write_bytes(text)
+              r=subprocess.run(['openssl','pkeyutl','-verify','-pubin','-inkey','key.der','-keyform','DER','-rawin','-in','payload','-sigfile','signature'],capture_output=True)
+              assert (r.returncode==0)==ok
+          print('CHECK OpenSSL verified signature; tampered payload rejected')
+          PY
+      - name: Test Rust updater with disposable signature and published signature separately
+        working-directory: app
+        run: |
+          for source in disposable out; do
+            export LIFEOS_REHEARSAL="$GITHUB_WORKSPACE/$source"
+            python3 qa/test-gate.py --bin lifeos updater::tests::signed_release_assets -- --exact --ignored --nocapture
+            echo "CHECK Rust updater verified $source"
+          done
+      - name: Confirm tag names, latest release ID, publication time and asset IDs are unchanged
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/$GH_REPO/git/matching-refs/tags/ --jq 'map([.ref,.object.sha])' > tags.after
+          cmp tags.before tags.after
+          gh api repos/$GH_REPO/releases/latest > after.json
+          for side in before after; do
+            jq -S '[.id,.tag_name,.published_at,.draft,.prerelease,[.assets[]|[.id,.name,.size,.digest]]]' "$side.json" > "$side.list"
+          done
+          cmp before.list after.list
+          echo 'CHECK no tag or published release changed'
