@@ -67,7 +67,7 @@ fn versions_are_numeric_and_only_new_stable_releases_are_offered() {
     assert!(release_after(&fixture(), false, "42.10.2-rc.1")
         .unwrap()
         .is_none());
-    for tag in ["0.0.0", "0.9.9"] {
+    for tag in ["0.0.0", "0.9.9", "1.0.0"] {
         let mut data = fixture();
         data["tag_name"] = json!(format!("v{tag}"));
         assert!(release(&data, false).unwrap().is_none());
@@ -479,6 +479,11 @@ fn signed_release_assets() {
             .split_once('-')
             .unwrap_or((env!("CARGO_PKG_VERSION"), ""));
         assert_eq!(r.version, base);
+        let prior = release_after(&meta, setup, "1.0.0").unwrap().unwrap();
+        assert_eq!(
+            (prior.url, prior.sha, prior.bytes),
+            (r.url.clone(), r.sha.clone(), r.bytes)
+        );
         let name = r.url.rsplit('/').next().unwrap();
         verify(fs::File::open(dir.join(name)).unwrap(), &r).unwrap();
         assert_eq!(
