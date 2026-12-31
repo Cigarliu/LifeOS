@@ -1,0 +1,171 @@
+name: LifeOS 1.0 • Native showcase and PE checks
+on:
+  push:
+    branches: [qa/lifeos-100-showcase]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 38
+    defaults:
+      run:
+        working-directory: app
+        shell: pwsh
+    env:
+      LIFEOS_FOLLOW_CAPTURE: '1'
+      LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY || 'EBRx0IunWetpec6pyEGEdagk363vzE1z19c/KdHxNxA=' }}
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Restoring target/ can also restore an interrupted profile, reports,
+      # or screenshots. Keep the registry cache separate from QA evidence.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: lifeos-isolated-qa-v1
+          workspaces: "app"
+          cache-targets: false
+      - name: Audit native dependencies and OCR assets
+        run: |
+          ./qa/check-model.ps1
+          python qa/check-rust-tree.py
+          if ($LASTEXITCODE) {exit 1}
+          if (Test-Path ui/index.html) {throw 'Legacy UI present'}
+          $matchesFound=Get-ChildItem native,src,build.rs,Cargo.toml -Recurse -File | Select-String 'WebView2|window.chrome.webview|WebView2Loader'
+          if ($matchesFound) { $matchesFound; throw 'Unexpected browser dependency' }
+          python qa/check-architecture.py
+          if ($LASTEXITCODE) {exit 1}
+          cargo fmt --all --check
+          if ($LASTEXITCODE) {exit 1}
+      - name: Native acceptance and isolated consent cases
+        run: |
+          python -m pip install --disable-pip-version-check imageio-ffmpeg pillow numpy
+          if ($LASTEXITCODE) {exit 1}
+          python qa/prepare-scenes.py
+          if ($LASTEXITCODE) {exit 1}
+          python qa/test-gate.py --release --features acceptance --bin lifeos capture::hevc_check::tests:: -- --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          python qa/test-gate.py --release --features acceptance --bin lifeos coverage_reference -- --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          python qa/test-gate.py --release --features acceptance --bin lifeos resident::acceptance::stress_archive_roundtrip_and_cleanup -- --exact --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          foreach ($mode in @('cancel','close','escape','dda','wgc')) {
+            $env:LIFEOS_TEST_WELCOME=$mode
+            python qa/test-gate.py --release --features acceptance --bin lifeos native_welcome -- --ignored --nocapture
+            if ($LASTEXITCODE) {exit 1}
+          }
+          python qa/test-gate.py --release --features acceptance --bin lifeos native_ui_roundtrip -- --ignored --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          python qa/test-gate.py --release --features acceptance --bin lifeos native_open_timeout -- --ignored --nocapture
+          if ($LASTEXITCODE) {exit 1}
+          python qa/test-gate.py --release --features acceptance --lib native_tray_uses_dpi_and_restores_gdi_state -- --nocapture
+          if ($LASTEXITCODE -or !(Test-Path target/tray.png)) {throw 'Native tray fixture missing'}
+      - name: Check visual evidence
+        run: |
+          python -X utf8 qa/compare-parity.py --check-scenes target/parity
+          if ($LASTEXITCODE) {exit 1}
+          python -X utf8 qa/validate-visual.py target/evidence
+          if ($LASTEXITCODE) {exit 1}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ask-Live-Follow
+          path: |
+            app/target/evidence/live-follow.mp4
+            app/target/evidence/live-timing.json
+            app/target/evidence/live-diagnostics.json
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Native-UI-evidence
+          path: |
+            app/target/evidence/*
+            app/target/tray.png
+            app/target/parity/*.png
+          if-no-files-found: warn
+
+  portable:
+    runs-on: windows-2025
+    timeout-minutes: 75
+    defaults:
+      run:
+        working-directory: app
+        shell: pwsh
+    env:
+      LIFEOS_UPDATE_PUBLIC_KEY: ${{ vars.LIFEOS_UPDATE_PUBLIC_KEY || 'EBRx0IunWetpec6pyEGEdagk363vzE1z19c/KdHxNxA=' }}
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app"
+          cache-on-failure: true
+      - name: Build portable x64 and verify binary budget
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE) {exit 1}
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item target/release/lifeos.exe release/LifeOS.exe
+          $bytes=[IO.File]::ReadAllBytes((Resolve-Path release/LifeOS.exe))
+          $exe=[Text.Encoding]::UTF8.GetString($bytes)
+          $wide=[Text.Encoding]::Unicode.GetString($bytes)
+          if ($exe -match 'WebView2|window.chrome.webview|window.sampleFrames|mock_desktop|LIFEOS_TEST_WELCOME|--synthetic-only|LIFEOS_LAB_URL|--watch-check|--activity-check|--wizard' -or $wide -match 'WebView2') {throw 'Unexpected browser or test components'}
+          if (!$env:LIFEOS_UPDATE_PUBLIC_KEY -or !$exe.Contains($env:LIFEOS_UPDATE_PUBLIC_KEY)) {throw 'Missing update verification key'}
+          if (!$exe.Contains('DCompositionCreateDevice') -or !$exe.Contains('DWriteCreateFactory')) {throw 'Missing native imports'}
+          $n=$bytes.Length
+          Write-Host "Native LifeOS binary bytes = $n"
+          "Portable x64 $n bytes. 1.0.0 budget 10485760 bytes" >> $env:GITHUB_STEP_SUMMARY
+          if ($n -gt 10485760) {throw 'LifeOS exceeds portable size budget'}
+          Copy-Item README.md,GATES.md,model/NOTICE.txt,model/LICENSE.txt,qa/RESTORE.cmd,qa/CHECK-STARTUP.cmd,qa/Check-Startup.ps1 release/
+          "$env:GITHUB_SHA" | Set-Content -Encoding ascii release/COMMIT
+          ./qa/check-package.ps1 -Packed
+          python qa/check-icon.py release/LifeOS.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LifeOS-1.0.0-Windows-x64
+          path: app/release/*
+          if-no-files-found: error
+
+  installer:
+    needs: portable
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: LifeOS-1.0.0-Windows-x64
+          path: app/release
+      - name: Build and test a per-user install, busy refusal, upgrade and uninstall
+        working-directory: app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((Get-Content release/COMMIT).Trim() -ne $env:GITHUB_SHA) { throw 'Commit mismatch' }
+          if ((Get-FileHash release/LifeOS.exe).Hash -ne ((Get-Content release/SHA256SUMS) -split ' ')[0]) { throw 'Unexpected portable binary' }
+          if (!(Test-Path "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe")) {
+            choco install innosetup --version=6.4.3 --yes --no-progress --allow-downgrade
+            if ($LASTEXITCODE) { throw 'Missing Inno Setup 6' }
+          }
+          ./installer/build.ps1
+          ./installer/verify.ps1
+          Copy-Item release/COMMIT,release/README.md,release/CHECK-STARTUP.cmd,release/Check-Startup.ps1 target/installer
+          $setup=Get-Item target/installer/LifeOS-1.0.0-Setup-x64.exe
+          "$((Get-FileHash $setup).Hash.ToLowerInvariant())  $($setup.Name)" | Set-Content -Encoding ascii target/installer/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LifeOS-1.0.0-Installer-x64
+          path: app/target/installer/*
+          if-no-files-found: error
+
