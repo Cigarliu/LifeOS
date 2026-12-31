@@ -1,4 +1,4 @@
-// Used only by a pinned 0.9.8, 0.9.9 or 1.0.0 test host after it has been
+// Used only by a pinned 0.9.8, 0.9.9 1.0.0 or 1.1.0 test host after it has been
 // copied to the exact installed/portable path. Python owns runner cleanup.
 #[test]
 #[ignore = "opt in on a clean disposable Windows upgrade runner only"]
@@ -9,7 +9,7 @@ fn login() {
         std::env::var("RUNNER_ENVIRONMENT").unwrap(),
         "github-hosted"
     );
-    assert!(matches!(env!("UPGRADE_VERSION"), "0.9.8" | "0.9.9" | "1.0.0"));
+    assert!(matches!(env!("UPGRADE_VERSION"), "0.9.8" | "0.9.9" | "1.0.0" | "1.1.0"));
     assert!(profile().join("upgrade-fixture").is_file());
     assert_eq!(
         std::env::current_exe().unwrap().file_name().unwrap(),

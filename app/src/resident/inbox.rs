@@ -44,6 +44,23 @@ pub(super) fn message(command: AppCommand) {
                 }
                 _ => (),
             }
+            if matches!(
+                action,
+                Lock | Unlock
+                    | Exit
+                    | Erase
+                    | Privacy
+                    | Retention
+                    | MoveApproved
+                    | DisplayChanged
+                    | Pause
+                    | Backend
+                    | Start
+                    | Ocr
+            ) || (action == Mcp && v["action"] != "status")
+            {
+                v["mcpEpoch"] = json!(crate::mcp::pending());
+            }
             // An explicit resume can arrive after a timed pause has already
             // expired. Do not cancel the newly running session on that path.
             if matches!(action, Show | Lock | Exit | DisplayChanged)

@@ -18,6 +18,16 @@ impl Ui {
             assert_eq!(self.model.tools.tour, i as u8 + 1);
             self.snap(name, false);
             assert!(!self.hasHit("start") && !self.hasHit("cancel"));
+            if i == 2 {
+                assert!(
+                    self.hasHit("tour/local")
+                        && self.hasHit("tour/assistant")
+                        && self.hasHit("tour/ask")
+                );
+                self.fixtureClick("tour/assistant");
+                self.snap("guide-assistant", false);
+                assert!(!self.hasHit("mcp/power") && !self.hasHit("start"));
+            }
             self.fixtureClick("tour/next");
         }
         assert_eq!(self.model.sheet, "welcome");

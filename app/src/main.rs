@@ -32,6 +32,8 @@ mod inference;
 #[cfg(windows)]
 mod lab;
 #[cfg(any(windows, test))]
+mod mcp;
+#[cfg(any(windows, test))]
 mod model_config;
 #[cfg(windows)]
 mod native;
@@ -63,6 +65,10 @@ use resident::{cancelled, now};
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
+    #[cfg(windows)]
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--mcp")) {
+        std::process::exit(mcp::bridge(args));
+    }
     #[cfg(windows)]
     if mode.as_deref() == Some(std::ffi::OsStr::new("--recover-archive")) {
         let dir = args.next();

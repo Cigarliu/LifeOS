@@ -49,11 +49,37 @@ pub(crate) fn post_json(value: Value, page: u32) {
     post_event(AppEvent::Update(value), page)
 }
 pub(crate) fn post_event(value: AppEvent, page: u32) {
+    queue_event(value, page);
+}
+// Admission is not proof that a frame has been displayed. The STA can still
+// refuse a queued navigation if the desktop, grant or user activity changes.
+pub(crate) fn mcp_seek(lane: i64, at: i64, start: i64, ticket: u64) -> bool {
+    (0..=1).contains(&lane)
+        && (1..32_503_680_000_000).contains(&at)
+        && (1..=at).contains(&start)
+        && crate::mcp::current(ticket)
+        && queue_event(
+            AppEvent::McpSeek {
+                lane,
+                at,
+                start,
+                ticket,
+            },
+            0,
+        )
+}
+fn queue_event(value: AppEvent, page: u32) -> bool {
     let mut d = delivery();
+    if matches!(&value, AppEvent::McpSeek { .. }) && !d.regular {
+        return false;
+    }
     d.next = d.next.wrapping_add(1);
     let id = d.next;
     if d.post(SEND, page as usize, id as isize) {
         d.pending.insert(id, (page, value));
+        true
+    } else {
+        false
     }
 }
 #[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
@@ -667,6 +693,14 @@ impl Ui {
             return;
         }
         let initial = self.welcoming;
+        self.assistantOpening = None;
+        if initial {
+            self.firstDestination = if !self.locked && matches!(choice, 2 | 3) {
+                self.model.cfg.links.welcome
+            } else {
+                Default::default()
+            };
+        }
         if self.locked {
             self.model.forgetAsk()
         } else {
@@ -739,11 +773,21 @@ impl Ui {
             let _ = SetFocus(Some(self.host));
         }
         if !self.welcoming {
+            if !self.wantSettings
+                && self.notices.opening.is_none()
+                && self.assistantOpening.is_none()
+            {
+                self.model
+                    .firstSettings(std::mem::take(&mut self.firstDestination));
+            }
             self.model.update(&json!({"type":"enter","feedback":intro::feedback(),"ready":intro::ready(),"settings":self.wantSettings as i32}));
         }
         self.wantSettings = false;
         if let Some(target) = self.notices.opening.take() {
+            self.assistantOpening = None;
             self.model.navigateNotice(target);
+        } else if let Some((lane, at, start, ticket)) = self.assistantOpening.take() {
+            self.assistantSeek(lane, at, start, ticket);
         }
         if !self.testDir.is_empty() {
             eprintln!(
@@ -1454,6 +1498,12 @@ impl Ui {
                             }
                             self.message(page, &value)
                         }
+                        AppEvent::McpSeek {
+                            lane,
+                            at,
+                            start,
+                            ticket,
+                        } => self.assistantSeek(lane, at, start, ticket),
                         AppEvent::Update(value) => self.message(page, &value),
                         AppEvent::FinishUpgrade => unsafe { PostQuitMessage(0) },
                         AppEvent::Background(reply) => {
@@ -1619,6 +1669,9 @@ impl Ui {
             delay = delay.min((self.coalesceUntil - ms()).ceil() as u32)
         }
         if self.open && self.entered && !self.dialogOpen && self.model.timeline.timelineReady {
+            if let Some(tick) = self.model.assistantDelay() {
+                delay = delay.min(tick.max(1));
+            }
             if let Some(tick) = self.model.followDelay() {
                 delay = delay.min(tick.max(1));
             }

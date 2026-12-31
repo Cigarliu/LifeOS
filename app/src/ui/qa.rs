@@ -211,7 +211,7 @@ impl Ui {
         );
         eprintln!("Fast presenter: due, pause, run change, screen switch, static peer OK");
     }
-    fn resizeFixture(&mut self, w: i32, h: i32) {
+    pub(super) fn resizeFixture(&mut self, w: i32, h: i32) {
         unsafe { SetWindowPos(self.host, None, 0, 0, w, h, SWP_NOACTIVATE | SWP_NOZORDER).unwrap() }
         self.openSurface();
         assert_eq!(
@@ -1663,6 +1663,7 @@ impl Ui {
                     self.model.act("prefs", 0);
                     self.snap("ask-settings", false);
                     assert!(self.hasHit("cfg/open"), "provider accessible in settings");
+                    self.assistantScreens();
                     self.aboutScreens();
                     self.watchScreens();
                     self.modelScreens();

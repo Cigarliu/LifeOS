@@ -30,6 +30,7 @@ mod ask_paint;
 mod ask_region;
 #[cfg(test)]
 mod ask_regression;
+mod assistant;
 mod config;
 mod config_paint;
 mod diagnosis;
@@ -277,6 +278,8 @@ struct Ui {
     selected: Option<Picked>,
     welcoming: bool,
     tourShown: bool,
+    firstDestination: assistant::Welcome,
+    assistantOpening: Option<(i64, i64, i64, u64)>,
     welcomeChoice: Option<(i32, i32)>,
     wantSettings: bool,
     dialogOpen: bool,

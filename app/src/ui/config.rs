@@ -279,6 +279,7 @@ impl ProviderEdit {
 #[derive(Clone)]
 pub struct ConfigState {
     pub provider: ProviderEdit,
+    pub(super) links: assistant::Connections,
     pub providerId: i64,
     pub directTextEnabled: bool,
     pub providerLoaded: bool,
@@ -295,6 +296,7 @@ impl Default for ConfigState {
     fn default() -> Self {
         Self {
             provider: ProviderEdit::default(),
+            links: Default::default(),
             providerId: 0,
             directTextEnabled: false,
             providerLoaded: false,
@@ -320,6 +322,7 @@ impl Model {
     }
     pub fn editingText(&self) -> bool {
         self.historyField().is_some()
+            || self.editingAssistant()
             || self.editingMirror()
             || self.editingProvider()
             || self.editingSearch()
@@ -330,7 +333,9 @@ impl Model {
         if let Some(i) = self.historyField() {
             return &self.cfg.maintenance.fields[i];
         }
-        if self.editingMirror() {
+        if self.editingAssistant() {
+            self.assistantInput()
+        } else if self.editingMirror() {
             &self.about.mirror
         } else if self.editingProvider() {
             &self.cfg.provider.input[self.cfg.provider.field as usize]
@@ -346,7 +351,9 @@ impl Model {
         if let Some(i) = self.historyField() {
             return &mut self.cfg.maintenance.fields[i];
         }
-        if self.editingMirror() {
+        if self.editingAssistant() {
+            self.assistantInputMut()
+        } else if self.editingMirror() {
             &mut self.about.mirror
         } else if self.editingProvider() {
             &mut self.cfg.provider.input[self.cfg.provider.field as usize]

@@ -269,6 +269,7 @@ impl State {
             | Action::Privacy
             | Action::ChatStore => return self.session_action(cmd, v),
             _ if !self.life.shown || self.life.locked => return Ok(()),
+            Action::Mcp => post(crate::mcp::command(v)),
             Action::Update => self
                 .updates
                 .command(v, || post_event(AppEvent::FinishUpgrade, 0)),
@@ -376,6 +377,12 @@ impl State {
             }
             AppCommand::Control(action, v) => {
                 let result = self.handle(action, &v);
+                if let Some(ticket) = v["mcpEpoch"].as_u64() {
+                    self.mcp_state(ticket);
+                    crate::mcp::handled();
+                } else if action == Action::Consent {
+                    self.mcp_state(crate::mcp::revoke());
+                }
                 if action == Action::Erase {
                     self.refresh_notices(None);
                 }
@@ -393,11 +400,28 @@ impl State {
             _ => (),
         }
     }
+    fn mcp_state(&self, ticket: u64) {
+        crate::mcp::sync_state(
+            ticket,
+            &self.path,
+            self.life.started
+                && self.backend != 0
+                && !self.picking
+                && !self.life.paused
+                && !self.life.locked,
+        );
+    }
     fn serve(&mut self, rx: Receiver<AppCommand>) {
+        crate::mcp::initialize(&self.root, &self.path);
+        self.mcp_state(crate::mcp::revoke());
         let mut next_index = Instant::now() + Duration::from_secs(3);
         loop {
             if self.notices.pause.deadline().is_some() {
+                let paused = self.life.paused;
                 self.expire_pause(now());
+                if paused != self.life.paused {
+                    self.mcp_state(crate::mcp::revoke());
+                }
             }
             // Regular recording is never interrupted by an idle upgrade. Session
             // lock and manual pause drain encoders on this same owner thread.
@@ -553,6 +577,9 @@ fn open_worker(path: PathBuf, rx: Receiver<AppCommand>) {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(AppCommand::Control(action, payload)) => {
                     boot.receive(action, &payload);
+                    if payload["mcpEpoch"].is_u64() {
+                        crate::mcp::handled();
+                    }
                     match action {
                         Action::Exit => return,
                         Action::Start => {
@@ -666,6 +693,7 @@ pub fn run() -> i32 {
     lab::wake();
     SEARCH.fetch_add(1, Ordering::AcqRel);
     ask_epoch().fetch_add(1, Ordering::AcqRel);
+    crate::mcp::revoke();
     let _ = tx.send(AppCommand::Control(Action::Exit, Value::Null));
     if worker.join().is_err() {
         return 1;

@@ -22,7 +22,9 @@ ask-retry-ready ask-reference-question ask-long-trace ask-trace-detail
 ask-rich ask-citations ask-code ask-attachments ask-multiline ask-wait ask-stream ask-reveal ask-long-history model-soul model-visual model-quality ask-visual-permission ask-visual-trace
 ask-thread ask-context ask-branch ask-scrolled ask-steer model-memory model-editor-768 model-capabilities-768 model-privacy-768 watch-rules watch-review watch-review-auto watch-review-direct watch-hits watch-service watch-d1 watch-official watch-chat-access watch-test-image memory-candidates memory-confirm memory-filter memory-unsaved
 history-storage history-tools history-cut history-ocr diag-alerts
-guide-search guide-playback guide-ask frame-export frame-region export-review
+guide-search guide-playback guide-ask guide-assistant
+mcp-off mcp-clients mcp-consent mcp-scope mcp-scope-768 mcp-error mcp-ready mcp-copy mcp-log mcp-disconnect
+frame-export frame-region export-review
 ask-region ask-region-draft ask-region-correction ask-memory-sources ask-memory-review""".split()
 FOLLOW_FRAMES = (4, 15, 28, 40, 48, 57, 69, 76, 84, 105, 126, 147, 168, 179)
 SCENES.extend(f"follow-{i:03}" for i in FOLLOW_FRAMES)
@@ -437,6 +439,8 @@ def main(root):
                         foreground(image, (900, 776, 1017, 817)) < 3000):
                     local.append("model footer actions missing or shifted")
             if name == "settings":
+                if foreground(image, (709, 698, 827, 728)) < 35:
+                    local.append("missing AI assistant connection entry")
                 if foreground(image, (836, 698, 949, 728)) < 35:
                     local.append("missing About entry")
                 gray = image.convert("L")
@@ -445,6 +449,43 @@ def main(root):
                                for i in range(y, y+h))
                     if rows < low:
                         local.append(f"cropped DirectWrite label at {x},{y}: {rows} rows")
+            if name.startswith("mcp-"):
+                # Measure the actual controls at the native resolution. A config
+                # entry does not imply that a successful query took place.
+                scale = min(wanted[0]/1440, wanted[1]/900)
+                offset = ((wanted[0]-1440*scale)/2, (wanted[1]-900*scale)/2)
+                def ink_at(box, minimum):
+                    bounds = tuple(round(offset[i%2]+v*scale) for i,v in enumerate(box))
+                    if foreground(image,bounds) < minimum*scale*scale:
+                        local.append(f"missing assistant control or privacy text at {bounds}")
+                def check_power(x,y,on):
+                    r,g,b = image.getpixel((round(offset[0]+x*scale), round(offset[1]+y*scale)))
+                    if (b-r>140) != on:
+                        local.append(f"incorrect permission toggle at {x},{y}")
+                if name=="mcp-disconnect":
+                    ink_at((480,389,948,474),220)
+                    ink_at((827,510,948,548),2600)
+                    ink_at((706,510,816,548),25)
+                else:
+                    ink_at((424,143,951,183),230)
+                    ink_at((426,703,536,750),28)
+                if name in ("mcp-off","mcp-clients","mcp-ready"):
+                    check_power(945,166,name!="mcp-off")
+                    for i in range(5):
+                        ink_at((442,242+i*68,606,284+i*68),30)
+                    ink_at((424,584,1016,644),360)
+                if name in ("mcp-consent","mcp-scope","mcp-scope-768","mcp-copy","mcp-error"):
+                    ink_at((425,260,1016,364),230)
+                    ink_at((644,375,1012,416),35)
+                    ink_at((426,574,1014,639),350)
+                    ink_at((851,707,1012,744),3400)
+                    check_power(962,466,name in ("mcp-scope","mcp-scope-768","mcp-error"))
+                    check_power(962,526,False)
+                if name=="mcp-error":
+                    ink_at((428,645,1013,677),180)
+                if name=="mcp-log":
+                    for i in range(7):
+                        ink_at((447,240+56*i,987,286+56*i),140)
             if name in INK:
                 box = INK[name]
                 n = entry["foreground"] = foreground(image, box)
@@ -504,6 +545,15 @@ def main(root):
     except (OSError, KeyError, IndexError, ValueError, SyntaxError) as exc:
         problems.append(f"follow: {exc}")
     for a, b, rect, minimum in (
+        ("guide-ask","guide-assistant",(575,558,978,599),200),
+        ("mcp-off","mcp-clients",(822,136,982,187),300),
+        ("mcp-clients","mcp-consent",(423,227,1016,640),4800),
+        ("mcp-consent","mcp-scope",(424,257,1017,550),1000),
+        ("mcp-scope","mcp-error",(425,645,1015,680),250),
+        ("mcp-consent","mcp-copy",(427,141,1014,226),450),
+        ("mcp-clients","mcp-ready",(609,230,993,365),500),
+        ("mcp-ready","mcp-log",(430,226,1013,610),5000),
+        ("mcp-consent","mcp-disconnect",(469,341,966,558),3000),
         ("settings","startup-moved",(650,238,904,287),520),
         ("settings","startup-blocked",(650,238,904,287),520),
         ("startup-moved","startup-blocked",(650,238,904,287),210),
@@ -586,12 +636,12 @@ def main(root):
                 problems.append(f"{b}: no meaningful control change from {a}, {changed} pixels")
     data = {"screens": evidence, "changed_pixels": changes, "failures": problems}
     (root/"visual-checks.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
-    html = """<!doctype html><meta charset=utf-8><title>LifeOS 1.1.0 · Native QA</title>
+    html = """<!doctype html><meta charset=utf-8><title>LifeOS 1.2.0 · Native QA</title>
     <style>body{font:15px 'Segoe UI',sans-serif;margin:4%;color:#182744;background:#f5f8ff}
     main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:24px}
     a{color:inherit;text-decoration:none}img{display:block;width:100%;border-radius:12px;margin-bottom:8px}
     pre{color:#923d25;white-space:pre-wrap}</style>
-    <h1>LifeOS 1.1.0 · 原生回溯</h1>
+    <h1>LifeOS 1.2.0 · 原生回溯</h1>
     <p>使用两路 128 × 96 合成 AVC 录像，检查画面比例、双屏区分、文字对比度及控件状态变化。点击图片查看原图。</p>
     <p>跟随序列使用两路 1920 × 1080 合成素材，按每秒 12 帧采样原生画面，覆盖同帧放大、换屏、手动接管、回放和返回。此项只验证交互与绘制，真实历史性能需单独验收。</p>"""
     if (root / "live-follow.mp4").is_file():

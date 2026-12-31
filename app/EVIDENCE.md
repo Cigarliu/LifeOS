@@ -1,4 +1,4 @@
-# LifeOS 1.1.0 · 如何核对一条记录
+# LifeOS 1.2.0 · 如何核对一条记录
 
 时间轴上的画面、OCR 命中的文字和 Ask 的回答有不同的来源。要确认一件事，先打开引用的原画面，再检查屏幕、时间和前后文。看到一句「已经完成」，只能证明这几个字出现在屏幕上。
 
@@ -36,4 +36,4 @@
 
 ---
 
-LifeOS 1.1.0 · Copyright © 2026 Cigarliu and LifeOS contributors.
+LifeOS 1.2.0 · Copyright © 2026 Cigarliu and LifeOS contributors.

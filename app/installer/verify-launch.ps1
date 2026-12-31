@@ -5,6 +5,14 @@ param([Parameter(Mandatory)][string]$Directory)
 $ErrorActionPreference = 'Stop'
 $local = [Environment]::GetFolderPath('LocalApplicationData')
 $target = Join-Path $local 'Programs\LifeOS\LifeOS.exe'
+function Get-RawUserPath {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+    if (!$key) { return }
+    try {
+        $raw = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+        if ($null -ne $raw) { return "$($key.GetValueKind('Path'))|$raw" }
+    } finally { $key.Dispose() }
+}
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or
     (Test-Path "$local\LifeOS") -or (Test-Path "$local\Programs\LifeOS") -or
     (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\LifeOS.Rewind_is1') -or
@@ -16,6 +24,7 @@ if ($setup.Count -ne 1 -or (Get-Content "$Directory/COMMIT" -Raw).Trim() -ne $en
     (Get-FileHash $setup[0].FullName).Hash -ne ((Get-Content "$Directory/SHA256SUMS") -split ' ')[0]) {
     throw 'Unexpected installer artifact.'
 }
+$originalPath = Get-RawUserPath
 Add-Type -TypeDefinition @'
 using System;
 using System.Text;
@@ -39,7 +48,7 @@ public static class SetupWizard {
             if(!IsWindowVisible(h)||!IsWindowEnabled(h)) return true;
             var sb = new StringBuilder(128);
             SendMessage(h,0x000D,(IntPtr)128,sb);
-            if(sb.ToString().Replace("&","").Trim()!=label) return true;
+            if(sb.ToString().Replace("&","").Trim().TrimEnd('>').Trim()!=label) return true;
             sent=PostMessage(h,0x00F5,IntPtr.Zero,IntPtr.Zero);
             return !sent;
         },IntPtr.Zero);
@@ -53,7 +62,7 @@ public static class SetupWizard {
 }
 '@
 $wizard = Start-Process -FilePath $setup[0].FullName -ArgumentList '/SP-','/LANG=en','/NORESTART' -PassThru
-foreach ($label in 'Install','Finish') {
+foreach ($label in 'Next','Install','Finish') {
     $timeout = [DateTime]::UtcNow.AddSeconds(50)
     while (![SetupWizard]::Click($label)) {
         if ($wizard.HasExited -or [DateTime]::UtcNow -gt $timeout) { throw "Missing setup action $label" }
@@ -62,13 +71,14 @@ foreach ($label in 'Install','Finish') {
     Write-Host "Clicked $label using the default choices"
 }
 if (!$wizard.WaitForExit(30000) -or $wizard.ExitCode -ne 0) { throw 'Installer failed' }
+if ($originalPath -cne (Get-RawUserPath)) { throw 'Default setup modified the user PATH.' }
 for ($i=0; $i -lt 150; $i++) {
     $app = @(Get-Process -Name LifeOS -ErrorAction SilentlyContinue | Where-Object Path -eq $target)
     if ($app.Count -eq 1 -and [SetupWizard]::Opened($app[0].Id)) {
         if ($null -ne [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run','LifeOS.Rewind',$null)) {
             throw 'Setup changed login startup'
         }
-        Write-Host 'Finish opened one visible LifeOS window, with login startup still off.'
+        Write-Host 'Finish opened one visible LifeOS window, with PATH unchanged and login startup still off.'
         return
     }
     Start-Sleep -Milliseconds 200

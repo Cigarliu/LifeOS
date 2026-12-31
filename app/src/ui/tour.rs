@@ -14,6 +14,18 @@ impl Model {
             }
             self.tools.tour = 1;
         } else {
+            if self.sheet == "welcome" {
+                use assistant::Welcome;
+                match op {
+                    "tour/assistant" if self.tools.tour == 3 => {
+                        self.cfg.links.welcome = Welcome::Assistant
+                    }
+                    "tour/ask" if self.tools.tour == 3 => self.cfg.links.welcome = Welcome::Ask,
+                    "tour/local" if self.tools.tour == 3 => self.cfg.links.welcome = Welcome::Local,
+                    "tour/close" | "esc" => self.cfg.links.welcome = Welcome::Local,
+                    _ => (),
+                }
+            }
             self.tools.tour = match op {
                 "tour/next" if self.tools.tour < 3 => self.tools.tour + 1,
                 "tour/previous" if self.tools.tour > 1 => self.tools.tour - 1,
@@ -115,18 +127,49 @@ impl Ui {
         self.text(rect(481., 432., 470., 28.), sample, 15., 600, 0x245eaaff, 0);
         self.text(rect(481., 468., 474., 24.), result, 13., 450, 0x253b5eff, 0);
         self.text(rect(465., 528., 514., 28.), footer, 13., 400, 0x455e85ff, 0);
-        self.text(
-            rect(465., 563., 514., 25.),
-            &format!(
-                "{}  打开回溯       {}  暂停记录",
-                self.registeredChord(0),
-                self.registeredChord(1)
-            ),
-            12.,
-            500,
-            0x586c91ff,
-            0,
-        );
+        if first && step == 3 {
+            use assistant::Welcome;
+            self.text(
+                rect(465., 561., 134., 33.),
+                "首次呼出回溯时",
+                13.,
+                500,
+                0x586c91ff,
+                0,
+            );
+            for (destination, x, width, id, label) in [
+                (
+                    Welcome::Assistant,
+                    578.,
+                    136.,
+                    "tour/assistant",
+                    "连接已有助手",
+                ),
+                (Welcome::Ask, 722., 132., "tour/ask", "配置内置 Ask"),
+                (Welcome::Local, 862., 115., "tour/local", "仅本机回溯"),
+            ] {
+                self.choice(
+                    rect(x, 561., width, 33.),
+                    id,
+                    label,
+                    self.model.cfg.links.welcome == destination,
+                    true,
+                );
+            }
+        } else {
+            self.text(
+                rect(465., 563., 514., 25.),
+                &format!(
+                    "{}  打开回溯       {}  暂停记录",
+                    self.registeredChord(0),
+                    self.registeredChord(1)
+                ),
+                12.,
+                500,
+                0x586c91ff,
+                0,
+            );
+        }
         self.button(
             rect(463., 612., 99., 38.),
             "tour/close",

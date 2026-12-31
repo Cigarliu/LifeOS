@@ -333,6 +333,7 @@ impl Model {
                 | "model"
                 | "watch"
                 | "about"
+                | "mcp"
                 | "settings"
                 | "help"
                 | "text"
@@ -731,11 +732,11 @@ impl Model {
     pub fn update(&mut self, j: &Value) {
         let kind = j["type"].as_str().unwrap_or("");
         let id = j["windowId"].num(0);
-        if kind == "timeline"
-            && id > 0
-            && (id != self.timeline.windowId || !self.timeline.waitingWindow)
-        {
-            return;
+        if kind == "timeline" && id > 0 {
+            self.checkAssistantWindow(true);
+            if id != self.timeline.windowId || !self.timeline.waitingWindow {
+                return;
+            }
         }
         match kind {
             "update" => {
@@ -746,6 +747,10 @@ impl Model {
             "historyTools" | "historyProgress" => {
                 self.historyMessage(j);
                 repaint();
+                return;
+            }
+            "mcp" => {
+                self.assistantMessage(j);
                 return;
             }
             "watch" => {
@@ -810,6 +815,7 @@ impl Model {
             "timeline" => {
                 self.readTimeline(j);
                 self.finishWatchSeek(id > 0);
+                self.finishAssistantSeek(id);
             }
             "enter" => {
                 self.prefs.diagnostics.push_str(&format!(
@@ -1153,6 +1159,9 @@ impl Model {
         self.schedule();
     }
     pub fn checkWindow(&mut self) {
+        if self.checkAssistantWindow(false) {
+            return;
+        }
         if self.watch.locating.is_some() {
             if ms() - self.timeline.windowRequested >= 10000. {
                 self.finishWatchSeek(false);
@@ -1600,6 +1609,10 @@ impl Model {
         }
         if self.sheet == "historyTools" || (self.sheet == "privacy" && op == "history/open") {
             self.historyAction(op);
+            return;
+        }
+        if self.sheet == "mcp" || op.starts_with("mcp/") {
+            self.assistantAction(op);
             return;
         }
         if self.sheet == "about" || op.starts_with("about/") {

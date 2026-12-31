@@ -24,7 +24,7 @@ actions! {
     LabRun=>"labRun", LabOpen=>"labOpen", Clip=>"clip", Star=>"star", Text=>"text",
     Window=>"window", CancelFind=>"cancelFind", Ask=>"ask", ChatStore=>"chatStore",
     AskInput=>"askInput", VisualDecision=>"visualDecision", CancelAsk=>"cancelAsk",
-    Update=>"update", Watch=>"watch", ModelConfig=>"modelConfig", ModelSave=>"modelSave", ModelList=>"modelList", ModelTest=>"modelTest"
+    Mcp=>"mcp",Update=>"update", Watch=>"watch", ModelConfig=>"modelConfig", ModelSave=>"modelSave", ModelList=>"modelList", ModelTest=>"modelTest"
 }
 #[derive(Debug)]
 pub enum AppCommand {
@@ -43,6 +43,12 @@ impl AppCommand {
     }
 }
 pub enum AppEvent {
+    McpSeek {
+        lane: i64,
+        at: i64,
+        start: i64,
+        ticket: u64,
+    },
     Notice(crate::notice::Status, Option<crate::notice::Alert>),
     Background(crate::events::background::Reply),
     AskSignals(crate::events::Subscription),

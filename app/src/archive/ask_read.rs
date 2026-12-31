@@ -2,6 +2,7 @@
 //! pixels, paths, icons or OCR payloads. The caller supplies the authorized
 //! screen and half-open time bounds and owns the read transaction.
 use super::*;
+mod external;
 
 #[cfg(test)]
 pub(crate) mod fixture;

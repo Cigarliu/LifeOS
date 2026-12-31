@@ -1660,6 +1660,9 @@ impl Ui {
             }
         }
         if matches!(name, "settings" | "expanded" | "warning") || name.starts_with("hotkey") {
+            if t.starts_with("历史保存在本机，") {
+                t = "本机保存，清理时保留收藏。".into();
+            }
             if id == "pathNote" {
                 t = if m.prefs.backend == 0 {
                     "请从托盘恢复记录"
@@ -2049,6 +2052,12 @@ impl Ui {
         } else {
             698.
         };
+        self.button(
+            rect(709., footer, 118., 30.),
+            "mcp/open",
+            "连接 AI 助手  ›",
+            false,
+        );
         self.button(
             rect(836., footer, 113., 30.),
             "about/open",
@@ -3264,6 +3273,7 @@ impl Ui {
             "time" => self.calendar(),
             "settings" => self.settings(),
             "about" => self.aboutPanel(),
+            "mcp" => self.assistantPanel(),
             "model" => self.modelEditor(),
             "watch" => self.watchPanel(),
             _ => self.dialog(),
@@ -3389,6 +3399,7 @@ impl Ui {
         if !self.model.focus.is_empty()
             && !self.model.focus.starts_with("cfg/field")
             && !self.model.editingMirror()
+            && !self.model.editingAssistant()
         {
             for hit in &self.surface.hits {
                 if hit.id == self.model.focus {

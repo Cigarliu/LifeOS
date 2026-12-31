@@ -565,6 +565,7 @@ impl Install {
             if backup.exists() {
                 return Err(IO_ERROR.into());
             }
+            let _bridges = crate::mcp::handoff()?;
             fs::rename(&current, &backup).map_err(|_| IO_ERROR)?;
             let result = (|| -> Res<()> {
                 fs::rename(&stage.0, &current).map_err(|_| IO_ERROR)?;

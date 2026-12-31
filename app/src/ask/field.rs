@@ -217,7 +217,7 @@ fn exercise(read: impl Fn() -> Res<Option<Endpoint>>, now: i64, rows: &mut Vec<V
 pub fn check(root: &Path) -> Res<()> {
     let report = std::env::current_exe()
         .map_err(|_| "无法定位程序")?
-        .with_file_name("LifeOS-110-Agent.json");
+        .with_file_name("LifeOS-120-Agent.json");
     // Match production's Ask worker stack, including on Windows where the
     // initial process thread has a smaller default stack.
     let root = root.to_owned();

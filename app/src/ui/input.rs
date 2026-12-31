@@ -143,6 +143,8 @@ impl Ui {
     pub fn changedText(&mut self) {
         if self.model.historyField().is_some() {
             self.model.cfg.maintenance.status.clear();
+        } else if self.model.editingAssistant() {
+            self.model.assistantInputChanged();
         } else if self.model.editingMirror() {
             self.model.about.issue.clear();
         } else if self.model.editingProvider() {
@@ -196,6 +198,9 @@ impl Ui {
                 m.cfg.maintenance.status = "输入过长或包含换行符".into();
                 return;
             }
+        }
+        if m.editingAssistant() && !m.assistantInputAllowed(text) {
+            return;
         }
         if m.editingMirror() {
             // Reject the whole paste rather than silently changing the host.
@@ -271,7 +276,7 @@ impl Ui {
         };
         let name = if field >= 0 {
             format!("cfg/field{field}")
-        } else if m.historyField().is_some() {
+        } else if m.historyField().is_some() || m.editingAssistant() {
             m.focus.clone()
         } else if m.editingMirror() {
             "about/mirror".into()
@@ -316,7 +321,11 @@ impl Ui {
             } else {
                 &buffer[..byte_at(buffer, m.caret)]
             };
-            let pad = if field >= 0 || m.editingMirror() || m.historyField().is_some() {
+            let pad = if field >= 0
+                || m.editingMirror()
+                || m.editingAssistant()
+                || m.historyField().is_some()
+            {
                 12.
             } else {
                 0.
@@ -448,11 +457,11 @@ impl Ui {
             Some(i) => (i + if reverse { count - 1 } else { 1 }) % count,
         };
         m.focus = options[index].to_owned();
-        if m.sheet == "historyTools" {
+        if m.sheet == "historyTools" || m.sheet == "mcp" {
             m.selecting = false;
             m.composition.clear();
             m.pendingHigh = 0;
-            if m.historyField().is_some() {
+            if m.historyField().is_some() || m.editingAssistant() {
                 m.caret = utf16_len(m.editBuffer())
             }
         }
@@ -1115,7 +1124,7 @@ impl Ui {
             self.appFilterKey(w, key, keys);
             return true;
         }
-        if self.model.historyField().is_some() {
+        if self.model.historyField().is_some() || self.model.editingAssistant() {
             match key {
                 VK_TAB => self.panelKey(key, keys),
                 VK_RETURN if !keys.repeat => self.keyFocus(false),
@@ -1191,6 +1200,7 @@ impl Ui {
                 | "ask/input"
                 | "ask/find"
                 | "about/mirror"
+                | "mcp/app"
                 | "history/from"
                 | "history/until"
                 | "history/note"
@@ -1429,13 +1439,15 @@ impl Ui {
         // Keep the horizontal offset until fieldCaret maps the click into
         // a scrolled mirror URL. Leaving the editor cancels its transient IME text.
         if (m.editingMirror() && id != "about/mirror")
-            || (m.historyField().is_some() && m.focus != id)
+            || ((m.historyField().is_some() || m.editingAssistant()) && m.focus != id)
         {
             m.selecting = false;
             m.composition.clear();
             m.pendingHigh = 0;
         }
-        if id != "about/mirror" && !(m.historyField().is_some() && m.focus == id) {
+        if id != "about/mirror"
+            && !((m.historyField().is_some() || m.editingAssistant()) && m.focus == id)
+        {
             m.focus.clear();
         }
         m.pointer.pressed = id;
@@ -1486,7 +1498,10 @@ impl Ui {
         if self.surface.dc.is_none() {
             return;
         }
-        let field = if self.model.editingMirror() || self.model.historyField().is_some() {
+        let field = if self.model.editingMirror()
+            || self.model.editingAssistant()
+            || self.model.historyField().is_some()
+        {
             -1
         } else {
             self.model.cfg.provider.field
@@ -1578,7 +1593,8 @@ impl Ui {
         let previous = if (self.model.editingProvider()
             && id == format!("cfg/field{}", self.model.cfg.provider.field))
             || (self.model.editingMirror() && id == "about/mirror")
-            || (self.model.historyField().is_some() && id == self.model.focus)
+            || ((self.model.historyField().is_some() || self.model.editingAssistant())
+                && id == self.model.focus)
         {
             self.model.caret
         } else {
@@ -1594,7 +1610,8 @@ impl Ui {
         }
         if (self.model.editingProvider() && id.starts_with("cfg/field"))
             || (self.model.editingMirror() && id == "about/mirror")
-            || (self.model.historyField().is_some() && id == self.model.focus)
+            || ((self.model.historyField().is_some() || self.model.editingAssistant())
+                && id == self.model.focus)
         {
             self.fieldCaret(id, x, y, previous);
             self.imePosition(w);

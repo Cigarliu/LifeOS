@@ -5,7 +5,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $fixture = Join-Path $root 'target/fixture'
 $history = Join-Path $fixture 'LifeOS/Rewind/history.db'
 $binary = (Resolve-Path (Join-Path $root 'target/hardware/LifeOS-QA.exe')).Path
-$output = Join-Path $fixture 'LifeOS-110-results.html'
+$output = Join-Path $fixture 'LifeOS-120-results.html'
 $destination = Join-Path $root 'target/ci-measurement.html'
 if (Test-Path -LiteralPath $fixture) {throw 'Refusing to reuse an existing test profile'}
 $previousTarget = $env:CARGO_TARGET_DIR
@@ -29,7 +29,7 @@ function Assert-LifeOSPlayback([string]$document) {
         $document.Contains($fixture) -or $document.Contains($root)) {
         throw 'The report leaked source content or included non-numeric media'
     }
-    if (!$document.Contains('LifeOS 1.1.0') -or !$document.Contains('回放循环 0 次')) {
+    if (!$document.Contains('LifeOS 1.2.0') -or !$document.Contains('回放循环 0 次')) {
         throw 'Unexpected version or fixture wrap'
     }
     if (!$document.Contains('≤ 10,485,760') -or $document.Contains('≤ 5,532,160')) {
@@ -122,15 +122,15 @@ try {
         (Test-Path -LiteralPath (Join-Path $fixture 'LifeOS/Rewind/location.db'))) {
         throw 'Activity checks require the isolated synthetic archive without a location override'
     }
-    $activityPath = Join-Path (Split-Path -LiteralPath $binary) 'LifeOS-110-Activity.html'
+    $activityPath = Join-Path (Split-Path -LiteralPath $binary) 'LifeOS-120-Activity.html'
     if (Test-Path -LiteralPath $activityPath) {throw 'Unexpected stale activity report'}
     $inventory = @(Get-ChildItem -LiteralPath $fixture -Force -Recurse | Select-Object -ExpandProperty FullName)
     Invoke-LifeOSTest '--activity-check' 30000
-    $watchPath = Join-Path (Split-Path -LiteralPath $binary) 'LifeOS-110-Watch.html'
+    $watchPath = Join-Path (Split-Path -LiteralPath $binary) 'LifeOS-120-Watch.html'
     if (Test-Path -LiteralPath $watchPath) {throw 'Unexpected old watch report'}
     Invoke-LifeOSTest '--watch-check' 30000 5
     $watch = [IO.File]::ReadAllText($watchPath, [Text.UTF8Encoding]::new($false,$true))
-    if (!$watch.Contains('LifeOS 1.1.0') -or !$watch.Contains('问题判断数</td><th>0</th>') -or
+    if (!$watch.Contains('LifeOS 1.2.0') -or !$watch.Contains('问题判断数</td><th>0</th>') -or
         $watch -match 'SecretFixture|history\.db|\d{13}|[a-z]:[\\/]|data:|https?://|<(img|video|canvas|script|iframe)\b' -or
         $watch.Contains($fixture) -or $watch.Contains($root)) {throw 'Unsafe watch aggregate'}
     Move-Item -LiteralPath $watchPath -Destination (Join-Path $root 'target/ci-watch.html')
@@ -143,7 +143,7 @@ try {
         throw 'Activity check modified the archive or wrote to its WAL'
     }
     $activity = [IO.File]::ReadAllText($activityPath, [Text.UTF8Encoding]::new($false,$true))
-    if (!$activity.Contains('LifeOS 1.1.0') -or !$activity.Contains('扫描完成') -or
+    if (!$activity.Contains('LifeOS 1.2.0') -or !$activity.Contains('扫描完成') -or
         $activity -match 'SecretFixture|history\.db|\d{13}|[a-z]:[\\/]|data:|https?://|<(img|video|canvas|script|iframe)\b' -or
         $activity.Contains($fixture) -or $activity.Contains($root)) {
         throw 'Incomplete or unsafe activity report'
@@ -181,7 +181,7 @@ try {
     Assert-LifeOSPlayback $html
     Move-Item -LiteralPath $output -Destination $destination -Force
     Invoke-LifeOSTest '--stress'
-    $stress = Join-Path $fixture 'LifeOS-110-stress.html'
+    $stress = Join-Path $fixture 'LifeOS-120-stress.html'
     $report = [IO.File]::ReadAllText($stress, [Text.UTF8Encoding]::new($false,$true))
     foreach ($expected in @('已完成双屏实测','最长双屏重叠 1860.0 s','就绪 · 100 个样本','时间轴就绪 · 100 个样本','双屏拖动 · 40 个样本','隔离压力测试','DPAPI 解密均值','双屏拖动私有提交峰值','持续回放私有提交峰值','解码回退重试','顺序续解','相对逐帧重解少送')) {
         if (!$report.Contains($expected)) {throw "Missing stress evidence for $expected"}
