@@ -1,0 +1,56 @@
+name: Synthetic WARP idle lifecycle
+on:
+  push:
+    branches: [qa/lifeos-130-memory-823879ee]
+permissions:
+  contents: read
+jobs:
+  warp-idle:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: baseline
+          ref: 5128697286a4e043c6bd0a0b48b31bc1d5a9f718
+          persist-credentials: false
+      - name: Prepare synthetic 1080p fixtures and the identical WARP test
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check imageio-ffmpeg
+          if ($LASTEXITCODE) {exit 1}
+          python candidate/app/qa/prepare-scenes.py
+          if ($LASTEXITCODE) {exit 1}
+          New-Item -ItemType Directory -Force baseline/app/src/native | Out-Null
+          # Account for the method signature change. Call each version's
+          # normal recording probe, using the same two second schedule.
+          $probe = Get-Content candidate/app/src/native/warp_idle.rs -Raw -Encoding utf8
+          $probe.Replace('device.counters(false)', 'device.counters()') | Set-Content baseline/app/src/native/warp_idle.rs -Encoding utf8
+          Add-Content -Encoding utf8 baseline/app/src/native.rs "`n#[cfg(test)]`nmod warp_idle;"
+      - name: Measure both builds on the same runner, including real idle expiry
+        shell: pwsh
+        run: |
+          $env:SYNTHETIC_DESKTOP_ROOT=(Resolve-Path candidate/app).Path
+          foreach ($dir in @('baseline','candidate')) {
+            if ($dir -eq 'candidate') { $env:REQUIRE_IDLE_RELEASE='1' }
+            Push-Location "$dir/app"
+            python qa/test-gate.py --release --bin lifeos native::warp_idle::warp_idle -- --exact --nocapture --ignored --test-threads=1 | Tee-Object -FilePath "../../$dir.log"
+            if ($LASTEXITCODE) {exit 1}
+            Pop-Location
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: WARP-idle-lifecycle
+          path: |
+            baseline.log
+            candidate.log
+          if-no-files-found: warn

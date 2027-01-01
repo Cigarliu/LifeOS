@@ -1598,3 +1598,6 @@ pub(crate) mod integration {
         println!("DDA live first surface available.");
     }
 }
+
+#[cfg(test)]
+mod warp_idle;
