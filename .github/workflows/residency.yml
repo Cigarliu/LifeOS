@@ -1,0 +1,60 @@
+name: LifeOS 1.3 Windows residency attribution
+on:
+  push:
+    branches: [qa/lifeos-130-residency-study]
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-2025
+    timeout-minutes: 75
+    defaults:
+      run:
+        working-directory: app
+        shell: pwsh
+    env:
+      LIFEOS_UPDATE_PUBLIC_KEY: 'gihx87PdcCsIQwYqsKAeMKwm8bXWdbvHbwY22bi9WL8='
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app"
+          cache-on-failure: true
+      - name: Build portable x64 and verify binary budget
+        run: |
+          python qa/test_budgets.py
+          if ($LASTEXITCODE) {exit 1}
+          cargo build --release --locked
+          if ($LASTEXITCODE) {exit 1}
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item target/release/lifeos.exe release/LifeOS.exe
+          $bytes=[IO.File]::ReadAllBytes((Resolve-Path release/LifeOS.exe))
+          $exe=[Text.Encoding]::UTF8.GetString($bytes)
+          $wide=[Text.Encoding]::Unicode.GetString($bytes)
+          if ($exe -match 'WebView2|window.chrome.webview|window.sampleFrames|mock_desktop|LIFEOS_TEST_WELCOME|--synthetic-only|LIFEOS_LAB_URL|--watch-check|--activity-check|--wizard' -or $wide -match 'WebView2') {throw 'Unexpected browser or test components'}
+          if (!$env:LIFEOS_UPDATE_PUBLIC_KEY -or !$exe.Contains($env:LIFEOS_UPDATE_PUBLIC_KEY)) {throw 'Missing update verification key'}
+          if (!$exe.Contains('DCompositionCreateDevice') -or !$exe.Contains('DWriteCreateFactory')) {throw 'Missing native imports'}
+          $n=$bytes.Length
+          Write-Host "Native LifeOS binary bytes = $n"
+          "Native x64 before UPX: $n bytes (diagnostic only)" >> $env:GITHUB_STEP_SUMMARY
+          Copy-Item README.md,GATES.md,model/NOTICE.txt,model/LICENSE.txt,qa/RESTORE.cmd,qa/CHECK-STARTUP.cmd,qa/Check-Startup.ps1 release/
+          "$env:GITHUB_SHA" | Set-Content -Encoding ascii release/COMMIT
+          ./qa/check-package.ps1 -Packed
+          $report = python qa/check_budgets.py packed release
+          if ($LASTEXITCODE) {exit 1}
+          Write-Host $report
+          $report >> $env:GITHUB_STEP_SUMMARY
+          python qa/check-icon.py release/LifeOS.exe
+
+      - name: Isolate idle tray and MCP instances on the same build before and after UPX
+        run: python qa/study-processes.py --out target/study-processes.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tray-MCP-study
+          path: app/target/study-processes.json
+          if-no-files-found: error
