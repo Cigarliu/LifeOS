@@ -233,32 +233,9 @@ impl StreamProvider for Transport {
         {
             return Err(fail());
         }
-        let mut with_clues = false;
-        for message in config.messages.iter_mut().rev() {
-            let Message::ToolResult {
-                tool_name,
-                content,
-                is_error,
-                ..
-            } = message
-            else {
-                break;
-            };
-            if tool_name != "sample_timeline" || *is_error {
-                continue;
-            }
-            let [Content::Text { text }] = content.as_mut_slice() else {
-                return Err(fail());
-            };
-            let mut page = serde_json::from_str::<serde_json::Value>(text).map_err(|_| fail())?;
-            if page["strategy"] != "sequence" {
-                continue;
-            }
-            if eyes.s.project_sequence(&mut page).map_err(|_| fail())? {
-                with_clues = true;
-                *text = page.to_string();
-            }
-        }
+        let mut with_clues = project_batch(&eyes.s, &mut config.messages).map_err(|_| fail())?;
+        let operation = project_operation(&eyes, &mut config.messages).map_err(|_| fail())?;
+        with_clues |= operation == Some(true);
         if cancel.is_cancelled()
             || eyes.s.check().is_err()
             || (with_clues && eyes.s.discovery.clue_generation != crate::continuity::generation())
@@ -276,16 +253,108 @@ impl StreamProvider for Transport {
                 if matches!(failure, Failure::Throttled(_)) {
                     return Err(ProviderError::Other("服务暂时限流".into()));
                 }
-                // Never automatically resend a reasoning-bearing tool chain.
-                if replay && matches!(error, ProviderError::Network(_)) {
-                    return Err(ProviderError::Other("本次工具请求连接中断".into()));
-                }
-                return Err(error);
+                return Err(retry_guard(
+                    error,
+                    replay || operation.is_some(),
+                    with_clues,
+                ));
             }
         };
         eyes.delivered(sent).map_err(|_| fail())?;
         drop(preview);
         Ok(reply)
+    }
+}
+
+pub(super) const OPERATION_TOKENS: usize = 1024;
+
+// Never project onto a different question, an agent history or a replay.
+// The caller holds the independent, short-lived copy of the actual request.
+pub(super) fn project_operation(eyes: &Eyes, messages: &mut [Message]) -> super::Res<Option<bool>> {
+    const GONE: &str = "本轮操作查询已过期";
+    let Some((expected, mut page)) = eyes.operation.lock().map_err(|_| GONE)?.take() else {
+        return Ok(None);
+    };
+    let Some(Message::User { content, .. }) = messages.last_mut() else {
+        return Err(GONE.into());
+    };
+    let Some(Content::Text { text }) = content.first_mut() else {
+        return Err(GONE.into());
+    };
+    if *text != expected {
+        return Err(GONE.into());
+    }
+    let mut data: serde_json::Value = serde_json::from_str(text).map_err(|_| GONE)?;
+    if !data["cursor_foreground"].is_object() || !data["question"].is_string() {
+        return Err(GONE.into());
+    }
+    let mut transient = eyes.s.project_sequence(&mut page)?;
+    let mut summary = super::Search::summarize_page(&page);
+    if yoagent::context::estimate_tokens(&summary.to_string()) + 32 > OPERATION_TOKENS {
+        page["clues"] = serde_json::Value::Null;
+        summary = super::Search::summarize_page(&page);
+        summary["线索有缺失"] = true.into();
+        transient = false;
+    }
+    if yoagent::context::estimate_tokens(&summary.to_string()) + 32 > OPERATION_TOKENS {
+        return Err(GONE.into());
+    }
+    data["operation_sequence"] = summary;
+    *text = data.to_string();
+    Ok(Some(transient))
+}
+
+// A correction can be queued immediately after a tool batch. Still validate
+// every sequence in that batch, but never extend its disclosure after a steer.
+pub(super) fn project_batch(search: &super::Search, messages: &mut [Message]) -> super::Res<bool> {
+    let steered = matches!(messages.last(), Some(Message::User { .. }));
+    let mut with_clues = false;
+    for message in messages
+        .iter_mut()
+        .rev()
+        .skip_while(|m| matches!(m, Message::User { .. }))
+    {
+        let Message::ToolResult {
+            tool_name,
+            content,
+            is_error,
+            ..
+        } = message
+        else {
+            break;
+        };
+        if tool_name != "sample_timeline" || *is_error {
+            continue;
+        }
+        const INVALID: &str = "无法核对操作记录";
+        let [Content::Text { text }] = content.as_mut_slice() else {
+            return Err(INVALID.into());
+        };
+        let mut page = serde_json::from_str::<serde_json::Value>(text).map_err(|_| INVALID)?;
+        if page["strategy"] != "sequence" {
+            continue;
+        }
+        // A projected page is only valid for one outgoing request.
+        if page.get("clues").is_some() || page.get("sequence_summary").is_some() {
+            return Err(INVALID.into());
+        }
+        if steered {
+            page["include_clues"] = false.into();
+        }
+        let projected = search.project_sequence(&mut page)?;
+        with_clues |= projected;
+        page["sequence_summary"] = super::Search::summarize_page(&page);
+        *text = page.to_string();
+    }
+    Ok(with_clues)
+}
+
+// A retry would disclose the same transient clues or reasoning a second time.
+pub(super) fn retry_guard(error: ProviderError, replay: bool, with_clues: bool) -> ProviderError {
+    if (replay || with_clues) && matches!(error, ProviderError::Network(_)) {
+        ProviderError::Other("本次工具请求连接中断".into())
+    } else {
+        error
     }
 }
 

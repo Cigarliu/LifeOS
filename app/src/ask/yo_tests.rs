@@ -1274,18 +1274,23 @@ async fn revocation_between_local_preview_and_transport_sends_no_bytes() {
     };
     let f = fixture();
 
-    let epoch=f.0.epoch.clone();
-    let hub=crate::events::Hub::new(Default::default(),epoch.clone(),move |wake|{
-        let state=wake.read().unwrap().camera.unwrap();
-        assert_eq!(state.value.candidate.unwrap().start,2000);
-        assert!(state.value.committed.is_none());
-        epoch.fetch_add(1,Ordering::AcqRel);
-    },None);
+    let epoch = f.0.epoch.clone();
+    let hub = crate::events::Hub::new(
+        Default::default(),
+        epoch.clone(),
+        move |wake| {
+            let state = wake.read().unwrap().camera.unwrap();
+            assert_eq!(state.value.candidate.unwrap().start, 2000);
+            assert!(state.value.committed.is_none());
+            epoch.fetch_add(1, Ordering::AcqRel);
+        },
+        None,
+    );
     f.0.discovery.trace.lock().unwrap().bind(hub);
-    let (mut ep,_start)=deferred_provider(false,vec![],||{});
-    let peer=TcpListener::bind("127.0.0.1:0").unwrap();
+    let (mut ep, _start) = deferred_provider(false, vec![], || {});
+    let peer = TcpListener::bind("127.0.0.1:0").unwrap();
     peer.set_nonblocking(true).unwrap();
-    ep.profile.base=format!("http://{}/v1",peer.local_addr().unwrap());
+    ep.profile.base = format!("http://{}/v1", peer.local_addr().unwrap());
     ep.profile.tools = true;
     ep.profile.vision = true;
     ep.profile.visual = "always".into();
@@ -1317,11 +1322,19 @@ async fn revocation_between_local_preview_and_transport_sends_no_bytes() {
     ];
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
 
-    let result=tokio::time::timeout(Duration::from_secs(2),transport.stream(config,tx,Default::default())).await.unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        transport.stream(config, tx, Default::default()),
+    )
+    .await
+    .unwrap();
     assert!(result.is_err());
-    assert_eq!(f.0.epoch.load(Ordering::Acquire),1);
+    assert_eq!(f.0.epoch.load(Ordering::Acquire), 1);
     assert!(eyes.receipts().unwrap().is_empty());
-    assert_eq!(peer.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    assert_eq!(
+        peer.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     f.close();
 }
 
@@ -1396,7 +1409,11 @@ fn current_region_uses_one_bound_screen_and_keeps_visual_consent() {
             if let Some(token) = event["visualToken"].as_u64() {
                 prompts.fetch_add(1, Ordering::AcqRel);
                 let prompt = event["text"].as_str().unwrap();
-                assert!(prompt.starts_with(if dual { "模型想查看副屏" } else { "模型想查看主屏" }));
+                assert!(prompt.starts_with(if dual {
+                    "模型想查看副屏"
+                } else {
+                    "模型想查看主屏"
+                }));
                 assert!(prompt.contains("局部"));
                 sight::visual_decision(f.0.ticket, &json!({"token":token,"allow":false}));
             }
@@ -1568,4 +1585,131 @@ fn generation_estimates_live_reasoning_and_text_when_usage_is_absent() {
     assert_eq!(out["contextReported"], false);
     assert!(!out.to_string().contains("abcdefgh"));
     f.close();
+}
+
+#[test]
+fn sequence_steer_rechecks_the_latest_batch_without_adding_clues() {
+    use yoagent::{Content, Message};
+    let mut f = fixture();
+    f.0.scope.lane = -1;
+    let page = timeline::SampleTimeline(f.0.clone())
+        .sample(
+            &json!({"strategy":"sequence","at":2500,"screen":1,"include_clues":true}),
+            || false,
+        )
+        .unwrap();
+    assert_eq!(page["items"][0]["at"], 2500);
+    let tool = |v: &Value| Message::ToolResult {
+        tool_call_id: "seq".into(),
+        tool_name: "sample_timeline".into(),
+        content: vec![Content::Text {
+            text: v.to_string(),
+        }],
+        is_error: false,
+        timestamp: 1,
+    };
+    let mut stale = page.clone();
+    stale["items"][0]["at"] = json!(2300);
+    let mut batch = vec![
+        tool(&stale),
+        Message::user("只看新问题"),
+        tool(&page),
+        Message::ToolResult {
+            tool_call_id: "apps".into(),
+            tool_name: "list_apps".into(),
+            content: vec![],
+            is_error: false,
+            timestamp: 2,
+        },
+        Message::user("改一下"),
+        Message::user("只给我时间"),
+    ];
+    assert!(!yo_transport::project_batch(&f.0, &mut batch).unwrap());
+    let Message::ToolResult { content, .. } = &batch[2] else {
+        panic!()
+    };
+    let [Content::Text { text }] = content.as_slice() else {
+        panic!()
+    };
+    let sent: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(sent["include_clues"], false);
+    assert!(sent.get("clues").is_none());
+    assert_eq!(sent["items"], page["items"]);
+    batch[2] = tool(&stale);
+    assert!(yo_transport::project_batch(&f.0, &mut batch).is_err());
+    let mut projected = page;
+    projected["clues"] = json!({"foreground":"old"});
+    assert!(yo_transport::project_batch(&f.0, &mut [tool(&projected)]).is_err());
+    f.close();
+}
+
+#[test]
+fn network_retry_never_resends_sequence_clues_or_tool_reasoning() {
+    use yoagent::provider::ProviderError;
+    for (replay, clues) in [(false, false), (false, true), (true, false), (true, true)] {
+        let error =
+            yo_transport::retry_guard(ProviderError::Network("disconnect".into()), replay, clues);
+        assert_eq!(error.is_retryable(), !replay && !clues);
+    }
+}
+
+#[test]
+fn explicit_sequence_is_bound_one_shot_and_never_inferred() {
+    use timeline::operation_request;
+    use yoagent::{Content, Message};
+    let mut f = timeline::tests::fixture(0);
+    let s = &mut f.tool.0;
+    s.scope.focus = Some(511);
+    let ep = Endpoint::new(
+        "http://127.0.0.1:1234/v1".into(),
+        "local".into(),
+        String::new(),
+    )
+    .unwrap();
+    for q in ["你好", "操作经过", "不要用 /经过+", "/经过+foo", "/经过?"] {
+        assert_eq!(operation_request(&json!({"q":q})), None);
+    }
+    assert_eq!(
+        operation_request(&json!({"q":"/经过 发生了什么"})),
+        Some(false)
+    );
+    let mut v = json!({"q":"/经过+ 先后顺序", "at":511, "cursorLane":0});
+    assert_eq!(operation_request(&v), Some(true));
+    foreground::bind(s, &ep.profile, &mut v);
+    let eyes = sight::Eyes::new(s, &ep, &v);
+    let (prompt, valid) = foreground::prompt(s, &ep.profile, &v, &eyes);
+    assert!(valid);
+    let page = s.operation_page(&v, true).unwrap();
+    assert_eq!(page["include_clues"], false);
+    assert_eq!(page["items"].as_array().unwrap().len(), 3);
+    let arm = || *eyes.operation.lock().unwrap() = Some((prompt.clone(), page.clone()));
+    arm();
+    let mut out = vec![Message::user(prompt.clone())];
+    assert_eq!(
+        yo_transport::project_operation(&eyes, &mut out).unwrap(),
+        Some(false)
+    );
+    let Message::User { content, .. } = &out[0] else {
+        panic!()
+    };
+    let Content::Text { text } = &content[0] else {
+        panic!()
+    };
+    let sent: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(
+        sent["operation_sequence"]["相邻画面（从早到晚）"][1]["位置"],
+        "中心画面"
+    );
+    assert!(!text.contains("private-ocr") && !prompt.contains("operation_sequence"));
+    assert_eq!(
+        yo_transport::project_operation(&eyes, &mut out).unwrap(),
+        None
+    );
+    arm();
+    assert!(yo_transport::project_operation(&eyes, &mut [Message::user("不要再看")]).is_err());
+    v["cursorBindings"][0]["start"] = json!(1);
+    assert!(s.operation_page(&v, true).is_err());
+    arm();
+    s.epoch.store(2, Ordering::Release);
+    assert!(yo_transport::project_operation(&eyes, &mut [Message::user(prompt)]).is_err());
 }

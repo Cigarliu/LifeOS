@@ -88,9 +88,11 @@ fn real_sequence_probe() {
     assert_eq!(steps.len(), 3);
     assert!(!page.to_string().contains("OtherScreenDecoy"));
     assert_eq!(page["clues"]["foreground"][0]["app"], "Terminal.exe");
-    let single = json!({"items":[steps[1]]});
-    let sequence = json!({"items":steps});
-    let enhanced = json!({"items":steps,"clues":page["clues"]});
+    let single = Search::summarize_page(&json!({"items":[steps[1]]}));
+    let sequence = Search::summarize_page(&json!({"items":steps}));
+    let enhanced = Search::summarize_page(&page);
+    assert!(!sequence.to_string().contains("Terminal"));
+    assert!(enhanced.to_string().contains("Terminal"));
     let mut cases = Vec::new();
     let mut agent = Vec::new();
     let port = std::env::var("LIFEOS_PROBE_PORT")
@@ -107,12 +109,13 @@ fn real_sequence_probe() {
         cases.push(json!({"name":name,"question":question,"expected":expected,"single":single,"sequence":sequence,"enhanced":enhanced}));
         let Some(port)=port else{continue};
         if !matches!(i,2|3|5){continue}
+        for (mode,prefix) in [("autonomous",""),("explicit","/经过+ ")] {
         let mut ep=Endpoint::new(format!("http://127.0.0.1:{port}/v1"),"small".into(),String::new()).unwrap();
         ep.profile.context=16384;
         ep.profile.output=220;
         let issued=now_ms()+i as i64;
         let mut v=request.clone();
-        v["q"]=json!(format!("只核对我当前选中时刻的屏幕 1。请用时间轴查询操作经过，允许使用操作线索。{question}只回答一个大写字母。"));
+        v["q"]=json!(format!("{prefix}只核对我当前选中时刻的屏幕 1。请用时间轴查询操作经过，允许使用操作线索。{question}只回答一个大写字母。"));
         v["cid"]=json!(issued);v["mid"]=json!(issued);v["issued"]=json!(issued);
         let mut real=search(&path,&v,issued);
         prepare(&mut real,&mut v,&ep.profile).unwrap();
@@ -121,13 +124,15 @@ fn real_sequence_probe() {
         let answer=first_letter(&string(&out,"text"));
         let calls=real.calls.load(Ordering::Relaxed);
         let sources=real.ids.lock().unwrap().len();
-        agent.push(json!({"name":name,"ms":start.elapsed().as_millis(),"completed":out["state"]=="done","calls":calls,"sources":sources,"choice":answer,"expected":expected[2],"match":answer.map(|c|c.to_string()).as_deref()==Some(expected[2]),"used_sources":sources>0}));
+        agent.push(json!({"mode":mode,"name":name,"ms":start.elapsed().as_millis(),"completed":out["state"]=="done","calls":calls,"sources":sources,"choice":answer,"expected":expected[2],"match":answer.map(|c|c.to_string()).as_deref()==Some(expected[2]),"used_sources":sources>0}));
+        if mode=="explicit" {assert!(sources>=3 && calls>=1);}
+        }
     }
     continuity::configure(false);
     fs::create_dir_all("target").unwrap();
     fs::write(
         "target/ci-decisions-small-operation.json",
-        serde_json::to_vec_pretty(&json!({"cases":cases,"agent":agent})).unwrap(),
+        serde_json::to_vec_pretty(&json!({"cases":cases,"agent":agent,"evidence":page})).unwrap(),
     )
     .unwrap();
 }

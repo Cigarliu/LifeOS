@@ -84,6 +84,11 @@ jobs:
           if ($LASTEXITCODE) {exit 1}
       - uses: actions/upload-artifact@v4
         with:
+          name: Operation-UI
+          path: app/target/evidence/continuity-*.png
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
           name: LifeOS-1.3.0-Demo
           path: app/target/LifeOS-1.3.0-Demo.html
           if-no-files-found: error
@@ -388,6 +393,7 @@ jobs:
           cargo test --locked -p lifeos-core
           cargo test --locked --lib --bin lifeos
           python3 qa/test-gate.py --bin lifeos sequence_clues_isolated -- --ignored --nocapture
+          python3 qa/test-gate.py --bin lifeos mcp_sequence_expiry_isolated -- --ignored --nocapture
           python3 qa/test-gate.py --bin lifeos warm_instance_is_clean_and_expires -- --ignored
 
       - name: Check Darwin ARM64 test and core targets

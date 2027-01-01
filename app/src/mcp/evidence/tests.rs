@@ -444,7 +444,13 @@ fn sequence_gets_same_screen_ids_then_ocr_and_crops_only_under_live_grants() {
     let mut events = args.clone();
     events["include_clues"] = json!(true);
     assert!(session
-        .sequence(&path, &grant, &events, |_, _, _| panic!("restricted"))
+        .sequence(
+            &path,
+            &grant,
+            &events,
+            |_, _, _| panic!("restricted"),
+            || panic!("restricted")
+        )
         .is_err());
     grant.app.clear();
     assert!(session
@@ -452,7 +458,13 @@ fn sequence_gets_same_screen_ids_then_ocr_and_crops_only_under_live_grants() {
         .is_err());
     grant.lane = 0;
     assert!(session
-        .sequence(&path, &grant, &events, |_, _, _| panic!("restricted"))
+        .sequence(
+            &path,
+            &grant,
+            &events,
+            |_, _, _| panic!("restricted"),
+            || panic!("restricted")
+        )
         .is_err());
     db.test_break(2100, 2150).unwrap();
     assert!(session
@@ -491,4 +503,197 @@ fn sequence_schema_and_invalid_query_cannot_expand_an_existing_mcp_grant() {
         );
     }
     assert!(session.issued.is_empty());
+}
+
+#[test]
+#[ignore = "mutates the process-wide continuity cache, run alone"]
+fn mcp_sequence_expiry_isolated() {
+    use crate::{continuity, platform::Signals};
+    let (dir, _, _, mut grant, mut session) = history();
+    let path = dir.0.join("recent.db");
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        - 600_000;
+    crate::mcp::tests::seed(&path, t);
+    // The first held frame straddles the moving left edge.
+    grant.from = t - 500;
+    grant.until = t + 6000;
+    grant.text = false;
+    let args = json!({"strategy":"sequence","screen":1,"at":t+100,"include_clues":true});
+    let live = || Ok(grant.clone());
+    let approved = |lane, from, until| {
+        assert_eq!((lane, from, until), (0, grant.from, grant.until));
+        Ok(())
+    };
+    let seed = || {
+        continuity::configure(true);
+        continuity::record(
+            continuity::generation(),
+            t,
+            t + 2000,
+            Signals {
+                foreground: vec![
+                    (t + 100, 0, "Editor.exe".into()),
+                    (t + 500, 1, "PRIVATECANARY.exe".into()),
+                    (t + 900, 0, "Terminal.exe".into()),
+                ],
+                regions: [Some(2), Some(0xff)],
+                complete: true,
+            },
+        );
+    };
+
+    // No signal or only other-screen observations: no prompt, no rolling
+    // window false rejection, no cross-screen presence information.
+    for other_screen in [false, true] {
+        continuity::configure(other_screen);
+        if other_screen {
+            continuity::record(
+                continuity::generation(),
+                t,
+                t + 2000,
+                Signals {
+                    foreground: vec![(t + 500, 1, "PRIVATECANARY.exe".into())],
+                    regions: [None, Some(0xff)],
+                    complete: true,
+                },
+            );
+        }
+        let page = session
+            .sequence(
+                &path,
+                &grant,
+                &args,
+                |_, _, _| panic!("no clues to confirm"),
+                || panic!("no consent wait"),
+            )
+            .unwrap();
+        assert_eq!(page.get("clues"), Some(&Value::Null));
+        assert_eq!(page["items"].as_array().unwrap().len(), 3);
+        assert_eq!(page["items"][0]["from"], grant.from);
+        assert!(!page.to_string().contains("PRIVATECANARY"));
+    }
+
+    seed();
+    let page = session
+        .sequence(&path, &grant, &args, approved, live)
+        .unwrap();
+    assert_eq!(
+        page["clues"]["foreground"],
+        json!([
+            {"at":t+100,"app":"Editor.exe"}, {"at":t+900,"app":"Terminal.exe"}
+        ])
+    );
+    assert_eq!(page["clues"]["regions"][0]["cells"], 1);
+    let summary = &page["sequence_summary"]["相邻画面（从早到晚）"];
+    let switches = "期间前台切换（从早到晚）";
+    assert_eq!(summary[1]["来源"], page["items"][1]["id"]);
+    assert_eq!(summary[1][switches], json!(["Editor.exe", "Terminal.exe"]));
+    assert!(summary[0].get(switches).is_none());
+    assert!(summary[2].get(switches).is_none());
+    assert!(!page.to_string().contains("PRIVATECANARY"));
+    assert!(!page.to_string().contains("BUILD"));
+    let count = session.issued.len();
+    for narrowed in [
+        Scope {
+            from: grant.from + 1,
+            ..grant.clone()
+        },
+        Scope {
+            until: grant.until - 1,
+            ..grant.clone()
+        },
+        Scope {
+            lane: 0,
+            ..grant.clone()
+        },
+        Scope {
+            lane: 1,
+            ..grant.clone()
+        },
+        Scope {
+            app: "Code".into(),
+            ..grant.clone()
+        },
+    ] {
+        assert_eq!(
+            session
+                .sequence(&path, &grant, &args, approved, || Ok(narrowed))
+                .unwrap_err(),
+            DENIED
+        );
+        assert_eq!(session.issued.len(), count);
+    }
+    let ticket = continuity::generation();
+    // Evict the first tick with fine-grained switches on the other screen.
+    // No generation bump or simulated clock is required.
+    let expired = session.sequence(
+        &path,
+        &grant,
+        &args,
+        |lane, from, until| {
+            approved(lane, from, until)?;
+            for i in 0..8 {
+                let start = t + 6000 + i * 2000;
+                continuity::record(
+                    ticket,
+                    start,
+                    start + 2000,
+                    Signals {
+                        foreground: (0..64)
+                            .map(|k| (start + k * 25, 1, "Noise.exe".into()))
+                            .collect(),
+                        complete: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            assert_eq!(ticket, continuity::generation());
+            assert!(continuity::clues(lane, from, until, true).is_none());
+            Ok(())
+        },
+        live,
+    );
+    assert_eq!(expired.unwrap_err(), GONE);
+    assert_eq!(session.issued.len(), count);
+
+    // New evidence arriving in the approved range must not be folded in.
+    seed();
+    let changed = session.sequence(
+        &path,
+        &grant,
+        &args,
+        |_, _, _| {
+            continuity::record(
+                continuity::generation(),
+                t + 2000,
+                t + 4000,
+                Signals {
+                    foreground: vec![(t + 2200, 0, "Late.exe".into())],
+                    complete: true,
+                    ..Default::default()
+                },
+            );
+            Ok(())
+        },
+        live,
+    );
+    assert_eq!(changed.unwrap_err(), GONE);
+    // Even identical content must be rejected after a reset and reseed.
+    seed();
+    let reset = session.sequence(
+        &path,
+        &grant,
+        &args,
+        |_, _, _| {
+            seed();
+            Ok(())
+        },
+        live,
+    );
+    assert_eq!(reset.unwrap_err(), GONE);
+    assert_eq!(session.issued.len(), count);
+    continuity::configure(false);
 }

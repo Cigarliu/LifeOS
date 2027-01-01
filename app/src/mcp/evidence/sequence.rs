@@ -11,6 +11,7 @@ impl Session {
         scope: &Scope,
         args: &Value,
         confirm: impl FnOnce(i64, i64, i64) -> Res<()>,
+        refresh: impl FnOnce() -> Res<Scope>,
     ) -> Res<Value> {
         fields(
             args,
@@ -73,7 +74,13 @@ impl Session {
             let until = steps[steps.len() - 1].until;
             // Freeze the returned interval before prompting. A new event must
             // never be added to this batch while a dialog is on screen.
-            let value = crate::continuity::clues(lane, from, until, true);
+            let value = crate::continuity::clues(lane, from, until, true).filter(|v| {
+                ["foreground", "regions"].iter().any(|&key| {
+                    v[key]
+                        .as_array()
+                        .is_some_and(|observations| !observations.is_empty())
+                })
+            });
             if value.is_some() {
                 confirm(lane, from, until)?;
             }
@@ -101,8 +108,22 @@ impl Session {
             db.end_snapshot().map_err(|_| BUSY)?;
         }
         view.check()?;
-        if clues.is_some() && generation != crate::continuity::generation() {
-            return Err(GONE.into());
+        if let Some(frozen) = &clues {
+            let from = steps[0].from;
+            let until = steps[steps.len() - 1].until;
+            // Aged or capacity-evicted ticks do not advance the generation.
+            // Re-read the exact approved projection, never a replacement.
+            if crate::continuity::clues(lane, from, until, true).as_ref() != Some(frozen)
+                || generation != crate::continuity::generation()
+            {
+                return Err(GONE.into());
+            }
+            // A prompt can outlive either edge of the rolling grant. Only
+            // disclosed clues require this extra check, before issuing IDs.
+            let live = refresh()?;
+            if live.from > from || live.until < until || live.lane != -1 || !live.app.is_empty() {
+                return Err(DENIED.into());
+            }
         }
         let mut items = Vec::with_capacity(steps.len());
         for (step, source) in steps.iter().zip(sources) {
@@ -117,6 +138,7 @@ impl Session {
         if include {
             page["clues"] = clues.unwrap_or(Value::Null);
         }
+        page["sequence_summary"] = crate::archive::sequence::digest(&items, &page["clues"]);
         Ok(page)
     }
 }

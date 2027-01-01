@@ -448,7 +448,60 @@ fn allowed(name: &str, rules: &[String]) -> bool {
             .any(|e| e == &normalized || e.strip_suffix(".exe") == Some(normalized.as_str()))
 }
 
+// An explicit, local command at the start of the active question. Do not
+// trigger on conversational text, memory, older questions or provider output.
+pub(super) fn operation_request(v: &Value) -> Option<bool> {
+    match v["q"].as_str()?.split_whitespace().next()? {
+        "/经过" => Some(false),
+        "/经过+" => Some(true),
+        _ => None,
+    }
+}
+
 impl Search {
+    pub(super) fn operation_page(&self, v: &Value, clues: bool) -> Res<Value> {
+        self.check()?;
+        let lane = self.scope.cursor_lane;
+        let at = self
+            .scope
+            .focus
+            .filter(|&t| (0..=1).contains(&lane) && v["at"] == t)
+            .ok_or("请先在回溯中选中授权范围内的单个屏幕和时刻")?;
+        let args = json!({"strategy":"sequence","at":at,"screen":lane+1,
+            "include_clues":clues && self.scope.lane == -1});
+        let page = SampleTimeline(self.clone()).sample(&args, || false)?;
+        let gone = "选中记录已变化或不可用，请重新选择";
+        let center = page["items"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["role"] == "center"))
+            .and_then(|r| r["id"].as_u64())
+            .and_then(|id| id.checked_sub(1))
+            .ok_or(gone)?;
+        let ids = self.ids.lock().map_err(|_| gone)?;
+        let src = ids.get(center as usize).ok_or(gone)?;
+        if !v["cursorBindings"].as_array().is_some_and(|keys| {
+            keys.iter().any(|k| {
+                k["lane"] == lane
+                    && k["at"] == at
+                    && k["start"] == src["start"]
+                    && k["appKey"] == src["appKey"]
+            })
+        }) {
+            return Err(gone.into());
+        }
+        Ok(page)
+    }
+
+    pub(super) fn summarize_page(page: &Value) -> Value {
+        sequence::digest(
+            page["items"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            &page["clues"],
+        )
+    }
+
     // Reopen the current archive, checking the complete visible span and every
     // source. Add system observations only to this outgoing copy, never the
     // tool ledger, activity notebook, saved chat or later tool rounds.
@@ -565,19 +618,19 @@ impl HostTool for SampleTimeline {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::archive::Sample;
 
-    pub(super) struct Fixture {
-        pub(super) tool: SampleTimeline,
+    pub(in crate::ask) struct Fixture {
+        pub(in crate::ask) tool: SampleTimeline,
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.tool.0.path);
         }
     }
-    pub(super) fn fixture(lane: i64) -> Fixture {
+    pub(in crate::ask) fn fixture(lane: i64) -> Fixture {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "lifeos-seek-{}-{}-{}.db",

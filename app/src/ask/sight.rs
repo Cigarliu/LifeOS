@@ -137,6 +137,9 @@ pub(super) struct Session {
     quality: String,
     focus: Option<(i64, i64)>,
     cursor_bindings: Value,
+    // Metadata only. An explicit command is consumed by the first provider
+    // request. No event names or regions enter conversation state.
+    pub(super) operation: Mutex<Option<(String, Value)>>,
     lock: tokio::sync::Mutex<()>,
     ledger: Mutex<Ledger>,
     budget: usize,
@@ -184,6 +187,7 @@ impl Eyes {
             prompt: Mutex::new(None),
             focus,
             cursor_bindings: v["cursorBindings"].clone(),
+            operation: Default::default(),
             quality: profile.quality.clone(),
             lock: Default::default(),
             ledger: Default::default(),

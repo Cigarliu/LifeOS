@@ -6,6 +6,12 @@ use windows::{
 };
 
 fn approve(yes: bool) -> std::thread::JoinHandle<()> {
+    approve_during(yes, || {})
+}
+fn approve_during(
+    yes: bool,
+    during: impl FnOnce() + Send + 'static,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || unsafe {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
@@ -13,6 +19,7 @@ fn approve(yes: bool) -> std::thread::JoinHandle<()> {
                 let mut pid = 0;
                 GetWindowThreadProcessId(w, Some(&mut pid));
                 if pid == std::process::id() {
+                    during();
                     let button = if yes { IDYES } else { IDNO };
                     PostMessageW(Some(w), WM_COMMAND, WPARAM(button.0 as usize), LPARAM(0))
                         .unwrap();
@@ -21,7 +28,7 @@ fn approve(yes: bool) -> std::thread::JoinHandle<()> {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("Missing scoped image prompt")
+        panic!("Missing scoped access prompt")
     })
 }
 fn payload(result: Value) -> Value {
@@ -96,6 +103,9 @@ fn windows_end_to_end() {
     both["screen"] = 0.into();
     both["app"] = "".into();
     apply("grant", "workbuddy", &both);
+    let empty = payload(call("get_timeline", hints.clone()));
+    assert_eq!(empty.get("clues"), Some(&Value::Null));
+    assert_eq!(empty["items"].as_array().unwrap().len(), 3);
     crate::continuity::configure(true);
     crate::continuity::record(
         crate::continuity::generation(),
@@ -120,6 +130,21 @@ fn windows_end_to_end() {
     assert_eq!(extra["clues"]["foreground"][0]["app"], "Terminal.exe");
     assert_eq!(extra["clues"]["foreground"][1]["app"], "Code.exe");
     assert_eq!(extra["clues"]["regions"][0]["at"], t + 2000);
+    // Pass a real affirmative answer after the confirmed batch has changed.
+    let ui = approve_during(true, move || {
+        crate::continuity::record(
+            crate::continuity::generation(),
+            t + 2000,
+            t + 4000,
+            crate::platform::Signals {
+                foreground: vec![(t + 2200, 0, "Late.exe".into())],
+                complete: true,
+                ..Default::default()
+            },
+        );
+    });
+    assert_eq!(call("get_timeline", hints.clone())["isError"], true);
+    ui.join().unwrap();
     let ui = approve(false);
     assert_eq!(call("get_timeline", hints)["isError"], true);
     ui.join().unwrap();
@@ -127,7 +152,7 @@ fn windows_end_to_end() {
     apply("grant", "workbuddy", &scope);
     // Preserve the production three-second rejection cooldown.
     std::thread::sleep(Duration::from_millis(3100));
-    println!("Passed sequence, old grant isolation, one-time optional clue approval and refusal");
+    println!("Passed sequence, old grant isolation, empty clues, approval, changed batch rejection and refusal");
     let results = payload(call("search_history", json!({"keyword":"LIFEOS120"})));
     let id = &results["items"][0]["id"];
     assert!(payload(call("read_moment", json!({"id":id})))

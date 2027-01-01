@@ -186,15 +186,17 @@ impl Session {
                             t.year, t.month, t.day, t.hour, t.minute, t.second, at % 1000)
                     };
                     prompt(ticket, &format!(
-                        "{} 请求读取 {} 至 {} 之间的系统前台应用切换及屏幕 {} 的变化区域。\n可能包含两次采样间短暂出现的应用名，可能发送至外部模型。仅允许本次？",
+                        "{} 请求读取 {} 至 {} 之间屏幕 {} 上的前台应用切换与画面变化区域。\n可能包含两次采样间短暂出现的应用名，可能发送至外部模型。仅允许本次？",
                         label(client), time(from), time(until - 1), lane + 1
                     ), &cancel)
+                }, || {
+                    valid(ticket)?;
+                    if cancel.is_cancelled() {
+                        return Err(DENIED.into());
+                    }
+                    Ok(g.scope())
                 })?;
-                if page["items"][0]["from"]
-                    .as_i64()
-                    .is_some_and(|t| t < g.scope().from)
-                    || self.cancel.is_cancelled()
-                {
+                if self.cancel.is_cancelled() {
                     return Err(DENIED.into());
                 }
                 output(page)

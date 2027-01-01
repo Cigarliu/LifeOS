@@ -328,7 +328,17 @@ async fn agent_run(
         + yoagent::context::estimate_tokens(&Value::Array(schemas).to_string());
     context.system_prompt_tokens = overhead.min(context.max_context_tokens / 2);
     let prompt = AgentMessage::Llm(message);
-    let prompt_tokens = yoagent::context::message_tokens(&prompt);
+    let reserved = if eyes
+        .operation
+        .lock()
+        .map_err(|_| "无法核对操作经过")?
+        .is_some()
+    {
+        super::yo_transport::OPERATION_TOKENS
+    } else {
+        0
+    };
+    let prompt_tokens = yoagent::context::message_tokens(&prompt) + reserved;
     const NO_ROOM: &str =
         "上下文空间不足，无法完整发送本轮问题。请缩短问题、降低最大输出或增大上下文窗口。";
     if prompt_tokens

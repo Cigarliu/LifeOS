@@ -326,7 +326,13 @@ impl Session {
             if args["include_clues"] == true {
                 return Err(DENIED.into());
             }
-            return self.sequence(path, scope, args, |_, _, _| Err(DENIED.into()));
+            return self.sequence(
+                path,
+                scope,
+                args,
+                |_, _, _| Err(DENIED.into()),
+                || Err(DENIED.into()),
+            );
         }
         let view = View::new(scope)?;
         let v = match name {

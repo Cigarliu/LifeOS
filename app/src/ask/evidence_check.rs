@@ -124,6 +124,11 @@ fn unsupported(
     {
         return Some("这次未取得对应图片，无法核实画面细节。");
     }
+    if !visual && !links.is_empty() && links.iter().all(|r| r["sampled"] == true) {
+        if let Some(warning) = action_warning(line) {
+            return Some(warning);
+        }
+    }
     let tests: &[(&[&str], &[&str], &str)] = &[
         (
             &["已经退款", "已退款", "退款成功", "退款已到账"],
@@ -194,13 +199,56 @@ fn unsupported(
     None
 }
 
+// A foreground transition records states, not who performed an action.
+// Only intercept an explicit attribution, preserving observations, quoted
+// instructions, uncertainty and examples.
+fn action_warning(line: &str) -> Option<&'static str> {
+    if line.ends_with(['？', '?', '吗'])
+        || line.starts_with("你问的是")
+        || line.starts_with("用户原话")
+    {
+        return None;
+    }
+    const ACTIONS: &[&str] = &[
+        "点击了",
+        "点了",
+        "按下了",
+        "输入了",
+        "执行了",
+        "运行了",
+        "敲了",
+        "粘贴了",
+        "双击了",
+        "拖动了",
+    ];
+    let claimed = affirmative_if(line, ACTIONS, |before| {
+        let before = before.trim_end();
+        let actor = ["随后", "然后", "刚才", "手动", "先", "又"]
+            .iter()
+            .find_map(|word| before.strip_suffix(word))
+            .unwrap_or(before);
+        (actor.ends_with(['你', '您']) || actor.ends_with("用户"))
+            && !["疑似", "推测", "猜测", "或许", "也许", "似乎", "好像", "`"]
+                .iter()
+                .any(|word| before.contains(word))
+    });
+    claimed.then_some("仅凭前后状态无法确认具体操作。")
+}
+
 fn affirmative(text: &str, terms: &[&str]) -> bool {
+    affirmative_if(text, terms, |_| true)
+}
+
+fn affirmative_if(text: &str, terms: &[&str], applies: fn(&str) -> bool) -> bool {
     terms.iter().any(|term| {
         text.match_indices(term).any(|(idx, _)| {
             let before = text[..idx]
                 .rsplit(['。', '！', '\n', '；', '，'])
                 .next()
                 .unwrap_or("");
+            if !applies(before) {
+                return false;
+            }
             let after = &text[idx + term.len()..];
             ![
                 "“",
@@ -280,6 +328,16 @@ pub(super) fn check_claims(
     attached: bool,
 ) -> Res<String> {
     let all = s.ids.lock().map_err(|_| "无法读取来源")?;
+    // Omitting a marker must not turn a sampling-only lookup into an
+    // eyewitness account. Never apply this fallback to a mixed evidence run.
+    let mut live = all
+        .iter()
+        .filter(|r| r["pending"] != true && r["discarded"] != true)
+        .peekable();
+    let only_samples = !attached
+        && views.is_empty()
+        && live.peek().is_some()
+        && live.all(|r| r["sampled"] == true);
     let mut output = String::with_capacity(answer.len());
     let mut code = false;
     // Remove model-internal blocks before segmenting. A closing tag and
@@ -340,6 +398,8 @@ pub(super) fn check_claims(
             .any(|w| plain.contains(w));
             let warning = if is_marker || visual_claim {
                 unsupported(&plain, &links, views, attached)
+            } else if only_samples {
+                action_warning(&plain)
             } else {
                 None
             };

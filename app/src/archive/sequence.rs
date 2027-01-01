@@ -21,6 +21,47 @@ pub(crate) fn missing(items: &[serde_json::Value]) -> Vec<&'static str> {
         .collect()
 }
 
+// A short projection for clients with small context windows. Every string
+// stays in a data field. In particular, never interpolate an app into a
+// system message, or attach an event outside its owning half-open interval.
+pub(crate) fn digest(items: &[serde_json::Value], clues: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{json, Value};
+    let mut frames = Vec::new();
+    for item in items {
+        let label = match item["role"].as_str() {
+            Some("before") => "前一帧",
+            Some("center") => "中心画面",
+            Some("after") => "后一帧",
+            _ => continue,
+        };
+        let mut row = json!({"位置":label,"应用":item["app"],"来源":item["id"]});
+        if let (Some(start), Some(end), Some(events)) = (
+            item["from"].as_i64(),
+            item["until"].as_i64(),
+            clues["foreground"].as_array(),
+        ) {
+            let switches: Vec<_> = events
+                .iter()
+                .filter(|e| {
+                    e["at"].as_i64().is_some_and(|t| (start..end).contains(&t))
+                        && e["app"].is_string()
+                })
+                .map(|e| &e["app"])
+                .collect();
+            if !switches.is_empty() {
+                row["期间前台切换（从早到晚）"] = json!(switches);
+            }
+        }
+        frames.push(row);
+    }
+    let mut out =
+        json!({"屏幕":items.first().map(|item| &item["screen"]), "相邻画面（从早到晚）":frames});
+    if clues["partial"] == true {
+        out["线索有缺失"] = Value::Bool(true);
+    }
+    out
+}
+
 impl Archive {
     pub(crate) fn operation_sequence(
         &self,

@@ -387,3 +387,85 @@ fn today_pin_reopens_only_the_chosen_display_and_cites_a_fresh_read() {
     assert_eq!(answer["refs"][0]["lane"],0);
     f.close()
 }
+
+#[test]
+fn sampled_sources_do_not_establish_concrete_user_actions() {
+    let f = fixture();
+    *f.0.ids.lock().unwrap() = vec![
+        json!({"at":1,"start":1,"lane":0,"sampled":true}),
+        json!({"at":2,"start":2,"lane":0,"sampled":true}),
+        json!({"at":3,"start":3,"lane":0,"text":"你输入了文字"}),
+    ];
+    let check = |s: &str| evidence_check::check_claims(&f.0, s, &[], false).unwrap();
+    for action in [
+        "你点击了按钮",
+        "你按下了回车",
+        "你输入了文字",
+        "你粘贴了内容",
+        "你执行了命令",
+        "用户手动执行了命令",
+        "您随后点击了确认",
+        "你运行了程序",
+    ] {
+        let answer = format!("编辑器处于前台【来源:1】，{action}【来源:1,2】。");
+        let checked = check(&answer);
+        assert!(checked.starts_with("编辑器处于前台【来源:1】"));
+        assert!(checked.contains("仅凭前后状态无法确认具体操作"));
+        assert!(checked.ends_with("【来源:1】【来源:2】。"));
+        assert!(!checked.contains(action));
+    }
+    for text in [
+        "编辑器之后出现终端【来源:1,2】",
+        "无法确认你点击了按钮【来源:1】",
+        "可能是你执行了命令【来源:1】",
+        "推测是你执行了命令【来源:1】",
+        "提示 `你点击了按钮`【来源:1】",
+        "应用执行了命令【来源:1】",
+        "你点击了按钮",
+        "你输入了文字吗？【来源:1】",
+        "提示“你点击了按钮”【来源:1】",
+        "你输入了文字【来源:3】",
+    ] {
+        assert_eq!(check(text), text);
+    }
+    let action = "你点击了按钮【来源:1】";
+    let view = |t| json!({"at":t,"start":t,"lane":0});
+    assert_eq!(
+        evidence_check::check_claims(&f.0, action, &[view(1)], false).unwrap(),
+        action
+    );
+    assert!(evidence_check::check_claims(&f.0, action, &[view(2)], true)
+        .unwrap()
+        .contains("无法确认具体操作"));
+    f.close();
+}
+
+#[test]
+fn sequence_without_any_other_evidence_rejects_unmarked_actions() {
+    let f = fixture();
+    let (ep, server) = provider(
+        true,
+        vec![
+            call(
+                "seq",
+                "sample_timeline",
+                json!({"strategy":"sequence","screen":1,"at":2500}),
+            ),
+            reply("前台是编辑器【来源:1】。\n你点击了重试。"),
+        ],
+    );
+    let answer = run(
+        &f.0,
+        Some(ep),
+        &json!({"q":"当时有什么变化","consent":true}),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(server.join().unwrap().len(), 2);
+    let text = answer["text"].as_str().unwrap();
+    assert!(text.starts_with("前台是编辑器"));
+    assert!(!text.contains("点击了重试"));
+    assert!(text.contains("仅凭前后状态无法确认具体操作"));
+    assert_eq!(answer["refs"][0]["at"], 2500);
+    f.close();
+}

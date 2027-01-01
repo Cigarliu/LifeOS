@@ -255,6 +255,10 @@ def score_operations(cases, port):
                              correct=want == observed, **answer))
     for summary in totals.values():
         summary["accuracy"] = round(summary["correct"] / summary["n"], 4)
+    for arm, summary in totals.items():
+        supported = [row for row in rows if row["arm"] == arm and row["expected"] != "C"]
+        summary["answerable"] = len(supported)
+        summary["verified_answers"] = sum(row["correct"] for row in supported)
     return totals, rows
 
 
@@ -291,14 +295,14 @@ def operation_probe(directory, executable):
             "cargo", "test", "--locked", "--bin", "lifeos",
             "ask::field::continuity_lab::real_sequence_probe", "--", "--ignored",
             "--nocapture", "--exact",
-        ], cwd=TARGET.parent, stdin=subprocess.DEVNULL, env=probe_env, check=True, timeout=900)
+        ], cwd=TARGET.parent, stdin=subprocess.DEVNULL, env=probe_env, check=True, timeout=1500)
         cases = json.loads(fixture.read_text(encoding="utf-8"))["cases"]
         first = generated(port)
         summary, answers = score_operations(cases, port)
         tokens = generated(port) - first
         if server.poll() is not None or tokens < len(answers):
             raise RuntimeError("Local sequence generation could not be verified")
-        data = dict(synthetic=True, suite="sequence-evidence-v1", model="Qwen2.5-1.5B-Instruct Q4_K_M",
+        data = dict(synthetic=True, suite="sequence-digest-v2", model="Qwen2.5-1.5B-Instruct Q4_K_M",
                     sha256=MODEL_15[1], runtime="llama.cpp b7070", generated_tokens=tokens,
                     instruction=TASK, summary=summary, cases=answers)
         report.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
