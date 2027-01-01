@@ -14,6 +14,16 @@ const TICKS: usize = 900;
 const EVENTS: usize = 512;
 const RETURN: usize = 16;
 
+// An explicit, local command at the start of the active question. Do not
+// trigger on conversational text, memory, older questions or provider output.
+pub(crate) fn operation_request(text: &str) -> Option<bool> {
+    match text.split_whitespace().next()? {
+        "/经过" => Some(false),
+        "/经过+" => Some(true),
+        _ => None,
+    }
+}
+
 struct Tick {
     from: i64,
     until: i64,

@@ -299,6 +299,19 @@ pub(super) fn project_operation(eyes: &Eyes, messages: &mut [Message]) -> super:
     if yoagent::context::estimate_tokens(&summary.to_string()) + 32 > OPERATION_TOKENS {
         return Err(GONE.into());
     }
+    let refs = page["items"]
+        .as_array()
+        .ok_or(GONE)?
+        .iter()
+        .map(|r| {
+            r["id"]
+                .as_u64()
+                .and_then(|id| id.checked_sub(1))
+                .map(|id| id as usize)
+                .ok_or(GONE)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    *eyes.operation_refs.lock().map_err(|_| GONE)? = refs;
     data["operation_sequence"] = summary;
     *text = data.to_string();
     Ok(Some(transient))

@@ -96,6 +96,86 @@ fn repeated_failed_retries_replace_only_the_failed_tail_and_ignore_late_events()
 }
 
 #[test]
+fn operation_retry_checks_the_selected_screen_and_time_even_under_a_wide_grant() {
+    for (question, state) in [("/经过 前后变化", "done"), ("/经过+ 中途切换", "error")]
+    {
+        for (lane, at) in [(0, 190), (1, 140), (0, 140)] {
+            let mut m = open_chat(json!([]), false, false);
+            m.setDraft(question);
+            let first = submit(&mut m);
+            assert_eq!(first["lane"], 2);
+            assert_eq!(first["cursorLane"], 0);
+            assert_eq!(first["at"], 140);
+            finish_turn(&mut m, &first, state, false);
+            m.player.lane = lane;
+            m.player.pos = at;
+            let retry = format!("ask/at/{}/retry", first["mid"]);
+            let next = if (lane, at) == (0, 140) {
+                ask_command(&mut m, &retry)
+            } else {
+                COMMANDS.with_borrow_mut(VecDeque::clear);
+                m.act(&retry, 0);
+                assert!(!m.asking() && COMMANDS.with_borrow(VecDeque::is_empty));
+                assert_eq!(m.ask.chatDraft, question);
+                assert!(m.message.contains("屏幕和时刻"));
+                submit(&mut m)
+            };
+            assert_eq!(next["q"], question);
+            assert_eq!(next["cursorLane"], lane);
+            assert_eq!(next["at"], at);
+            assert_ne!(next["mid"], first["mid"]);
+        }
+    }
+    // A pin keeps its own target even if the camera was already elsewhere.
+    let mut pinned = open_chat(json!([]), false, false);
+    pinned.act("ask/attach", 0);
+    pinned.act("ask/pin", 0);
+    pinned.player.lane = 1;
+    pinned.player.pos = 210;
+    pinned.setDraft("/经过 前后变化");
+    let first = submit(&mut pinned);
+    finish_turn(&mut pinned, &first, "error", false);
+    let next = ask_command(&mut pinned, "ask/retry");
+    assert_eq!(next["cursorLane"], 0);
+    assert_eq!(next["at"], 140);
+
+    // A sentence mentioning the command remains an ordinary question.
+    let mut m = open_chat(json!([]), false, false);
+    m.setDraft("解释一下 /经过+");
+    let first = submit(&mut m);
+    finish_turn(&mut m, &first, "error", false);
+    m.player.lane = 1;
+    m.player.pos = 190;
+    let next = ask_command(&mut m, "ask/retry");
+    assert_eq!(next["q"], first["q"]);
+    assert_eq!(next["cursorLane"], 1);
+    assert_eq!(next["at"], 190);
+}
+
+#[test]
+fn queued_operation_text_cannot_turn_the_follow_camera_into_a_retry_target() {
+    let mut m = open_chat(json!([]), false, false);
+    m.setDraft("先查主屏");
+    let first = submit(&mut m);
+    m.update(&json!({"type":"ask","id":first["id"],"state":"working","liveInput":true}));
+    m.setDraft("/经过+ 刚才切换了什么");
+    m.act("ask/queue", 0);
+    let next = m.ask.chatPending[0].inputId;
+    m.player.lane = 1;
+    m.update(&json!({
+        "type":"ask","state":"working","id":first["id"],"cid":first["cid"],
+        "mid":next,"q":"/经过+ 刚才切换了什么","mode":"follow","accepted":[next],
+        "priorTurns":[{"mid":first["mid"],"q":"先查主屏","text":"已查"}]
+    }));
+    assert_eq!(m.turn().unwrap().startLane, 1);
+    finish_turn(&mut m, &first, "done", false);
+    COMMANDS.with_borrow_mut(VecDeque::clear);
+    m.act("ask/retry", 0);
+    assert!(!m.asking() && COMMANDS.with_borrow(VecDeque::is_empty));
+    assert_eq!(m.ask.chatDraft, "/经过+ 刚才切换了什么");
+}
+
+#[test]
 fn retry_a_saved_answer_forks_once_and_keeps_its_prefix_until_commit() {
     let mut m = open_chat(
         json!([{"mid":100,"scope":"today","q":"first","text":"saved"}]),

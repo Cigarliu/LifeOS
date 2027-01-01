@@ -448,14 +448,8 @@ fn allowed(name: &str, rules: &[String]) -> bool {
             .any(|e| e == &normalized || e.strip_suffix(".exe") == Some(normalized.as_str()))
 }
 
-// An explicit, local command at the start of the active question. Do not
-// trigger on conversational text, memory, older questions or provider output.
 pub(super) fn operation_request(v: &Value) -> Option<bool> {
-    match v["q"].as_str()?.split_whitespace().next()? {
-        "/经过" => Some(false),
-        "/经过+" => Some(true),
-        _ => None,
-    }
+    crate::continuity::operation_request(v["q"].as_str()?)
 }
 
 impl Search {

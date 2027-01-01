@@ -1673,6 +1673,11 @@ impl Model {
             entry.at = a.imageAt;
             entry.scope = 1;
         }
+        let cursor = if a.chatAttached || entry.image {
+            entry.lane
+        } else {
+            self.player.lane
+        };
         if retry {
             let prior = if a.chatEdit != 0 {
                 self.chatTurn(a.chatEdit)
@@ -1688,7 +1693,21 @@ impl Model {
                 self.tell("已保留正在编辑的问题，请先处理草稿。");
                 return;
             }
+            let text = prior.questionText();
+            // A wide grant still has a single operation target. Pinned
+            // requests use their own lane, not the playback camera. A queued
+            // follow-up only has a navigation origin, never a shortcut grant.
+            let prior_cursor = if prior.lane == 2 {
+                prior.startLane
+            } else {
+                prior.lane
+            };
+            let review_target = crate::continuity::operation_request(&text).is_some()
+                && (matches!(prior.mode.as_str(), "follow" | "steer")
+                    || prior_cursor != cursor
+                    || prior.at != entry.at);
             let same = self.cfg.providerLoaded
+                && !review_target
                 && prior.revision == entry.revision
                 && prior.scope == entry.scope
                 && prior.lane == entry.lane
@@ -1701,7 +1720,6 @@ impl Model {
                 && prior.selection == entry.selection;
             entry.replayOfSaved =
                 prior.committed() || (prior.replayOfSaved && prior.supplements.is_empty());
-            let text = prior.questionText();
             let mid = prior.mid;
             // If the grant changed, let the user review the question first.
             // A retry of a local failure remains a plain draft on this path.
@@ -1716,7 +1734,11 @@ impl Model {
             }
             if !same {
                 self.setDraft(text);
-                self.tell("已放回原问题。请核对当前设置与附图后发送。");
+                self.tell(if review_target {
+                    "已放回原问题。请核对当前屏幕和时刻后发送。"
+                } else {
+                    "已放回原问题。请核对当前设置与附图后发送。"
+                });
                 return;
             }
             entry.q = text;
@@ -1803,11 +1825,6 @@ impl Model {
             || (entry.reference.is_some() && entry.scope == 1);
         entry.mid = a.chatId;
         entry.issued = a.chatId;
-        let cursor = if a.chatAttached || entry.image {
-            entry.lane
-        } else {
-            self.player.lane
-        };
         a.chatPayload = format!(
             r#""id":{},"q":{},"cid":{},"mid":{},"issued":{}{},"scope":{},"at":{},"cursorLane":{cursor},"textOnly":{},"image":{},"lane":{}"#,
             a.chatId,

@@ -302,7 +302,17 @@ impl Search {
     }
     // Markers and reveal requests both refer to source IDs from this run.
     // A marker can never request navigation.
+    #[cfg(test)]
     fn verified(&self, answer: &str, model: &str, reveal: Option<usize>) -> Res<Value> {
+        self.verified_with_sequence(answer, model, reveal, &[])
+    }
+    fn verified_with_sequence(
+        &self,
+        answer: &str,
+        model: &str,
+        reveal: Option<usize>,
+        related: &[usize],
+    ) -> Res<Value> {
         self.check()?;
         let all = self.ids.lock().map_err(|_| "无法读取来源")?;
         let (mut text, mut sources, mut anchors) = extract_links(answer, all.len(), false);
@@ -349,6 +359,21 @@ impl Search {
         }
         if text.is_empty() {
             return Err("模型没有返回正文，请重试".into());
+        }
+        // The model may omit inline markers. Keep selected moments available
+        // for manual inspection without assigning them to claims or moving
+        // the view. Inline citation ordinals and reveal always take priority.
+        for &i in related {
+            if sources.len() == 8 {
+                break;
+            }
+            let row = all.get(i).ok_or("操作记录已失效")?;
+            if row["pending"] == true || row["discarded"] == true {
+                return Err("操作记录已失效".into());
+            }
+            if !sources.contains(&i) {
+                sources.push(i);
+            }
         }
         let searches = self.completed.load(Ordering::Relaxed);
         let mut out = json!({"state":"done","text":text,"model":model,"refs":[],
@@ -1258,6 +1283,10 @@ fn dispatch(
                     // The framework accepts steering between model steps after
                     // the previous tool group has settled. Preserve evidence,
                     // never commit actions requested before this correction.
+                    eyes.operation_refs
+                        .lock()
+                        .map_err(|_| "操作查询已中止")?
+                        .clear();
                     let mut revoked = evidence_check::withdrawals(text);
                     if requested.swap(0, Ordering::AcqRel) != 0 {
                         revoked |= 1;
@@ -1408,7 +1437,8 @@ fn finish_answer(
 ) -> Res<Value> {
     let views = eyes.receipts()?;
     let checked = evidence_check::check_claims(s, &answer.text, &views, at.is_some())?;
-    let mut out = s.verified(&checked, model, reveal)?;
+    let related = std::mem::take(&mut *eyes.operation_refs.lock().map_err(|_| "操作查询已中止")?);
+    let mut out = s.verified_with_sequence(&checked, model, reveal, &related)?;
     // Later answers can depend on earlier observations in the same runtime.
     // Keep the witnesses until this run ends, including live follow-ups.
     let checks = s

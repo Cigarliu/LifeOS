@@ -140,6 +140,9 @@ pub(super) struct Session {
     // Metadata only. An explicit command is consumed by the first provider
     // request. No event names or regions enter conversation state.
     pub(super) operation: Mutex<Option<(String, Value)>>,
+    // Zero-based display candidates, separate from assistant citations. Never
+    // retain the volatile projection or give a candidate navigation authority.
+    pub(super) operation_refs: Mutex<Vec<usize>>,
     lock: tokio::sync::Mutex<()>,
     ledger: Mutex<Ledger>,
     budget: usize,
@@ -188,6 +191,7 @@ impl Eyes {
             focus,
             cursor_bindings: v["cursorBindings"].clone(),
             operation: Default::default(),
+            operation_refs: Default::default(),
             quality: profile.quality.clone(),
             lock: Default::default(),
             ledger: Default::default(),

@@ -1701,6 +1701,27 @@ fn explicit_sequence_is_bound_one_shot_and_never_inferred() {
         "中心画面"
     );
     assert!(!text.contains("private-ocr") && !prompt.contains("operation_sequence"));
+    let related = eyes.operation_refs.lock().unwrap().clone();
+    let reply = s
+        .verified_with_sequence("证据不足", "local", None, &related)
+        .unwrap();
+    assert_eq!(
+        reply["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["at"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![450, 511, 580]
+    );
+    assert_eq!(reply["anchors"], json!([]));
+    assert!(reply["reveal"].is_null());
+    let cited = s
+        .verified_with_sequence("应用【来源:1】", "local", None, &related)
+        .unwrap();
+    assert_eq!(cited["refs"][0]["at"], 511);
+    assert_eq!(cited["anchors"][0]["ref"], 0);
+    assert_eq!(cited["refs"].as_array().unwrap().len(), 3);
     assert_eq!(
         yo_transport::project_operation(&eyes, &mut out).unwrap(),
         None

@@ -124,7 +124,8 @@ fn real_sequence_probe() {
         let answer=first_letter(&string(&out,"text"));
         let calls=real.calls.load(Ordering::Relaxed);
         let sources=real.ids.lock().unwrap().len();
-        agent.push(json!({"mode":mode,"name":name,"ms":start.elapsed().as_millis(),"completed":out["state"]=="done","calls":calls,"sources":sources,"choice":answer,"expected":expected[2],"match":answer.map(|c|c.to_string()).as_deref()==Some(expected[2]),"used_sources":sources>0}));
+        let visible=out["refs"].as_array().map_or(0,Vec::len);
+        agent.push(json!({"mode":mode,"visible_refs":visible,"name":name,"ms":start.elapsed().as_millis(),"completed":out["state"]=="done","calls":calls,"sources":sources,"choice":answer,"expected":expected[2],"match":answer.map(|c|c.to_string()).as_deref()==Some(expected[2]),"used_sources":sources>0}));
         if mode=="explicit" {assert!(sources>=3 && calls>=1);}
         }
     }
