@@ -398,7 +398,13 @@ pub unsafe fn process_ms() -> f64 {
     (ticks(kernel) + ticks(user)) as f64 / 10000.
 }
 
-unsafe fn sample_memory(handle: Handle, values: *mut f64, live: bool) {
+enum Sample {
+    MemoryOnly,
+    LiveWithEngines,
+    PeakWithEngines,
+}
+
+unsafe fn sample_memory(handle: Handle, values: *mut f64, mode: Sample) {
     let Some(values) = values.cast::<[f64; 6]>().as_mut() else {
         return;
     };
@@ -412,10 +418,10 @@ unsafe fn sample_memory(handle: Handle, values: *mut f64, live: bool) {
     .is_ok()
     {
         // The process peak includes previous benchmark phases.
-        values[0] = (if live {
-            mem.WorkingSetSize
-        } else {
+        values[0] = (if matches!(mode, Sample::PeakWithEngines) {
             mem.PeakWorkingSetSize
+        } else {
+            mem.WorkingSetSize
         }) as f64
             / MIB;
     }
@@ -423,16 +429,23 @@ unsafe fn sample_memory(handle: Handle, values: *mut f64, live: bool) {
         if let Some(memory) = platform.video_memory() {
             values[1] = memory.CurrentUsage as f64 / MIB;
         }
-        platform.counters.collect(values, &mut platform.copy);
+        if !matches!(mode, Sample::MemoryOnly) {
+            platform.counters.collect(values, &mut platform.copy);
+        }
     }
 }
 
 pub unsafe fn sample(handle: Handle, values: *mut f64) {
-    sample_memory(handle, values, false);
+    sample_memory(handle, values, Sample::PeakWithEngines);
 }
 
 pub unsafe fn live_sample(handle: Handle, values: *mut f64) {
-    sample_memory(handle, values, true);
+    sample_memory(handle, values, Sample::LiveWithEngines);
+}
+
+/// The recording path never opens the system-wide GPU Engine wildcard.
+pub unsafe fn live_memory(handle: Handle, values: *mut f64) {
+    sample_memory(handle, values, Sample::MemoryOnly);
 }
 
 pub unsafe fn win_build() -> i32 {
@@ -487,6 +500,29 @@ pub unsafe fn gpu_copy(handle: Handle) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn memory_samples_do_not_initialize_pdh() {
+        unsafe {
+            let mut p = Platform::open(1, &mut String::new()).expect("WARP test device");
+            let handle = std::ptr::addr_of_mut!(p).cast();
+            let mut values = [0.; 6];
+            for _ in 0..2 {
+                live_memory(handle, values.as_mut_ptr());
+                assert!(values[0] > 0.);
+                // WARP has no adapter. No missing measurement is a zero.
+                assert_eq!(&values[1..], &[-1.; 5]);
+                assert!(p.counters.query.is_invalid());
+                assert!(p.counters.process.is_empty());
+            }
+            // The PID filter is initialized even if PDH is unavailable.
+            live_sample(handle, values.as_mut_ptr());
+            assert_eq!(
+                p.counters.process,
+                format!("pid_{}_", GetCurrentProcessId())
+            );
+        }
+    }
+
     #[test]
     fn gpu_peaks_only_include_this_pid() {
         let counters = Counters {

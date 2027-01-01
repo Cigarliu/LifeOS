@@ -1,3 +1,4 @@
+//! Modified by LifeOS 1.3 to retire per-worker scratch when the model sleeps.
 //! 卷积：im2col + GEMM、分组/深度卷积、转置卷积。
 //!
 //! 三条路径（按命中顺序）：
@@ -30,6 +31,36 @@ thread_local! {
     static TILE_PTRS: std::cell::RefCell<Vec<*const f32>> = const { std::cell::RefCell::new(Vec::new()) };
     /// NHWC depthwise 的补零输入缓冲（[n, h+ph+peh, w+pw+pew, c]）。
     static NHWC_PAD: std::cell::RefCell<F32Buf> = std::cell::RefCell::new(F32Buf::new());
+}
+
+/// Release only the calling worker's idle convolution buffers. The
+/// pointer list borrows the slab during a tile. Never clear a live borrow.
+pub fn release_thread_scratch() {
+    fn release<T: Default + 'static>(key: &'static std::thread::LocalKey<std::cell::RefCell<T>>) {
+        let _ = key.try_with(|slot| {
+            if let Ok(mut value) = slot.try_borrow_mut() {
+                *value = T::default();
+            }
+        });
+    }
+    release(&TILE_PTRS);
+    release(&TILE_SLAB);
+    release(&TILE_COLS);
+    release(&NHWC_PAD);
+}
+
+#[test]
+fn release_scratch_preserves_active_borrow() {
+    TILE_SLAB.with(|cell| {
+        let mut v = cell.borrow_mut();
+        v.push(42.);
+        release_thread_scratch();
+        assert_eq!(v[0], 42.);
+    });
+    NHWC_PAD.with(|cell| cell.borrow_mut().resize_zeroed(65536));
+    release_thread_scratch();
+    TILE_SLAB.with(|cell| assert_eq!(cell.borrow().capacity(), 0));
+    NHWC_PAD.with(|cell| assert!(cell.borrow().is_empty()));
 }
 
 /// 深度卷积一个 (n, channel) 平面的**标量参考实现**（无向量后端时的

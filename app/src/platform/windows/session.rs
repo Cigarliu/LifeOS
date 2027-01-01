@@ -120,8 +120,8 @@ impl Telemetry for System {
     fn waits(display: &Self::Display) -> [u64; 2] {
         display.waits()
     }
-    fn counters(device: &Self::Device) -> [f64; 6] {
-        device.counters()
+    fn counters(device: &Self::Device, engines: bool) -> [f64; 6] {
+        device.counters(engines)
     }
     fn copy_peak(device: &Self::Device) -> f64 {
         device.copy_peak()

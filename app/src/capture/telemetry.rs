@@ -94,9 +94,11 @@ impl<M: Capture + Telemetry> Session<M> {
             }
         };
         diag["工作集 / 显存峰值"] = json!(format!("{} / {}", mib(self.peak[0]), mib(self.peak[1])));
-        if self.peak[4] >= 0. {
-            diag["编码引擎采样峰值"] = json!(format!("{:.2}%", self.peak[4]))
-        }
+        diag["编码引擎采样峰值"] = if self.peak[4] >= 0. {
+            json!(format!("{:.2}%", self.peak[4]))
+        } else {
+            json!("仅在「双屏采集对比」中采样")
+        };
         diag["提交 / 复用"] = json!(format!("{} / {} 帧", self.submitted, self.reused));
         diag["采样提交 P95"] = json!(if self.latencies.is_empty() {
             "尚无完整采样".to_owned()

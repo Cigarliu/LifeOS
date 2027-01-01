@@ -24,7 +24,7 @@ use std::{
 // Idle bytes are free tensor blocks only, not a process memory limit.
 // Return detector scratch before yielding between individual text lines.
 const IDLE_BYTES: usize = 2 << 20;
-const STAGE_BYTES: usize = 8 << 20;
+const STAGE_BYTES: usize = 4 << 20;
 struct ReleaseScratch;
 impl Drop for ReleaseScratch {
     fn drop(&mut self) {
@@ -401,7 +401,7 @@ fn trimming_free_blocks_never_steals_live_weights() {
     }
     drop(scratch);
     let (before, after) = trim_free(IDLE_BYTES);
-    assert!(after <= IDLE_BYTES && before <= 48 << 20);
+    assert!(after <= IDLE_BYTES && before <= 12 << 20);
     assert_eq!(trim_free(0).1, 0);
     assert_eq!(live.as_slice(), &[2., 3., 5., 7.]);
     eprintln!(

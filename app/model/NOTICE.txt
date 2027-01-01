@@ -5,7 +5,8 @@ https://github.com/Cigarliu/LifeOS
 Third-party notices for offline OCR
 qppocr, qppocr-core, qppocr-kernels 0.5.0 (https://github.com/qinwenhui/qppocr)
 Used under the Apache License, Version 2.0.
-LifeOS modified qppocr-kernels 0.5.0 free block retention in src/buf.rs.
+LifeOS modified qppocr-kernels 0.5.0 tensor allocation and retention in
+src/buf.rs and per-worker scratch release in src/conv.rs.
 PP-OCRv6 models and character dictionary, Copyright PaddlePaddle Authors.
 https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx
 https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx

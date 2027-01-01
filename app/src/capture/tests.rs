@@ -36,6 +36,7 @@ struct Rig {
     live: usize,
     push: bool,
     pumps: Vec<Duration>,
+    probes: Vec<(usize, bool)>,
 }
 thread_local! {
     static START: Instant = Instant::now();
@@ -227,8 +228,16 @@ impl Telemetry for Fake {
     fn waits(_: &Self::Display) -> [u64; 2] {
         [0; 2]
     }
-    fn counters(_: &usize) -> [f64; 6] {
-        [0.; 6]
+    fn counters(&adapter: &usize, engines: bool) -> [f64; 6] {
+        rig(|r| r.probes.push((adapter, engines)));
+        [
+            12.,
+            3. + adapter as f64,
+            -1.,
+            -1.,
+            if engines { 7.5 } else { -1. },
+            -1.,
+        ]
     }
     fn copy_peak(_: &usize) -> f64 {
         0.
@@ -271,6 +280,35 @@ impl Run {
         rig(|r| r.elapsed = elapsed);
         self.session.finish(&self.db, &mut self.diag)
     }
+}
+
+#[test]
+fn resident_keeps_memory_samples_without_opening_gpu_counters() {
+    let mut run = Run::open(Rig::default()).unwrap();
+    for tick in 0..6 {
+        run.cycle(tick * 2000).unwrap();
+    }
+    rig(|r| assert_eq!(r.probes, [(0, false), (1, false), (0, false), (1, false)]));
+    assert_eq!(run.session.samples, 6);
+    assert_eq!(run.diag["工作集 / 显存峰值"], "12.0 MiB / 7.0 MiB");
+    assert_eq!(run.diag["编码引擎采样峰值"], "仅在「双屏采集对比」中采样");
+    assert_eq!(run.session.peak[4], -1.);
+}
+
+#[test]
+fn lab_uses_one_process_wide_gpu_query_per_tick_across_adapters() {
+    let mut run = Run::open(Rig::default()).unwrap();
+    for tick in 0..2 {
+        rig(|r| r.elapsed = tick * 2000);
+        run.session
+            .cycle(&mut run.db, &mut run.idx, &mut run.diag, true)
+            .unwrap();
+    }
+    run.finish(4000).unwrap();
+    rig(|r| assert_eq!(r.probes, [(0, true), (1, false), (0, true), (1, false)]));
+    assert_eq!(run.diag["工作集 / 显存峰值"], "12.0 MiB / 7.0 MiB");
+    assert_eq!(run.diag["编码引擎采样峰值"], "7.50%");
+    assert_eq!(run.session.metrics()["peaks"][4], 7.5);
 }
 
 #[test]

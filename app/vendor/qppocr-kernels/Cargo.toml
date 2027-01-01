@@ -34,3 +34,11 @@ parallel = []
 [lib]
 name = "qppocr_kernels"
 path = "src/lib.rs"
+
+# Directly releasable pages for large tensor storage. Both packages are
+# already in the application's lockfile.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Memory"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

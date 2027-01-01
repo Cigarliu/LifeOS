@@ -51,7 +51,9 @@ pub trait Telemetry: Media {
     fn path(display: &Self::Display) -> i32;
     fn stats(display: &Self::Display, lane: usize) -> [u64; 13];
     fn waits(display: &Self::Display) -> [u64; 2];
-    fn counters(device: &Self::Device) -> [f64; 6];
+    /// Always return process and adapter memory. Engine sampling is a
+    /// process-wide, opt-in diagnostic. Missing values must remain negative.
+    fn counters(device: &Self::Device, engines: bool) -> [f64; 6];
     fn copy_peak(device: &Self::Device) -> f64;
     fn cpu() -> f64;
     fn footprint() -> Option<[f64; 2]>;

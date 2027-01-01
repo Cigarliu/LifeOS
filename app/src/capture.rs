@@ -695,12 +695,13 @@ impl<M: Capture + Telemetry> Session<M> {
             idx.offer_rgb(i, t, changed[i], s.size, || M::rgb(&s.tex, s.size));
         }
         let cpu2 = crate::budget::thread_ms();
-        // Keep full lab resolution. Ordinary diagnostics don't need a PDH
-        // collection on every desktop sample.
+        // Keep ordinary memory readings at the existing cadence. The opt-in
+        // lab samples all engines for our PID through a single PDH query,
+        // including engines on the second adapter. Only VRAM is per adapter.
         if lab || self.samples % 5 == 1 {
-            let mut live = M::counters(&self.device);
+            let mut live = M::counters(&self.device, lab);
             if let Some(other) = &self.second {
-                let more = M::counters(other);
+                let more = M::counters(other, false);
                 if more[1] >= 0. && live[1] >= 0. {
                     live[1] += more[1]
                 } else {

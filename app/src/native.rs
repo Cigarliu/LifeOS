@@ -19,8 +19,8 @@ use lifeos_win::desktop::{Capture, DdaFrame};
 pub use lifeos_win::encode::Packet;
 use lifeos_win::encode::{EncoderInfo, QualityChange, Session};
 use lifeos_win::platform::{
-    gpu_copy, live_sample, platform_close, platform_open, process_ms, shares_display, texture_free,
-    texture_new, win_build,
+    gpu_copy, live_memory, live_sample, platform_close, platform_open, process_ms, shares_display,
+    texture_free, texture_new, win_build,
 };
 // Keep foreground metadata inside the same permission window as the pixels.
 // No labels are persisted before both displays have passed the final check.
@@ -115,9 +115,10 @@ impl Device {
             name: msg(&e),
         })
     }
-    pub fn counters(&self) -> [f64; 6] {
+    pub fn counters(&self, engines: bool) -> [f64; 6] {
         let mut v = [-1.; 6];
-        unsafe { live_sample(self.p.0, v.as_mut_ptr()) };
+        let sample = if engines { live_sample } else { live_memory };
+        unsafe { sample(self.p.0, v.as_mut_ptr()) };
         v
     }
     pub fn alloc(&self, size: Size) -> Res<Rc<Texture>> {

@@ -1,5 +1,7 @@
 //! Screen OCR. Only tile fingerprints and positioned text survive a scan.
 //! All coordinates are half-open in original screen pixels.
+#[cfg(test)]
+mod memory_qa;
 use crate::inference::Session;
 use lifeos::Res;
 #[cfg(test)]
@@ -559,9 +561,21 @@ fn improve(line: &mut Line, options: Vec<Line>) -> bool {
     }
     false
 }
+impl Drop for Scanner {
+    fn drop(&mut self) {
+        // Reset, generation change and worker shutdown may bypass the timer.
+        if self.engine.is_some() {
+            self.idle();
+        }
+    }
+}
 impl Scanner {
     pub fn idle(&mut self) {
-        self.engine = None
+        // Dropping weights and NHWC scratch returns blocks to the pool.
+        // Trim last. The tile hashes and positioned text remain reusable.
+        self.engine = None;
+        qppocr_kernels::conv::release_thread_scratch();
+        qppocr_kernels::buf::trim_free(0);
     }
     pub fn scan(
         &mut self,
@@ -777,7 +791,7 @@ mod tests {
         };
         let mut reference = Scanner {
             engine: Some(Session::Reference(reference().unwrap())),
-            ..Default::default()
+            screens: Default::default(),
         };
         let mut paced = Scanner::default();
         let mut rgb = Vec::new();
@@ -846,7 +860,7 @@ mod tests {
         use crate::inference::REC_HITS;
         let mut reference = Scanner {
             engine: Some(Session::Reference(reference().unwrap())),
-            ..Default::default()
+            screens: Default::default(),
         };
         let mut current = Scanner::default();
         let mut rgb = Vec::new();

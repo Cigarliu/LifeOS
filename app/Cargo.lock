@@ -920,6 +920,10 @@ dependencies = [
 [[package]]
 name = "qppocr-kernels"
 version = "0.5.0"
+dependencies = [
+ "libc",
+ "windows-sys",
+]
 
 [[package]]
 name = "quote"
