@@ -1,0 +1,36 @@
+name: LifeOS Windows WARP attribution
+on:
+  push:
+    branches: [qa/lifeos-130-readback-study]
+permissions:
+  contents: read
+jobs:
+  readback:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: app
+        shell: pwsh
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app"
+          cache-targets: false
+      - name: Attribute readback and OCR residency with synthetic 1080p pairs
+        run: |
+          python -m pip install --disable-pip-version-check imageio-ffmpeg
+          if ($LASTEXITCODE) {exit 1}
+          python qa/study-readback.py --out target/readback.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Synthetic-WARP-residency
+          path: app/target/readback.json
+          if-no-files-found: error

@@ -11,6 +11,8 @@ use std::{
 type P = *mut c_void;
 type Error = [u8; 1024];
 #[cfg(test)]
+mod readback_study;
+#[cfg(test)]
 use lifeos_win::bridge::read_bgra;
 use lifeos_win::bridge::{app_icon, app_label, local_app_title, monitors, read_rgb};
 use lifeos_win::convert::Converter;
