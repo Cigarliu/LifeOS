@@ -1,0 +1,63 @@
+name: Paired Windows playback · 1.2.0 and 1.3.0
+on:
+  push:
+    branches: ['qa/lifeos-130-replay-51286972']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    runs-on: windows-2025
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [AB, BA]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52921258875
+          name: LifeOS-1.2.0-Hardware-QA
+          path: kit/A
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53088573704
+          name: LifeOS-1.3.0-Hardware-QA
+          path: kit/B
+      - name: Compare isolated synthetic dual 1080p playback on the same runner
+        shell: python
+        env:
+          ORDER: ${{ matrix.order }}
+        run: |
+          from pathlib import Path
+          import hashlib, os, re, subprocess
+          expected = {
+            "A": ("36db3a0e44782abbe82614a61b33d8bf35de4072", "29652706472ca4b4cf410b7865de5673f7ea07702d3a4a30c5c00bb10d890ff2"),
+            "B": ("5128697286a4e043c6bd0a0b48b31bc1d5a9f718", "591ba50c4ac9c53f1a4dcc2fa8e4f64738240fcb2f34777d0d7a23056fe1b747")
+          }
+          order = os.environ["ORDER"]
+          assert order in ("AB", "BA")
+          for k in order:
+              p = Path("kit",k).resolve()
+              exe = p/"LifeOS-QA.exe"
+              sha,digest = expected[k]
+              assert (p/"COMMIT").read_text(encoding="utf-8-sig").strip()==sha
+              assert hashlib.sha256(exe.read_bytes()).hexdigest()==digest
+              out = Path("results",k).resolve()
+              out.mkdir(parents=True)
+              subprocess.run([str(exe),"--stress"], cwd=out, timeout=360, check=True)
+              report, = out.glob("*-stress.html")
+              body = report.read_text(encoding="utf-8-sig")
+              assert "合成 1080p AVC 双轨，每屏 930 帧" in body
+              assert "双屏均变化的拖动步数</td><td>40 / 40" in body
+              assert "呼出成功次数</td><td>100 次" in body
+              pairs = dict(re.findall(r"<td>([^<]+)</td><td>([^<]+)</td>",body))
+              assert float(pairs["持续播放时长"].split()[0])>=30
+              print(k, sha, report.name, flush=True)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Paired-120-130-${{ matrix.order }}
+          path: results/**/*.html
+          if-no-files-found: error
