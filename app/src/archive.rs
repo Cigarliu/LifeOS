@@ -317,14 +317,15 @@ impl Archive {
     }
     pub fn reader(path: &Path) -> Res<Self> {
         let db = Db::reader(path)?;
-        Self::load_reader(db)
+        Self::load_reader(db, true)
     }
     pub fn read_snapshot(path: &Path) -> Res<Self> {
         let db = Db::reader(path)?;
         db.exec("BEGIN", &[])?;
-        Self::load_reader(db)
+        // Retrieval needs names and aliases, but never displays app icons.
+        Self::load_reader(db, false)
     }
-    fn load_reader(db: Db) -> Res<Self> {
+    fn load_reader(db: Db, keep_icons: bool) -> Res<Self> {
         let mut a = Self {
             memory: memory::read_key(&db).ok().flatten(),
             db,
@@ -333,7 +334,7 @@ impl Archive {
             sources: HashMap::new(),
             prune_after: None,
         };
-        a.reload()?;
+        a.load_labels(keep_icons)?;
         Ok(a)
     }
     pub fn open(path: &Path) -> Res<Self> {
@@ -377,11 +378,23 @@ impl Archive {
         Ok(s)
     }
     fn reload(&mut self) -> Res<()> {
+        self.load_labels(true)
+    }
+    fn load_labels(&mut self, keep_icons: bool) -> Res<()> {
+        // Validate both strings even for read-only Agent snapshots. Base64 can
+        // borrow the decrypted row, so snapshots never allocate an icon copy.
+        #[derive(serde::Deserialize)]
+        struct Label<'a>(String, #[serde(borrow)] std::borrow::Cow<'a, str>);
         self.apps.clear();
         self.db.query("SELECT id,body FROM apps", &[], |r| {
-            let label =
-                serde_json::from_slice(&crypt(r.bytes(1), false)?).map_err(|e| e.to_string())?;
-            self.apps.insert(r.n(0), label);
+            let bytes = crypt(r.bytes(1), false)?;
+            let Label(name, icon) = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let icon = if keep_icons {
+                icon.into_owned()
+            } else {
+                String::new()
+            };
+            self.apps.insert(r.n(0), (name, icon));
             Ok(())
         })?;
         self.load_titles();

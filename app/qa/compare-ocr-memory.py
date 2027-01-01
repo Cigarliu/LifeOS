@@ -7,6 +7,7 @@ no screenshots, recognized text or user paths.
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -63,7 +64,40 @@ def summarize(runs):
                 if None not in sample:
                     totals.append(sum(sample))
         result["median_cycle_" + key] = statistics.median(totals) if totals else None
+    def describe(values):
+        values = sorted(values)
+        return {"median": statistics.median(values), "p95": values[math.ceil(len(values)*.95)-1]}
+
+    result["process_peak_kib"] = describe([max(r["peak_ws_kib"] for r in run) for run in runs])
+    result["reload_us"] = describe([r["wall_us"] for r in rows if r["stage"] == "reload"])
+    cycles = [run[i:i+8] for run in runs for i in range(1, len(run), 8)]
+    result["pair_us"] = describe([c[0]["wall_us"] + c[1]["wall_us"] for c in cycles])
+    result["cycle_cpu_us"] = describe([sum(r["thread_cpu_us"] for r in c) for c in cycles])
     return result
+
+
+def clip_parity(ffmpeg, directory, exe):
+    for index, lane in enumerate(("left", "right")):
+        source = ROOT / "qa/samples" / (lane + ".avc")
+        subprocess.run([ffmpeg, "-v", "error", "-f", "h264", "-i", source, "-threads", "1",
+                        "-pix_fmt", "rgb24", "-start_number", "0", "-vcodec", "rawvideo",
+                        "-f", "image2", directory / (str(index) + "-%d.rgb")], check=True)
+    expected = [(str(l), str(i)) for i in range(13) for l in range(2) if l == 0 or i < 11]
+    if len(list(directory.glob("*-*.rgb"))) != len(expected):
+        raise ValueError("Unexpected clip sizes")
+    signatures = []
+    for path in exe.values():
+        out = subprocess.check_output([path, "ocr::memory_qa::clip_parity", "--ignored", "--exact",
+                                       "--nocapture", "--test-threads=1"], timeout=240,
+                                      env=dict(os.environ, LIFEOS_MEMORY_RGB=str(directory)))
+        rows = [line.split()[1:] for line in out.decode().splitlines() if line.startswith("LIFEOS_CLIP ")]
+        if [(l, i) for l, i, _ in rows] != expected:
+            raise ValueError("Missing or reordered clip frames")
+        signatures.append(rows)
+    if signatures[0] != signatures[1]:
+        raise ValueError("Clip output changed")
+    print("LIFEOS_CLIP_PARITY", len(expected), "frames", flush=True)
+    return signatures[0]
 
 
 def main():
@@ -71,6 +105,8 @@ def main():
     parser.add_argument("--baseline", type=Path, required=True, help="baseline app/ folder")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=3, choices=range(1, 101))
+    parser.add_argument("--balanced", action="store_true", help="also reverse ABBA for each build")
+    parser.add_argument("--stream", action="store_true", help="compare all 24 clip frames")
     args = parser.parse_args()
     previous = args.baseline.resolve()
     if previous == ROOT:
@@ -97,7 +133,9 @@ def main():
             subprocess.run([ffmpeg, "-v", "error", "-f", "h264", "-i", source, "-frames:v", "1",
                             "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", target], check=True)
             frames[lane] = hashlib.sha256(target.read_bytes()).hexdigest()
-        for name in ("baseline", "candidate", "candidate", "baseline"):
+        order = "ABBABAAB" if args.balanced else "ABBA"
+        for arm in order:
+            name = "baseline" if arm == "A" else "candidate"
             run = measure(exe[name], tmp, name == "candidate", args.rounds)
             signature = [[r[k] for k in ("digest", "lines", "retries", "improved")] for r in run]
             if expected is None:
@@ -106,8 +144,9 @@ def main():
                 raise ValueError("OCR text, line/character bounds or retry mismatch")
             runs[name].append(run)
             print(name, json.dumps(summarize([run])), flush=True)
+        clips = clip_parity(ffmpeg, Path(tmp), exe) if args.stream else None
     summary = {name: summarize(samples) for name, samples in runs.items()}
-    report = dict(order="ABBA", rounds=args.rounds, frames=frames, parity=True, summary=summary, runs=runs)
+    report = dict(order=order, clips=clips, rounds=args.rounds, frames=frames, parity=True, summary=summary, runs=runs)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print("LIFEOS_OCR_ABBA", json.dumps(summary), flush=True)

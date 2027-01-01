@@ -1,11 +1,13 @@
 //! Asynchronous hardware MFTs. The caller owns COM, MF and D3D11 startup and
 //! confines each encoder, including its shutdown and diagnostics, to one thread.
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     ffi::c_void,
     mem::ManuallyDrop,
-    ptr, slice,
+    ptr,
+    rc::{Rc, Weak},
+    slice,
     time::{Duration, Instant},
 };
 use windows::{
@@ -420,6 +422,93 @@ impl Headers {
     }
 }
 
+/// One synchronous NV12 readback slot for a serial conversion group. Only
+/// CPU-input encoders hold a strong reference, never the converter or MFT.
+#[derive(Default)]
+pub struct CpuReadback(RefCell<Weak<ReadbackSlot>>);
+struct ReadbackSlot {
+    key: (Handle, u32, u32),
+    texture: RefCell<Option<ID3D11Texture2D>>,
+}
+impl CpuReadback {
+    fn acquire(&self, key: (Handle, u32, u32)) -> Rc<ReadbackSlot> {
+        let mut slot = self.0.borrow_mut();
+        if let Some(live) = slot.upgrade().filter(|s| s.key == key) {
+            return live;
+        }
+        let fresh = Rc::new(ReadbackSlot {
+            key,
+            texture: RefCell::new(None),
+        });
+        *slot = Rc::downgrade(&fresh);
+        fresh
+    }
+}
+
+impl ReadbackSlot {
+    // The caller has validated the source device and NV12 extent, and
+    // sanitized desc for a single-subresource nonshared scratch texture.
+    unsafe fn copy_input(
+        &self,
+        device: &ID3D11Device,
+        dc: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        mut desc: D3D11_TEXTURE2D_DESC,
+        input: &MFT_INPUT_STREAM_INFO,
+    ) -> Result<IMFMediaBuffer> {
+        let (_, width, height) = self.key;
+        let length = width * height * 3 / 2;
+        // Keep this exclusive borrow through Unmap. Each async input
+        // gets its own MF memory buffer before the slot is reused.
+        let mut staging = self
+            .texture
+            .try_borrow_mut()
+            .map_err(|_| "NV12 readback already in use")?;
+        if staging.is_none() {
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut *staging))
+                .at("allocate staging NV12")?;
+        }
+        let t = staging.as_ref().ok_or("allocate staging NV12")?;
+        let b = MFCreateAlignedMemoryBuffer(length.max(input.cbSize), input.cbAlignment)
+            .at("input memory")?;
+        dc.CopyResource(t, src);
+        let map = match read_map(dc, t) {
+            Ok(map) => map,
+            Err(e) => {
+                // Don't hand the peer a surface whose copy timed out.
+                *staging = None;
+                return Err(e);
+            }
+        };
+        let (mut data, mut capacity) = (ptr::null_mut(), 0);
+        let locked = b.Lock(&mut data, Some(&mut capacity), None).and_then(|_| {
+            if data.is_null() || map.pData.is_null() || capacity < length || map.RowPitch < width {
+                let _ = b.Unlock();
+                return Err(E_UNEXPECTED.into());
+            }
+            if map.RowPitch == width {
+                ptr::copy_nonoverlapping(map.pData.cast::<u8>(), data, length as usize);
+            } else {
+                let w = width as usize;
+                for y in 0..(height as usize * 3 / 2) {
+                    ptr::copy_nonoverlapping(
+                        map.pData.cast::<u8>().add(y * map.RowPitch as usize),
+                        data.add(y * w),
+                        w,
+                    );
+                }
+            }
+            b.Unlock()
+        });
+        dc.Unmap(t, 0);
+        locked.at("lock NV12 memory")?;
+        Ok(b)
+    }
+}
+
 struct Encoder {
     // Drop in this order *after* shutdown, including partially initialized MFTs.
     events: Option<IMFMediaEventGenerator>,
@@ -428,7 +517,7 @@ struct Encoder {
     mft: IMFTransform,
     activation: IMFActivate,
     manager: Option<IMFDXGIDeviceManager>,
-    staging: Option<ID3D11Texture2D>,
+    staging: Option<Rc<ReadbackSlot>>,
     dc: ID3D11DeviceContext,
     device: ID3D11Device,
     input: MFT_INPUT_STREAM_INFO,
@@ -695,46 +784,10 @@ impl Encoder {
             MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &own, 0, false)
                 .at("wrap NV12 sample")?
         } else {
-            if self.staging.is_none() {
-                desc.Usage = D3D11_USAGE_STAGING;
-                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
-                self.device
-                    .CreateTexture2D(&desc, None, Some(&mut self.staging))
-                    .at("allocate staging NV12")?;
-            }
-            let t = self.staging.as_ref().ok_or("allocate staging NV12")?;
-            let b =
-                MFCreateAlignedMemoryBuffer(length.max(self.input.cbSize), self.input.cbAlignment)
-                    .at("input memory")?;
-            self.dc.CopyResource(t, src);
-            let map = read_map(&self.dc, t)?;
-            let (mut data, mut capacity) = (ptr::null_mut(), 0);
-            let locked = b.Lock(&mut data, Some(&mut capacity), None).and_then(|_| {
-                if data.is_null()
-                    || map.pData.is_null()
-                    || capacity < length
-                    || map.RowPitch < self.w
-                {
-                    let _ = b.Unlock();
-                    return Err(E_UNEXPECTED.into());
-                }
-                if map.RowPitch == self.w {
-                    ptr::copy_nonoverlapping(map.pData.cast::<u8>(), data, length as usize);
-                } else {
-                    let w = self.w as usize;
-                    for y in 0..(self.h as usize * 3 / 2) {
-                        ptr::copy_nonoverlapping(
-                            map.pData.cast::<u8>().add(y * map.RowPitch as usize),
-                            data.add(y * w),
-                            w,
-                        );
-                    }
-                }
-                b.Unlock()
-            });
-            self.dc.Unmap(t, 0);
-            locked.at("lock NV12 memory")?;
-            b
+            self.staging
+                .as_ref()
+                .ok_or("missing CPU readback slot")?
+                .copy_input(&self.device, &self.dc, src, desc, &self.input)?
         };
         buf.SetCurrentLength(length).at("input length")?;
         Ok(buf)
@@ -915,6 +968,11 @@ impl Encoder {
         if self.drained && self.sent != self.received {
             return Err("MFT output count differs from submitted frames".into());
         }
+        if self.drained && self.ready.is_empty() {
+            // Drain is terminal. Release only this lane's readback lease.
+            // Shutdown may block the other lane and stays on the restart path.
+            self.staging = None;
+        }
         Ok(())
     }
 }
@@ -1017,6 +1075,19 @@ impl Session {
     /// The caller must own a live ID3D11Device on a thread with COM and
     /// Media Foundation initialized until all sessions have been dropped.
     pub unsafe fn open(device: Handle, w: i32, h: i32, hevc: bool, cq: u32) -> Result<Self> {
+        Self::open_with_readback(device, w, h, hevc, cq, &CpuReadback::default())
+    }
+    /// # Safety
+    /// Same as [Self::open]. Encoders sharing a slot must run on the same
+    /// COM owner thread. A different device or size gets a separate slot.
+    pub unsafe fn open_with_readback(
+        device: Handle,
+        w: i32,
+        h: i32,
+        hevc: bool,
+        cq: u32,
+        readback: &CpuReadback,
+    ) -> Result<Self> {
         if device.is_null()
             || !(2..=8192).contains(&w)
             || !(2..=8192).contains(&h)
@@ -1044,6 +1115,9 @@ impl Session {
                     let attempt =
                         Encoder::activate(a, d, w as _, h as _, hevc).and_then(|mut enc| {
                             let info = enc.open(cq, pinned, dxgi)?;
+                            if !info.dxgi {
+                                enc.staging = Some(readback.acquire((device, enc.w, enc.h)));
+                            }
                             Ok(Self {
                                 encoder: Some(Box::new(enc)),
                                 info,
@@ -1197,6 +1271,132 @@ pub fn enc_take_quality_failure() -> Option<(&'static str, [u32; 4])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn warp_shared_readback_keeps_both_mf_inputs_independent() {
+        use crate::platform::{platform_close, platform_open};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
+        struct Runtime(Handle);
+        impl Drop for Runtime {
+            fn drop(&mut self) {
+                unsafe {
+                    platform_close(self.0);
+                }
+            }
+        }
+        unsafe {
+            let (mut raw, mut mf, mut label) = (ptr::null_mut(), 0, [0u8; 128]);
+            let runtime = Runtime(platform_open(1, &mut raw, &mut mf, label.as_mut_ptr(), 128));
+            assert!(!runtime.0.is_null() && mf == 1);
+            let device = ID3D11Device::from_raw_borrowed(&raw).unwrap();
+            let dc = device.GetImmediateContext().unwrap();
+            let (w, h) = (130, 96);
+            let n = (w * h * 3 / 2) as usize;
+            let make = |seed: u8| (0..n).map(|i| seed ^ (i as u8)).collect::<Vec<_>>();
+            let left = make(0x23);
+            let right = make(0xce);
+            let alloc = |desc: &D3D11_TEXTURE2D_DESC, bytes: &[u8]| {
+                let data = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: bytes.as_ptr().cast(),
+                    SysMemPitch: w,
+                    SysMemSlicePitch: n as u32,
+                };
+                let mut tex = None;
+                device.CreateTexture2D(desc, Some(&data), Some(&mut tex))?;
+                tex.ok_or_else(windows::core::Error::empty)
+            };
+            let mut desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                ..Default::default()
+            };
+            // WARP drivers without planar texture support can still exercise
+            // both planes and row padding as H + H/2 rows of single bytes.
+            let a = alloc(&desc, &left).unwrap_or_else(|_| {
+                desc.Format = DXGI_FORMAT_R8_UNORM;
+                desc.Height = h * 3 / 2;
+                alloc(&desc, &left).unwrap()
+            });
+            let b = alloc(&desc, &right).unwrap();
+            println!(
+                "WARP NV12 readback, native planar format: {}",
+                desc.Format == DXGI_FORMAT_NV12
+            );
+            let group = CpuReadback::default();
+            let first = group.acquire((raw, w, h));
+            let second = group.acquire((raw, w, h));
+            let input = MFT_INPUT_STREAM_INFO::default();
+            let one = first.copy_input(device, &dc, &a, desc, &input).unwrap();
+            let tex = first.texture.borrow().as_ref().unwrap().clone();
+            drop(first);
+            let two = second.copy_input(device, &dc, &b, desc, &input).unwrap();
+            assert_eq!(
+                tex.as_raw(),
+                second.texture.borrow().as_ref().unwrap().as_raw()
+            );
+            drop(tex);
+            drop(second);
+            assert!(group.0.borrow().upgrade().is_none());
+            // Neither encoder has consumed its IMFMediaBuffer yet.
+            for (sample, expected) in [(one, left), (two, right)] {
+                sample.SetCurrentLength(n as u32).unwrap();
+                let (mut data, mut actual) = (ptr::null_mut(), 0);
+                sample.Lock(&mut data, None, Some(&mut actual)).unwrap();
+                assert_eq!(actual as usize, n);
+                assert!(!data.is_null());
+                let bytes = slice::from_raw_parts(data, n).to_vec();
+                sample.Unlock().unwrap();
+                assert_eq!(bytes, expected);
+            }
+        }
+    }
+    #[test]
+    fn cpu_readback_is_exclusive_and_expires_after_last_lane() {
+        let group = CpuReadback::default();
+        let mut d = 1u32;
+        let key = (ptr::from_mut(&mut d).cast(), 1920, 1080);
+        let first = group.acquire(key);
+        let second = group.acquire(key);
+        assert!(Rc::ptr_eq(&first, &second));
+        let mapped = first.texture.borrow_mut();
+        assert!(second.texture.try_borrow_mut().is_err());
+        drop(mapped);
+        assert!(second.texture.try_borrow_mut().is_ok());
+        // Draining a single lane must not reclaim the peer's staging. The
+        // replacement can use that same slot, with no MFT or converter reset.
+        let previous = Rc::downgrade(&first);
+        drop(first);
+        let replacement = group.acquire(key);
+        assert!(Rc::ptr_eq(&second, &replacement));
+        drop(second);
+        drop(replacement);
+        assert!(previous.upgrade().is_none());
+        let next = group.acquire(key);
+        assert!(!previous.ptr_eq(&Rc::downgrade(&next)));
+    }
+    #[test]
+    fn cpu_readback_never_crosses_devices_or_extents() {
+        let mut a = 0u32;
+        let mut b = 0u32;
+        let primary = ptr::from_mut(&mut a).cast();
+        let other = ptr::from_mut(&mut b).cast();
+        for key in [
+            (other, 1920, 1080),
+            (primary, 1280, 1080),
+            (primary, 1920, 720),
+        ] {
+            let group = CpuReadback::default();
+            let first = group.acquire((primary, 1920, 1080));
+            let second = group.acquire(key);
+            assert!(!Rc::ptr_eq(&first, &second));
+        }
+    }
     #[test]
     fn readback_requires_active_quality_mode_and_successful_queries() {
         let mode = (S_OK, 19, Some(QUALITY));

@@ -5,6 +5,10 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 mod clients;
 mod evidence;
+#[cfg(any(test, windows))]
+mod image;
+#[cfg(any(test, windows))]
+const MAX_OUT: usize = 6 * 1024 * 1024;
 #[cfg(windows)]
 mod pipe;
 #[cfg(windows)]
@@ -31,7 +35,9 @@ fn error(message: &str) -> Value {
     json!({"content":[{"type":"text","text":message}],"isError":true})
 }
 fn output(value: Value) -> Value {
-    json!({"content":[{"type":"text","text":value.to_string()}],"isError":false})
+    let mut reply = json!({"content":[{"type":"text","text":null}],"isError":false});
+    reply["content"][0]["text"] = Value::String(value.to_string());
+    reply
 }
 #[derive(Default)]
 struct Wire {
@@ -91,7 +97,11 @@ impl Wire {
             }
             _ => return Some(fault(id, -32601, "Method not found")),
         };
-        Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+        // Move the parsed response. json!({ "result": result }) would
+        // reserialize the entire image or text value into another tree.
+        let mut reply = json!({"jsonrpc":"2.0","id":id,"result":null});
+        reply["result"] = result;
+        Some(reply)
     }
 }
 // One bounded JSON-RPC object per line. Do not log parameters or tool results.

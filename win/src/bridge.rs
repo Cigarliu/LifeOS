@@ -117,11 +117,24 @@ unsafe fn read_pixels(raw: *mut c_void, out: *mut u8, w: i32, h: i32, rgb: bool)
         .CreateTexture2D(&desc, None, Some(&mut staging))
         .ok()?;
     let staging = staging?;
-    context.CopyResource(&staging, texture);
+    copy_pixels(&context, texture, &staging, out, w, h, rgb)
+}
+
+#[inline]
+unsafe fn copy_pixels(
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    staging: &ID3D11Texture2D,
+    out: *mut u8,
+    w: i32,
+    h: i32,
+    rgb: bool,
+) -> Option<()> {
+    context.CopyResource(staging, texture);
     // OCR can retry on the next sample. Do not hold the recording loop
     // indefinitely while the GPU is busy or a device is being removed.
     let pixels =
-        crate::encode::read_map_timeout(&context, &staging, std::time::Duration::from_millis(200))
+        crate::encode::read_map_timeout(context, staging, std::time::Duration::from_millis(200))
             .ok()?;
     let row = w as usize * 4;
     let pitch = pixels.RowPitch as usize;
@@ -143,8 +156,73 @@ unsafe fn read_pixels(raw: *mut c_void, out: *mut u8, w: i32, h: i32, rgb: bool)
             }
         }
     }
-    context.Unmap(&staging, 0);
+    context.Unmap(staging, 0);
     valid.then_some(())
+}
+
+// WARP experiment only. Each batch owns one staging surface on this thread.
+// The ordinary read_rgb and read_bgra paths never retain a surface.
+#[cfg(feature = "qa")]
+#[derive(Default)]
+pub struct ReadbackBatch(Option<ID3D11Texture2D>);
+
+#[cfg(feature = "qa")]
+impl ReadbackBatch {
+    /// # Safety
+    /// raw must point to a live, single-sample texture on the calling thread.
+    pub unsafe fn rgb(&mut self, raw: *mut c_void, w: i32, h: i32) -> Option<Vec<u8>> {
+        if !(2..=8192).contains(&w) || !(2..=8192).contains(&h) {
+            return None;
+        }
+        let n = w as usize * h as usize * 3;
+        let mut out = Vec::new();
+        out.try_reserve_exact(n).ok()?;
+        let texture = ID3D11Texture2D::from_raw_borrowed(&raw)?;
+        let device = texture.GetDevice().ok()?;
+        let context = device.GetImmediateContext().ok()?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        if desc.Width != w as u32
+            || desc.Height != h as u32
+            || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+            || desc.SampleDesc.Count != 1
+            || desc.ArraySize != 1
+            || desc.MipLevels != 1
+        {
+            return None;
+        }
+        if let Some(stage) = &self.0 {
+            let mut prev = D3D11_TEXTURE2D_DESC::default();
+            stage.GetDesc(&mut prev);
+            if stage.GetDevice().ok()? != device
+                || prev.Width != desc.Width
+                || prev.Height != desc.Height
+                || prev.Format != desc.Format
+            {
+                return None;
+            }
+        } else {
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.MiscFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut self.0))
+                .ok()?;
+        }
+        copy_pixels(
+            &context,
+            texture,
+            self.0.as_ref()?,
+            out.as_mut_ptr(),
+            w,
+            h,
+            true,
+        )?;
+        // copy_pixels initialized all n bytes and unmapped the surface.
+        out.set_len(n);
+        Some(out)
+    }
 }
 
 pub unsafe fn read_bgra(texture: *mut c_void, out: *mut u8, w: i32, h: i32) -> i32 {

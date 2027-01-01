@@ -43,9 +43,13 @@ fn unpack(mut bytes: &[u8], size: usize) -> Res<Vec<u8>> {
         out.extend_from_slice(&bytes[8..8 + n]);
         for b in bytes[8 + n..8 + n + blocks * 68].chunks_exact(68) {
             let scale = f32::from_le_bytes(b[..4].try_into().unwrap());
-            for &x in &b[4..] {
-                out.extend_from_slice(&(scale * (x as i8 as f32)).to_le_bytes())
+            // Expand one complete quantized group, then append once. Avoid
+            // a Vec capacity check for each of the 64 model coefficients.
+            let mut expanded = [[0u8; 4]; 64];
+            for (word, &x) in expanded.iter_mut().zip(&b[4..]) {
+                *word = (scale * (x as i8 as f32)).to_le_bytes();
             }
+            out.extend_from_slice(expanded.as_flattened());
         }
         bytes = &bytes[8 + n + blocks * 68..];
     }
@@ -53,6 +57,22 @@ fn unpack(mut bytes: &[u8], size: usize) -> Res<Vec<u8>> {
         return Err(err.into());
     }
     Ok(out)
+}
+#[test]
+fn block_unpack_preserves_signed_coefficients_and_raw_bytes() {
+    let mut data = vec![2, 0, 0, 0, 4, 0, 0, 0, 255, 33];
+    let mut expected = vec![255, 33];
+    for (i, scale) in [0.03125f32, -1., 0.0, 0.00003].into_iter().enumerate() {
+        data.extend_from_slice(&scale.to_le_bytes());
+        for j in 0..64 {
+            let byte = (64 * i + j) as u8;
+            data.push(byte);
+            expected.extend_from_slice(&(scale * (byte as i8 as f32)).to_le_bytes());
+        }
+    }
+    assert_eq!(unpack(&data, expected.len()).unwrap(), expected);
+    assert!(unpack(&data[..data.len() - 1], expected.len()).is_err());
+    assert!(unpack(&data, expected.len() - 1).is_err());
 }
 fn weights(input: &[u8], len: usize, size: usize) -> Res<Vec<u8>> {
     if input.len() == len {

@@ -43,6 +43,24 @@ impl Default for Block {
     }
 }
 
+thread_local! {
+    static RECYCLE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_FREE) };
+}
+
+/// Limit *newly retired*, page-backed scratch on the current thread only.
+/// No other worker's free blocks are evicted. Nested runs and unwinding
+/// restore the caller's limit. Live buffers are never inspected or changed.
+pub fn with_large_block_limit<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RECYCLE_LIMIT.set(self.0);
+        }
+    }
+    let _restore = Restore(RECYCLE_LIMIT.replace(limit.min(RECYCLE_LIMIT.get())));
+    run()
+}
+
 impl Block {
     fn acquire(need: usize) -> Self {
         let bytes = capacity(need);
@@ -67,7 +85,10 @@ impl Block {
     }
 
     fn recycle(self) {
-        if self.bytes == 0 || self.bytes > MAX_FREE {
+        if self.bytes == 0
+            || self.bytes > MAX_FREE
+            || (self.bytes >= PAGES && self.bytes > RECYCLE_LIMIT.get())
+        {
             return;
         }
         let k = class_of(self.bytes);
@@ -346,6 +367,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scoped_limit_restores_on_unwind_and_is_thread_local() {
+        let live = F32Buf::from_vec(&[1., -1.]);
+        with_large_block_limit(PAGES, || {
+            assert_eq!(RECYCLE_LIMIT.get(), PAGES);
+            with_large_block_limit(MAX_FREE, || assert_eq!(RECYCLE_LIMIT.get(), PAGES));
+            assert_eq!(
+                std::thread::spawn(|| RECYCLE_LIMIT.get()).join().unwrap(),
+                MAX_FREE
+            );
+            let panic = std::panic::catch_unwind(|| with_large_block_limit(0, || panic!("cancel")));
+            assert!(panic.is_err());
+            assert_eq!(RECYCLE_LIMIT.get(), PAGES);
+        });
+        assert_eq!(RECYCLE_LIMIT.get(), MAX_FREE);
+        assert_eq!(live.as_slice(), &[1., -1.]);
+    }
+
+    #[test]
     fn buf_basic() {
         let mut b = F32Buf::with_zeroed(100);
         assert_eq!(b.len(), 100);
@@ -355,7 +394,7 @@ mod tests {
         b.resize_zeroed(200);
         assert_eq!(b.len(), 200);
         assert_eq!(b[5], 3.5); // 扩容保留旧内容
-        // 池回收：drop 后再分配同尺寸应命中桶（行为验证——不崩溃即可）
+                               // 池回收：drop 后再分配同尺寸应命中桶（行为验证——不崩溃即可）
         {
             let _ = F32Buf::with_zeroed(200);
         }

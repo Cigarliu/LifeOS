@@ -11,6 +11,8 @@ use std::{
 type P = *mut c_void;
 type Error = [u8; 1024];
 #[cfg(test)]
+mod readback_study;
+#[cfg(test)]
 use lifeos_win::bridge::read_bgra;
 use lifeos_win::bridge::{app_icon, app_label, local_app_title, monitors, read_rgb};
 use lifeos_win::convert::Converter;
@@ -281,6 +283,7 @@ struct Conversion {
     device: P,
     size: Size,
     converter: RefCell<Converter>,
+    readback: lifeos_win::encode::CpuReadback,
 }
 pub struct Codec {
     enc: Session,
@@ -312,10 +315,11 @@ impl Codec {
                     size: (w, h),
                     // SAFETY: Device owns this D3D11 device on the engine thread.
                     converter: RefCell::new(unsafe { Converter::open(d.dev, w, h)? }),
+                    readback: Default::default(),
                 })
             };
         // SAFETY: the engine drops its streams before the owning MF runtime.
-        let enc = unsafe { Session::open(d.dev, w, h, hevc, 82)? };
+        let enc = unsafe { Session::open_with_readback(d.dev, w, h, hevc, 82, &conv.readback)? };
         let info = enc.info().to_string();
         Ok(Self { enc, conv, info })
     }

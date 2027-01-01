@@ -113,6 +113,44 @@ impl Archive {
 mod tests {
     use super::*;
     #[test]
+    fn retrieval_keeps_identity_without_retaining_icons_or_accepting_bad_labels() {
+        let path = std::env::temp_dir().join(format!("lifeos-labels-{}.db", std::process::id()));
+        assert!(!path.exists());
+        let mut writer = Archive::open(&path).unwrap();
+        let icon = "A".repeat(4096);
+        let id = writer
+            .label_with_title(
+                "PxHost".into(),
+                || Some("P-X 工作台".into()),
+                || icon.clone(),
+            )
+            .unwrap();
+        for i in 1..64 {
+            writer.label(format!("app-{i}"), || icon.clone()).unwrap();
+        }
+        let snapshot = Archive::read_snapshot(&path).unwrap();
+        let ui = Archive::reader(&path).unwrap();
+        assert_eq!(snapshot.apps.len(), ui.apps.len());
+        assert_eq!(snapshot.apps.len(), 64);
+        assert!(snapshot.apps.values().all(|(_, icon)| icon.capacity() == 0));
+        assert!(snapshot.matches_app(id, "px工作台") && snapshot.matches_app(id, "PX host"));
+        assert_eq!(snapshot.titles, ui.titles);
+        for (id, (name, data)) in &ui.apps {
+            assert_eq!(&snapshot.apps[id].0, name);
+            assert_eq!(data, &icon);
+        }
+        let bad = crypt(br#"["bad",123]"#, true).unwrap();
+        writer
+            .db
+            .put("INSERT INTO apps(body) VALUES(?)", &[], &bad)
+            .unwrap();
+        assert!(Archive::read_snapshot(&path).is_err());
+        assert!(Archive::reader(&path).is_err());
+        drop((snapshot, ui, writer));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn localized_metadata_is_optional_bounded_and_retired_with_labels() {
         let mut a = Archive::open(Path::new(":memory:")).unwrap();
         let legacy = a.label("PxHost".into(), String::new).unwrap();

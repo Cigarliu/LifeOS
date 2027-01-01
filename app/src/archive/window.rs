@@ -123,7 +123,7 @@ impl Archive {
                 })?;
             }
         }
-        let mut runs: Vec<(i64, i64, i64, String)> = vec![];
+        let mut runs: Vec<(i64, i64, i64, &str)> = vec![];
         let mut times: [Vec<i64>; 2] = [vec![], vec![]];
         // Legacy samples may extend past a pause. Probe from the actual
         // frame start, even when the interruption ended before this window
@@ -142,12 +142,12 @@ impl Archive {
                 let name = &self.apps.get(&r.n(2)).ok_or("应用索引损坏")?.0;
                 times[m as usize].push(t);
                 if let Some(last) = runs.last_mut() {
-                    if last.2 == m && last.1 == t && last.3 == *name {
+                    if last.2 == m && last.1 == t && last.3 == name.as_str() {
                         last.1 = end;
                         return Ok(());
                     }
                 }
-                runs.push((t.max(lo), end, m, name.clone()));
+                runs.push((t.max(lo), end, m, name.as_str()));
                 Ok(())
             })?;
         }

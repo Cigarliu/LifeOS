@@ -10,3 +10,8 @@ directly through the operating system. Platform bindings use the existing
 windows-sys and libc versions. src/conv.rs adds a worker-local release hook.
 Model shutdown releases weights and thread scratch before draining unused
 blocks. Inference math, image scale and model inputs remain unchanged.
+
+The detector stem can scope a smaller per-block recycling limit to a
+single call on its worker thread. This only affects newly released
+page-backed buffers. Exit, cancellation and unwinding restore the prior
+limit. The global free pool budget remains 12 MiB.

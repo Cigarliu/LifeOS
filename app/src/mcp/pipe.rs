@@ -25,7 +25,6 @@ use windows::{
 };
 
 const BROKEN: &str = "无法建立安全的 LifeOS 本机连接。";
-const MAX_OUT: usize = 6 * 1024 * 1024;
 
 pub(super) fn random() -> Res<String> {
     let mut b = [0u8; 32];
@@ -165,8 +164,11 @@ async fn connection(mut pipe: NamedPipeServer) -> Option<()> {
         let request: Value = serde_json::from_slice(&bytes).ok()?;
         let mut task = tokio::task::spawn_blocking(move || {
             let ticket = host::epoch();
-            let reply = session.run(&request, ticket).unwrap_or_else(|e| error(&e));
-            (session, ticket, serde_json::to_vec(&reply).ok())
+            let bytes = match session.run(&request, ticket) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => serde_json::to_vec(&error(&e)).ok(),
+            };
+            (session, ticket, bytes)
         });
         // EOF before approval cancels this connection. Never send data to a
         // replacement process or execute further commands on a closed session.

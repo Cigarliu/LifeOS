@@ -189,3 +189,39 @@ fn memory_cycle() {
         assert_eq!(expected.get_or_insert_with(|| results.clone()), &results);
     }
 }
+
+// Keep a single scanner alive across all frames of the two immutable clips.
+// Emitting hashes instead of recognized content keeps CI logs compact.
+#[test]
+#[ignore = "run both builds with qa/compare-ocr-memory.py --stream"]
+fn clip_parity() {
+    let root = std::path::PathBuf::from(env::var_os("LIFEOS_MEMORY_RGB").unwrap());
+    let mut scanner = Scanner::default();
+    println!();
+    for i in 0..13 {
+        for lane in 0..2 {
+            if lane == 1 && i >= 11 {
+                continue;
+            }
+            let rgb = std::fs::read(root.join(format!("{lane}-{i}.rgb"))).unwrap();
+            assert_eq!(rgb.len(), W * H * 3);
+            let o = crate::budget::paced(
+                16,
+                |_| true,
+                || scanner.scan_rgb(lane, (W as i32, H as i32), rgb),
+            )
+            .0
+            .unwrap();
+            assert_eq!(o.boxes.len(), o.chars.len());
+            assert!(!o.text.is_empty());
+            let bytes =
+                serde_json::to_vec(&(&o.text, &o.boxes, &o.chars, &o.kind, o.retried, o.improved))
+                    .unwrap();
+            let hash: String = Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            println!("LIFEOS_CLIP {lane} {i} {hash}");
+        }
+    }
+}

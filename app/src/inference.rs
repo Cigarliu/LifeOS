@@ -34,7 +34,10 @@ impl Drop for ReleaseScratch {
 struct PacedCpu {
     classes: usize,
 }
-struct Stages(Vec<Cpu>);
+struct Stages {
+    parts: Vec<Cpu>,
+    pool_first: bool,
+}
 
 // Keep the stem and the feature-pyramid branches intact. Exposing
 // their intermediate outputs across a checkpoint pins large tensors
@@ -61,14 +64,17 @@ impl DeviceContext for PacedCpu {
                 lines: Mutex::default(),
             }));
         }
-        let stages = if options.model == ModelRole::Det
+        let mut graph = graph;
+        let mut pool_first = false;
+        let parts = if options.model == ModelRole::Det
             && DETECTOR_ENDS.last() == Some(&graph.nodes.len())
         {
+            pool_first = pool_before_conv(&mut graph.nodes);
             detector(graph, weights)
         } else {
             vec![Cpu::from_parts(graph, weights)]
         };
-        Ok(Arc::new(Stages(stages)))
+        Ok(Arc::new(Stages { parts, pool_first }))
     }
 }
 
@@ -262,6 +268,73 @@ fn compact_ctc_keeps_ties_blank_repeat_confidence_and_character_steps() {
     assert_eq!(offsets(marks), offsets(positions));
 }
 
+// In the Tiny detector stem, MaxPool is the last reader of the large
+// first convolution. Run it before the other branch writes its final
+// convolution. The join order and both branches' arithmetic stay intact.
+// If the model layout changes, keep the model's original execution order.
+fn pool_before_conv(nodes: &mut [qppocr_core::onnx::Node]) -> bool {
+    let [stem, left, right, pool, join, ..] = nodes else {
+        return false;
+    };
+    if stem.op_type != "Conv"
+        || left.op_type != "Conv"
+        || right.op_type != "Conv"
+        || pool.op_type != "MaxPool"
+        || join.op_type != "Concat"
+        || [&*stem, &*left, &*right, &*pool]
+            .iter()
+            .any(|n| n.outputs.len() != 1 || n.outputs[0].is_empty())
+        || left.inputs.first() != stem.outputs.first()
+        || right.inputs.first() != left.outputs.first()
+        || pool.inputs != stem.outputs
+        || join.inputs.len() != 2
+        || join.inputs[0] != pool.outputs[0]
+        || join.inputs[1] != right.outputs[0]
+        || right.inputs.contains(&pool.outputs[0])
+        || pool.inputs.contains(&right.outputs[0])
+    {
+        return false;
+    }
+    nodes.swap(2, 3);
+    true
+}
+
+#[test]
+fn only_reorder_independent_stem_branches() {
+    use qppocr_core::onnx::Node;
+    fn node(op: &str, inputs: &[&str], out: &str) -> Node {
+        Node {
+            op_type: op.into(),
+            inputs: inputs.iter().map(|s| s.to_string()).collect(),
+            outputs: vec![out.into()],
+            ..Default::default()
+        }
+    }
+    let base = [
+        node("Conv", &["rgb"], "stem"),
+        node("Conv", &["stem"], "left"),
+        node("Conv", &["left"], "right"),
+        node("MaxPool", &["stem"], "pool"),
+        node("Concat", &["pool", "right"], "joined"),
+    ];
+    let mut ok = base.clone();
+    assert!(pool_before_conv(&mut ok));
+    assert_eq!(ok[2].op_type, "MaxPool");
+    assert_eq!(ok[4].inputs, base[4].inputs);
+    assert!(!pool_before_conv(&mut ok));
+    for n in 0..4 {
+        let mut changed = base.clone();
+        match n {
+            0 => changed[3].inputs[0] = "right".into(),
+            1 => changed[2].inputs.push("pool".into()),
+            2 => changed[1].outputs.clear(),
+            _ => changed[4].inputs.reverse(),
+        }
+        assert!(!pool_before_conv(&mut changed));
+        assert_eq!(changed[2].op_type, "Conv");
+    }
+}
+
 // The embedded Small detector has 140 topologically ordered, already
 // optimized nodes. Group heavy convolutions separately. Across boundaries
 // move live tensors, including skip connections, by name. Only tiny shared
@@ -318,7 +391,7 @@ impl DeviceSession for Stages {
         true
     }
     fn run(&self, mut inputs: Vec<(String, Tensor)>) -> Result<Vec<Tensor>> {
-        for (i, stage) in self.0.iter().enumerate() {
+        for (i, stage) in self.parts.iter().enumerate() {
             #[cfg(any(windows, test))]
             {
                 // A paced worker may stay parked for hundreds of milliseconds.
@@ -331,9 +404,15 @@ impl DeviceSession for Stages {
                     return Err(Error::Device("已取消识别".into()));
                 }
             }
-            let tensors = stage.run(inputs)?;
-            if i + 1 == self.0.len() {
-                if self.0.len() > 1 {
+            // Nothing else in the stem needs its released full-sized input.
+            // Do not evict free blocks belonging to another scanner.
+            let tensors = if self.pool_first && i == 0 {
+                qppocr_kernels::buf::with_large_block_limit(STAGE_BYTES, || stage.run(inputs))?
+            } else {
+                stage.run(inputs)?
+            };
+            if i + 1 == self.parts.len() {
+                if self.parts.len() > 1 {
                     qppocr_kernels::buf::trim_free(IDLE_BYTES);
                 }
                 return Ok(tensors);
