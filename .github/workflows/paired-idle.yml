@@ -1,0 +1,44 @@
+name: LifeOS 0.5 fps Windows idle ABBA and MCP transfer
+on:
+  push:
+    branches: [qa/lifeos-130-residency-idle-2e2e259f]
+permissions:
+  contents: read
+jobs:
+  idle:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: baseline
+          ref: 823879ee44e971d722c758d173dd577ffcb9b68b
+          persist-credentials: false
+      - name: Add identical synthetic dual-screen idle test to both versions
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check imageio-ffmpeg
+          if ($LASTEXITCODE) { exit 1 }
+          python candidate/app/qa/prepare-scenes.py
+          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory -Force baseline/app/src/native | Out-Null
+          Copy-Item candidate/app/src/native/warp_idle.rs baseline/app/src/native/
+          foreach ($version in @('candidate','baseline')) {
+            Add-Content -Encoding utf8 "$version/app/src/native.rs" "`n#[cfg(test)]`nmod warp_idle;"
+          }
+          Add-Content -Path candidate/app/src/mcp/tests.rs -Encoding utf8 -Value (Get-Content candidate/app/qa/synthetic-wire.rs -Raw -Encoding utf8)
+      - name: Two original and two candidate processes, including actual 20 second expiry
+        run: python candidate/app/qa/paired-idle.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dual-screen-idle-ABBA
+          path: paired-idle.json
+          if-no-files-found: error
