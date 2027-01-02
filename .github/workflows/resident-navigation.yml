@@ -1,0 +1,40 @@
+name: LifeOS Windows tray and rewind lifecycle
+on:
+  push:
+    branches: [qa/lifeos-130-residency-windows-2e2e259f]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  views:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 53111910544
+          name: LifeOS-1.3.0-Windows-x64
+          path: base
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 53219037864
+          name: LifeOS-1.3.0-Windows-x64
+          path: pack
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 53219037864
+          name: LifeOS-1.3.0-Windows-x64-Native-Test
+          path: native
+          github-token: ${{ github.token }}
+      - name: Compare cold, repeated and post-expiry launches in isolated profiles
+        run: python app/qa/resident-navigation.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Window-lifecycle
+          path: navigation.json
+          if-no-files-found: error
