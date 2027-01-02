@@ -1,4 +1,4 @@
-name: LifeOS Windows tray and rewind lifecycle
+name: LifeOS dual-track playback on adjacent performance commits
 on:
   push:
     branches: [qa/lifeos-130-residency-windows-2e2e259f]
@@ -6,9 +6,9 @@ permissions:
   actions: read
   contents: read
 jobs:
-  views:
+  replay:
     runs-on: windows-2025
-    timeout-minutes: 12
+    timeout-minutes: 24
     steps:
       - uses: actions/checkout@v4
         with:
@@ -16,25 +16,45 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           run-id: 53111910544
-          name: LifeOS-1.3.0-Windows-x64
-          path: base
+          name: LifeOS-1.3.0-Hardware-QA
+          path: baseline
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@v4
         with:
           run-id: 53219037864
-          name: LifeOS-1.3.0-Windows-x64
-          path: pack
+          name: LifeOS-1.3.0-Hardware-QA
+          path: candidate
           github-token: ${{ github.token }}
-      - uses: actions/download-artifact@v4
-        with:
-          run-id: 53219037864
-          name: LifeOS-1.3.0-Windows-x64-Native-Test
-          path: native
-          github-token: ${{ github.token }}
-      - name: Compare cold, repeated and post-expiry launches in isolated profiles
-        run: python app/qa/resident-navigation.py
+      - name: Run the original stress trial four times, ABBA on one runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Get-Content -Raw -Encoding utf8 app/qa/Compare.ps1
+          $helper = $source.Substring(0, $source.IndexOf('function Get-TrialVerdict('))
+          Set-Content -LiteralPath .\Common.ps1 -Encoding utf8 -Value $helper
+          . .\Common.ps1 -Mode Stress -NoOpen
+          $script:packagedCandidateCommit = '823879ee44e971d722c758d173dd577ffcb9b68b'
+          $a = Get-Build (Resolve-Path baseline).Path '1.3.0'
+          $script:packagedCandidateCommit = '2e2e259f2d976932e221a4193deecce58a238356'
+          $b = Get-Build (Resolve-Path candidate).Path '1.3.0'
+          if ($a.Hashes['LifeOS-QA.exe'] -eq $b.Hashes['LifeOS-QA.exe']) { throw 'Expected different QA builds' }
+          $i = 0
+          $runs = @()
+          foreach ($build in @($a,$b,$b,$a)) {
+            $i++
+            $dest = Join-Path $pwd "runs/$i"
+            [void][IO.Directory]::CreateDirectory($dest)
+            $trial = Invoke-OneTrial $build 'Stress' $dest ''
+            $runs += [ordered]@{commit=$build.Commit; data=$trial}
+            Write-Host ($runs[-1] | ConvertTo-Json -Depth 6 -Compress)
+            $runs | ConvertTo-Json -Depth 6 -AsArray | Set-Content -Encoding utf8 runs/results.json
+          }
+          if ($runs.Count -ne 4 -or @($runs | ForEach-Object { $_.data.Codec } | Sort-Object -Unique).Count -ne 1) {throw 'Unpaired run'}
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: Window-lifecycle
-          path: navigation.json
+          name: Adjacent-stress-ABBA
+          path: |
+            runs/results.json
+            runs/**/*.html
           if-no-files-found: error
