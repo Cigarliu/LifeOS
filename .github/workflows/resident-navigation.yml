@@ -1,4 +1,4 @@
-name: LifeOS dual-track playback on adjacent performance commits
+name: LifeOS reverse playback on adjacent performance commits
 on:
   push:
     branches: [qa/lifeos-130-residency-windows-2e2e259f]
@@ -25,7 +25,7 @@ jobs:
           name: LifeOS-1.3.0-Hardware-QA
           path: candidate
           github-token: ${{ github.token }}
-      - name: Run the original stress trial four times, ABBA on one runner
+      - name: Run the original stress trial four times, BAAB on one runner
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -40,7 +40,7 @@ jobs:
           if ($a.Hashes['LifeOS-QA.exe'] -eq $b.Hashes['LifeOS-QA.exe']) { throw 'Expected different QA builds' }
           $i = 0
           $runs = @()
-          foreach ($build in @($a,$b,$b,$a)) {
+          foreach ($build in @($b,$a,$a,$b)) {
             $i++
             $dest = Join-Path $pwd "runs/$i"
             [void][IO.Directory]::CreateDirectory($dest)
@@ -53,7 +53,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Adjacent-stress-ABBA
+          name: Adjacent-stress-BAAB
           path: |
             runs/results.json
             runs/**/*.html
